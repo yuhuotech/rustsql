@@ -74,6 +74,32 @@ async fn security_rbac_session_guard_and_mysql_isolation() {
         .unwrap_err();
     assert!(matches!(create_err, RustSqlError::Permission(_)));
 
+    // 1b. ReadWrite user MUST NOT be able to attach triggers/indexes/temp shadows to _rustsql_*
+    for meta_attack in [
+        "CREATE TRIGGER evil_meta AFTER INSERT ON _rustsql_meta BEGIN DELETE FROM _rustsql_meta; END",
+        "CREATE TEMP TRIGGER evil_meta_tmp AFTER UPDATE ON _rustsql_meta BEGIN SELECT RAISE(ABORT, 'dos'); END",
+        "CREATE INDEX evil_meta_idx ON _rustsql_meta(committed_seq)",
+        "CREATE TEMP INDEX evil_meta_tidx ON _rustsql_meta(committed_seq)",
+        "CREATE TEMP TABLE _rustsql_meta (table_name TEXT PRIMARY KEY, committed_seq INTEGER NOT NULL)",
+        "CREATE VIEW _rustsql_shadow AS SELECT 1",
+        "REINDEX _rustsql_meta",
+    ] {
+        let res = writer.execute(meta_attack, QueryParams::None).await;
+        assert!(
+            res.is_err(),
+            "internal metadata tampering `{meta_attack}` must be denied, got {res:?}"
+        );
+    }
+    // Verify writer can still insert cleanly and _rustsql_meta was not corrupted
+    writer
+        .execute("INSERT INTO t VALUES (10, 'ok')", QueryParams::None)
+        .await
+        .unwrap();
+    writer
+        .execute("DELETE FROM t WHERE id = 10", QueryParams::None)
+        .await
+        .unwrap();
+
     // 2. ReadOnly user MUST be blocked from all bypass vectors (SRV-02)
     let ro_dsn = format!("rustsql://reader:ro123@{native_addr}/default");
     let mut reader = Client::connect(&ro_dsn).await.unwrap();

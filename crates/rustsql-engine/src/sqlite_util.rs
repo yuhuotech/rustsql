@@ -148,12 +148,82 @@ pub fn open_sqlite_conn(path: &Path, cfg: &SqliteConfig, read_only: bool) -> Res
     Ok(conn)
 }
 
+fn is_internal_meta_ident(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("_rustsql_") || lower.starts_with("sqlite_autoindex__rustsql_")
+}
+
+fn action_targets_internal_meta(action: &AuthAction<'_>) -> bool {
+    match action {
+        AuthAction::Insert { table_name }
+        | AuthAction::Delete { table_name }
+        | AuthAction::CreateTable { table_name }
+        | AuthAction::CreateTempTable { table_name }
+        | AuthAction::DropTable { table_name }
+        | AuthAction::DropTempTable { table_name }
+        | AuthAction::Update { table_name, .. }
+        | AuthAction::AlterTable { table_name, .. }
+        | AuthAction::CreateVtable { table_name, .. }
+        | AuthAction::DropVtable { table_name, .. }
+        | AuthAction::Analyze { table_name } => is_internal_meta_ident(table_name),
+        AuthAction::CreateIndex {
+            index_name,
+            table_name,
+        }
+        | AuthAction::CreateTempIndex {
+            index_name,
+            table_name,
+        }
+        | AuthAction::DropIndex {
+            index_name,
+            table_name,
+        }
+        | AuthAction::DropTempIndex {
+            index_name,
+            table_name,
+        } => is_internal_meta_ident(table_name) || is_internal_meta_ident(index_name),
+        AuthAction::CreateTrigger {
+            trigger_name,
+            table_name,
+        }
+        | AuthAction::CreateTempTrigger {
+            trigger_name,
+            table_name,
+        }
+        | AuthAction::DropTrigger {
+            trigger_name,
+            table_name,
+        }
+        | AuthAction::DropTempTrigger {
+            trigger_name,
+            table_name,
+        } => is_internal_meta_ident(table_name) || is_internal_meta_ident(trigger_name),
+        AuthAction::CreateView { view_name }
+        | AuthAction::CreateTempView { view_name }
+        | AuthAction::DropView { view_name }
+        | AuthAction::DropTempView { view_name } => is_internal_meta_ident(view_name),
+        AuthAction::Reindex { index_name } => is_internal_meta_ident(index_name),
+        _ => false,
+    }
+}
+
 /// Harden any engine SQLite connection against cross-DB `ATTACH`/`DETACH`, `VACUUM INTO`,
 /// user tampering with internal `_rustsql_*` metadata tables, and reader-pool PRAGMA mutations.
 pub fn harden_sqlite_conn(conn: &mut Connection, read_only: bool) -> Result<()> {
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
         .map_err(map_sqlite_err)?;
     conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if action_targets_internal_meta(&ctx.action) {
+            // Only top-level engine SQL (never user triggers/views) may touch `_rustsql_*`.
+            return if ctx.accessor.is_none()
+                && (ALLOW_INTERNAL_META.with(|c| c.get())
+                    || (!read_only && ALLOW_INTERNAL_VACUUM.with(|c| c.get())))
+            {
+                Authorization::Allow
+            } else {
+                Authorization::Deny
+            };
+        }
         match ctx.action {
             AuthAction::Attach { filename } => {
                 if !read_only && ALLOW_INTERNAL_VACUUM.with(|c| c.get()) && filename.is_empty() {
@@ -166,22 +236,6 @@ pub fn harden_sqlite_conn(conn: &mut Connection, read_only: bool) -> Result<()> 
                 if !read_only
                     && ALLOW_INTERNAL_VACUUM.with(|c| c.get())
                     && database_name.eq_ignore_ascii_case("vacuum_db")
-                {
-                    Authorization::Allow
-                } else {
-                    Authorization::Deny
-                }
-            }
-            AuthAction::Insert { table_name }
-            | AuthAction::Delete { table_name }
-            | AuthAction::CreateTable { table_name }
-            | AuthAction::DropTable { table_name }
-            | AuthAction::Update { table_name, .. }
-            | AuthAction::AlterTable { table_name, .. }
-                if table_name.to_ascii_lowercase().starts_with("_rustsql_") =>
-            {
-                if ALLOW_INTERNAL_META.with(|c| c.get())
-                    || (!read_only && ALLOW_INTERNAL_VACUUM.with(|c| c.get()))
                 {
                     Authorization::Allow
                 } else {
