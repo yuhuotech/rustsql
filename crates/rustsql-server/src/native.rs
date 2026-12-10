@@ -143,6 +143,37 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
             Message::Ping => {
                 write_message(&mut stream, &Message::Pong, false).await?;
             }
+            Message::DumpDb => match mgr.dump_database_bytes(&current_db).await {
+                Ok(bytes) => {
+                    const CHUNK_SIZE: usize = 1024 * 1024;
+                    if bytes.is_empty() {
+                        write_message(
+                            &mut stream,
+                            &Message::DumpChunk {
+                                data: Vec::new(),
+                                more: false,
+                            },
+                            allow_zstd,
+                        )
+                        .await?;
+                    } else {
+                        let chunks: Vec<&[u8]> = bytes.chunks(CHUNK_SIZE).collect();
+                        let last_idx = chunks.len() - 1;
+                        for (i, ch) in chunks.into_iter().enumerate() {
+                            write_message(
+                                &mut stream,
+                                &Message::DumpChunk {
+                                    data: ch.to_vec(),
+                                    more: i < last_idx,
+                                },
+                                allow_zstd,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+                Err(e) => send_error(&mut stream, &e, allow_zstd).await?,
+            },
             Message::UseDb { database } => {
                 if !user.can_access_db(&database) {
                     send_error(

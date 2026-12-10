@@ -212,9 +212,15 @@ fn encode_payload(msg: &Message, flags: &mut u8) -> Result<Vec<u8>> {
             buf.put_i32(*sqlite_code);
             put_str(&mut buf, message);
         }
-        Message::Ping | Message::Pong => {}
+        Message::Ping | Message::Pong | Message::DumpDb => {}
         Message::UseDb { database } => {
             put_str(&mut buf, database);
+        }
+        Message::DumpChunk { data, more } => {
+            if *more {
+                *flags |= FLAG_MORE;
+            }
+            buf.put_slice(data);
         }
     }
     Ok(buf.to_vec())
@@ -354,6 +360,11 @@ fn decode_payload(msg_type: MsgType, flags: u8, data: &[u8]) -> Result<Message> 
             let database = get_str(&mut cur)?;
             Message::UseDb { database }
         }
+        MsgType::DumpDb => Message::DumpDb,
+        MsgType::DumpChunk => Message::DumpChunk {
+            data: cur.to_vec(),
+            more: flags & FLAG_MORE != 0,
+        },
     };
     Ok(msg)
 }

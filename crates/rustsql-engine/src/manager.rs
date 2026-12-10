@@ -439,6 +439,11 @@ impl DatabaseManager {
         db.readers.prepare_param_count(sql.to_string()).await
     }
 
+    pub async fn dump_database_bytes(&self, db_name: &str) -> Result<Vec<u8>> {
+        let db = self.get_db(db_name)?;
+        db.readers.dump_sqlite_bytes().await
+    }
+
     pub fn session_closed(&self, session_id: u64) {
         for db in self.dbs.read().values() {
             db.writer.session_closed(session_id);

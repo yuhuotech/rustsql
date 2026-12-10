@@ -59,4 +59,54 @@ impl ReaderPool {
         .await
         .map_err(|e| RustSqlError::Internal(format!("prepare task join error: {e}")))?
     }
+
+    /// Create a consistent SQLite binary database snapshot using the SQLite Online Backup API.
+    pub async fn dump_sqlite_bytes(self: &Arc<Self>) -> Result<Vec<u8>> {
+        let conn = self
+            .rx
+            .recv_async()
+            .await
+            .map_err(|_| RustSqlError::Internal("reader pool closed".to_string()))?;
+        let return_tx = self.tx.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let res = (|| -> Result<Vec<u8>> {
+                let tmp_path = std::env::temp_dir().join(format!(
+                    "rustsql_dump_{}_{}.db",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let dump_res = (|| -> Result<Vec<u8>> {
+                    let mut dst = Connection::open(&tmp_path)
+                        .map_err(crate::sqlite_util::map_sqlite_err)?;
+                    {
+                        let backup = rusqlite::backup::Backup::new(&conn, &mut dst)
+                            .map_err(crate::sqlite_util::map_sqlite_err)?;
+                        backup
+                            .run_to_completion(256, std::time::Duration::from_millis(0), None)
+                            .map_err(crate::sqlite_util::map_sqlite_err)?;
+                    }
+                    // Switch snapshot header from WAL (2,2) to standard DELETE mode (1,1)
+                    // so sqlite3_deserialize() into :memory: works without sidecar files.
+                    let _: String = dst
+                        .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+                        .map_err(crate::sqlite_util::map_sqlite_err)?;
+                    drop(dst);
+                    let bytes = std::fs::read(&tmp_path)?;
+                    Ok(bytes)
+                })();
+                let _ = std::fs::remove_file(&tmp_path);
+                let _ = std::fs::remove_file(format!("{}-wal", tmp_path.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", tmp_path.display()));
+                dump_res
+            })();
+            let _ = return_tx.send(conn);
+            res
+        })
+        .await
+        .map_err(|e| RustSqlError::Internal(format!("dump task join error: {e}")))?
+    }
 }

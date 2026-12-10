@@ -23,6 +23,8 @@ pub enum MsgType {
     Ping = 0x40,
     Pong = 0x41,
     UseDb = 0x42,
+    DumpDb = 0x43,
+    DumpChunk = 0x44,
 }
 
 impl MsgType {
@@ -44,6 +46,8 @@ impl MsgType {
             0x40 => Some(Self::Ping),
             0x41 => Some(Self::Pong),
             0x42 => Some(Self::UseDb),
+            0x43 => Some(Self::DumpDb),
+            0x44 => Some(Self::DumpChunk),
             _ => None,
         }
     }
@@ -126,6 +130,11 @@ pub enum Message {
     UseDb {
         database: String,
     },
+    DumpDb,
+    DumpChunk {
+        data: Vec<u8>,
+        more: bool,
+    },
 }
 
 impl Message {
@@ -147,6 +156,8 @@ impl Message {
             Self::Ping => MsgType::Ping,
             Self::Pong => MsgType::Pong,
             Self::UseDb { .. } => MsgType::UseDb,
+            Self::DumpDb => MsgType::DumpDb,
+            Self::DumpChunk { .. } => MsgType::DumpChunk,
         }
     }
 }

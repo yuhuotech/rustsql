@@ -1,5 +1,16 @@
 import net from "node:net";
+import tls from "node:tls";
 import crypto from "node:crypto";
+export {
+  Database,
+  DatabaseSync,
+  Statement,
+  StatementSync,
+  SqliteError,
+  backup,
+  constants,
+  default,
+} from "./sync.mjs";
 
 const PROTO_VERSION = 1;
 const MSG_AUTH_HELLO = 0x01;
@@ -247,8 +258,20 @@ export class RustSqlClient {
     const database = (u.pathname.replace(/^\/+/, "").split("/")[0]) || "default";
     const defaultHint = hintByte((u.searchParams.get("engine") || "auto").toLowerCase(), 0);
 
+    const tlsMode = (u.searchParams.get("tls") || "off").toLowerCase();
+    const useTls = tlsMode === "require" || tlsMode === "on" || tlsMode === "true" || tlsMode === "insecure";
     const socket = await new Promise((resolve, reject) => {
-      const s = net.createConnection({ host, port }, () => resolve(s));
+      const s = useTls
+        ? tls.connect(
+            {
+              host,
+              port,
+              servername: net.isIP(host) ? undefined : host,
+              rejectUnauthorized: tlsMode !== "insecure",
+            },
+            () => resolve(s)
+          )
+        : net.createConnection({ host, port }, () => resolve(s));
       s.once("error", reject);
     });
     socket.setNoDelay(true);

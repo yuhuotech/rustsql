@@ -374,6 +374,7 @@ fn run_writer_loop(
     let mut current_seq = read_max_committed_seq(conn);
     let mut last_schema_ver = get_schema_version(conn).unwrap_or(0);
     let mut active_tx: Option<(u64, Instant)> = None;
+    let mut savepoint_marks: Vec<(String, usize)> = Vec::new();
     let mut parked: VecDeque<WriterCmd> = VecDeque::new();
 
     let tx_timeout = Duration::from_millis(cfg.tx_timeout_ms.max(1000));
@@ -388,6 +389,7 @@ fn run_writer_loop(
                 warn!("explicit transaction for session {owner_sid} timed out; auto-rolling back");
                 let _ = conn.execute_batch("ROLLBACK");
                 staged.lock().clear();
+                savepoint_marks.clear();
                 active_tx = None;
                 tx_owners.lock().remove(&owner_sid);
                 continue;
@@ -404,12 +406,14 @@ fn run_writer_loop(
                     debug!("session {owner_sid} closed mid-transaction; rolling back");
                     let _ = conn.execute_batch("ROLLBACK");
                     staged.lock().clear();
+                    savepoint_marks.clear();
                     active_tx = None;
                     tx_owners.lock().remove(&owner_sid);
                 }
                 WriterCmd::Shutdown { reply } => {
                     let _ = conn.execute_batch("ROLLBACK");
                     staged.lock().clear();
+                    savepoint_marks.clear();
                     tx_owners.lock().clear();
                     let _ = reply.send(());
                     break;
@@ -431,12 +435,22 @@ fn run_writer_loop(
                         }
                     }
 
+                    let pre_exec_mark = staged.lock().len();
                     let res = execute_on_conn(conn, &sql, &params);
                     stats.write_ops.fetch_add(1, Ordering::Relaxed);
+
+                    if res.is_ok() {
+                        // Track nested SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE inside explicit tx
+                        update_savepoint_marks(&sql, pre_exec_mark, &staged, &mut savepoint_marks);
+                    } else if !conn.is_autocommit() {
+                        // Statement failed inside tx without aborting tx -> discard partial row changes
+                        staged.lock().truncate(pre_exec_mark);
+                    }
 
                     if conn.is_autocommit() {
                         // Transaction ended (COMMIT, ROLLBACK, or ON CONFLICT ROLLBACK)
                         active_tx = None;
+                        savepoint_marks.clear();
                         tx_owners.lock().remove(&owner_sid);
 
                         if res.is_ok() {
@@ -702,6 +716,61 @@ fn first_keyword(sql: &str) -> String {
 
 fn is_commit_sql(sql: &str) -> bool {
     matches!(first_keyword(sql).as_str(), "COMMIT" | "END")
+}
+
+/// Synchronize `staged` CDC buffer with explicit user `SAVEPOINT` / `ROLLBACK TO` / `RELEASE`
+/// commands inside an active transaction, since SQLite only invokes `rollback_hook` on top-level ROLLBACK.
+fn update_savepoint_marks(
+    sql: &str,
+    pre_exec_mark: usize,
+    staged: &Arc<Mutex<Vec<RowChange>>>,
+    marks: &mut Vec<(String, usize)>,
+) {
+    for part in sql.split(';') {
+        let tokens: Vec<String> = part
+            .split_whitespace()
+            .map(|t| t.trim_matches(['"', '`', '[', ']']).to_ascii_lowercase())
+            .collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        match tokens[0].as_str() {
+            "savepoint" if tokens.len() >= 2 => {
+                marks.push((tokens[1].clone(), pre_exec_mark));
+            }
+            "release" => {
+                let name = if tokens.len() >= 3 && tokens[1] == "savepoint" {
+                    &tokens[2]
+                } else if tokens.len() >= 2 {
+                    &tokens[1]
+                } else {
+                    continue;
+                };
+                if let Some(pos) = marks.iter().rposition(|(n, _)| n == name) {
+                    marks.truncate(pos);
+                }
+            }
+            "rollback" => {
+                // ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>
+                if let Some(to_idx) = tokens.iter().position(|t| t == "to") {
+                    let name = if tokens.get(to_idx + 1).map(|s| s.as_str()) == Some("savepoint") {
+                        tokens.get(to_idx + 2)
+                    } else {
+                        tokens.get(to_idx + 1)
+                    };
+                    if let Some(name) = name
+                        && let Some(pos) = marks.iter().rposition(|(n, _)| n == name)
+                    {
+                        let mark = marks[pos].1;
+                        staged.lock().truncate(mark);
+                        // Keep savepoint `pos` active until RELEASE per SQLite spec; drop deeper ones.
+                        marks.truncate(pos + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn is_group_committable(sql: &str) -> bool {

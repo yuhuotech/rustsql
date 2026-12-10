@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/binary"
@@ -14,50 +15,139 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	protoVersion   uint16 = 1
-	maxPayloadLen  uint32 = 64 * 1024 * 1024
-	msgAuthHello   byte   = 0x01
-	msgAuthChall   byte   = 0x02
-	msgAuthResp    byte   = 0x03
-	msgAuthOk      byte   = 0x04
-	msgQuery       byte   = 0x10
-	msgPrepare     byte   = 0x11
-	msgPrepareOk   byte   = 0x12
-	msgExecute     byte   = 0x13
-	msgCloseStmt   byte   = 0x14
-	msgResultHdr   byte   = 0x20
-	msgRowChunk    byte   = 0x21
-	msgResultEnd   byte   = 0x22
-	msgError       byte   = 0x30
-	msgPing        byte   = 0x40
-	msgPong        byte   = 0x41
-	msgUseDb       byte   = 0x42
+	protoVersion  uint16 = 1
+	maxPayloadLen uint32 = 64 * 1024 * 1024
+	flagMore      byte   = 0x04
+
+	msgAuthHello byte = 0x01
+	msgAuthChall byte = 0x02
+	msgAuthResp  byte = 0x03
+	msgAuthOk    byte = 0x04
+	msgQuery     byte = 0x10
+	msgPrepare   byte = 0x11
+	msgPrepareOk byte = 0x12
+	msgExecute   byte = 0x13
+	msgCloseStmt byte = 0x14
+	msgResultHdr byte = 0x20
+	msgRowChunk  byte = 0x21
+	msgResultEnd byte = 0x22
+	msgError     byte = 0x30
+	msgPing      byte = 0x40
+	msgPong      byte = 0x41
+	msgUseDb     byte = 0x42
+	msgDumpDb    byte = 0x43
+	msgDumpChunk byte = 0x44
+)
+
+// Compile-time checks guaranteeing full database/sql/driver compatibility.
+var (
+	_ driver.Driver                         = (*Driver)(nil)
+	_ driver.DriverContext                  = (*Driver)(nil)
+	_ driver.Connector                      = (*Connector)(nil)
+	_ driver.Conn                           = (*Conn)(nil)
+	_ driver.Pinger                         = (*Conn)(nil)
+	_ driver.ConnBeginTx                    = (*Conn)(nil)
+	_ driver.ConnPrepareContext             = (*Conn)(nil)
+	_ driver.Execer                         = (*Conn)(nil)
+	_ driver.ExecerContext                  = (*Conn)(nil)
+	_ driver.Queryer                        = (*Conn)(nil)
+	_ driver.QueryerContext                 = (*Conn)(nil)
+	_ driver.SessionResetter                = (*Conn)(nil)
+	_ driver.Validator                      = (*Conn)(nil)
+	_ driver.NamedValueChecker              = (*Conn)(nil)
+	_ driver.Stmt                           = (*stmt)(nil)
+	_ driver.StmtExecContext                = (*stmt)(nil)
+	_ driver.StmtQueryContext               = (*stmt)(nil)
+	_ driver.NamedValueChecker              = (*stmt)(nil)
+	_ driver.Tx                             = (*tx)(nil)
+	_ driver.Result                         = (*execResult)(nil)
+	_ driver.Rows                           = (*rowsResult)(nil)
+	_ driver.RowsColumnTypeDatabaseTypeName = (*rowsResult)(nil)
+	_ driver.RowsColumnTypeScanType         = (*rowsResult)(nil)
+	_ driver.RowsColumnTypeNullable         = (*rowsResult)(nil)
 )
 
 func init() {
 	sql.Register("rustsql", &Driver{})
 }
 
-// Driver implements database/sql/driver.Driver for `rustsql://user:pass@host:6330/db`.
+// Error represents a structured error returned by a RustSQL server.
+type Error struct {
+	Code       uint32
+	SQLiteCode int32
+	Message    string
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("rustsql error (code=%d sqlite=%d): %s", e.Code, e.SQLiteCode, e.Message)
+}
+
+// Driver implements database/sql/driver.Driver and driver.DriverContext
+// for `rustsql://user:pass@host:6330/db`.
 type Driver struct{}
 
 func (d *Driver) Open(dsn string) (driver.Conn, error) {
 	return Connect(context.Background(), dsn)
 }
 
+func (d *Driver) OpenConnector(dsn string) (driver.Connector, error) {
+	return OpenConnector(dsn)
+}
+
+// Connector implements database/sql/driver.Connector for use with sql.OpenDB.
+type Connector struct {
+	dsn       string
+	cfg       *dsnConfig
+	tlsConfig *tls.Config
+	driver    *Driver
+}
+
+// OpenConnector parses a RustSQL DSN and returns a reusable driver.Connector.
+func OpenConnector(dsn string) (*Connector, error) {
+	cfg, err := parseDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &Connector{
+		dsn:    dsn,
+		cfg:    cfg,
+		driver: &Driver{},
+	}, nil
+}
+
+// WithTLSConfig returns a shallow copy of the Connector using a custom *tls.Config.
+func (c *Connector) WithTLSConfig(tlsCfg *tls.Config) *Connector {
+	cp := *c
+	cp.tlsConfig = tlsCfg
+	return &cp
+}
+
+func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
+	return connectConfig(ctx, c.cfg, c.tlsConfig)
+}
+
+func (c *Connector) Driver() driver.Driver {
+	return c.driver
+}
+
 type dsnConfig struct {
-	addr       string
-	user       string
-	password   string
-	database   string
-	timeout    time.Duration
-	engineHint byte
+	addr        string
+	host        string
+	user        string
+	password    string
+	database    string
+	timeout     time.Duration
+	engineHint  byte
+	tlsMode     string
 }
 
 func parseDSN(raw string) (*dsnConfig, error) {
@@ -95,7 +185,7 @@ func parseDSN(raw string) (*dsnConfig, error) {
 	}
 
 	timeout := 10 * time.Second
-	var hint byte = 0
+	var hint byte
 	q := u.Query()
 	if ms := q.Get("timeout_ms"); ms != "" {
 		if v, err := strconv.Atoi(ms); err == nil && v > 0 {
@@ -108,26 +198,35 @@ func parseDSN(raw string) (*dsnConfig, error) {
 	case "sqlite":
 		hint = 2
 	}
+	tlsMode := strings.ToLower(q.Get("tls"))
 
 	return &dsnConfig{
 		addr:       net.JoinHostPort(host, port),
+		host:       host,
 		user:       user,
 		password:   password,
 		database:   db,
 		timeout:    timeout,
 		engineHint: hint,
+		tlsMode:    tlsMode,
 	}, nil
 }
 
-// Conn represents a single TCP connection to a RustSQL server.
+// Conn represents a single TCP/TLS connection to a RustSQL server.
+// Callers using database/sql can access extended methods (Serialize, Backup,
+// UseDatabase, LastEngine) via sql.Conn.Raw().
 type Conn struct {
-	raw        net.Conn
-	br         *bufio.Reader
-	bw         *bufio.Writer
-	sessionID  uint64
-	database   string
-	engineHint byte
-	closed     bool
+	raw           net.Conn
+	br            *bufio.Reader
+	bw            *bufio.Writer
+	sessionID     uint64
+	database      string
+	engineHint    byte
+	inTx          bool
+	closed        bool
+	bad           bool
+	lastEngine    byte
+	lastElapsedUs uint64
 }
 
 // Connect establishes an authenticated connection using `rustsql://...`.
@@ -136,8 +235,28 @@ func Connect(ctx context.Context, dsn string) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	return connectConfig(ctx, cfg, nil)
+}
+
+func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (*Conn, error) {
 	dialer := &net.Dialer{Timeout: cfg.timeout}
-	nc, err := dialer.DialContext(ctx, "tcp", cfg.addr)
+	var nc net.Conn
+	var err error
+
+	if customTLS != nil || cfg.tlsMode == "require" || cfg.tlsMode == "on" || cfg.tlsMode == "true" || cfg.tlsMode == "insecure" {
+		tlsCfg := customTLS
+		if tlsCfg == nil {
+			tlsCfg = &tls.Config{
+				ServerName:         cfg.host,
+				InsecureSkipVerify: cfg.tlsMode == "insecure",
+				MinVersion:         tls.VersionTLS12,
+			}
+		}
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
+		nc, err = tlsDialer.DialContext(ctx, "tcp", cfg.addr)
+	} else {
+		nc, err = dialer.DialContext(ctx, "tcp", cfg.addr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("rustsql: connect failed: %w", err)
 	}
@@ -151,66 +270,80 @@ func Connect(ctx context.Context, dsn string) (*Conn, error) {
 		engineHint: cfg.engineHint,
 	}
 
-	// 1. AuthHello
-	var hello []byte
-	hello = binary.BigEndian.AppendUint16(hello, protoVersion)
-	hello = appendStr(hello, cfg.user)
-	hello = appendStr(hello, cfg.database)
-	hello = binary.BigEndian.AppendUint32(hello, 0) // client_caps = 0 (uncompressed pure stdlib)
-	if err := c.writeFrame(msgAuthHello, 0, hello); err != nil {
-		_ = nc.Close()
-		return nil, err
-	}
+	err = c.withContext(ctx, func() error {
+		// 1. AuthHello
+		var hello []byte
+		hello = binary.BigEndian.AppendUint16(hello, protoVersion)
+		hello = appendStr(hello, cfg.user)
+		hello = appendStr(hello, cfg.database)
+		hello = binary.BigEndian.AppendUint32(hello, 0) // client_caps = 0 (uncompressed pure stdlib)
+		if err := c.writeFrame(msgAuthHello, 0, hello); err != nil {
+			return err
+		}
 
-	// 2. AuthChallenge
-	mt, _, payload, err := c.readFrame()
+		// 2. AuthChallenge
+		mt, _, payload, err := c.readFrame()
+		if err != nil {
+			return err
+		}
+		if mt == msgError {
+			return decodeError(payload)
+		}
+		if mt != msgAuthChall || len(payload) < 32 {
+			return fmt.Errorf("rustsql: unexpected handshake response 0x%02x", mt)
+		}
+		nonce := payload[:32]
+
+		// 3. AuthResponse: HMAC-SHA256(SHA256(password), nonce)
+		key := sha256.Sum256([]byte(cfg.password))
+		mac := hmac.New(sha256.New, key[:])
+		mac.Write(nonce)
+		if err := c.writeFrame(msgAuthResp, 0, mac.Sum(nil)); err != nil {
+			return err
+		}
+
+		// 4. AuthOk
+		mt, _, payload, err = c.readFrame()
+		if err != nil {
+			return err
+		}
+		if mt == msgError {
+			return decodeError(payload)
+		}
+		if mt != msgAuthOk || len(payload) < 8 {
+			return fmt.Errorf("rustsql: auth failed (msg 0x%02x)", mt)
+		}
+		c.sessionID = binary.BigEndian.Uint64(payload[:8])
+		dbName, _, err := readStr(payload, 8)
+		if err != nil {
+			return err
+		}
+		c.database = dbName
+		return nil
+	})
 	if err != nil {
 		_ = nc.Close()
 		return nil, err
 	}
-	if mt == msgError {
-		_ = nc.Close()
-		return nil, decodeError(payload)
-	}
-	if mt != msgAuthChall || len(payload) < 32 {
-		_ = nc.Close()
-		return nil, fmt.Errorf("rustsql: unexpected handshake response 0x%02x", mt)
-	}
-	nonce := payload[:32]
-
-	// 3. AuthResponse: HMAC-SHA256(SHA256(password), nonce)
-	key := sha256.Sum256([]byte(cfg.password))
-	mac := hmac.New(sha256.New, key[:])
-	mac.Write(nonce)
-	authMac := mac.Sum(nil)
-	if err := c.writeFrame(msgAuthResp, 0, authMac); err != nil {
-		_ = nc.Close()
-		return nil, err
-	}
-
-	// 4. AuthOk
-	mt, _, payload, err = c.readFrame()
-	if err != nil {
-		_ = nc.Close()
-		return nil, err
-	}
-	if mt == msgError {
-		_ = nc.Close()
-		return nil, decodeError(payload)
-	}
-	if mt != msgAuthOk || len(payload) < 8 {
-		_ = nc.Close()
-		return nil, fmt.Errorf("rustsql: auth failed (msg 0x%02x)", mt)
-	}
-	c.sessionID = binary.BigEndian.Uint64(payload[:8])
-	dbName, _, err := readStr(payload, 8)
-	if err != nil {
-		_ = nc.Close()
-		return nil, err
-	}
-	c.database = dbName
 	return c, nil
 }
+
+// SessionID returns the server-assigned session ID.
+func (c *Conn) SessionID() uint64 { return c.sessionID }
+
+// Database returns the active database name on this connection.
+func (c *Conn) Database() string { return c.database }
+
+// LastEngine returns "OLAP" or "SQLITE" for the most recent query on this connection.
+func (c *Conn) LastEngine() string {
+	if c.lastEngine == 1 {
+		return "OLAP"
+	}
+	return "SQLITE"
+}
+
+// LastElapsedUs returns the server execution time in microseconds of the last query.
+func (c *Conn) LastElapsedUs() uint64 { return c.lastElapsedUs }
 
 func (c *Conn) Close() error {
 	if c.closed {
@@ -220,76 +353,315 @@ func (c *Conn) Close() error {
 	return c.raw.Close()
 }
 
+// IsValid implements driver.Validator.
+func (c *Conn) IsValid() bool {
+	return !c.closed && !c.bad
+}
+
+// ResetSession implements driver.SessionResetter.
+func (c *Conn) ResetSession(ctx context.Context) error {
+	if c.closed || c.bad {
+		return driver.ErrBadConn
+	}
+	if c.inTx {
+		if _, err := c.execInternal(ctx, "ROLLBACK", nil); err != nil {
+			c.bad = true
+			return driver.ErrBadConn
+		}
+		c.inTx = false
+	}
+	return nil
+}
+
+// Ping implements driver.Pinger.
 func (c *Conn) Ping(ctx context.Context) error {
-	if err := c.writeFrame(msgPing, 0, nil); err != nil {
+	if c.closed || c.bad {
 		return driver.ErrBadConn
 	}
-	mt, _, payload, err := c.readFrame()
+	err := c.withContext(ctx, func() error {
+		if err := c.writeFrame(msgPing, 0, nil); err != nil {
+			return driver.ErrBadConn
+		}
+		mt, _, payload, err := c.readFrame()
+		if err != nil {
+			return driver.ErrBadConn
+		}
+		if mt == msgError {
+			return decodeError(payload)
+		}
+		if mt != msgPong {
+			return fmt.Errorf("rustsql: unexpected ping reply 0x%02x", mt)
+		}
+		return nil
+	})
+	return err
+}
+
+// UseDatabase switches the active database on this session.
+func (c *Conn) UseDatabase(ctx context.Context, database string) error {
+	if c.closed || c.bad {
+		return driver.ErrBadConn
+	}
+	return c.withContext(ctx, func() error {
+		if err := c.writeFrame(msgUseDb, 0, appendStr(nil, database)); err != nil {
+			return err
+		}
+		mt, _, payload, err := c.readFrame()
+		if err != nil {
+			return err
+		}
+		if mt == msgError {
+			return decodeError(payload)
+		}
+		if mt != msgAuthOk || len(payload) < 8 {
+			return fmt.Errorf("rustsql: unexpected UseDb reply 0x%02x", mt)
+		}
+		dbName, _, err := readStr(payload, 8)
+		if err != nil {
+			return err
+		}
+		c.database = dbName
+		return nil
+	})
+}
+
+// Serialize downloads a consistent SQLite binary snapshot of the current remote database
+// using the server's online SQLite Backup API (MSG_DUMP_DB).
+func (c *Conn) Serialize(ctx context.Context) ([]byte, error) {
+	if c.closed || c.bad {
+		return nil, driver.ErrBadConn
+	}
+	var out []byte
+	err := c.withContext(ctx, func() error {
+		if err := c.writeFrame(msgDumpDb, 0, nil); err != nil {
+			return err
+		}
+		for {
+			mt, flags, payload, err := c.readFrame()
+			if err != nil {
+				return err
+			}
+			if mt == msgError {
+				return decodeError(payload)
+			}
+			if mt != msgDumpChunk {
+				return fmt.Errorf("rustsql: unexpected dump message 0x%02x", mt)
+			}
+			out = append(out, payload...)
+			if (flags & flagMore) == 0 {
+				return nil
+			}
+		}
+	})
 	if err != nil {
-		return driver.ErrBadConn
+		return nil, err
 	}
-	if mt == msgError {
-		return decodeError(payload)
+	return out, nil
+}
+
+// Backup downloads a consistent remote SQLite snapshot and writes it atomically to destPath.
+func (c *Conn) Backup(ctx context.Context, destPath string) error {
+	data, err := c.Serialize(ctx)
+	if err != nil {
+		return err
 	}
-	if mt != msgPong {
-		return fmt.Errorf("rustsql: unexpected ping reply 0x%02x", mt)
+	dir := filepath.Dir(destPath)
+	tmp, err := os.CreateTemp(dir, ".rustsql-backup-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, destPath); err != nil {
+		_ = os.Remove(tmpName)
+		return err
 	}
 	return nil
 }
 
 func (c *Conn) Begin() (driver.Tx, error) {
-	if _, err := c.execInternal("BEGIN", nil); err != nil {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+// BeginTx implements driver.ConnBeginTx.
+func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if c.closed || c.bad {
+		return nil, driver.ErrBadConn
+	}
+	switch sql.IsolationLevel(opts.Isolation) {
+	case sql.LevelDefault,
+		sql.LevelReadUncommitted,
+		sql.LevelReadCommitted,
+		sql.LevelWriteCommitted,
+		sql.LevelRepeatableRead,
+		sql.LevelSerializable,
+		sql.LevelLinearizable:
+		// SQLite provides serializable transactions by default.
+	default:
+		return nil, fmt.Errorf("rustsql: unsupported isolation level %v", sql.IsolationLevel(opts.Isolation))
+	}
+	beginSQL := "BEGIN"
+	if opts.ReadOnly {
+		beginSQL = "BEGIN DEFERRED"
+	}
+	if _, err := c.execInternal(ctx, beginSQL, nil); err != nil {
 		return nil, err
 	}
+	c.inTx = true
 	return &tx{conn: c}, nil
 }
 
 func (c *Conn) Prepare(query string) (driver.Stmt, error) {
-	payload := appendStr(nil, query)
-	if err := c.writeFrame(msgPrepare, 0, payload); err != nil {
-		return nil, err
+	return c.PrepareContext(context.Background(), query)
+}
+
+// PrepareContext implements driver.ConnPrepareContext.
+func (c *Conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	if c.closed || c.bad {
+		return nil, driver.ErrBadConn
 	}
-	mt, _, resp, err := c.readFrame()
+	var st *stmt
+	err := c.withContext(ctx, func() error {
+		payload := appendStr(nil, query)
+		if err := c.writeFrame(msgPrepare, 0, payload); err != nil {
+			return err
+		}
+		mt, _, resp, err := c.readFrame()
+		if err != nil {
+			return err
+		}
+		if mt == msgError {
+			return decodeError(resp)
+		}
+		if mt != msgPrepareOk || len(resp) < 8 {
+			return fmt.Errorf("rustsql: unexpected prepare reply 0x%02x", mt)
+		}
+		stmtID := binary.BigEndian.Uint32(resp[0:4])
+		paramCount := int(binary.BigEndian.Uint32(resp[4:8]))
+		st = &stmt{conn: c, id: stmtID, numInput: paramCount}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if mt == msgError {
-		return nil, decodeError(resp)
-	}
-	if mt != msgPrepareOk || len(resp) < 8 {
-		return nil, fmt.Errorf("rustsql: unexpected prepare reply 0x%02x", mt)
-	}
-	stmtID := binary.BigEndian.Uint32(resp[0:4])
-	paramCount := int(binary.BigEndian.Uint32(resp[4:8]))
-	return &stmt{conn: c, id: stmtID, numInput: paramCount}, nil
+	return st, nil
 }
 
+// Exec implements driver.Execer.
+func (c *Conn) Exec(query string, args []driver.Value) (driver.Result, error) {
+	return c.ExecContext(context.Background(), query, toNamedValues(args))
+}
+
+// ExecContext implements driver.ExecerContext.
 func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	return c.execInternal(query, args)
+	return c.execInternal(ctx, query, args)
 }
 
+// Query implements driver.Queryer.
+func (c *Conn) Query(query string, args []driver.Value) (driver.Rows, error) {
+	return c.QueryContext(context.Background(), query, toNamedValues(args))
+}
+
+// QueryContext implements driver.QueryerContext.
 func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	return c.queryInternal(query, args)
+	return c.queryInternal(ctx, query, args)
 }
 
-func (c *Conn) execInternal(query string, args []driver.NamedValue) (driver.Result, error) {
-	res, err := c.sendQuery(query, args)
+// CheckNamedValue implements driver.NamedValueChecker.
+func (c *Conn) CheckNamedValue(nv *driver.NamedValue) error {
+	return checkNamedValue(nv)
+}
+
+func checkNamedValue(nv *driver.NamedValue) error {
+	if nv.Value == nil {
+		return nil
+	}
+	if valuer, ok := nv.Value.(driver.Valuer); ok {
+		v, err := valuer.Value()
+		if err != nil {
+			return err
+		}
+		nv.Value = v
+		if v == nil {
+			return nil
+		}
+	}
+	switch x := nv.Value.(type) {
+	case int64, float64, bool, string, []byte, time.Time:
+		return nil
+	case int:
+		nv.Value = int64(x)
+		return nil
+	case int8:
+		nv.Value = int64(x)
+		return nil
+	case int16:
+		nv.Value = int64(x)
+		return nil
+	case int32:
+		nv.Value = int64(x)
+		return nil
+	case uint:
+		if uint64(x) > math.MaxInt64 {
+			return fmt.Errorf("rustsql: uint value %d overflows int64", x)
+		}
+		nv.Value = int64(x)
+		return nil
+	case uint8:
+		nv.Value = int64(x)
+		return nil
+	case uint16:
+		nv.Value = int64(x)
+		return nil
+	case uint32:
+		nv.Value = int64(x)
+		return nil
+	case uint64:
+		if x > math.MaxInt64 {
+			return fmt.Errorf("rustsql: uint64 value %d overflows int64", x)
+		}
+		nv.Value = int64(x)
+		return nil
+	case float32:
+		nv.Value = float64(x)
+		return nil
+	default:
+		v, err := driver.DefaultParameterConverter.ConvertValue(nv.Value)
+		if err != nil {
+			return err
+		}
+		nv.Value = v
+		return nil
+	}
+}
+
+func (c *Conn) execInternal(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	res, err := c.sendQuery(ctx, query, args)
 	if err != nil {
 		return nil, err
 	}
 	return &execResult{affected: res.rowsAffected, lastID: res.lastInsertID}, nil
 }
 
-func (c *Conn) queryInternal(query string, args []driver.NamedValue) (driver.Rows, error) {
-	res, err := c.sendQuery(query, args)
+func (c *Conn) queryInternal(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	res, err := c.sendQuery(ctx, query, args)
 	if err != nil {
 		return nil, err
 	}
-	return &rowsResult{columns: res.columns, rows: res.rows}, nil
+	return &rowsResult{columns: res.columns, declTypes: res.declTypes, rows: res.rows}, nil
 }
 
 type rawResult struct {
 	columns      []string
+	declTypes    []string
 	rows         [][]driver.Value
 	rowsAffected int64
 	lastInsertID int64
@@ -297,7 +669,10 @@ type rawResult struct {
 	elapsedUs    uint64
 }
 
-func (c *Conn) sendQuery(query string, args []driver.NamedValue) (*rawResult, error) {
+func (c *Conn) sendQuery(ctx context.Context, query string, args []driver.NamedValue) (*rawResult, error) {
+	if c.closed || c.bad {
+		return nil, driver.ErrBadConn
+	}
 	var payload []byte
 	payload = append(payload, c.engineHint)
 	payload = appendStr(payload, query)
@@ -306,10 +681,24 @@ func (c *Conn) sendQuery(query string, args []driver.NamedValue) (*rawResult, er
 	if err != nil {
 		return nil, err
 	}
-	if err := c.writeFrame(msgQuery, 0, payload); err != nil {
+	var res *rawResult
+	err = c.withContext(ctx, func() error {
+		if err := c.writeFrame(msgQuery, 0, payload); err != nil {
+			return err
+		}
+		r, err := c.readResult()
+		if err != nil {
+			return err
+		}
+		res = r
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return c.readResult()
+	c.lastEngine = res.engine
+	c.lastElapsedUs = res.elapsedUs
+	return res, nil
 }
 
 func (c *Conn) readResult() (*rawResult, error) {
@@ -328,18 +717,19 @@ func (c *Conn) readResult() (*rawResult, error) {
 			colCount := int(binary.BigEndian.Uint32(payload[1:5]))
 			pos := 5
 			res.columns = make([]string, colCount)
+			res.declTypes = make([]string, colCount)
 			for i := 0; i < colCount; i++ {
-				var name string
+				var name, decl string
 				name, pos, err = readStr(payload, pos)
 				if err != nil {
 					return nil, err
 				}
-				// skip decl_type
-				_, pos, err = readStr(payload, pos)
+				decl, pos, err = readStr(payload, pos)
 				if err != nil {
 					return nil, err
 				}
 				res.columns[i] = name
+				res.declTypes[i] = decl
 			}
 		case msgRowChunk:
 			if len(payload) < 8 {
@@ -377,15 +767,58 @@ func (c *Conn) readResult() (*rawResult, error) {
 	}
 }
 
-type tx struct{ conn *Conn }
+func (c *Conn) withContext(ctx context.Context, fn func() error) error {
+	if ctx == nil {
+		return fn()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		_ = c.raw.SetDeadline(dl)
+		defer func() { _ = c.raw.SetDeadline(time.Time{}) }()
+	}
+	if ctx.Done() != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = c.raw.SetDeadline(time.Now())
+			case <-done:
+			}
+		}()
+	}
+	err := fn()
+	if err != nil && ctx.Err() != nil {
+		c.bad = true
+		return ctx.Err()
+	}
+	return err
+}
+
+type tx struct {
+	conn *Conn
+	done bool
+}
 
 func (t *tx) Commit() error {
-	_, err := t.conn.execInternal("COMMIT", nil)
+	if t.done {
+		return sql.ErrTxDone
+	}
+	t.done = true
+	t.conn.inTx = false
+	_, err := t.conn.execInternal(context.Background(), "COMMIT", nil)
 	return err
 }
 
 func (t *tx) Rollback() error {
-	_, err := t.conn.execInternal("ROLLBACK", nil)
+	if t.done {
+		return sql.ErrTxDone
+	}
+	t.done = true
+	t.conn.inTx = false
+	_, err := t.conn.execInternal(context.Background(), "ROLLBACK", nil)
 	return err
 }
 
@@ -393,9 +826,17 @@ type stmt struct {
 	conn     *Conn
 	id       uint32
 	numInput int
+	closed   bool
 }
 
 func (s *stmt) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.conn.closed || s.conn.bad {
+		return nil
+	}
 	var p [4]byte
 	binary.BigEndian.PutUint32(p[:], s.id)
 	return s.conn.writeFrame(msgCloseStmt, 0, p[:])
@@ -403,18 +844,20 @@ func (s *stmt) Close() error {
 
 func (s *stmt) NumInput() int { return s.numInput }
 
+func (s *stmt) CheckNamedValue(nv *driver.NamedValue) error {
+	return checkNamedValue(nv)
+}
+
 func (s *stmt) Exec(args []driver.Value) (driver.Result, error) {
-	named := toNamedValues(args)
-	return s.ExecContext(context.Background(), named)
+	return s.ExecContext(context.Background(), toNamedValues(args))
 }
 
 func (s *stmt) Query(args []driver.Value) (driver.Rows, error) {
-	named := toNamedValues(args)
-	return s.QueryContext(context.Background(), named)
+	return s.QueryContext(context.Background(), toNamedValues(args))
 }
 
 func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	res, err := s.execute(args)
+	res, err := s.execute(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -422,14 +865,17 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 }
 
 func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	res, err := s.execute(args)
+	res, err := s.execute(ctx, args)
 	if err != nil {
 		return nil, err
 	}
-	return &rowsResult{columns: res.columns, rows: res.rows}, nil
+	return &rowsResult{columns: res.columns, declTypes: res.declTypes, rows: res.rows}, nil
 }
 
-func (s *stmt) execute(args []driver.NamedValue) (*rawResult, error) {
+func (s *stmt) execute(ctx context.Context, args []driver.NamedValue) (*rawResult, error) {
+	if s.conn.closed || s.conn.bad {
+		return nil, driver.ErrBadConn
+	}
 	var payload []byte
 	payload = binary.BigEndian.AppendUint32(payload, s.id)
 	payload = append(payload, s.conn.engineHint)
@@ -438,10 +884,24 @@ func (s *stmt) execute(args []driver.NamedValue) (*rawResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.conn.writeFrame(msgExecute, 0, payload); err != nil {
+	var res *rawResult
+	err = s.conn.withContext(ctx, func() error {
+		if err := s.conn.writeFrame(msgExecute, 0, payload); err != nil {
+			return err
+		}
+		r, err := s.conn.readResult()
+		if err != nil {
+			return err
+		}
+		res = r
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return s.conn.readResult()
+	s.conn.lastEngine = res.engine
+	s.conn.lastElapsedUs = res.elapsedUs
+	return res, nil
 }
 
 type execResult struct {
@@ -453,13 +913,15 @@ func (r *execResult) LastInsertId() (int64, error) { return r.lastID, nil }
 func (r *execResult) RowsAffected() (int64, error) { return r.affected, nil }
 
 type rowsResult struct {
-	columns []string
-	rows    [][]driver.Value
-	idx     int
+	columns   []string
+	declTypes []string
+	rows      [][]driver.Value
+	idx       int
 }
 
 func (r *rowsResult) Columns() []string { return r.columns }
 func (r *rowsResult) Close() error      { return nil }
+
 func (r *rowsResult) Next(dest []driver.Value) error {
 	if r.idx >= len(r.rows) {
 		return io.EOF
@@ -467,6 +929,50 @@ func (r *rowsResult) Next(dest []driver.Value) error {
 	copy(dest, r.rows[r.idx])
 	r.idx++
 	return nil
+}
+
+// ColumnTypeDatabaseTypeName implements driver.RowsColumnTypeDatabaseTypeName.
+func (r *rowsResult) ColumnTypeDatabaseTypeName(index int) string {
+	if index >= 0 && index < len(r.declTypes) && r.declTypes[index] != "" {
+		return strings.ToUpper(r.declTypes[index])
+	}
+	for _, row := range r.rows {
+		if index < len(row) && row[index] != nil {
+			switch row[index].(type) {
+			case int64:
+				return "INTEGER"
+			case float64:
+				return "REAL"
+			case string:
+				return "TEXT"
+			case []byte:
+				return "BLOB"
+			}
+		}
+	}
+	return ""
+}
+
+// ColumnTypeScanType implements driver.RowsColumnTypeScanType.
+func (r *rowsResult) ColumnTypeScanType(index int) reflect.Type {
+	dt := r.ColumnTypeDatabaseTypeName(index)
+	switch {
+	case strings.Contains(dt, "INT") || strings.Contains(dt, "BOOL"):
+		return reflect.TypeOf(int64(0))
+	case strings.Contains(dt, "REAL") || strings.Contains(dt, "FLOA") || strings.Contains(dt, "DOUB") || strings.Contains(dt, "DEC") || strings.Contains(dt, "NUM"):
+		return reflect.TypeOf(float64(0))
+	case strings.Contains(dt, "CHAR") || strings.Contains(dt, "CLOB") || strings.Contains(dt, "TEXT") || strings.Contains(dt, "DATE") || strings.Contains(dt, "TIME"):
+		return reflect.TypeOf("")
+	case strings.Contains(dt, "BLOB") || strings.Contains(dt, "BIN") || strings.Contains(dt, "BYTE"):
+		return reflect.TypeOf([]byte(nil))
+	default:
+		return reflect.TypeOf(new(any)).Elem()
+	}
+}
+
+// ColumnTypeNullable implements driver.RowsColumnTypeNullable.
+func (r *rowsResult) ColumnTypeNullable(index int) (nullable, ok bool) {
+	return true, true
 }
 
 // --- Binary framing helpers ---
@@ -479,31 +985,41 @@ func (c *Conn) writeFrame(msgType byte, flags byte, payload []byte) error {
 	hdr[3] = flags
 	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(payload)))
 	if _, err := c.bw.Write(hdr[:]); err != nil {
+		c.bad = true
 		return err
 	}
 	if len(payload) > 0 {
 		if _, err := c.bw.Write(payload); err != nil {
+			c.bad = true
 			return err
 		}
 	}
-	return c.bw.Flush()
+	if err := c.bw.Flush(); err != nil {
+		c.bad = true
+		return err
+	}
+	return nil
 }
 
 func (c *Conn) readFrame() (byte, byte, []byte, error) {
 	var hdr [8]byte
 	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
+		c.bad = true
 		return 0, 0, nil, err
 	}
 	if hdr[0] != 0x52 || hdr[1] != 0x53 {
+		c.bad = true
 		return 0, 0, nil, fmt.Errorf("rustsql: bad frame magic %02x %02x", hdr[0], hdr[1])
 	}
 	length := binary.BigEndian.Uint32(hdr[4:8])
 	if length > maxPayloadLen {
+		c.bad = true
 		return 0, 0, nil, fmt.Errorf("rustsql: payload too large (%d)", length)
 	}
 	payload := make([]byte, length)
 	if length > 0 {
 		if _, err := io.ReadFull(c.br, payload); err != nil {
+			c.bad = true
 			return 0, 0, nil, err
 		}
 	}
@@ -639,12 +1155,12 @@ func readValue(buf []byte, pos int) (driver.Value, int, error) {
 
 func decodeError(payload []byte) error {
 	if len(payload) < 8 {
-		return errors.New("rustsql: server error")
+		return &Error{Message: "server error"}
 	}
 	code := binary.BigEndian.Uint32(payload[0:4])
 	sqliteCode := int32(binary.BigEndian.Uint32(payload[4:8]))
 	msg, _, _ := readStr(payload, 8)
-	return fmt.Errorf("rustsql error (code=%d sqlite=%d): %s", code, sqliteCode, msg)
+	return &Error{Code: code, SQLiteCode: sqliteCode, Message: msg}
 }
 
 func toNamedValues(args []driver.Value) []driver.NamedValue {

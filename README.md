@@ -48,7 +48,7 @@ SQLite 在本地开发与中小型项目中极其优雅，但一旦进入生产�
 - **双协议 + 多语言零依赖 SDK**
   - 原生二进制协议：`rustsql://user:pass@host:6330/db`（固定 8 字节帧头、HMAC-SHA256 挑战认证、Zstd 可选压缩、无损传输 SQLite 5 大存储类型）。
   - MySQL 兼容端口（默认 `:3307`）：兼容 MySQL 8 认证、`COM_QUERY` 与二进制预处理语句、`SHOW`/`DESCRIBE` 翻译与**虚拟 `information_schema` 视图**。
-  - 内置零三方依赖的原生客户端：**Rust**、**Go**（标准 `database/sql`）、**Python**（标准 DB-API 2.0）、**Node.js**（ESM + TypeScript 类型定义）。
+  - 内置零三方依赖的多语言客户端：**Node.js**（100% 平替 `better-sqlite3` 与 `node:sqlite` + 异步客户端）、**Python**（100% 平替标准库 `sqlite3` / DB-API 2.0）、**Go**（全量 `database/sql/driver` 接口）、**Rust**（原生异步客户端 + 连接池 + RAII 事务/Savepoint + TLS + 在线备份）。
 
 ---
 
@@ -180,49 +180,132 @@ OPTIMIZE TABLE orders;                  -- 手动触发列存立即刷盘与 Com
 
 ---
 
-## 多语言原生客户端（零三方依赖）
+## 多语言原生客户端与兼容度总览（零三方依赖）
 
-连接串统一格式：`rustsql://[user[:password]@]host[:port]/database[?timeout_ms=5000&engine=auto|olap|sqlite]`
+连接串统一格式：`rustsql://[user[:password]@]host[:port]/database[?timeout_ms=5000&engine=auto|olap|sqlite&tls=off|require|insecure]`
+
+### 生态兼容度总览表
+
+| 语言 / 协议 | 对标标准 / 现有生态 | 本地 + 远程双模式（仅改连接串） | 事务 & 嵌套 Savepoint | 预处理 / 命名参数 / 类型元数据 | 在线快照与备份 (`DumpDb`) | TLS 加密 | 兼容度评价 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Node.js / TS** (`clients/node`) | `better-sqlite3` + `node:sqlite` (`DatabaseSync`) + 异步 `RustSqlClient` | ✅ 本地路径走 `node:sqlite`，`rustsql://` 走远程 | ✅ `db.transaction()`（`.deferred`/`.immediate`/`.exclusive` + 嵌套 Savepoint） | ✅ `prepare`/`bind`/`pluck`/`raw`/`expand`/`iterate`/`columns`/`safeIntegers`/`createTagStore` | ✅ `serialize()` / `backup()` | ✅ `node:tls` | **SQL 与常规 API 100% 兼容**（本地模式 100%，远程仅不支持进程内 JS 回调扩展，详见下表） |
+| **Python** (`clients/python`) | 标准库 `sqlite3`（PEP 249 DB-API 2.0） | ✅ 本地路径走标准库 `sqlite3`，`rustsql://` 走远程 | ✅ `with conn:`、隐式事务、`in_transaction`、`isolation_level`、`autocommit` | ✅ `Cursor` 迭代、`Row` 大小写无关取值、`executemany`/`executescript`/`text_factory` | ✅ `serialize()` / `backup()` / `iterdump()` | ✅ `ssl` | **SQL 与常规 API 100% 兼容**（异常类直接复用 `sqlite3.*`，本地模式 100%，远程仅不支持进程内 Python 回调扩展） |
+| **Go** (`clients/go`) | 标准库 `database/sql` + 全部 `database/sql/driver` 可选接口 | ⚪ 通过 `sql.Open("rustsql", dsn)` 一行切换驱动（兼容 `sqlx`/`GORM`/`ent`） | ✅ `Begin` / `BeginTx`（含 `ReadOnly` & 隔离级别）+ 连接池 `ResetSession` 自动清理 | ✅ `PrepareContext`、`sql.Named`、全数值与 `driver.Valuer`、`ColumnTypes()` (`DatabaseTypeName`/`ScanType`/`Nullable`) | ✅ `conn.Raw()` → `Serialize()` / `Backup()` | ✅ `crypto/tls` + `WithTLSConfig` | **标准 `database/sql/driver` 100% 兼容**（含编译期 24 项接口断言与结构化 `*rustsql.Error`） |
+| **Rust** (`crates/rustsql-client`) | 异步原生 SDK（贴合 `rusqlite` / `sqlx` 习惯） | ⚪ 专注零 C 依赖纯 Rust 远程客户端与连接池 | ✅ RAII `Transaction` & 嵌套 `Savepoint`（未提交 Drop 自动确定性 `ROLLBACK`） | ✅ `params![]`、`Row` + `FromSqlValue`、`query_row`/`query_optional`/`query_map`/`query_scalar`/`execute_batch` | ✅ `serialize()` / `backup()` | ✅ `tokio-rustls` (`connect_with_ca_pem` / 自定义 `ClientConfig`) | **全功能原生异步客户端 100% 完备**（含 Zstd 帧压缩与连接池健康复位） |
+| **MySQL 8 协议** (`:3307`) | MySQL Wire Protocol v10（Navicat / DBeaver / DataGrip / `mysql 8.0`） | — | ✅ `BEGIN` / `COMMIT` / `ROLLBACK` | ✅ 文本协议 + 二进制预处理语句、`SHOW`/`DESCRIBE`、虚拟 `information_schema` | — | ✅ 服务端统一 TLS | **管理工具与只读 BI 兼容**（内核仍执行 SQLite 方言） |
+
+<details>
+<summary><b>展开查看各语言详细 API 覆盖清单与远程边界说明</b></summary>
+
+- **Node.js (`better-sqlite3` & `node:sqlite`)**：
+  - **本地 + 远程全支持**：`new Database()` / `Database()`（可省略 `new`）、`DatabaseSync`、`open`/`isOpen`/`isTransaction`/`inTransaction`/`memory`/`readonly`/`name`/`location()`、`exec()`、`prepare()`、`pragma()`、`transaction()`（`.deferred`/`.immediate`/`.exclusive` + 嵌套 Savepoint）、`createTagStore()`、`serialize()`、`backup()`、`defaultSafeIntegers()`、`enableDefensive()`、`enableLoadExtension(false)`、`unsafeMode()`、`close()`、`Symbol.dispose`、`Database.SqliteError`、`constants`；`Statement` 的 `run()`/`get()`/`all()`/`iterate()`/`bind()`/`pluck()`/`raw()`/`expand()`/`safeIntegers()`/`setReadBigInts()`/`setReturnArrays()`/`setAllowBareNamedParameters()`/`setAllowUnknownNamedParameters()`/`columns()`/`sourceSQL`/`expandedSQL`/`reader`/`readonly`/`busy`/`database`。
+  - **仅本地 SQLite 进程内支持（远程模式显式抛 `SqliteError`，避免静默失效）**：`function()`、`aggregate()`、`table()`、`loadExtension()`、`createSession()`、`applyChangeset()`、`setAuthorizer()`（远程请使用 `rustsql.toml` RBAC 权限控制）。
+- **Python (`sqlite3` / DB-API 2.0)**：
+  - **本地 + 远程全支持**：模块级 `connect()`、`Connection`、`Cursor`、`Row`、`apilevel`/`threadsafety`/`paramstyle`/`sqlite_version`/`complete_statement`/`register_adapter`/`register_converter`、全部 `SQLITE_*` 常量、100% 复用标准库 `sqlite3.Error`/`IntegrityError`/`OperationalError` 等完整异常体系；`Connection` 的 `cursor()`、`execute()`、`executemany()`、`executescript()`、`commit()`、`rollback()`、`close()`、`with conn:`、`row_factory`/`text_factory`/`in_transaction`/`total_changes`/`isolation_level`/`autocommit`、`serialize()`、`backup()`（支持本地文件与 `sqlite3.Connection` 目标）、`iterdump()`、`set_trace_callback()`、`getlimit()`；`Cursor` 的 `execute()`、`executemany()`、`executescript()`、`fetchone()`、`fetchmany()`、`fetchall()`、`__iter__`/`__next__`、`arraysize`/`connection`/`description`/`rowcount`/`lastrowid`/`row_factory`/`setinputsizes()`/`setoutputsize()`。
+  - **仅本地 SQLite 进程内支持（远程模式显式抛 `NotSupportedError`）**：`create_function()`、`create_aggregate()`、`create_window_function()`、`create_collation()`、`set_authorizer()`、`set_progress_handler()`、`enable_load_extension(True)`、`load_extension()`、`blobopen()`、`deserialize()`、`setlimit()`/`setconfig()`。
+- **Go (`database/sql/driver`)**：
+  - 完整实现并经编译期断言校验全部 24 项驱动接口：`Driver`、`DriverContext`、`Connector`（`OpenConnector` + `sql.OpenDB`）、`Conn`、`Pinger`、`ConnBeginTx`、`ConnPrepareContext`、`Execer`/`ExecerContext`、`Queryer`/`QueryerContext`、`SessionResetter`、`Validator`、`NamedValueChecker`（支持全部有符号/无符号整型、`float32/64`、`bool`、`string`、`[]byte`、`time.Time`、`driver.Valuer`、`sql.Named`）、`Stmt`/`StmtExecContext`/`StmtQueryContext`、`Tx`、`Result`、`Rows`、`RowsColumnTypeDatabaseTypeName`、`RowsColumnTypeScanType`、`RowsColumnTypeNullable`；另通过 `conn.Raw()` 暴露 `Serialize()`、`Backup()`、`UseDatabase()`、`SessionID()`、`LastEngine()`、`LastElapsedUs()`。
+- **Rust (`crates/rustsql-client`)**：
+  - `Client::connect` / `connect_with_ca_pem` / `connect_with_tls_config`、`ClientPool::new` / `new_with_ca_pem` / `new_with_tls_config`、`query` / `query_with_hint` / `execute` / `execute_batch`、`query_rows` / `query_row` / `query_optional` / `query_map` / `query_scalar`、`Row::get` / `Row::get_by_name`、`FromSqlValue`、`params![]`、`prepare` / `execute_prepared` / `close_prepared`、RAII `begin` / `begin_immediate` / `begin_exclusive` / `Transaction::savepoint`、`serialize` / `backup`、`use_database` / `ping` / `last_engine` / `last_elapsed_us`。
+
+</details>
 
 ### Rust (`crates/rustsql-client`)
 
 ```rust
-use rustsql_client::{Client, ClientPool};
-use rustsql_common::{QueryParams, SqlValue};
+use rustsql_client::{Client, params};
 
 let mut client = Client::connect("rustsql://root:root@172.16.1.1:6330/default").await?;
-let res = client.query(
-    "SELECT region, COUNT(*), SUM(amount) FROM orders WHERE year = ? GROUP BY region",
-    QueryParams::Positional(vec![SqlValue::Integer(2026)]),
+// 生产 TLS：Client::connect_with_ca_pem("rustsql://root:root@172.16.1.1:6330/default?tls=require", "ca.crt").await?
+
+// 1. rusqlite / sqlx 风格查询与类型提取
+let rows: Vec<(String, i64, f64)> = client.query_map(
+    "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM orders WHERE year = ? GROUP BY region",
+    params![2026i64],
+    |row| Ok((row.get_by_name("region")?, row.get(1)?, row.get(2)?)),
 ).await?;
+
+// 2. RAII 事务与嵌套 Savepoint（未显式 commit 在 Drop 时自动安全 ROLLBACK）
+let mut tx = client.begin_immediate().await?;
+tx.execute("INSERT INTO logs (msg) VALUES (?)", params!["hello"]).await?;
+tx.commit().await?;
+
+// 3. 在线备份远程 SQLite 快照到本地
+client.backup("./snapshot.db").await?;
 ```
 
-### Go (`clients/go` — 标准 `database/sql` 驱动)
+### Go (`clients/go` — 全量标准 `database/sql/driver`)
 
 ```go
 import (
+    "context"
     "database/sql"
-    _ "github.com/yuhuotech/rustsql/clients/go"
+    rustsql "github.com/yuhuotech/rustsql/clients/go"
 )
 
+// 原使用 sql.Open("sqlite3", "./local.db") 的业务代码只需改驱动名与 DSN，其余一行不改
 db, err := sql.Open("rustsql", "rustsql://root:root@172.16.1.1:6330/default")
-rows, err := db.Query("SELECT region, COUNT(*), SUM(amount) FROM orders GROUP BY region")
+rows, err := db.QueryContext(ctx,
+    "SELECT region, COUNT(*), SUM(amount) FROM orders WHERE year = :y GROUP BY region",
+    sql.Named("y", 2026),
+)
+
+// 需要在线备份时，通过标准库 conn.Raw 获取底层 *rustsql.Conn
+conn, _ := db.Conn(ctx)
+_ = conn.Raw(func(dc any) error {
+    return dc.(*rustsql.Conn).Backup(ctx, "./snapshot.db")
+})
 ```
 
-### Python (`clients/python` — 标准 DB-API 2.0)
+### Python (`clients/python` — 100% 平替标准库 `sqlite3`)
 
 ```python
-from rustsql import connect
+import os
+import rustsql as sqlite3  # 仅改这一行 import 与连接串，其余标准库 sqlite3 代码零改动
 
-with connect("rustsql://root:root@172.16.1.1:6330/default") as conn:
-    cur = conn.execute(
-        "SELECT region, COUNT(*), SUM(amount) FROM orders WHERE year = :y GROUP BY region",
-        {"y": 2026},
-    )
-    print(cur.last_engine, cur.last_elapsed_us, cur.fetchall())
+# 本地开发传 "./local.db"（自动走内置 sqlite3），生产改环境变量为 "rustsql://..."
+conn = sqlite3.connect(os.getenv("DB_URL", "./local.db"))
+conn.row_factory = sqlite3.Row
+
+with conn:
+    conn.executemany("INSERT INTO orders (region, amount, year) VALUES (?, ?, ?)", [("APAC", 99.5, 2026)])
+
+cur = conn.execute(
+    "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM orders WHERE year = :y GROUP BY region",
+    {"y": 2026},
+)
+for row in cur:
+    print(row["region"], row["cnt"], row["total"])
+
+# 本地与远程均支持在线快照与热备
+conn.backup("./snapshot.db")
+conn.close()
 ```
 
-### Node.js / TypeScript (`clients/node` — 纯标准库 ESM)
+### Node.js / TypeScript (`clients/node` — 纯标准库，同步零改动平替 + 异步双模式)
+
+**方式 A：同步平替模式（兼容 `better-sqlite3` 与 `node:sqlite` `DatabaseSync`，业务代码一行不改）**
+
+```js
+import Database from "./clients/node/index.mjs";
+// 也可按 node:sqlite 习惯导入：import { DatabaseSync } from "./clients/node/index.mjs";
+
+// 本地开发传本地路径（自动走内置 node:sqlite），生产只改连接串为 rustsql://...
+const db = new Database(process.env.DB_URL || "./local.sqlite");
+// 例如生产环境变量：DB_URL="rustsql://root:root@172.16.1.1:6330/default"
+
+// 以下 better-sqlite3 / node:sqlite 代码完全不用改：
+db.pragma("journal_mode = WAL");
+const rows = db
+  .prepare("SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM orders WHERE year = ? GROUP BY region")
+  .all(2026);
+const one = db.prepare("SELECT * FROM orders WHERE id = :id").get({ id: 42 });
+const info = db.prepare("INSERT INTO logs (msg) VALUES (?)").run("hello");
+db.transaction(() => { /* 多语句原子事务，异常自动 ROLLBACK */ })();
+db.close();
+```
+
+**方式 B：异步非阻塞模式（高并发 API 网关推荐，不阻塞事件循环）**
 
 ```js
 import { RustSqlClient } from "./clients/node/index.mjs";
