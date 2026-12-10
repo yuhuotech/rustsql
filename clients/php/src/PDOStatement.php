@@ -70,18 +70,23 @@ class PDOStatement implements \IteratorAggregate
         }
     }
 
+    /** @var array<int|string, array{ref: mixed, type: int}> */
+    private array $localBoundParams = [];
+
     private static function unsetNamedVariants(array &$arr, string|int $param): void
     {
         unset($arr[$param]);
         if (is_string($param)) {
-            $bare = str_starts_with($param, ':') ? substr($param, 1) : $param;
-            unset($arr[$bare], $arr[':' . $bare]);
+            $first = $param !== '' ? $param[0] : '';
+            $bare = ($first === ':' || $first === '@' || $first === '$') ? substr($param, 1) : $param;
+            unset($arr[$bare], $arr[':' . $bare], $arr['@' . $bare], $arr['$' . $bare]);
         }
     }
 
     public function bindValue(string|int $param, mixed $value, int $type = PDO::PARAM_STR): bool
     {
         if ($this->localStmt !== null) {
+            self::unsetNamedVariants($this->localBoundParams, $param);
             if ($value instanceof Blob) {
                 return $this->localStmt->bindValue($param, $value->data, \PDO::PARAM_LOB);
             }
@@ -101,9 +106,10 @@ class PDOStatement implements \IteratorAggregate
         mixed $driverOptions = null
     ): bool {
         if ($this->localStmt !== null) {
+            self::unsetNamedVariants($this->localBoundParams, $param);
             if ($var instanceof Blob) {
-                $raw = $var->data;
-                return $this->localStmt->bindValue($param, $raw, \PDO::PARAM_LOB);
+                $this->localBoundParams[$param] = ['ref' => &$var, 'type' => $type];
+                return true;
             }
             return $this->localStmt->bindParam($param, $var, $type, $maxLength, $driverOptions);
         }
@@ -136,11 +142,39 @@ class PDOStatement implements \IteratorAggregate
             $this->lastErrorInfo = ['00000', null, null];
             if ($this->localStmt !== null) {
                 if ($params !== null) {
-                    $unwrapped = [];
-                    foreach ($params as $k => $v) {
-                        $unwrapped[$k] = $v instanceof Blob ? $v->data : $v;
+                    $hasBlob = false;
+                    foreach ($params as $v) {
+                        if ($v instanceof Blob) {
+                            $hasBlob = true;
+                            break;
+                        }
                     }
-                    return $this->localStmt->execute($unwrapped);
+                    if (!$hasBlob) {
+                        return $this->localStmt->execute($params);
+                    }
+                    // Bind explicitly when Blob values are present so local pdo_sqlite binds PARAM_LOB instead of TEXT.
+                    $isList = array_is_list($params);
+                    foreach ($params as $k => $v) {
+                        $bindKey = $isList ? ((int)$k + 1) : $k;
+                        if ($v instanceof Blob) {
+                            $this->localStmt->bindValue($bindKey, $v->data, \PDO::PARAM_LOB);
+                        } elseif ($v === null) {
+                            $this->localStmt->bindValue($bindKey, null, \PDO::PARAM_NULL);
+                        } else {
+                            $this->localStmt->bindValue($bindKey, $v, \PDO::PARAM_STR);
+                        }
+                    }
+                    return $this->localStmt->execute();
+                }
+                foreach ($this->localBoundParams as $k => $entry) {
+                    $val = $entry['ref'];
+                    if ($val instanceof Blob) {
+                        $this->localStmt->bindValue($k, $val->data, \PDO::PARAM_LOB);
+                    } elseif ($val === null) {
+                        $this->localStmt->bindValue($k, null, \PDO::PARAM_NULL);
+                    } else {
+                        $this->localStmt->bindValue($k, $val, $entry['type']);
+                    }
                 }
                 return $this->localStmt->execute();
             }
@@ -240,8 +274,8 @@ class PDOStatement implements \IteratorAggregate
                 $subStyle = $subMode & 0xFFFF;
                 $rest = array_slice($raw, 1);
                 if ($subStyle === PDO::FETCH_COLUMN) {
-                    $colIdx = isset($effectiveArgs[0]) ? (int)$effectiveArgs[0] : 0;
-                    $val = $rest[$colIdx] ?? null;
+                    $colIdx = isset($effectiveArgs[0]) ? (int)$effectiveArgs[0] : 1;
+                    $val = $raw[$colIdx] ?? null;
                     if ($val !== null && !is_string($val) && (bool)$this->pdo->getAttribute(PDO::ATTR_STRINGIFY_FETCHES)) {
                         $val = (string)$val;
                     }
@@ -255,8 +289,8 @@ class PDOStatement implements \IteratorAggregate
                 $subStyle = $subMode & 0xFFFF;
                 $rest = array_slice($raw, 1);
                 if ($subStyle === PDO::FETCH_COLUMN) {
-                    $colIdx = isset($effectiveArgs[0]) ? (int)$effectiveArgs[0] : 0;
-                    $val = $rest[$colIdx] ?? null;
+                    $colIdx = isset($effectiveArgs[0]) ? (int)$effectiveArgs[0] : 1;
+                    $val = $raw[$colIdx] ?? null;
                     if ($val !== null && !is_string($val) && (bool)$this->pdo->getAttribute(PDO::ATTR_STRINGIFY_FETCHES)) {
                         $val = (string)$val;
                     }
@@ -455,19 +489,44 @@ class PDOStatement implements \IteratorAggregate
      */
     private function applyBoundColumns(array $raw): void
     {
+        $caseMode = (int)$this->pdo->getAttribute(PDO::ATTR_CASE);
         foreach ($this->boundColumns as $col => &$entry) {
+            $found = false;
+            $val = null;
             if (is_int($col)) {
-                $entry['ref'] = $raw[$col - 1] ?? null;
+                $found = array_key_exists($col - 1, $raw);
+                $val = $raw[$col - 1] ?? null;
             } else {
                 foreach ($this->columns as $idx => $meta) {
-                    if ($meta['name'] === $col) {
-                        $entry['ref'] = $raw[$idx] ?? null;
+                    if ($meta['name'] === $col || $this->applyCase($meta['name'], $caseMode) === $col) {
+                        $found = true;
+                        $val = $raw[$idx] ?? null;
                         break;
                     }
                 }
             }
+            if ($found) {
+                $entry['ref'] = self::coerceBoundColumn($val, $entry['type']);
+            }
         }
         unset($entry);
+    }
+
+    private static function coerceBoundColumn(mixed $val, int $type): mixed
+    {
+        if ($val === null || $type === PDO::PARAM_NULL) {
+            return null;
+        }
+        if ($type === PDO::PARAM_INT) {
+            return (int)$val;
+        }
+        if ($type === PDO::PARAM_BOOL) {
+            return (bool)$val;
+        }
+        if ($type === PDO::PARAM_STR) {
+            return (string)$val;
+        }
+        return $val;
     }
 
     /**

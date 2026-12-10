@@ -137,6 +137,14 @@ function runPdoSuite(string $dsn, bool $expectRemote): void
         $ns->bindValue('x', 2, PDO::PARAM_INT);
         $ns->execute();
         check((int)$ns->fetchColumn() === 2, 'PHP2-04 named key dedup');
+
+        // FIX-08b: FETCH_GROUP | FETCH_COLUMN explicit column index, Blob in execute(), bindColumn type coercion
+        $grpStmt = $pdo->query("SELECT 'g1' AS grp, 'a' AS c1, 'b' AS c2 UNION ALL SELECT 'g1', 'c', 'd'");
+        $grouped = $grpStmt->fetchAll(PDO::FETCH_GROUP | PDO::FETCH_COLUMN, 2);
+        check($grouped === ['g1' => ['b', 'd']], 'FIX-08b FETCH_GROUP|FETCH_COLUMN col 2');
+        $blobExec = $pdo->prepare('SELECT typeof(?)');
+        $blobExec->execute([new \RustSql\Blob("\x01\x02")]);
+        check($blobExec->fetchColumn() === 'blob', 'FIX-08b Blob in execute() must bind as BLOB');
     }
 
     $pdo->close();

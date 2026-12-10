@@ -43,20 +43,28 @@ class SQLite3Stmt
         }
     }
 
+    /** @var array<int|string, array{ref: mixed, type: int}> */
+    private array $localBoundParams = [];
+
     private static function unsetNamedVariants(array &$arr, string|int $param): void
     {
         unset($arr[$param]);
         if (is_string($param)) {
-            $bare = str_starts_with($param, ':') ? substr($param, 1) : $param;
-            unset($arr[$bare], $arr[':' . $bare]);
+            $first = $param !== '' ? $param[0] : '';
+            $bare = ($first === ':' || $first === '@' || $first === '$') ? substr($param, 1) : $param;
+            unset($arr[$bare], $arr[':' . $bare], $arr['@' . $bare], $arr['$' . $bare]);
         }
     }
 
-    public function bindValue(string|int $param, mixed $value, int $type = SQLite3::TEXT): bool
+    public function bindValue(string|int $param, mixed $value, int $type = 0): bool
     {
         if ($this->local !== null) {
+            self::unsetNamedVariants($this->localBoundParams, $param);
             if ($value instanceof Blob) {
                 return $this->local->bindValue($param, $value->data, SQLite3::BLOB);
+            }
+            if ($type === 0) {
+                return $this->local->bindValue($param, $value);
             }
             return $this->local->bindValue($param, $value, $type);
         }
@@ -66,11 +74,16 @@ class SQLite3Stmt
         return true;
     }
 
-    public function bindParam(string|int $param, mixed &$var, int $type = SQLite3::TEXT): bool
+    public function bindParam(string|int $param, mixed &$var, int $type = 0): bool
     {
         if ($this->local !== null) {
+            self::unsetNamedVariants($this->localBoundParams, $param);
             if ($var instanceof Blob) {
-                return $this->local->bindValue($param, $var->data, SQLite3::BLOB);
+                $this->localBoundParams[$param] = ['ref' => &$var, 'type' => $type];
+                return true;
+            }
+            if ($type === 0) {
+                return $this->local->bindParam($param, $var);
             }
             return $this->local->bindParam($param, $var, $type);
         }
@@ -83,6 +96,7 @@ class SQLite3Stmt
     public function clear(): bool
     {
         if ($this->local !== null) {
+            $this->localBoundParams = [];
             return $this->local->clear();
         }
         $this->boundValues = [];
@@ -122,10 +136,21 @@ class SQLite3Stmt
     public function execute(): SQLite3Result|false
     {
         try {
+            $this->db->clearError();
             if ($this->closed) {
                 throw new Exception('SQLite3Stmt is closed');
             }
             if ($this->local !== null) {
+                foreach ($this->localBoundParams as $k => $entry) {
+                    $val = $entry['ref'];
+                    if ($val instanceof Blob) {
+                        $this->local->bindValue($k, $val->data, SQLite3::BLOB);
+                    } elseif ($entry['type'] === 0) {
+                        $this->local->bindValue($k, $val);
+                    } else {
+                        $this->local->bindValue($k, $val, $entry['type']);
+                    }
+                }
                 $res = $this->local->execute();
                 return $res === false ? false : new SQLite3Result($res, null);
             }
@@ -167,6 +192,18 @@ class SQLite3Stmt
     {
         if ($type === SQLite3::NULL || $value === null) {
             return null;
+        }
+        if ($value instanceof Blob) {
+            return $value;
+        }
+        if ($type === 0) {
+            if (is_bool($value)) {
+                return $value ? 1 : 0;
+            }
+            if (is_int($value) || is_float($value)) {
+                return $value;
+            }
+            return (string)$value;
         }
         if ($type === SQLite3::INTEGER) {
             return (int)$value;

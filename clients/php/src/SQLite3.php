@@ -368,7 +368,8 @@ class SQLite3
         throw new Exception("loadExtension('{$name}') requires local SQLite");
     }
 
-    private function clearError(): void
+    /** @internal */
+    public function clearError(): void
     {
         $this->lastErrorCode = 0;
         $this->lastErrorMsg = 'not an error';
