@@ -37,7 +37,10 @@ class SQLite3Stmt
 
     public function __destruct()
     {
-        $this->close();
+        try {
+            $this->close();
+        } catch (\Throwable) {
+        }
     }
 
     private static function unsetNamedVariants(array &$arr, string|int $param): void
@@ -151,8 +154,11 @@ class SQLite3Stmt
         if ($this->local !== null) {
             return $this->local->close();
         }
-        if ($this->remoteStmtId !== null && $this->db->isRemote()) {
-            $this->db->wire()->closePrepared($this->remoteStmtId);
+        if ($this->remoteStmtId !== null && $this->db->isRemote() && !$this->db->isClosed()) {
+            try {
+                $this->db->wire()->closePrepared($this->remoteStmtId);
+            } catch (\Throwable) {
+            }
         }
         return true;
     }

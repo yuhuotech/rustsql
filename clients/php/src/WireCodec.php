@@ -42,6 +42,9 @@ final class WireCodec
         if ($minKey < 0) {
             throw new Exception("Invalid positional parameter index: {$minKey}");
         }
+        if ($maxKey > 65535) {
+            throw new Exception("Positional parameter index exceeds maximum allowed (65535): {$maxKey}");
+        }
         $start = $minKey === 0 ? 0 : 1;
         $dense = [];
         for ($i = $start; $i <= $maxKey; $i++) {

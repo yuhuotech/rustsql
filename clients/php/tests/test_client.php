@@ -173,8 +173,21 @@ function runSqlite3Suite(string $target, bool $expectRemote): void
     check($blobRes->columnType(0) === SQLite3::BLOB, 'columnType(0) must be SQLite3::BLOB');
     check($blobRes->columnType(1) === SQLite3::TEXT, 'columnType(1) must be SQLite3::TEXT');
     $blobRes->finalize();
+    // FIX-08a: SQLite3Stmt outliving SQLite3::close() must not throw in __destruct()
+    $dangling = $db->prepare('SELECT 1');
+    check($dangling !== false, 'FIX-08a prepare dangling stmt');
     $db->close();
+    unset($dangling);
 }
+
+// Offline FIX-08a sparse parameter OOM guard
+$caughtSparseOom = false;
+try {
+    \RustSql\WireCodec::normalizeParams([100000 => 'x']);
+} catch (\RustSql\Exception) {
+    $caughtSparseOom = true;
+}
+check($caughtSparseOom, 'FIX-08a sparse positional index > 65535 must throw');
 
 // Offline SqlLexer regressions (FIX-05)
 check(count(\RustSql\SqlLexer::splitSqlStatements('SELECT create, trigger, begin FROM t; DROP TABLE t')) === 2, 'FIX-05 loose CREATE/TRIGGER/BEGIN');

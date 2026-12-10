@@ -625,8 +625,13 @@ final class WireClient
             throw new Exception("RustSQL outbound frame payload too large: {$payloadLen}");
         }
         $hdr = 'RS' . pack('CCN', $msgType, $flags, $payloadLen);
-        $this->writeAll($hdr);
-        if ($payloadLen > 0) {
+        if ($payloadLen === 0) {
+            $this->writeAll($hdr);
+        } elseif ($payloadLen <= self::WRITE_CHUNK_SIZE - 8) {
+            // Coalesce header + payload into a single fwrite() to avoid TCP Nagle/delayed-ACK stalls.
+            $this->writeAll($hdr . $payload);
+        } else {
+            $this->writeAll($hdr);
             $this->writeAll($payload);
         }
         @fflush($this->socket);

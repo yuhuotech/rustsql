@@ -78,10 +78,17 @@ class SQLite3
         return $this->readOnly;
     }
 
+    public function isClosed(): bool
+    {
+        return $this->isRemote
+            ? ($this->wire === null || $this->wire->isClosed())
+            : ($this->local === null);
+    }
+
     /** @internal */
     public function wire(): WireClient
     {
-        if ($this->wire === null) {
+        if ($this->wire === null || $this->wire->isClosed()) {
             throw new Exception('SQLite3 remote connection is closed or not remote');
         }
         return $this->wire;

@@ -147,7 +147,7 @@ class PDO
     /** @internal */
     public function wire(): WireClient
     {
-        if ($this->wire === null) {
+        if ($this->wire === null || $this->wire->isClosed()) {
             throw new Exception('RustSQL connection is closed or not remote');
         }
         return $this->wire;
@@ -290,6 +290,7 @@ class PDO
         if (!$this->isRemote) {
             return $this->requireLocalPdo()->quote($string, $type);
         }
+        $this->wire();
         if ($type === self::PARAM_NULL) {
             return 'NULL';
         }
