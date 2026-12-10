@@ -384,10 +384,14 @@ export class FrameReader {
         }
       }
     });
-    socket.on("error", (err) => this._failAll(err));
+    socket.on("error", (err) => {
+      if (!this.closedErr) this.closedErr = err;
+      if (!this.socket.destroyed) this.socket.destroy();
+      this._drain();
+    });
     socket.on("close", () => {
-      const err = this.closedErr || new RustSqlError("Connection closed");
-      this._failAll(err);
+      if (!this.closedErr) this.closedErr = new RustSqlError("Connection closed");
+      this._drain();
     });
   }
 
@@ -399,7 +403,11 @@ export class FrameReader {
       }
       this.waiters.push({ resolve, reject });
       this._drain();
-      if (this.paused && this.totalBytes < MAX_IDLE_BUFFER_BYTES && !this.socket.destroyed) {
+      if (
+        this.paused &&
+        !this.socket.destroyed &&
+        (this.waiters.length > 0 || this.totalBytes < MAX_IDLE_BUFFER_BYTES)
+      ) {
         this.paused = false;
         this.socket.resume();
       }
@@ -441,10 +449,19 @@ export class FrameReader {
     return out;
   }
 
+  _rejectOnEof() {
+    this.chunks = [];
+    this.headOffset = 0;
+    this.totalBytes = 0;
+    while (this.waiters.length > 0) {
+      this.waiters.shift().reject(this.closedErr);
+    }
+  }
+
   _drain() {
     while (this.waiters.length > 0) {
       if (this.totalBytes < 8) {
-        if (this.closedErr) this.waiters.shift().reject(this.closedErr);
+        if (this.closedErr) this._rejectOnEof();
         return;
       }
       const hdr = this._peekBytes(8);
@@ -464,7 +481,7 @@ export class FrameReader {
         return;
       }
       if (this.totalBytes < 8 + len) {
-        if (this.closedErr) this.waiters.shift().reject(this.closedErr);
+        if (this.closedErr) this._rejectOnEof();
         return;
       }
       this._consumeBytes(8);

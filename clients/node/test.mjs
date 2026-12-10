@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,7 @@ import Database, {
   backup,
   constants,
 } from "./index.mjs";
+import { FrameReader, MSG_DUMP_CHUNK, MSG_ERROR } from "./wire.mjs";
 
 const dsn = process.env.RUSTSQL_TEST_DSN;
 
@@ -283,6 +285,73 @@ await runExhaustiveSuite(":memory:", false);
   arrDb.defaultSafeIntegers(true);
   assert.equal(typeof arrDb.pragma("foreign_keys", { simple: true }), "number");
   arrDb.close();
+}
+
+// FrameReader unit regressions: >1 MiB backpressure resume & draining buffered frames on close
+{
+  const mkFrame = (msgType, payload) => {
+    const hdr = Buffer.allocUnsafe(8);
+    hdr[0] = 0x52;
+    hdr[1] = 0x53;
+    hdr[2] = msgType;
+    hdr[3] = 0;
+    hdr.writeUInt32BE(payload.length, 4);
+    return Buffer.concat([hdr, payload]);
+  };
+
+  // 1. Frame > 1 MiB buffered while idle must resume socket when readFrame() arrives (no deadlock)
+  const payloadLen = 1024 * 1024 + 4096;
+  const fullPayload = Buffer.alloc(payloadLen, 0x5a);
+  const fullFrame = mkFrame(MSG_DUMP_CHUNK, fullPayload);
+  const sock1 = new EventEmitter();
+  sock1.destroyed = false;
+  sock1.pausedCount = 0;
+  sock1.resumedCount = 0;
+  sock1.pause = () => { sock1.pausedCount++; };
+  sock1.resume = () => {
+    sock1.resumedCount++;
+    // Deliver remaining bytes once resumed
+    queueMicrotask(() => sock1.emit("data", fullFrame.subarray(1024 * 1024)));
+  };
+  sock1.destroy = () => { sock1.destroyed = true; };
+  const reader1 = new FrameReader(sock1);
+  sock1.emit("data", fullFrame.subarray(0, 1024 * 1024));
+  assert.equal(sock1.pausedCount, 1, "idle buffer >= 1 MiB should pause socket");
+  const frame1 = await Promise.race([
+    reader1.readFrame(),
+    new Promise((_, rej) => setTimeout(() => rej(new Error("FrameReader deadlocked on >1 MiB frame")), 250)),
+  ]);
+  assert.equal(sock1.resumedCount, 1);
+  assert.equal(frame1.msgType, MSG_DUMP_CHUNK);
+  assert.equal(frame1.payload.length, payloadLen);
+
+  // 2. Complete frame buffered right before socket "close" must still be delivered to readFrame()
+  const sock2 = new EventEmitter();
+  sock2.destroyed = false;
+  sock2.pause = () => {};
+  sock2.resume = () => {};
+  sock2.destroy = () => { sock2.destroyed = true; };
+  const reader2 = new FrameReader(sock2);
+  const errPayload = Buffer.from("auth_denied");
+  sock2.emit("data", mkFrame(MSG_ERROR, errPayload));
+  sock2.emit("close");
+  const frame2 = await reader2.readFrame();
+  assert.equal(frame2.msgType, MSG_ERROR);
+  assert.ok(frame2.payload.equals(errPayload));
+  await assert.rejects(() => reader2.readFrame(), /Connection closed/);
+
+  // 3. Multiple concurrent waiters must ALL reject on EOF (none left hanging)
+  const sock3 = new EventEmitter();
+  sock3.destroyed = false;
+  sock3.pause = () => {};
+  sock3.resume = () => {};
+  sock3.destroy = () => { sock3.destroyed = true; };
+  const reader3 = new FrameReader(sock3);
+  const p1 = reader3.readFrame();
+  const p2 = reader3.readFrame();
+  sock3.emit("close");
+  await assert.rejects(() => p1, /Connection closed/);
+  await assert.rejects(() => p2, /Connection closed/);
 }
 
 console.log("Exhaustive Node.js suite (local SQLite) PASSED!");
