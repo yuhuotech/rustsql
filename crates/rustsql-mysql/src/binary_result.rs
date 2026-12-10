@@ -15,7 +15,7 @@ pub fn decode_stmt_execute_params(
     if param_count == 0 {
         return Ok(Vec::new());
     }
-    let null_bitmap_len = (param_count + 7) / 8;
+    let null_bitmap_len = param_count.div_ceil(8);
     if data.len() < null_bitmap_len + 1 {
         return Err(RustSqlError::Protocol(
             "COM_STMT_EXECUTE payload truncated".into(),
@@ -143,7 +143,7 @@ fn decode_binary_value(
 }
 
 fn ensure(data: &[u8], pos: usize, need: usize) -> Result<()> {
-    if pos + need > data.len() {
+    if data.len().saturating_sub(pos) < need {
         return Err(RustSqlError::Protocol(format!(
             "truncated binary param: need {need} bytes at {pos}"
         )));
@@ -151,13 +151,53 @@ fn ensure(data: &[u8], pos: usize, need: usize) -> Result<()> {
     Ok(())
 }
 
-/// Encode a single row in MySQL Binary Resultset format (for `COM_STMT_EXECUTE`).
+/// Resolve wire MySQL column types for binary resultsets so mixed SQLite dynamic values
+/// never emit length-encoded strings into a column advertised as fixed-width LONGLONG/DOUBLE.
+pub fn resolve_binary_column_types(columns: &[ColumnMeta], rows: &[Vec<SqlValue>]) -> Vec<u8> {
+    let mut types: Vec<u8> = columns
+        .iter()
+        .map(crate::packet::mysql_type_for_column)
+        .collect();
+    for (col_idx, col_type) in types.iter_mut().enumerate() {
+        if *col_type == MYSQL_TYPE_LONGLONG || *col_type == MYSQL_TYPE_DOUBLE {
+            let mut has_incompatible = false;
+            for row in rows {
+                if let Some(val) = row.get(col_idx) {
+                    match (*col_type, val) {
+                        (_, SqlValue::Null) => {}
+                        (MYSQL_TYPE_LONGLONG, SqlValue::Integer(_)) => {}
+                        (MYSQL_TYPE_DOUBLE, SqlValue::Real(_) | SqlValue::Integer(_)) => {}
+                        _ => {
+                            has_incompatible = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if has_incompatible {
+                *col_type = MYSQL_TYPE_VAR_STRING;
+            }
+        }
+    }
+    types
+}
+
+/// Encode a single row in MySQL Binary Resultset format (for `COM_STMT_EXECUTE`),
+/// strictly matching the wire types advertised in ColumnDefinition41 packets.
 pub fn encode_binary_row(columns: &[ColumnMeta], row: &[SqlValue]) -> Vec<u8> {
+    let col_types: Vec<u8> = columns
+        .iter()
+        .map(crate::packet::mysql_type_for_column)
+        .collect();
+    encode_binary_row_with_types(&col_types, row)
+}
+
+pub fn encode_binary_row_with_types(col_types: &[u8], row: &[SqlValue]) -> Vec<u8> {
     let mut buf = BytesMut::with_capacity(64);
     buf.put_u8(0x00); // packet header
 
     // NULL bitmap has 2-bit offset per MySQL binary protocol spec
-    let bitmap_len = (columns.len() + 7 + 2) / 8;
+    let bitmap_len = (col_types.len() + 2).div_ceil(8);
     let mut bitmap = vec![0u8; bitmap_len];
     for (i, val) in row.iter().enumerate() {
         if val.is_null() {
@@ -167,16 +207,23 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[SqlValue]) -> Vec<u8> {
     }
     buf.put_slice(&bitmap);
 
-    for (col, val) in columns.iter().zip(row.iter()) {
+    for (&col_type, val) in col_types.iter().zip(row.iter()) {
         if val.is_null() {
             continue;
         }
-        let col_type = crate::packet::mysql_type_for_column(col);
         match (col_type, val) {
             (MYSQL_TYPE_LONGLONG, SqlValue::Integer(v)) => buf.put_i64_le(*v),
             (MYSQL_TYPE_LONGLONG, SqlValue::Real(v)) => buf.put_i64_le(*v as i64),
+            (MYSQL_TYPE_LONGLONG, other) => {
+                let parsed = other.as_str().and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+                buf.put_i64_le(parsed);
+            }
             (MYSQL_TYPE_DOUBLE, SqlValue::Real(v)) => buf.put_f64_le(*v),
             (MYSQL_TYPE_DOUBLE, SqlValue::Integer(v)) => buf.put_f64_le(*v as f64),
+            (MYSQL_TYPE_DOUBLE, other) => {
+                let parsed = other.as_str().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+                buf.put_f64_le(parsed);
+            }
             (_, SqlValue::Blob(b)) => put_lenenc_str(&mut buf, b),
             (_, SqlValue::Text(s)) => put_lenenc_str(&mut buf, s.as_bytes()),
             (_, other) => {

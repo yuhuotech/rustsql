@@ -46,12 +46,17 @@ function sqliteCodeToName(code) {
 // Self-contained inline worker source so bundlers (Next.js / webpack / esbuild / tsx)
 // never fail to locate external worker script files.
 const REMOTE_WORKER_CODE = `
+import fs from "node:fs";
 import net from "node:net";
 import tls from "node:tls";
 import crypto from "node:crypto";
 import { workerData } from "node:worker_threads";
 
 const PROTO_VERSION = 1;
+const MAX_PAYLOAD_LEN = 64 * 1024 * 1024;
+const FLAG_COMPRESSED = 0x01;
+const FLAG_ARROW_IPC = 0x02;
+const FLAG_MORE = 0x04;
 const MSG_AUTH_HELLO = 0x01;
 const MSG_AUTH_CHALLENGE = 0x02;
 const MSG_AUTH_RESPONSE = 0x03;
@@ -69,8 +74,15 @@ const MSG_PING = 0x40;
 const MSG_PONG = 0x41;
 const MSG_DUMP_DB = 0x43;
 const MSG_DUMP_CHUNK = 0x44;
-const FLAG_MORE = 0x04;
 
+function bigIntToSafeNumber(big) {
+  return big >= BigInt(Number.MIN_SAFE_INTEGER) && big <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? Number(big)
+    : big;
+}
+function stripIpv6Brackets(host) {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
 function packStr(s) {
   const b = Buffer.from(s, "utf8");
   const len = Buffer.allocUnsafe(4);
@@ -132,31 +144,38 @@ function packParams(params) {
   return Buffer.concat(parts);
 }
 function readStr(buf, pos) {
+  if (pos < 0 || buf.length - pos < 4) throw new Error("Truncated string length");
   const n = buf.readUInt32BE(pos);
   pos += 4;
+  if (n > buf.length - pos) throw new Error("Truncated string bytes");
   return [buf.subarray(pos, pos + n).toString("utf8"), pos + n];
 }
 function readValue(buf, pos, safeIntegers) {
+  if (pos < 0 || pos >= buf.length) throw new Error("Truncated value tag");
   const tag = buf[pos++];
   if (tag === 0) return [null, pos];
   if (tag === 1) {
+    if (buf.length - pos < 8) throw new Error("Truncated int64");
     const big = buf.readBigInt64BE(pos);
     if (safeIntegers) return [big, pos + 8];
-    const num = big >= BigInt(Number.MIN_SAFE_INTEGER) && big <= BigInt(Number.MAX_SAFE_INTEGER)
-      ? Number(big)
-      : big;
-    return [num, pos + 8];
+    return [bigIntToSafeNumber(big), pos + 8];
   }
-  if (tag === 2) return [buf.readDoubleBE(pos), pos + 8];
+  if (tag === 2) {
+    if (buf.length - pos < 8) throw new Error("Truncated float64");
+    return [buf.readDoubleBE(pos), pos + 8];
+  }
   if (tag === 3) return readStr(buf, pos);
   if (tag === 4) {
+    if (buf.length - pos < 4) throw new Error("Truncated blob length");
     const n = buf.readUInt32BE(pos);
     pos += 4;
+    if (n > buf.length - pos) throw new Error("Truncated blob bytes");
     return [Buffer.from(buf.subarray(pos, pos + n)), pos + n];
   }
   throw new Error("Unknown SqlValue tag: " + tag);
 }
 function decodeError(payload) {
+  if (payload.length < 8) return new Error("Truncated server error");
   const code = payload.readUInt32BE(0);
   const sqliteCode = payload.readInt32BE(4);
   const [msg] = readStr(payload, 8);
@@ -167,51 +186,101 @@ function decodeError(payload) {
 }
 
 class FrameReader {
-  constructor(socket) {
-    this.buf = Buffer.alloc(0);
+  constructor(sock) {
+    this.socket = sock;
+    this.chunks = [];
+    this.headOffset = 0;
+    this.totalBytes = 0;
     this.waiters = [];
     this.closedErr = null;
-    socket.on("data", (chunk) => {
-      this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
-      this._drain();
+    sock.on("data", (chunk) => {
+      if (this.closedErr) return;
+      if (chunk.length > 0) {
+        this.chunks.push(chunk);
+        this.totalBytes += chunk.length;
+        this._drain();
+      }
     });
-    socket.on("error", (e) => { this.closedErr = e; this._rejectAll(e); });
-    socket.on("close", () => {
+    sock.on("error", (e) => { this._failAll(e); });
+    sock.on("close", () => {
       const e = this.closedErr || new Error("RustSQL connection closed");
-      this.closedErr = e;
-      this._rejectAll(e);
+      this._failAll(e);
     });
   }
   readFrame() {
     return new Promise((resolve, reject) => {
+      if (this.closedErr && this.totalBytes === 0) { reject(this.closedErr); return; }
       this.waiters.push({ resolve, reject });
       this._drain();
     });
   }
+  _peekBytes(n) {
+    const out = Buffer.allocUnsafe(n);
+    let copied = 0, idx = 0, off = this.headOffset;
+    while (copied < n) {
+      const ch = this.chunks[idx];
+      const take = Math.min(n - copied, ch.length - off);
+      ch.copy(out, copied, off, off + take);
+      copied += take; idx++; off = 0;
+    }
+    return out;
+  }
+  _consumeBytes(n) {
+    const out = Buffer.allocUnsafe(n);
+    let copied = 0;
+    while (copied < n) {
+      const ch = this.chunks[0];
+      const avail = ch.length - this.headOffset;
+      const take = Math.min(n - copied, avail);
+      ch.copy(out, copied, this.headOffset, this.headOffset + take);
+      copied += take;
+      this.headOffset += take;
+      this.totalBytes -= take;
+      if (this.headOffset === ch.length) {
+        this.chunks.shift();
+        this.headOffset = 0;
+      }
+    }
+    return out;
+  }
   _drain() {
     while (this.waiters.length > 0) {
-      if (this.buf.length < 8) {
+      if (this.totalBytes < 8) {
         if (this.closedErr) this.waiters.shift().reject(this.closedErr);
         return;
       }
-      if (this.buf[0] !== 0x52 || this.buf[1] !== 0x53) {
-        this.waiters.shift().reject(new Error("Invalid RustSQL frame magic"));
+      const hdr = this._peekBytes(8);
+      if (hdr[0] !== 0x52 || hdr[1] !== 0x53) {
+        this._failAll(new Error("Invalid RustSQL frame magic"));
         return;
       }
-      const msgType = this.buf[2];
-      const flags = this.buf[3];
-      const len = this.buf.readUInt32BE(4);
-      if (this.buf.length < 8 + len) {
+      const msgType = hdr[2];
+      const flags = hdr[3];
+      if ((flags & (FLAG_COMPRESSED | FLAG_ARROW_IPC)) !== 0) {
+        this._failAll(new Error("Unsupported RustSQL frame flags: 0x" + flags.toString(16)));
+        return;
+      }
+      const len = hdr.readUInt32BE(4);
+      if (len > MAX_PAYLOAD_LEN) {
+        this._failAll(new Error("RustSQL frame payload too large: " + len));
+        return;
+      }
+      if (this.totalBytes < 8 + len) {
         if (this.closedErr) this.waiters.shift().reject(this.closedErr);
         return;
       }
-      const payload = Buffer.from(this.buf.subarray(8, 8 + len));
-      this.buf = this.buf.subarray(8 + len);
+      this._consumeBytes(8);
+      const payload = len > 0 ? this._consumeBytes(len) : Buffer.alloc(0);
       this.waiters.shift().resolve({ msgType, flags, payload });
     }
   }
-  _rejectAll(err) {
-    while (this.waiters.length > 0) this.waiters.shift().reject(err);
+  _failAll(err) {
+    if (!this.closedErr) this.closedErr = err;
+    this.chunks = [];
+    this.headOffset = 0;
+    this.totalBytes = 0;
+    if (!this.socket.destroyed) this.socket.destroy();
+    while (this.waiters.length > 0) this.waiters.shift().reject(this.closedErr);
   }
 }
 
@@ -223,6 +292,11 @@ let defaultHint = 0;
 
 function writeFrame(msgType, flags, payload) {
   return new Promise((resolve, reject) => {
+    if (!socket || socket.destroyed) { reject(new Error("RustSQL connection closed")); return; }
+    if (payload.length > MAX_PAYLOAD_LEN) {
+      reject(new Error("Outbound payload exceeds 64 MiB (" + payload.length + ")"));
+      return;
+    }
     const hdr = Buffer.allocUnsafe(8);
     hdr[0] = 0x52; hdr[1] = 0x53; hdr[2] = msgType; hdr[3] = flags;
     hdr.writeUInt32BE(payload.length, 4);
@@ -236,25 +310,43 @@ async function readResult(safeIntegers) {
   while (true) {
     const { msgType, payload } = await reader.readFrame();
     if (msgType === MSG_RESULT_HEADER) {
+      if (payload.length < 5) { const e = new Error("Malformed ResultHeader"); reader._failAll(e); throw e; }
       const colCount = payload.readUInt32BE(1);
+      if (colCount > Math.floor((payload.length - 5) / 8)) {
+        const e = new Error("Invalid ResultHeader colCount: " + colCount);
+        reader._failAll(e);
+        throw e;
+      }
       let pos = 5;
       columns = [];
-      for (let i = 0; i < colCount; i++) {
-        let name, declType;
-        [name, pos] = readStr(payload, pos);
-        [declType, pos] = readStr(payload, pos);
-        columns.push({ name, declType });
-      }
+      try {
+        for (let i = 0; i < colCount; i++) {
+          let name, declType;
+          [name, pos] = readStr(payload, pos);
+          [declType, pos] = readStr(payload, pos);
+          columns.push({ name, declType });
+        }
+      } catch (e) { reader._failAll(e); throw e; }
     } else if (msgType === MSG_ROW_CHUNK) {
+      if (payload.length < 8) { const e = new Error("Malformed RowChunk"); reader._failAll(e); throw e; }
       const rowCount = payload.readUInt32BE(0);
       const colCount = payload.readUInt32BE(4);
-      let pos = 8;
-      for (let r = 0; r < rowCount; r++) {
-        const row = new Array(colCount);
-        for (let c = 0; c < colCount; c++) [row[c], pos] = readValue(payload, pos, safeIntegers);
-        rows.push(row);
+      const rem = payload.length - 8;
+      if (rowCount > 0 && (colCount === 0 || rowCount * colCount > rem)) {
+        const e = new Error("Invalid RowChunk dims: " + rowCount + "x" + colCount);
+        reader._failAll(e);
+        throw e;
       }
+      let pos = 8;
+      try {
+        for (let r = 0; r < rowCount; r++) {
+          const row = new Array(colCount);
+          for (let c = 0; c < colCount; c++) [row[c], pos] = readValue(payload, pos, safeIntegers);
+          rows.push(row);
+        }
+      } catch (e) { reader._failAll(e); throw e; }
     } else if (msgType === MSG_RESULT_END) {
+      if (payload.length < 33) { const e = new Error("Malformed ResultEnd"); reader._failAll(e); throw e; }
       const engine = payload[0] === 1 ? "OLAP" : "SQLITE";
       const changesBig = payload.readBigUInt64BE(1);
       const lastIdBig = payload.readBigInt64BE(9);
@@ -262,15 +354,17 @@ async function readResult(safeIntegers) {
       return {
         columns,
         rows,
-        changes: safeIntegers ? changesBig : Number(changesBig),
-        lastInsertRowid: safeIntegers ? lastIdBig : Number(lastIdBig),
+        changes: safeIntegers ? changesBig : bigIntToSafeNumber(changesBig),
+        lastInsertRowid: safeIntegers ? lastIdBig : bigIntToSafeNumber(lastIdBig),
         engine,
         elapsedUs,
       };
     } else if (msgType === MSG_ERROR) {
       throw decodeError(payload);
     } else {
-      throw new Error("Unexpected message type 0x" + msgType.toString(16));
+      const e = new Error("Unexpected message type 0x" + msgType.toString(16));
+      reader._failAll(e);
+      throw e;
     }
   }
 }
@@ -279,56 +373,114 @@ async function handleRequest(req) {
   if (req.op === "connect") {
     const u = new URL(req.dsn);
     if (u.protocol !== "rustsql:") throw new Error("Unsupported scheme: " + u.protocol);
-    const host = u.hostname || "127.0.0.1";
+    const host = stripIpv6Brackets(u.hostname || "127.0.0.1");
     const portNum = Number(u.port || 6330);
     const username = decodeURIComponent(u.username || "root");
     const password = decodeURIComponent(u.password || "");
-    const database = (u.pathname.replace(/^\\/+/, "").split("/")[0]) || "default";
+    const rawDb = u.pathname.replace(/^\\/+/, "").split("/")[0];
+    const database = rawDb ? decodeURIComponent(rawDb) : "default";
     const eng = (u.searchParams.get("engine") || "auto").toLowerCase();
+    if (!["", "auto", "olap", "sqlite"].includes(eng)) {
+      throw new Error("Invalid engine hint: " + eng);
+    }
     defaultHint = eng === "olap" ? 1 : (eng === "sqlite" ? 2 : 0);
 
+    let effectiveTimeout = req.timeout > 0 ? req.timeout : 10000;
+    if (u.searchParams.has("timeout_ms")) {
+      const parsed = Number(u.searchParams.get("timeout_ms"));
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        throw new Error("Invalid timeout_ms: " + u.searchParams.get("timeout_ms"));
+      }
+      effectiveTimeout = parsed;
+    }
+
     const tlsMode = (u.searchParams.get("tls") || "off").toLowerCase();
-    const useTls = tlsMode === "require" || tlsMode === "on" || tlsMode === "true" || tlsMode === "insecure";
+    let useTls = false;
+    let insecure = false;
+    if (["", "off", "false", "0"].includes(tlsMode)) {
+      useTls = false;
+    } else if (["require", "on", "true", "1", "prefer"].includes(tlsMode)) {
+      useTls = true;
+    } else if (tlsMode === "insecure") {
+      useTls = true;
+      insecure = true;
+    } else {
+      throw new Error("Invalid tls mode: " + tlsMode);
+    }
+    const caPemPath = u.searchParams.get("ca_pem");
+    const ca = caPemPath ? fs.readFileSync(caPemPath) : undefined;
+
     socket = await new Promise((resolve, reject) => {
+      let settled = false;
+      const onErr = (err) => { if (!settled) { settled = true; reject(err); } };
       const s = useTls
         ? tls.connect(
             {
               host,
               port: portNum,
               servername: net.isIP(host) ? undefined : host,
-              rejectUnauthorized: tlsMode !== "insecure",
+              rejectUnauthorized: !insecure,
+              minVersion: "TLSv1.2",
+              ca,
             },
-            () => resolve(s)
+            () => {
+              if (!settled) { settled = true; s.removeListener("error", onErr); s.setTimeout(0); resolve(s); }
+            }
           )
-        : net.createConnection({ host, port: portNum }, () => resolve(s));
-      if (req.timeout > 0) {
-        s.setTimeout(req.timeout, () => {
-          s.destroy(new Error("RustSQL connect timeout"));
-        });
-      }
-      s.once("error", reject);
+        : net.createConnection({ host, port: portNum }, () => {
+            if (!settled) { settled = true; s.removeListener("error", onErr); s.setTimeout(0); resolve(s); }
+          });
+      s.setTimeout(effectiveTimeout, () => {
+        const err = new Error("RustSQL connect timeout");
+        s.destroy(err);
+        onErr(err);
+      });
+      s.once("error", onErr);
     });
-    socket.setTimeout(0);
     socket.setNoDelay(true);
     reader = new FrameReader(socket);
 
-    const ver = Buffer.allocUnsafe(2); ver.writeUInt16BE(PROTO_VERSION, 0);
-    const caps = Buffer.allocUnsafe(4); caps.writeUInt32BE(0, 0);
-    await writeFrame(MSG_AUTH_HELLO, 0, Buffer.concat([ver, packStr(username), packStr(database), caps]));
+    try {
+      let timer;
+      const hs = (async () => {
+        const ver = Buffer.allocUnsafe(2); ver.writeUInt16BE(PROTO_VERSION, 0);
+        const caps = Buffer.allocUnsafe(4); caps.writeUInt32BE(0, 0);
+        await writeFrame(MSG_AUTH_HELLO, 0, Buffer.concat([ver, packStr(username), packStr(database), caps]));
 
-    const chall = await reader.readFrame();
-    if (chall.msgType === MSG_ERROR) throw decodeError(chall.payload);
-    const nonce = chall.payload.subarray(0, 32);
+        const chall = await reader.readFrame();
+        if (chall.msgType === MSG_ERROR) throw decodeError(chall.payload);
+        if (chall.msgType !== MSG_AUTH_CHALLENGE || chall.payload.length < 32) {
+          throw new Error("Expected AuthChallenge, got 0x" + chall.msgType.toString(16));
+        }
+        const nonce = chall.payload.subarray(0, 32);
 
-    const key = crypto.createHash("sha256").update(password, "utf8").digest();
-    const mac = crypto.createHmac("sha256", key).update(nonce).digest();
-    await writeFrame(MSG_AUTH_RESPONSE, 0, mac);
+        const key = crypto.createHash("sha256").update(password, "utf8").digest();
+        const mac = crypto.createHmac("sha256", key).update(nonce).digest();
+        await writeFrame(MSG_AUTH_RESPONSE, 0, mac);
 
-    const ok = await reader.readFrame();
-    if (ok.msgType === MSG_ERROR) throw decodeError(ok.payload);
-    const sessionId = ok.payload.readBigUInt64BE(0);
-    const [dbName] = readStr(ok.payload, 8);
-    return { sessionId, database: dbName };
+        const ok = await reader.readFrame();
+        if (ok.msgType === MSG_ERROR) throw decodeError(ok.payload);
+        if (ok.msgType !== MSG_AUTH_OK || ok.payload.length < 8) {
+          throw new Error("Expected AuthOk, got 0x" + ok.msgType.toString(16));
+        }
+        const sessionId = ok.payload.readBigUInt64BE(0);
+        const [dbName] = readStr(ok.payload, 8);
+        return { sessionId, database: dbName, timeoutMs: effectiveTimeout };
+      })();
+      return await Promise.race([
+        hs,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error("RustSQL authentication handshake timeout");
+            reader._failAll(err);
+            reject(err);
+          }, effectiveTimeout);
+        }),
+      ]).finally(() => clearTimeout(timer));
+    } catch (err) {
+      if (socket) { socket.destroy(); socket = null; }
+      throw err;
+    }
   }
   if (req.op === "query") {
     const hint = req.hint !== undefined ? req.hint : defaultHint;
@@ -340,6 +492,9 @@ async function handleRequest(req) {
     await writeFrame(MSG_PREPARE, 0, packStr(req.sql));
     const f = await reader.readFrame();
     if (f.msgType === MSG_ERROR) throw decodeError(f.payload);
+    if (f.msgType !== MSG_PREPARE_OK || f.payload.length < 8) {
+      const e = new Error("Unexpected prepare reply"); reader._failAll(e); throw e;
+    }
     return { stmtId: f.payload.readUInt32BE(0), paramCount: f.payload.readUInt32BE(4) };
   }
   if (req.op === "execute") {
@@ -362,7 +517,11 @@ async function handleRequest(req) {
     while (true) {
       const f = await reader.readFrame();
       if (f.msgType === MSG_ERROR) throw decodeError(f.payload);
-      if (f.msgType !== MSG_DUMP_CHUNK) throw new Error("Unexpected dump msg 0x" + f.msgType.toString(16));
+      if (f.msgType !== MSG_DUMP_CHUNK) {
+        const e = new Error("Unexpected dump msg 0x" + f.msgType.toString(16));
+        reader._failAll(e);
+        throw e;
+      }
       chunks.push(f.payload);
       if ((f.flags & FLAG_MORE) === 0) break;
     }
@@ -372,6 +531,11 @@ async function handleRequest(req) {
     await writeFrame(MSG_PING, 0, Buffer.alloc(0));
     const f = await reader.readFrame();
     if (f.msgType === MSG_ERROR) throw decodeError(f.payload);
+    if (f.msgType !== MSG_PONG) {
+      const e = new Error("Unexpected ping reply 0x" + f.msgType.toString(16));
+      reader._failAll(e);
+      throw e;
+    }
     return { ok: true };
   }
   if (req.op === "close") {
@@ -441,13 +605,61 @@ function isReadonlySql(sql) {
   return false;
 }
 
+function isPlainObject(v) {
+  if (v === null || typeof v !== "object") return false;
+  if (Buffer.isBuffer(v) || v instanceof Uint8Array || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function splitSqlStatements(sql) {
+  const out = [];
+  let start = 0;
+  let inSq = false, inDq = false, inBt = false, inLine = false, inBlock = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (inLine) { if (ch === "\n") inLine = false; continue; }
+    if (inBlock) { if (ch === "*" && sql[i + 1] === "/") { inBlock = false; i++; } continue; }
+    if (inSq) { if (ch === "'" && sql[i + 1] === "'") { i++; } else if (ch === "'") { inSq = false; } continue; }
+    if (inDq) { if (ch === '"' && sql[i + 1] === '"') { i++; } else if (ch === '"') { inDq = false; } continue; }
+    if (inBt) { if (ch === "`" && sql[i + 1] === "`") { i++; } else if (ch === "`") { inBt = false; } continue; }
+    if (ch === "-" && sql[i + 1] === "-") { inLine = true; i++; continue; }
+    if (ch === "/" && sql[i + 1] === "*") { inBlock = true; i++; continue; }
+    if (ch === "'") { inSq = true; continue; }
+    if (ch === '"') { inDq = true; continue; }
+    if (ch === "`") { inBt = true; continue; }
+    if (ch === ";") {
+      const part = sql.slice(start, i).trim();
+      if (part) out.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = sql.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
 function extractNamedPlaceholders(sql) {
   const names = new Set();
-  const re = /[:@$]([A-Za-z_][A-Za-z0-9_]*)/g;
-  let m;
-  while ((m = re.exec(sql)) !== null) {
-    names.add(m[0]);
-    names.add(m[1]);
+  let inSq = false, inDq = false, inLine = false, inBlock = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (inLine) { if (ch === "\n") inLine = false; continue; }
+    if (inBlock) { if (ch === "*" && sql[i + 1] === "/") { inBlock = false; i++; } continue; }
+    if (inSq) { if (ch === "'" && sql[i + 1] === "'") { i++; } else if (ch === "'") { inSq = false; } continue; }
+    if (inDq) { if (ch === '"' && sql[i + 1] === '"') { i++; } else if (ch === '"') { inDq = false; } continue; }
+    if (ch === "-" && sql[i + 1] === "-") { inLine = true; i++; continue; }
+    if (ch === "/" && sql[i + 1] === "*") { inBlock = true; i++; continue; }
+    if (ch === "'") { inSq = true; continue; }
+    if (ch === '"') { inDq = true; continue; }
+    if ((ch === ":" || ch === "@" || ch === "$") && i + 1 < sql.length && /[A-Za-z_]/.test(sql[i + 1])) {
+      let j = i + 1;
+      while (j < sql.length && /[A-Za-z0-9_]/.test(sql[j])) j++;
+      const full = sql.slice(i, j);
+      names.add(full);
+      names.add(full.slice(1));
+      i = j - 1;
+    }
   }
   return names;
 }
@@ -458,12 +670,7 @@ function normalizeBindArgs(args, sql, allowBareNamed, allowUnknownNamed) {
     const first = args[0];
     if (first === undefined) return [null];
     if (Array.isArray(first)) return first.map((v) => (v === undefined ? null : v));
-    if (
-      first !== null &&
-      typeof first === "object" &&
-      !Buffer.isBuffer(first) &&
-      !(first instanceof Uint8Array)
-    ) {
+    if (isPlainObject(first)) {
       const allowed = extractNamedPlaceholders(sql);
       const cleaned = {};
       for (const [k, v] of Object.entries(first)) {
@@ -562,9 +769,18 @@ function inferPrimaryTable(sql) {
   return m ? m[1] : "$";
 }
 
+function normalizeCell(v) {
+  if (v instanceof Uint8Array && !Buffer.isBuffer(v)) {
+    return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+  }
+  return v;
+}
+
 function formatRows(columns, rows, mode, fallbackTable) {
-  if (mode === "raw") return rows;
-  if (mode === "pluck") return rows.map((r) => r[0]);
+  if (mode === "raw") {
+    return rows.map((r) => r.map(normalizeCell));
+  }
+  if (mode === "pluck") return rows.map((r) => normalizeCell(r[0]));
   const colNames = columns.map((c) => c.name);
   if (mode === "expand") {
     const out = new Array(rows.length);
@@ -574,7 +790,7 @@ function formatRows(columns, rows, mode, fallbackTable) {
       for (let c = 0; c < colNames.length; c++) {
         const tbl = (columns[c] && columns[c].table) || fallbackTable || "$";
         if (!nested[tbl]) nested[tbl] = {};
-        nested[tbl][colNames[c]] = r[c];
+        nested[tbl][colNames[c]] = normalizeCell(r[c]);
       }
       out[i] = nested;
     }
@@ -585,7 +801,7 @@ function formatRows(columns, rows, mode, fallbackTable) {
     const r = rows[i];
     const obj = {};
     for (let c = 0; c < colNames.length; c++) {
-      obj[colNames[c]] = r[c];
+      obj[colNames[c]] = normalizeCell(r[c]);
     }
     out[i] = obj;
   }
@@ -704,6 +920,9 @@ export class Statement {
   }
 
   _execRemote(callArgs) {
+    if (this.database.readonly && !this.readonly) {
+      throw new SqliteError("attempt to write a readonly database", "SQLITE_READONLY", 8);
+    }
     const rawArgs = this._resolveArgs(callArgs);
     const params = normalizeBindArgs(
       rawArgs,
@@ -736,13 +955,7 @@ export class Statement {
     if (rawArgs.length === 1 && Array.isArray(rawArgs[0])) {
       return rawArgs[0].map((v) => (v === undefined ? null : v));
     }
-    if (
-      rawArgs.length === 1 &&
-      rawArgs[0] !== null &&
-      typeof rawArgs[0] === "object" &&
-      !Buffer.isBuffer(rawArgs[0]) &&
-      !(rawArgs[0] instanceof Uint8Array)
-    ) {
+    if (rawArgs.length === 1 && isPlainObject(rawArgs[0])) {
       return [rawArgs[0]];
     }
     return rawArgs.map((v) => (v === undefined ? null : v));
@@ -850,7 +1063,8 @@ export class Statement {
         });
         this._columnsCache = probe.columns;
       } catch (_) {
-        this._columnsCache = [];
+        // Do not permanently cache empty columns on transient probe failure
+        return [];
       }
     }
     const tbl = inferPrimaryTable(this.source);
@@ -979,14 +1193,30 @@ class BaseDatabase {
     if (this.isRemote) {
       const { port1, port2 } = new MessageChannel();
       const signalBuf = new SharedArrayBuffer(4);
+      const signal = new Int32Array(signalBuf);
       this._port = port1;
-      this._signal = new Int32Array(signalBuf);
+      this._signal = signal;
       const workerUrl = new URL(
         "data:text/javascript;base64," + Buffer.from(REMOTE_WORKER_CODE, "utf8").toString("base64")
       );
       this._worker = new Worker(workerUrl, {
         workerData: { port: port2, signalBuf },
         transferList: [port2],
+      });
+      this._workerError = null;
+      this._worker.on("error", (err) => {
+        if (this._signal !== signal) return;
+        this._workerError = err;
+        Atomics.store(signal, 0, 2);
+        Atomics.notify(signal, 0, 1);
+      });
+      this._worker.on("exit", (code) => {
+        if (this._signal !== signal) return;
+        if (!this._workerError) {
+          this._workerError = new Error(`RustSQL worker exited unexpectedly (code=${code})`);
+        }
+        Atomics.store(signal, 0, 2);
+        Atomics.notify(signal, 0, 1);
       });
       this._worker.unref();
       this._port.unref();
@@ -995,6 +1225,9 @@ class BaseDatabase {
         const info = this._rpc({ op: "connect", dsn: this.name, timeout: this._timeout });
         this.sessionId = info.sessionId;
         this.database = info.database;
+        if (info.timeoutMs && info.timeoutMs > 0) {
+          this._timeout = info.timeoutMs;
+        }
       } catch (err) {
         this._isOpen = false;
         this._port.close();
@@ -1016,7 +1249,9 @@ class BaseDatabase {
         allowExtension: this._allowExtension,
         timeout: this._timeout,
         readBigInts: this._defaultSafeIntegers,
-        returnArrays: this._defaultReturnArrays,
+        // Always fetch object rows from node:sqlite and apply Statement._mode uniformly so
+        // .raw(false), .expand(true), and .pluck(true) work even when returnArrays:true is set.
+        returnArrays: false,
         allowBareNamedParameters: this._allowBareNamed,
         allowUnknownNamedParameters: this._allowUnknownNamed,
         defensive: this._defensive,
@@ -1074,24 +1309,64 @@ class BaseDatabase {
     this._ensureOpen();
     Atomics.store(this._signal, 0, 0);
     this._port.postMessage(req);
-    const waitMs = req.op === "connect" ? Math.max((req.timeout || this._timeout || 5000) + 5000, 15000) : undefined;
+    let waitMs;
+    if (req.op === "close") {
+      waitMs = 2000;
+    } else if (req.op === "connect") {
+      waitMs = Math.max((req.timeout || this._timeout || 5000) + 5000, 15000);
+    } else {
+      waitMs = Math.max((this._timeout || 5000) * 6, 30000);
+    }
     const waitStatus = Atomics.wait(this._signal, 0, 0, waitMs);
     if (waitStatus === "timed-out") {
+      this._abortWorker();
       throw new SqliteError("RustSQL worker timed out waiting for response", "SQLITE_BUSY", 5);
+    }
+    if (Atomics.load(this._signal, 0) === 2) {
+      const msgText = this._workerError ? this._workerError.message : "RustSQL worker terminated";
+      this._abortWorker();
+      throw new SqliteError(msgText, "SQLITE_IOERR", 10);
     }
     const msg = receiveMessageOnPort(this._port);
     if (!msg || !msg.message) {
+      this._abortWorker();
       throw new SqliteError("RustSQL worker channel closed unexpectedly", "SQLITE_IOERR", 10);
     }
     const reply = msg.message;
     if (!reply.ok) {
-      throw new SqliteError(
-        reply.message || "RustSQL error",
-        sqliteCodeToName(reply.sqliteCode || reply.code || 1),
-        reply.sqliteCode || reply.code || 1
-      );
+      const sqliteCode = reply.sqliteCode || 0;
+      const protoCode = reply.code || 0;
+      let errName = "SQLITE_ERROR";
+      let numCode = sqliteCode || 1;
+      if (sqliteCode !== 0) {
+        errName = sqliteCodeToName(sqliteCode);
+      } else if (protoCode === 1004 || protoCode === 1005) {
+        errName = "SQLITE_PERM";
+        numCode = 3;
+      } else if (protoCode === 1008) {
+        errName = "SQLITE_BUSY";
+        numCode = 5;
+      } else if (protoCode === 1009) {
+        errName = "SQLITE_IOERR";
+        numCode = 10;
+      }
+      throw new SqliteError(reply.message || "RustSQL error", errName, numCode);
     }
     return reply.data;
+  }
+
+  _abortWorker() {
+    this._isOpen = false;
+    if (this._port) {
+      try { this._port.close(); } catch (_) {}
+      this._port = null;
+    }
+    if (this._worker) {
+      try { this._worker.terminate(); } catch (_) {}
+      this._worker = null;
+    }
+    this._signal = null;
+    this._txDepth = 0;
   }
 
   prepare(sql) {
@@ -1102,21 +1377,38 @@ class BaseDatabase {
     return new Statement(this, String(sql), this._local.prepare(String(sql)));
   }
 
+  _updateTxDepthAfterExec(sql) {
+    for (const part of splitSqlStatements(sql)) {
+      const kw = leadingKeyword(part);
+      if (kw === "BEGIN") {
+        this._txDepth = Math.max(1, this._txDepth + 1);
+      } else if (kw === "COMMIT" || kw === "END") {
+        this._txDepth = 0;
+      } else if (kw === "ROLLBACK") {
+        const tokens = part.trim().toUpperCase().split(/\s+/);
+        // Ignore `ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>` so outer transaction depth stays intact!
+        if (tokens[1] === "TO" || (tokens[1] === "TRANSACTION" && tokens[2] === "TO")) {
+          continue;
+        }
+        this._txDepth = 0;
+      }
+    }
+  }
+
   exec(sql) {
     this._ensureOpen();
     const s = String(sql);
-    if (this._verbose) this._verbose(s);
-    const kw = leadingKeyword(s);
-    if (kw === "BEGIN") this._txDepth++;
-    if ((kw === "COMMIT" || kw === "END" || kw === "ROLLBACK") && this._txDepth > 0) {
-      this._txDepth--;
+    if (this.isRemote && this.readonly && !isReadonlySql(s)) {
+      throw new SqliteError("attempt to write a readonly database", "SQLITE_READONLY", 8);
     }
+    if (this._verbose) this._verbose(s);
 
     if (this.isRemote) {
       this._rpc({ op: "query", sql: s, params: null, safeIntegers: false });
     } else {
       this._local.exec(s);
     }
+    this._updateTxDepthAfterExec(s);
     return this;
   }
 
@@ -1143,15 +1435,18 @@ class BaseDatabase {
           db.exec(beginSql);
         } else {
           db.exec(`SAVEPOINT _rs_tx_${depth}`);
-          db._txDepth++;
+          db._txDepth = depth + 1;
         }
         try {
           const result = fn.apply(this, args);
+          if (result && typeof result.then === "function") {
+            throw new TypeError("Transaction function cannot return a promise");
+          }
           if (depth === 0) {
             db.exec("COMMIT");
           } else {
             db.exec(`RELEASE SAVEPOINT _rs_tx_${depth}`);
-            db._txDepth--;
+            db._txDepth = depth;
           }
           return result;
         } catch (err) {
@@ -1160,7 +1455,7 @@ class BaseDatabase {
               db.exec("ROLLBACK");
             } else {
               db.exec(`ROLLBACK TO SAVEPOINT _rs_tx_${depth}; RELEASE SAVEPOINT _rs_tx_${depth}`);
-              db._txDepth--;
+              db._txDepth = depth;
             }
           } catch (_) {
             db._txDepth = depth;
@@ -1185,7 +1480,7 @@ class BaseDatabase {
 
   unsafeMode(unsafe = true) {
     this._ensureOpen();
-    this.exec(unsafe ? "PRAGMA foreign_keys = OFF" : "PRAGMA foreign_keys = ON");
+    this._unsafeMode = Boolean(unsafe);
     return this;
   }
 
@@ -1228,9 +1523,14 @@ class BaseDatabase {
     if (dir && dir !== ".") {
       fs.mkdirSync(dir, { recursive: true });
     }
-    const tmp = `${destinationFile}.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, buf);
-    fs.renameSync(tmp, destinationFile);
+    const tmp = `${destinationFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
+    try {
+      fs.writeFileSync(tmp, buf);
+      fs.renameSync(tmp, destinationFile);
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch (_) {}
+      throw err;
+    }
     const totalPages = Math.max(1, Math.ceil(buf.length / 4096));
     if (typeof options.progress === "function") {
       options.progress({ totalPages, remainingPages: 0 });

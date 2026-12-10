@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -25,7 +26,16 @@
 /* Wire protocol v1 constants */
 #define RS_PROTO_VERSION    1u
 #define RS_MAX_PAYLOAD_LEN  (64u * 1024u * 1024u)
+#define RS_FLAG_COMPRESSED  0x01u
+#define RS_FLAG_ARROW_IPC   0x02u
 #define RS_FLAG_MORE        0x04u
+
+static void rs_secure_zero(void *ptr, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+}
 
 #define RS_MSG_AUTH_HELLO     0x01u
 #define RS_MSG_AUTH_CHALLENGE 0x02u
@@ -171,6 +181,12 @@ static void rs_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *ms
     rs_sha256_update(&ctx, o_key_pad, 64);
     rs_sha256_update(&ctx, inner, 32);
     rs_sha256_final(&ctx, out);
+
+    rs_secure_zero(k_block, sizeof(k_block));
+    rs_secure_zero(o_key_pad, sizeof(o_key_pad));
+    rs_secure_zero(i_key_pad, sizeof(i_key_pad));
+    rs_secure_zero(inner, sizeof(inner));
+    rs_secure_zero(&ctx, sizeof(ctx));
 }
 
 /* =========================================================================
@@ -190,9 +206,17 @@ static void rs_buf_free(rs_buf *b) {
 }
 
 static int rs_buf_reserve(rs_buf *b, size_t extra) {
-    if (b->len + extra <= b->cap) return 1;
-    size_t ncap = b->cap ? b->cap * 2 : 256;
-    while (ncap < b->len + extra) ncap *= 2;
+    if (extra > SIZE_MAX - b->len) return 0;
+    size_t need = b->len + extra;
+    if (need <= b->cap) return 1;
+    size_t ncap = b->cap ? b->cap : 256u;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2u) {
+            ncap = need;
+            break;
+        }
+        ncap *= 2u;
+    }
     uint8_t *nd = (uint8_t *)realloc(b->data, ncap);
     if (!nd) return 0;
     b->data = nd;
@@ -238,6 +262,7 @@ static int rs_buf_bytes(rs_buf *b, const void *p, size_t n) {
 }
 
 static int rs_buf_str(rs_buf *b, const char *s, size_t n) {
+    if (n > RS_MAX_PAYLOAD_LEN) return 0;
     return rs_buf_u32(b, (uint32_t)n) && rs_buf_bytes(b, s, n);
 }
 
@@ -257,12 +282,17 @@ typedef struct {
     double   f64;
     uint8_t *bytes;
     size_t   len;
+    char    *text_cache;
+    size_t   text_cache_len;
 } rs_val;
 
 static void rs_val_clear(rs_val *v) {
     free(v->bytes);
     v->bytes = NULL;
     v->len = 0;
+    free(v->text_cache);
+    v->text_cache = NULL;
+    v->text_cache_len = 0;
     v->type = RUSTSQL_NULL;
     v->i64 = 0;
     v->f64 = 0.0;
@@ -288,6 +318,7 @@ struct rustsql_conn {
     char     *database;
     int       default_hint;
     int       errcode;
+    int       extended_errcode;
     char      errmsg[512];
     int64_t   changes;
     int64_t   last_insert_rowid;
@@ -298,6 +329,7 @@ struct rustsql_conn {
 
 struct rustsql_stmt {
     rustsql_conn   *conn;
+    char           *sql;
     uint32_t        stmt_id;
     int             param_count;
     int             hint;
@@ -318,13 +350,37 @@ struct rustsql_stmt {
     size_t          row_idx;
 };
 
-static void rs_set_err(rustsql_conn *c, int code, const char *msg) {
+static void rs_set_err_ext(rustsql_conn *c, int code, int ext_code, const char *msg) {
     if (!c) return;
     c->errcode = code;
+    c->extended_errcode = ext_code;
     snprintf(c->errmsg, sizeof(c->errmsg), "%s", msg ? msg : "unknown error");
 }
 
+static void rs_set_err(rustsql_conn *c, int code, const char *msg) {
+    rs_set_err_ext(c, code, code, msg);
+}
+
+static void rs_mark_broken(rustsql_conn *c) {
+    if (!c) return;
+#ifdef RUSTSQL_ENABLE_TLS
+    if (c->ssl) {
+        SSL_free(c->ssl);
+        c->ssl = NULL;
+    }
+    if (c->ssl_ctx) {
+        SSL_CTX_free(c->ssl_ctx);
+        c->ssl_ctx = NULL;
+    }
+#endif
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+}
+
 static char *rs_strdup_n(const char *s, size_t n) {
+    if (n == SIZE_MAX) return NULL;
     char *p = (char *)malloc(n + 1);
     if (!p) return NULL;
     if (n > 0) memcpy(p, s, n);
@@ -332,43 +388,89 @@ static char *rs_strdup_n(const char *s, size_t n) {
     return p;
 }
 
-static void rs_url_decode(const char *src, size_t len, char *dst, size_t dst_sz) {
+static int rs_hex_val(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+/* Pure RFC 3986 percent-decoding (preserves literal '+'). Returns 1 on success. */
+static int rs_url_decode(const char *src, size_t len, char *dst, size_t dst_sz) {
+    if (dst_sz == 0) return 0;
     size_t di = 0;
-    for (size_t i = 0; i < len && di + 1 < dst_sz; ++i) {
-        if (src[i] == '%' && i + 2 < len && isxdigit((unsigned char)src[i + 1]) && isxdigit((unsigned char)src[i + 2])) {
-            char hex[3] = { src[i + 1], src[i + 2], '\0' };
-            dst[di++] = (char)strtol(hex, NULL, 16);
+    for (size_t i = 0; i < len; ++i) {
+        if (di + 1 >= dst_sz) return 0;
+        if (src[i] == '%') {
+            if (i + 2 >= len) return 0;
+            int hi = rs_hex_val(src[i + 1]);
+            int lo = rs_hex_val(src[i + 2]);
+            if (hi < 0 || lo < 0) return 0;
+            dst[di++] = (char)((hi << 4) | lo);
             i += 2;
-        } else if (src[i] == '+') {
-            dst[di++] = ' ';
         } else {
             dst[di++] = src[i];
         }
     }
     dst[di] = '\0';
+    return 1;
 }
 
 /* =========================================================================
  * Socket & TLS transport I/O
  * ========================================================================= */
+#ifdef RUSTSQL_ENABLE_TLS
+static void rs_set_tls_err(rustsql_conn *c, const char *prefix, int ssl_err) {
+    unsigned long e = ERR_get_error();
+    if (e != 0) {
+        char ebuf[256];
+        ERR_error_string_n(e, ebuf, sizeof(ebuf));
+        char msg[480];
+        snprintf(msg, sizeof(msg), "%s: %s", prefix, ebuf);
+        rs_set_err(c, RUSTSQL_ERROR, msg);
+    } else if (ssl_err == SSL_ERROR_SYSCALL && errno != 0) {
+        char msg[480];
+        snprintf(msg, sizeof(msg), "%s: %s", prefix, strerror(errno));
+        rs_set_err(c, RUSTSQL_ERROR, msg);
+    } else {
+        rs_set_err(c, RUSTSQL_ERROR, prefix);
+    }
+}
+#endif
+
 static int rs_write_all(rustsql_conn *c, const uint8_t *buf, size_t len) {
+    if (c->fd < 0) {
+        rs_set_err(c, RUSTSQL_ERROR, "connection is closed");
+        return 0;
+    }
+    int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+    send_flags = MSG_NOSIGNAL;
+#endif
     size_t sent = 0;
     while (sent < len) {
         ssize_t n;
 #ifdef RUSTSQL_ENABLE_TLS
         if (c->ssl) {
-            n = SSL_write(c->ssl, buf + sent, (int)(len - sent));
+            size_t rem = len - sent;
+            int chunk = rem > (size_t)INT_MAX ? INT_MAX : (int)rem;
+            n = SSL_write(c->ssl, buf + sent, chunk);
             if (n <= 0) {
-                rs_set_err(c, RUSTSQL_ERROR, "TLS write failed");
+                int err = SSL_get_error(c->ssl, (int)n);
+                if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) continue;
+                if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+                rs_set_tls_err(c, "TLS write failed", err);
+                rs_mark_broken(c);
                 return 0;
             }
         } else
 #endif
         {
-            n = send(c->fd, buf + sent, len - sent, 0);
+            n = send(c->fd, buf + sent, len - sent, send_flags);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) {
                 rs_set_err(c, RUSTSQL_ERROR, "TCP write failed");
+                rs_mark_broken(c);
                 return 0;
             }
         }
@@ -378,14 +480,24 @@ static int rs_write_all(rustsql_conn *c, const uint8_t *buf, size_t len) {
 }
 
 static int rs_read_all(rustsql_conn *c, uint8_t *buf, size_t len) {
+    if (c->fd < 0) {
+        rs_set_err(c, RUSTSQL_ERROR, "connection is closed");
+        return 0;
+    }
     size_t got = 0;
     while (got < len) {
         ssize_t n;
 #ifdef RUSTSQL_ENABLE_TLS
         if (c->ssl) {
-            n = SSL_read(c->ssl, buf + got, (int)(len - got));
+            size_t rem = len - got;
+            int chunk = rem > (size_t)INT_MAX ? INT_MAX : (int)rem;
+            n = SSL_read(c->ssl, buf + got, chunk);
             if (n <= 0) {
-                rs_set_err(c, RUSTSQL_ERROR, "TLS read failed / connection closed");
+                int err = SSL_get_error(c->ssl, (int)n);
+                if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) continue;
+                if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+                rs_set_tls_err(c, "TLS read failed / connection closed", err);
+                rs_mark_broken(c);
                 return 0;
             }
         } else
@@ -395,6 +507,7 @@ static int rs_read_all(rustsql_conn *c, uint8_t *buf, size_t len) {
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) {
                 rs_set_err(c, RUSTSQL_ERROR, "TCP read failed / connection closed");
+                rs_mark_broken(c);
                 return 0;
             }
         }
@@ -403,16 +516,21 @@ static int rs_read_all(rustsql_conn *c, uint8_t *buf, size_t len) {
     return 1;
 }
 
-static int rs_write_frame(rustsql_conn *c, uint8_t msg_type, uint8_t flags, const uint8_t *payload, uint32_t len) {
+static int rs_write_frame(rustsql_conn *c, uint8_t msg_type, uint8_t flags, const uint8_t *payload, size_t len) {
+    if (len > RS_MAX_PAYLOAD_LEN) {
+        rs_set_err(c, RUSTSQL_ERROR, "outbound RustSQL frame payload too large");
+        return 0;
+    }
+    uint32_t ulen = (uint32_t)len;
     uint8_t hdr[8];
     hdr[0] = 0x52u;
     hdr[1] = 0x53u;
     hdr[2] = msg_type;
     hdr[3] = flags;
-    hdr[4] = (uint8_t)((len >> 24) & 0xFFu);
-    hdr[5] = (uint8_t)((len >> 16) & 0xFFu);
-    hdr[6] = (uint8_t)((len >> 8) & 0xFFu);
-    hdr[7] = (uint8_t)(len & 0xFFu);
+    hdr[4] = (uint8_t)((ulen >> 24) & 0xFFu);
+    hdr[5] = (uint8_t)((ulen >> 16) & 0xFFu);
+    hdr[6] = (uint8_t)((ulen >> 8) & 0xFFu);
+    hdr[7] = (uint8_t)(ulen & 0xFFu);
     if (!rs_write_all(c, hdr, 8)) return 0;
     if (len > 0 && !rs_write_all(c, payload, len)) return 0;
     return 1;
@@ -423,11 +541,18 @@ static int rs_read_frame(rustsql_conn *c, uint8_t *out_type, uint8_t *out_flags,
     if (!rs_read_all(c, hdr, 8)) return 0;
     if (hdr[0] != 0x52u || hdr[1] != 0x53u) {
         rs_set_err(c, RUSTSQL_ERROR, "invalid RustSQL frame magic");
+        rs_mark_broken(c);
+        return 0;
+    }
+    if ((hdr[3] & (RS_FLAG_COMPRESSED | RS_FLAG_ARROW_IPC)) != 0) {
+        rs_set_err(c, RUSTSQL_ERROR, "unsupported RustSQL server frame flags");
+        rs_mark_broken(c);
         return 0;
     }
     uint32_t len = rs_read_u32(hdr + 4);
     if (len > RS_MAX_PAYLOAD_LEN) {
         rs_set_err(c, RUSTSQL_ERROR, "RustSQL frame payload too large");
+        rs_mark_broken(c);
         return 0;
     }
     uint8_t *payload = NULL;
@@ -435,6 +560,7 @@ static int rs_read_frame(rustsql_conn *c, uint8_t *out_type, uint8_t *out_flags,
         payload = (uint8_t *)malloc(len);
         if (!payload) {
             rs_set_err(c, RUSTSQL_ERROR, "out of memory");
+            rs_mark_broken(c);
             return 0;
         }
         if (!rs_read_all(c, payload, len)) {
@@ -450,23 +576,24 @@ static int rs_read_frame(rustsql_conn *c, uint8_t *out_type, uint8_t *out_flags,
 }
 
 static int rs_decode_server_error(rustsql_conn *c, const uint8_t *payload, uint32_t len) {
-    if (len < 8) {
+    if (len < 8u) {
         rs_set_err(c, RUSTSQL_ERROR, "server error");
         return RUSTSQL_ERROR;
     }
     uint32_t code = rs_read_u32(payload);
     int32_t sqlite_code = (int32_t)rs_read_u32(payload + 4);
     char msg[480] = "server error";
-    if (len >= 12) {
+    if (len >= 12u) {
         uint32_t slen = rs_read_u32(payload + 8);
-        if (12u + slen <= len) {
+        if (slen <= len - 12u) {
             size_t cp = slen < sizeof(msg) - 1 ? slen : sizeof(msg) - 1;
             memcpy(msg, payload + 12, cp);
             msg[cp] = '\0';
         }
     }
+    int ext_rc = sqlite_code != 0 ? (int)sqlite_code : (code ? (int)code : RUSTSQL_ERROR);
     int rc = sqlite_code != 0 ? (sqlite_code & 0xFF) : (code ? (int)code : RUSTSQL_ERROR);
-    rs_set_err(c, rc, msg);
+    rs_set_err_ext(c, rc, ext_rc, msg);
     return rc;
 }
 
@@ -484,6 +611,7 @@ static int rs_pack_val(rs_buf *b, const rs_val *v) {
         case RUSTSQL_TEXT:
             return rs_buf_u8(b, 3) && rs_buf_str(b, (const char *)(v->bytes ? v->bytes : (const uint8_t *)""), v->len);
         case RUSTSQL_BLOB:
+            if (v->len > RS_MAX_PAYLOAD_LEN) return 0;
             return rs_buf_u8(b, 4) && rs_buf_u32(b, (uint32_t)v->len) && rs_buf_bytes(b, v->bytes, v->len);
         default:
             return rs_buf_u8(b, 0);
@@ -500,28 +628,29 @@ static int rs_unpack_val(const uint8_t *buf, uint32_t len, uint32_t *pos, rs_val
             out->type = RUSTSQL_NULL;
             return 1;
         case 1:
-            if (*pos + 8 > len) return 0;
+            if (len - *pos < 8u) return 0;
             out->type = RUSTSQL_INTEGER;
             out->i64 = (int64_t)rs_read_u64(buf + *pos);
-            *pos += 8;
+            *pos += 8u;
             return 1;
         case 2: {
-            if (*pos + 8 > len) return 0;
+            if (len - *pos < 8u) return 0;
             uint64_t bits = rs_read_u64(buf + *pos);
-            *pos += 8;
+            *pos += 8u;
             out->type = RUSTSQL_FLOAT;
             memcpy(&out->f64, &bits, 8);
             return 1;
         }
         case 3:
         case 4: {
-            if (*pos + 4 > len) return 0;
+            if (len - *pos < 4u) return 0;
             uint32_t n = rs_read_u32(buf + *pos);
-            *pos += 4;
-            if (*pos + n > len) return 0;
+            *pos += 4u;
+            if (n > len - *pos) return 0;
+            if ((size_t)n == SIZE_MAX) return 0;
             out->type = (tag == 3) ? RUSTSQL_TEXT : RUSTSQL_BLOB;
             out->len = n;
-            out->bytes = (uint8_t *)malloc(n + 1);
+            out->bytes = (uint8_t *)malloc((size_t)n + 1u);
             if (!out->bytes) return 0;
             if (n > 0) memcpy(out->bytes, buf + *pos, n);
             out->bytes[n] = '\0';
@@ -542,6 +671,7 @@ typedef struct {
     char user[128];
     char pass[256];
     char db[128];
+    char ca_pem[512];
     int  timeout_ms;
     int  engine_hint;
     int  tls_mode; /* 0=off, 1=require, 2=insecure */
@@ -567,31 +697,49 @@ static int rs_parse_dsn(const char *raw, rs_dsn *d) {
     if (at) {
         const char *colon = memchr(p, ':', (size_t)(at - p));
         if (colon) {
-            if (colon > p) rs_url_decode(p, (size_t)(colon - p), d->user, sizeof(d->user));
-            rs_url_decode(colon + 1, (size_t)(at - colon - 1), d->pass, sizeof(d->pass));
+            if (colon > p && !rs_url_decode(p, (size_t)(colon - p), d->user, sizeof(d->user))) return 0;
+            if (!rs_url_decode(colon + 1, (size_t)(at - colon - 1), d->pass, sizeof(d->pass))) return 0;
         } else {
-            rs_url_decode(p, (size_t)(at - p), d->user, sizeof(d->user));
+            if (at > p && !rs_url_decode(p, (size_t)(at - p), d->user, sizeof(d->user))) return 0;
         }
         host_start = at + 1;
     }
 
-    /* Host[:port] */
-    const char *colon = memchr(host_start, ':', (size_t)(hostport_end - host_start));
-    if (colon) {
-        size_t hlen = (size_t)(colon - host_start);
-        size_t plen = (size_t)(hostport_end - colon - 1);
-        if (hlen == 0 || hlen >= sizeof(d->host) || plen >= sizeof(d->port)) return 0;
-        memcpy(d->host, host_start, hlen);
+    /* Host[:port] including IPv6 [::1]:port */
+    if (host_start >= hostport_end) return 0;
+    if (*host_start == '[') {
+        const char *rbr = memchr(host_start + 1, ']', (size_t)(hostport_end - host_start - 1));
+        if (!rbr) return 0;
+        size_t hlen = (size_t)(rbr - (host_start + 1));
+        if (hlen == 0 || hlen >= sizeof(d->host)) return 0;
+        memcpy(d->host, host_start + 1, hlen);
         d->host[hlen] = '\0';
-        if (plen > 0) {
-            memcpy(d->port, colon + 1, plen);
+        const char *after = rbr + 1;
+        if (after < hostport_end) {
+            if (*after != ':') return 0;
+            size_t plen = (size_t)(hostport_end - (after + 1));
+            if (plen == 0 || plen >= sizeof(d->port)) return 0;
+            memcpy(d->port, after + 1, plen);
             d->port[plen] = '\0';
         }
     } else {
-        size_t hlen = (size_t)(hostport_end - host_start);
-        if (hlen == 0 || hlen >= sizeof(d->host)) return 0;
-        memcpy(d->host, host_start, hlen);
-        d->host[hlen] = '\0';
+        const char *colon = memchr(host_start, ':', (size_t)(hostport_end - host_start));
+        if (colon) {
+            size_t hlen = (size_t)(colon - host_start);
+            size_t plen = (size_t)(hostport_end - colon - 1);
+            if (hlen == 0 || hlen >= sizeof(d->host) || plen >= sizeof(d->port)) return 0;
+            memcpy(d->host, host_start, hlen);
+            d->host[hlen] = '\0';
+            if (plen > 0) {
+                memcpy(d->port, colon + 1, plen);
+                d->port[plen] = '\0';
+            }
+        } else {
+            size_t hlen = (size_t)(hostport_end - host_start);
+            if (hlen == 0 || hlen >= sizeof(d->host)) return 0;
+            memcpy(d->host, host_start, hlen);
+            d->host[hlen] = '\0';
+        }
     }
 
     /* /database */
@@ -600,7 +748,7 @@ static int rs_parse_dsn(const char *raw, rs_dsn *d) {
         const char *next_slash = memchr(db_start, '/', (size_t)(authority_end - db_start));
         size_t dlen = next_slash ? (size_t)(next_slash - db_start) : (size_t)(authority_end - db_start);
         if (dlen > 0) {
-            rs_url_decode(db_start, dlen, d->db, sizeof(d->db));
+            if (!rs_url_decode(db_start, dlen, d->db, sizeof(d->db))) return 0;
         }
     }
 
@@ -612,18 +760,35 @@ static int rs_parse_dsn(const char *raw, rs_dsn *d) {
             size_t pair_len = amp ? (size_t)(amp - qp) : strlen(qp);
             const char *eq = memchr(qp, '=', pair_len);
             if (eq) {
-                char k[64], v[128];
-                rs_url_decode(qp, (size_t)(eq - qp), k, sizeof(k));
-                rs_url_decode(eq + 1, pair_len - (size_t)(eq - qp) - 1, v, sizeof(v));
+                char k[64], v[512];
+                if (!rs_url_decode(qp, (size_t)(eq - qp), k, sizeof(k))) return 0;
+                if (!rs_url_decode(eq + 1, pair_len - (size_t)(eq - qp) - 1, v, sizeof(v))) return 0;
                 if (strcmp(k, "timeout_ms") == 0) {
-                    int ms = atoi(v);
-                    if (ms > 0) d->timeout_ms = ms;
+                    char *endp = NULL;
+                    errno = 0;
+                    long ms = strtol(v, &endp, 10);
+                    if (errno != 0 || !endp || *endp != '\0' || ms <= 0 || ms > INT_MAX) return 0;
+                    d->timeout_ms = (int)ms;
                 } else if (strcmp(k, "engine") == 0) {
-                    if (strcmp(v, "olap") == 0 || strcmp(v, "OLAP") == 0) d->engine_hint = RUSTSQL_HINT_OLAP;
-                    else if (strcmp(v, "sqlite") == 0 || strcmp(v, "SQLITE") == 0) d->engine_hint = RUSTSQL_HINT_SQLITE;
+                    if (v[0] == '\0' || strcasecmp(v, "auto") == 0) d->engine_hint = RUSTSQL_HINT_AUTO;
+                    else if (strcasecmp(v, "olap") == 0) d->engine_hint = RUSTSQL_HINT_OLAP;
+                    else if (strcasecmp(v, "sqlite") == 0) d->engine_hint = RUSTSQL_HINT_SQLITE;
+                    else return 0;
                 } else if (strcmp(k, "tls") == 0) {
-                    if (strcmp(v, "require") == 0 || strcmp(v, "on") == 0 || strcmp(v, "true") == 0) d->tls_mode = 1;
-                    else if (strcmp(v, "insecure") == 0) d->tls_mode = 2;
+                    if (v[0] == '\0' || strcasecmp(v, "off") == 0 || strcasecmp(v, "false") == 0 || strcmp(v, "0") == 0) {
+                        d->tls_mode = 0;
+                    } else if (strcasecmp(v, "require") == 0 || strcasecmp(v, "on") == 0 ||
+                               strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0 || strcasecmp(v, "prefer") == 0) {
+                        d->tls_mode = 1;
+                    } else if (strcasecmp(v, "insecure") == 0) {
+                        d->tls_mode = 2;
+                    } else {
+                        return 0;
+                    }
+                } else if (strcmp(k, "ca_pem") == 0) {
+                    if (strlen(v) >= sizeof(d->ca_pem)) return 0;
+                    snprintf(d->ca_pem, sizeof(d->ca_pem), "%s", v);
+                    if (v[0] != '\0' && d->tls_mode == 0) d->tls_mode = 1;
                 }
             }
             if (!amp) break;
@@ -645,13 +810,17 @@ int rustsql_open_tls(const char *dsn_str, const char *ca_pem_path, int verify_pe
     *out_conn = NULL;
 
     rs_dsn d;
-    if (!rs_parse_dsn(dsn_str, &d)) return RUSTSQL_ERROR;
+    if (!rs_parse_dsn(dsn_str, &d)) {
+        rs_secure_zero(&d, sizeof(d));
+        return RUSTSQL_ERROR;
+    }
 
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(d.host, d.port, &hints, &res) != 0 || !res) {
+        rs_secure_zero(&d, sizeof(d));
         return RUSTSQL_ERROR;
     }
 
@@ -669,38 +838,53 @@ int rustsql_open_tls(const char *dsn_str, const char *ca_pem_path, int verify_pe
         fd = -1;
     }
     freeaddrinfo(res);
-    if (fd < 0) return RUSTSQL_ERROR;
+    if (fd < 0) {
+        rs_secure_zero(&d, sizeof(d));
+        return RUSTSQL_ERROR;
+    }
 
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 
     rustsql_conn *c = (rustsql_conn *)calloc(1, sizeof(rustsql_conn));
     if (!c) {
         close(fd);
+        rs_secure_zero(&d, sizeof(d));
         return RUSTSQL_ERROR;
     }
     c->fd = fd;
     c->default_hint = d.engine_hint;
     snprintf(c->last_engine, sizeof(c->last_engine), "SQLITE");
 
-    int want_tls = (d.tls_mode != 0) || (ca_pem_path != NULL) || (verify_peer >= 0);
+    const char *effective_ca = (ca_pem_path && *ca_pem_path) ? ca_pem_path : (d.ca_pem[0] ? d.ca_pem : NULL);
+    int want_tls = (d.tls_mode != 0) || (effective_ca != NULL) || (verify_peer >= 0);
     if (want_tls) {
 #ifdef RUSTSQL_ENABLE_TLS
         c->ssl_ctx = SSL_CTX_new(TLS_client_method());
-        if (!c->ssl_ctx) {
+        if (!c->ssl_ctx || SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_2_VERSION) != 1) {
             rustsql_close(c);
+            rs_secure_zero(&d, sizeof(d));
             return RUSTSQL_ERROR;
         }
+        SSL_CTX_set_mode(c->ssl_ctx, SSL_MODE_AUTO_RETRY);
         int do_verify = (verify_peer >= 0) ? verify_peer : (d.tls_mode != 2);
         if (do_verify) {
             SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_PEER, NULL);
-            if (ca_pem_path && *ca_pem_path) {
-                if (SSL_CTX_load_verify_locations(c->ssl_ctx, ca_pem_path, NULL) != 1) {
+            if (effective_ca) {
+                if (SSL_CTX_load_verify_locations(c->ssl_ctx, effective_ca, NULL) != 1) {
                     rustsql_close(c);
+                    rs_secure_zero(&d, sizeof(d));
                     return RUSTSQL_ERROR;
                 }
             } else {
-                SSL_CTX_set_default_verify_paths(c->ssl_ctx);
+                if (SSL_CTX_set_default_verify_paths(c->ssl_ctx) != 1) {
+                    rustsql_close(c);
+                    rs_secure_zero(&d, sizeof(d));
+                    return RUSTSQL_ERROR;
+                }
             }
         } else {
             SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_NONE, NULL);
@@ -708,26 +892,43 @@ int rustsql_open_tls(const char *dsn_str, const char *ca_pem_path, int verify_pe
         c->ssl = SSL_new(c->ssl_ctx);
         if (!c->ssl) {
             rustsql_close(c);
+            rs_secure_zero(&d, sizeof(d));
             return RUSTSQL_ERROR;
         }
         struct in_addr ipv4;
         struct in6_addr ipv6;
         int is_ip = (inet_pton(AF_INET, d.host, &ipv4) == 1) || (inet_pton(AF_INET6, d.host, &ipv6) == 1);
         if (!is_ip) {
-            SSL_set_tlsext_host_name(c->ssl, d.host);
+            if (SSL_set_tlsext_host_name(c->ssl, d.host) != 1) {
+                rustsql_close(c);
+                rs_secure_zero(&d, sizeof(d));
+                return RUSTSQL_ERROR;
+            }
         }
         if (do_verify) {
             X509_VERIFY_PARAM *param = SSL_get0_param(c->ssl);
-            if (is_ip) X509_VERIFY_PARAM_set1_ip_asc(param, d.host);
-            else X509_VERIFY_PARAM_set1_host(param, d.host, strlen(d.host));
+            if (!param) {
+                rustsql_close(c);
+                rs_secure_zero(&d, sizeof(d));
+                return RUSTSQL_ERROR;
+            }
+            int vok = is_ip
+                ? X509_VERIFY_PARAM_set1_ip_asc(param, d.host)
+                : X509_VERIFY_PARAM_set1_host(param, d.host, strlen(d.host));
+            if (vok != 1) {
+                rustsql_close(c);
+                rs_secure_zero(&d, sizeof(d));
+                return RUSTSQL_ERROR;
+            }
         }
-        SSL_set_fd(c->ssl, c->fd);
-        if (SSL_connect(c->ssl) != 1) {
+        if (SSL_set_fd(c->ssl, c->fd) != 1 || SSL_connect(c->ssl) != 1) {
             rustsql_close(c);
+            rs_secure_zero(&d, sizeof(d));
             return RUSTSQL_ERROR;
         }
 #else
         rustsql_close(c);
+        rs_secure_zero(&d, sizeof(d));
         return RUSTSQL_ERROR;
 #endif
     }
@@ -738,9 +939,10 @@ int rustsql_open_tls(const char *dsn_str, const char *ca_pem_path, int verify_pe
         !rs_buf_str(&hello, d.user, strlen(d.user)) ||
         !rs_buf_str(&hello, d.db, strlen(d.db)) ||
         !rs_buf_u32(&hello, 0u) ||
-        !rs_write_frame(c, RS_MSG_AUTH_HELLO, 0, hello.data, (uint32_t)hello.len)) {
+        !rs_write_frame(c, RS_MSG_AUTH_HELLO, 0, hello.data, hello.len)) {
         rs_buf_free(&hello);
         rustsql_close(c);
+        rs_secure_zero(&d, sizeof(d));
         return RUSTSQL_ERROR;
     }
     rs_buf_free(&hello);
@@ -751,17 +953,20 @@ int rustsql_open_tls(const char *dsn_str, const char *ca_pem_path, int verify_pe
     uint32_t plen = 0;
     if (!rs_read_frame(c, &mt, &flags, &payload, &plen)) {
         rustsql_close(c);
+        rs_secure_zero(&d, sizeof(d));
         return RUSTSQL_ERROR;
     }
     if (mt == RS_MSG_ERROR) {
         int rc = rs_decode_server_error(c, payload, plen);
         free(payload);
         rustsql_close(c);
+        rs_secure_zero(&d, sizeof(d));
         return rc;
     }
-    if (mt != RS_MSG_AUTH_CHALLENGE || plen < 32) {
+    if (mt != RS_MSG_AUTH_CHALLENGE || plen < 32u) {
         free(payload);
         rustsql_close(c);
+        rs_secure_zero(&d, sizeof(d));
         return RUSTSQL_ERROR;
     }
     uint8_t nonce[32];
@@ -772,35 +977,48 @@ int rustsql_open_tls(const char *dsn_str, const char *ca_pem_path, int verify_pe
     uint8_t key[32], mac[32];
     rs_sha256((const uint8_t *)d.pass, strlen(d.pass), key);
     rs_hmac_sha256(key, 32, nonce, 32, mac);
+    rs_secure_zero(key, sizeof(key));
+    rs_secure_zero(d.pass, sizeof(d.pass));
     if (!rs_write_frame(c, RS_MSG_AUTH_RESPONSE, 0, mac, 32)) {
+        rs_secure_zero(mac, sizeof(mac));
         rustsql_close(c);
+        rs_secure_zero(&d, sizeof(d));
         return RUSTSQL_ERROR;
     }
+    rs_secure_zero(mac, sizeof(mac));
 
     /* 4. AuthOk */
     if (!rs_read_frame(c, &mt, &flags, &payload, &plen)) {
         rustsql_close(c);
+        rs_secure_zero(&d, sizeof(d));
         return RUSTSQL_ERROR;
     }
     if (mt == RS_MSG_ERROR) {
         int rc = rs_decode_server_error(c, payload, plen);
         free(payload);
         rustsql_close(c);
+        rs_secure_zero(&d, sizeof(d));
         return rc;
     }
-    if (mt != RS_MSG_AUTH_OK || plen < 12) {
+    if (mt != RS_MSG_AUTH_OK || plen < 12u) {
         free(payload);
         rustsql_close(c);
+        rs_secure_zero(&d, sizeof(d));
         return RUSTSQL_ERROR;
     }
     c->session_id = rs_read_u64(payload);
     uint32_t db_len = rs_read_u32(payload + 8);
-    if (12u + db_len <= plen) {
+    if (db_len <= plen - 12u) {
         c->database = rs_strdup_n((const char *)(payload + 12), db_len);
     } else {
         c->database = rs_strdup_n(d.db, strlen(d.db));
     }
     free(payload);
+    rs_secure_zero(&d, sizeof(d));
+    if (!c->database) {
+        rustsql_close(c);
+        return RUSTSQL_ERROR;
+    }
 
     *out_conn = c;
     return RUSTSQL_OK;
@@ -826,6 +1044,7 @@ int rustsql_close(rustsql_conn *c) {
 uint64_t    rustsql_session_id(const rustsql_conn *c)      { return c ? c->session_id : 0; }
 const char *rustsql_database(const rustsql_conn *c)        { return (c && c->database) ? c->database : ""; }
 int         rustsql_errcode(const rustsql_conn *c)         { return c ? c->errcode : RUSTSQL_MISUSE; }
+int         rustsql_extended_errcode(const rustsql_conn *c) { return c ? c->extended_errcode : RUSTSQL_MISUSE; }
 const char *rustsql_errmsg(const rustsql_conn *c)          { return c ? c->errmsg : "NULL connection"; }
 int64_t     rustsql_changes(const rustsql_conn *c)         { return c ? c->changes : 0; }
 int64_t     rustsql_last_insert_rowid(const rustsql_conn *c) { return c ? c->last_insert_rowid : 0; }
@@ -842,7 +1061,7 @@ int rustsql_ping(rustsql_conn *c) {
     if (!rs_read_frame(c, &mt, &flags, &payload, &plen)) return RUSTSQL_ERROR;
     int rc = RUSTSQL_OK;
     if (mt == RS_MSG_ERROR) rc = rs_decode_server_error(c, payload, plen);
-    else if (mt != RS_MSG_PONG) { rs_set_err(c, RUSTSQL_ERROR, "unexpected ping reply"); rc = RUSTSQL_ERROR; }
+    else if (mt != RS_MSG_PONG) { rs_set_err(c, RUSTSQL_ERROR, "unexpected ping reply"); rs_mark_broken(c); rc = RUSTSQL_ERROR; }
     free(payload);
     return rc;
 }
@@ -851,7 +1070,7 @@ int rustsql_use_database(rustsql_conn *c, const char *database) {
     if (!c || !database) return RUSTSQL_MISUSE;
     rs_buf b = {0};
     if (!rs_buf_str(&b, database, strlen(database)) ||
-        !rs_write_frame(c, RS_MSG_USE_DB, 0, b.data, (uint32_t)b.len)) {
+        !rs_write_frame(c, RS_MSG_USE_DB, 0, b.data, b.len)) {
         rs_buf_free(&b);
         return RUSTSQL_ERROR;
     }
@@ -863,14 +1082,25 @@ int rustsql_use_database(rustsql_conn *c, const char *database) {
     int rc = RUSTSQL_OK;
     if (mt == RS_MSG_ERROR) {
         rc = rs_decode_server_error(c, payload, plen);
-    } else if (mt == RS_MSG_AUTH_OK && plen >= 12) {
+    } else if (mt == RS_MSG_AUTH_OK && plen >= 12u) {
         uint32_t n = rs_read_u32(payload + 8);
-        if (12u + n <= plen) {
-            free(c->database);
-            c->database = rs_strdup_n((const char *)(payload + 12), n);
+        if (n <= plen - 12u) {
+            char *ndb = rs_strdup_n((const char *)(payload + 12), n);
+            if (!ndb) {
+                rs_set_err(c, RUSTSQL_ERROR, "out of memory");
+                rc = RUSTSQL_ERROR;
+            } else {
+                free(c->database);
+                c->database = ndb;
+            }
+        } else {
+            rs_set_err(c, RUSTSQL_ERROR, "malformed UseDb reply");
+            rs_mark_broken(c);
+            rc = RUSTSQL_ERROR;
         }
     } else {
         rs_set_err(c, RUSTSQL_ERROR, "unexpected UseDb reply");
+        rs_mark_broken(c);
         rc = RUSTSQL_ERROR;
     }
     free(payload);
@@ -904,69 +1134,173 @@ static void rs_stmt_clear_result(rustsql_stmt *s) {
 
 static int rs_read_result_into(rustsql_conn *c, rustsql_stmt *stmt) {
     if (stmt) rs_stmt_clear_result(stmt);
+    int has_result_set = 0;
     for (;;) {
         uint8_t mt = 0, flags = 0;
         uint8_t *payload = NULL;
         uint32_t plen = 0;
-        if (!rs_read_frame(c, &mt, &flags, &payload, &plen)) return RUSTSQL_ERROR;
+        if (!rs_read_frame(c, &mt, &flags, &payload, &plen)) {
+            if (stmt) rs_stmt_clear_result(stmt);
+            return RUSTSQL_ERROR;
+        }
 
         if (mt == RS_MSG_RESULT_HEADER) {
-            if (plen < 5) { free(payload); rs_set_err(c, RUSTSQL_ERROR, "malformed ResultHeader"); return RUSTSQL_ERROR; }
+            if (plen < 5u) {
+                free(payload);
+                if (stmt) rs_stmt_clear_result(stmt);
+                rs_set_err(c, RUSTSQL_ERROR, "malformed ResultHeader");
+                rs_mark_broken(c);
+                return RUSTSQL_ERROR;
+            }
+            has_result_set = 1;
             snprintf(c->last_engine, sizeof(c->last_engine), "%s", payload[0] == 1 ? "OLAP" : "SQLITE");
             uint32_t cc = rs_read_u32(payload + 1);
-            uint32_t pos = 5;
+            if (cc > (plen - 5u) / 8u) {
+                free(payload);
+                if (stmt) rs_stmt_clear_result(stmt);
+                rs_set_err(c, RUSTSQL_ERROR, "invalid ResultHeader column count");
+                rs_mark_broken(c);
+                return RUSTSQL_ERROR;
+            }
+            uint32_t pos = 5u;
             if (stmt && cc > 0) {
+                if (stmt->cols != NULL) {
+                    rs_stmt_clear_result(stmt);
+                }
                 stmt->cols = (rs_col_def *)calloc(cc, sizeof(rs_col_def));
+                if (!stmt->cols) {
+                    free(payload);
+                    rs_set_err(c, RUSTSQL_ERROR, "out of memory");
+                    rs_mark_broken(c);
+                    return RUSTSQL_ERROR;
+                }
                 stmt->col_count = cc;
                 for (uint32_t i = 0; i < cc; ++i) {
-                    if (pos + 4 > plen) { free(payload); return RUSTSQL_ERROR; }
-                    uint32_t nl = rs_read_u32(payload + pos); pos += 4;
-                    if (pos + nl > plen) { free(payload); return RUSTSQL_ERROR; }
+                    if (plen - pos < 4u) goto bad_header;
+                    uint32_t nl = rs_read_u32(payload + pos);
+                    pos += 4u;
+                    if (nl > plen - pos) goto bad_header;
                     stmt->cols[i].name = rs_strdup_n((const char *)(payload + pos), nl);
+                    if (!stmt->cols[i].name) goto bad_header;
                     pos += nl;
 
-                    if (pos + 4 > plen) { free(payload); return RUSTSQL_ERROR; }
-                    uint32_t dl = rs_read_u32(payload + pos); pos += 4;
-                    if (pos + dl > plen) { free(payload); return RUSTSQL_ERROR; }
+                    if (plen - pos < 4u) goto bad_header;
+                    uint32_t dl = rs_read_u32(payload + pos);
+                    pos += 4u;
+                    if (dl > plen - pos) goto bad_header;
                     stmt->cols[i].decl_type = rs_strdup_n((const char *)(payload + pos), dl);
+                    if (!stmt->cols[i].decl_type) goto bad_header;
                     pos += dl;
                 }
             }
             free(payload);
+            continue;
+bad_header:
+            free(payload);
+            rs_stmt_clear_result(stmt);
+            rs_set_err(c, RUSTSQL_ERROR, "malformed ResultHeader column metadata");
+            rs_mark_broken(c);
+            return RUSTSQL_ERROR;
         } else if (mt == RS_MSG_ROW_CHUNK) {
-            if (plen < 8) { free(payload); rs_set_err(c, RUSTSQL_ERROR, "malformed RowChunk"); return RUSTSQL_ERROR; }
+            if (plen < 8u) {
+                free(payload);
+                if (stmt) rs_stmt_clear_result(stmt);
+                rs_set_err(c, RUSTSQL_ERROR, "malformed RowChunk");
+                rs_mark_broken(c);
+                return RUSTSQL_ERROR;
+            }
             uint32_t rc_n = rs_read_u32(payload);
             uint32_t cc_n = rs_read_u32(payload + 4);
-            uint32_t pos = 8;
-            if (stmt && rc_n > 0 && cc_n > 0) {
-                if (stmt->row_count + rc_n > stmt->row_cap) {
-                    size_t ncap = stmt->row_cap ? stmt->row_cap * 2 : 64;
-                    while (ncap < stmt->row_count + rc_n) ncap *= 2;
-                    rs_val *nc = (rs_val *)realloc(stmt->cells, ncap * cc_n * sizeof(rs_val));
-                    if (!nc) { free(payload); rs_set_err(c, RUSTSQL_ERROR, "OOM reading rows"); return RUSTSQL_ERROR; }
-                    stmt->cells = nc;
-                    stmt->row_cap = ncap;
+            uint32_t pos = 8u;
+            if (stmt && rc_n > 0) {
+                if (!has_result_set || (size_t)cc_n != stmt->col_count) {
+                    free(payload);
+                    rs_stmt_clear_result(stmt);
+                    rs_set_err(c, RUSTSQL_ERROR, "RowChunk column count mismatch");
+                    rs_mark_broken(c);
+                    return RUSTSQL_ERROR;
                 }
-                for (uint32_t r = 0; r < rc_n; ++r) {
-                    size_t base = (stmt->row_count + r) * cc_n;
-                    for (uint32_t col = 0; col < cc_n; ++col) {
-                        if (!rs_unpack_val(payload, plen, &pos, &stmt->cells[base + col])) {
+                if (cc_n > 0) {
+                    if ((uint64_t)rc_n > (uint64_t)(plen - 8u) / (uint64_t)cc_n) {
+                        free(payload);
+                        rs_stmt_clear_result(stmt);
+                        rs_set_err(c, RUSTSQL_ERROR, "RowChunk exceeds payload size");
+                        rs_mark_broken(c);
+                        return RUSTSQL_ERROR;
+                    }
+                    if ((size_t)rc_n > SIZE_MAX - stmt->row_count) {
+                        free(payload);
+                        rs_stmt_clear_result(stmt);
+                        rs_set_err(c, RUSTSQL_ERROR, "RowChunk row count overflow");
+                        rs_mark_broken(c);
+                        return RUSTSQL_ERROR;
+                    }
+                    size_t needed_rows = stmt->row_count + (size_t)rc_n;
+                    if (needed_rows > stmt->row_cap) {
+                        size_t ncap = stmt->row_cap ? stmt->row_cap : 64u;
+                        while (ncap < needed_rows) {
+                            if (ncap > SIZE_MAX / 2u) {
+                                ncap = needed_rows;
+                                break;
+                            }
+                            ncap *= 2u;
+                        }
+                        if (ncap > SIZE_MAX / (size_t)cc_n || (ncap * (size_t)cc_n) > SIZE_MAX / sizeof(rs_val)) {
                             free(payload);
-                            rs_set_err(c, RUSTSQL_ERROR, "truncated row value");
+                            rs_stmt_clear_result(stmt);
+                            rs_set_err(c, RUSTSQL_ERROR, "RowChunk allocation overflow");
+                            rs_mark_broken(c);
                             return RUSTSQL_ERROR;
                         }
+                        rs_val *nc = (rs_val *)realloc(stmt->cells, ncap * (size_t)cc_n * sizeof(rs_val));
+                        if (!nc) {
+                            free(payload);
+                            rs_stmt_clear_result(stmt);
+                            rs_set_err(c, RUSTSQL_ERROR, "OOM reading rows");
+                            rs_mark_broken(c);
+                            return RUSTSQL_ERROR;
+                        }
+                        stmt->cells = nc;
+                        stmt->row_cap = ncap;
                     }
+                    size_t start_cell = stmt->row_count * (size_t)cc_n;
+                    size_t added_cells = 0;
+                    for (uint32_t r = 0; r < rc_n; ++r) {
+                        size_t base = (stmt->row_count + (size_t)r) * (size_t)cc_n;
+                        for (uint32_t col = 0; col < cc_n; ++col) {
+                            if (!rs_unpack_val(payload, plen, &pos, &stmt->cells[base + col])) {
+                                for (size_t k = 0; k < added_cells; ++k) {
+                                    rs_val_clear(&stmt->cells[start_cell + k]);
+                                }
+                                free(payload);
+                                rs_stmt_clear_result(stmt);
+                                rs_set_err(c, RUSTSQL_ERROR, "truncated row value");
+                                rs_mark_broken(c);
+                                return RUSTSQL_ERROR;
+                            }
+                            added_cells++;
+                        }
+                    }
+                    stmt->row_count += (size_t)rc_n;
                 }
-                stmt->row_count += rc_n;
             }
             free(payload);
         } else if (mt == RS_MSG_RESULT_END) {
-            if (plen < 33) { free(payload); rs_set_err(c, RUSTSQL_ERROR, "malformed ResultEnd"); return RUSTSQL_ERROR; }
+            if (plen < 33u) {
+                free(payload);
+                if (stmt) rs_stmt_clear_result(stmt);
+                rs_set_err(c, RUSTSQL_ERROR, "malformed ResultEnd");
+                rs_mark_broken(c);
+                return RUSTSQL_ERROR;
+            }
             snprintf(c->last_engine, sizeof(c->last_engine), "%s", payload[0] == 1 ? "OLAP" : "SQLITE");
-            c->changes = (int64_t)rs_read_u64(payload + 1);
-            c->last_insert_rowid = (int64_t)rs_read_u64(payload + 9);
+            if (!has_result_set) {
+                c->changes = (int64_t)rs_read_u64(payload + 1);
+                c->last_insert_rowid = (int64_t)rs_read_u64(payload + 9);
+            }
             c->last_elapsed_us = rs_read_u64(payload + 25);
             c->errcode = RUSTSQL_OK;
+            c->extended_errcode = RUSTSQL_OK;
             c->errmsg[0] = '\0';
             free(payload);
             if (stmt) {
@@ -977,22 +1311,48 @@ static int rs_read_result_into(rustsql_conn *c, rustsql_stmt *stmt) {
         } else if (mt == RS_MSG_ERROR) {
             int rc = rs_decode_server_error(c, payload, plen);
             free(payload);
+            if (stmt) rs_stmt_clear_result(stmt);
             return rc;
         } else {
             free(payload);
+            if (stmt) rs_stmt_clear_result(stmt);
             rs_set_err(c, RUSTSQL_ERROR, "unexpected message in result stream");
+            rs_mark_broken(c);
             return RUSTSQL_ERROR;
         }
     }
 }
 
+static const char *rs_skip_leading_comments(const char *sql) {
+    while (sql && *sql) {
+        while (*sql && isspace((unsigned char)*sql)) sql++;
+        if (sql[0] == '-' && sql[1] == '-') {
+            sql += 2;
+            while (*sql && *sql != '\n') sql++;
+        } else if (sql[0] == '/' && sql[1] == '*') {
+            sql += 2;
+            while (sql[0] && !(sql[0] == '*' && sql[1] == '/')) sql++;
+            if (sql[0]) sql += 2;
+        } else {
+            break;
+        }
+    }
+    return sql ? sql : "";
+}
+
 static void rs_update_tx_state(rustsql_conn *c, const char *sql) {
-    while (*sql && isspace((unsigned char)*sql)) sql++;
-    if (strncasecmp(sql, "BEGIN", 5) == 0) {
+    if (!c || !sql) return;
+    sql = rs_skip_leading_comments(sql);
+    if (strncasecmp(sql, "BEGIN", 5) == 0 && (sql[5] == '\0' || isspace((unsigned char)sql[5]) || sql[5] == ';')) {
         c->in_transaction = 1;
-    } else if ((strncasecmp(sql, "COMMIT", 6) == 0 || strncasecmp(sql, "END", 3) == 0 || strncasecmp(sql, "ROLLBACK", 8) == 0) &&
-               strstr(sql, " TO ") == NULL && strstr(sql, " to ") == NULL) {
+    } else if ((strncasecmp(sql, "COMMIT", 6) == 0 && (sql[6] == '\0' || isspace((unsigned char)sql[6]) || sql[6] == ';')) ||
+               (strncasecmp(sql, "END", 3) == 0 && (sql[3] == '\0' || isspace((unsigned char)sql[3]) || sql[3] == ';'))) {
         c->in_transaction = 0;
+    } else if (strncasecmp(sql, "ROLLBACK", 8) == 0 && (sql[8] == '\0' || isspace((unsigned char)sql[8]) || sql[8] == ';')) {
+        const char *rest = rs_skip_leading_comments(sql + 8);
+        if (!(strncasecmp(rest, "TO", 2) == 0 && (rest[2] == '\0' || isspace((unsigned char)rest[2])))) {
+            c->in_transaction = 0;
+        }
     }
 }
 
@@ -1002,7 +1362,7 @@ int rustsql_exec(rustsql_conn *c, const char *sql, int64_t *out_rows_affected, i
     if (!rs_buf_u8(&b, (uint8_t)c->default_hint) ||
         !rs_buf_str(&b, sql, strlen(sql)) ||
         !rs_buf_u8(&b, 0) ||
-        !rs_write_frame(c, RS_MSG_QUERY, 0, b.data, (uint32_t)b.len)) {
+        !rs_write_frame(c, RS_MSG_QUERY, 0, b.data, b.len)) {
         rs_buf_free(&b);
         return RUSTSQL_ERROR;
     }
@@ -1021,25 +1381,46 @@ int rustsql_begin_immediate(rustsql_conn *c) { return rustsql_exec(c, "BEGIN IMM
 int rustsql_commit(rustsql_conn *c)          { return rustsql_exec(c, "COMMIT", NULL, NULL); }
 int rustsql_rollback(rustsql_conn *c)        { return rustsql_exec(c, "ROLLBACK", NULL, NULL); }
 
+static int rs_exec_savepoint_cmd(rustsql_conn *c, const char *prefix, const char *name) {
+    if (!c || !name || !*name) return RUSTSQL_MISUSE;
+    size_t plen = strlen(prefix);
+    size_t nlen = strlen(name);
+    size_t quotes = 0;
+    for (size_t i = 0; i < nlen; ++i) {
+        if (name[i] == '"') quotes++;
+    }
+    if (nlen > SIZE_MAX - quotes - plen - 4u) return RUSTSQL_ERROR;
+    size_t total = plen + 1u + nlen + quotes + 2u;
+    char *sql = (char *)malloc(total);
+    if (!sql) {
+        rs_set_err(c, RUSTSQL_ERROR, "out of memory");
+        return RUSTSQL_ERROR;
+    }
+    size_t pos = 0;
+    memcpy(sql + pos, prefix, plen);
+    pos += plen;
+    sql[pos++] = '"';
+    for (size_t i = 0; i < nlen; ++i) {
+        if (name[i] == '"') sql[pos++] = '"';
+        sql[pos++] = name[i];
+    }
+    sql[pos++] = '"';
+    sql[pos] = '\0';
+    int rc = rustsql_exec(c, sql, NULL, NULL);
+    free(sql);
+    return rc;
+}
+
 int rustsql_savepoint(rustsql_conn *c, const char *name) {
-    if (!c || !name) return RUSTSQL_MISUSE;
-    char sql[256];
-    snprintf(sql, sizeof(sql), "SAVEPOINT \"%s\"", name);
-    return rustsql_exec(c, sql, NULL, NULL);
+    return rs_exec_savepoint_cmd(c, "SAVEPOINT ", name);
 }
 
 int rustsql_release_savepoint(rustsql_conn *c, const char *name) {
-    if (!c || !name) return RUSTSQL_MISUSE;
-    char sql[256];
-    snprintf(sql, sizeof(sql), "RELEASE SAVEPOINT \"%s\"", name);
-    return rustsql_exec(c, sql, NULL, NULL);
+    return rs_exec_savepoint_cmd(c, "RELEASE SAVEPOINT ", name);
 }
 
 int rustsql_rollback_to_savepoint(rustsql_conn *c, const char *name) {
-    if (!c || !name) return RUSTSQL_MISUSE;
-    char sql[256];
-    snprintf(sql, sizeof(sql), "ROLLBACK TO SAVEPOINT \"%s\"", name);
-    return rustsql_exec(c, sql, NULL, NULL);
+    return rs_exec_savepoint_cmd(c, "ROLLBACK TO SAVEPOINT ", name);
 }
 
 int rustsql_prepare(rustsql_conn *c, const char *sql, rustsql_stmt **out_stmt) {
@@ -1047,7 +1428,7 @@ int rustsql_prepare(rustsql_conn *c, const char *sql, rustsql_stmt **out_stmt) {
     *out_stmt = NULL;
     rs_buf b = {0};
     if (!rs_buf_str(&b, sql, strlen(sql)) ||
-        !rs_write_frame(c, RS_MSG_PREPARE, 0, b.data, (uint32_t)b.len)) {
+        !rs_write_frame(c, RS_MSG_PREPARE, 0, b.data, b.len)) {
         rs_buf_free(&b);
         return RUSTSQL_ERROR;
     }
@@ -1062,24 +1443,45 @@ int rustsql_prepare(rustsql_conn *c, const char *sql, rustsql_stmt **out_stmt) {
         free(payload);
         return rc;
     }
-    if (mt != RS_MSG_PREPARE_OK || plen < 8) {
+    if (mt != RS_MSG_PREPARE_OK || plen < 8u) {
         free(payload);
         rs_set_err(c, RUSTSQL_ERROR, "unexpected PrepareOk reply");
+        rs_mark_broken(c);
         return RUSTSQL_ERROR;
     }
+    uint32_t stmt_id = rs_read_u32(payload);
+    uint32_t pcount_u32 = rs_read_u32(payload + 4);
+    free(payload);
+    if (pcount_u32 > 1000000u) {
+        rs_set_err(c, RUSTSQL_ERROR, "invalid prepared parameter count");
+        rs_mark_broken(c);
+        return RUSTSQL_ERROR;
+    }
+
     rustsql_stmt *s = (rustsql_stmt *)calloc(1, sizeof(rustsql_stmt));
     if (!s) {
-        free(payload);
+        rs_set_err(c, RUSTSQL_ERROR, "out of memory");
         return RUSTSQL_ERROR;
     }
     s->conn = c;
-    s->stmt_id = rs_read_u32(payload);
-    s->param_count = (int)rs_read_u32(payload + 4);
+    s->sql = rs_strdup_n(sql, strlen(sql));
+    if (!s->sql) {
+        free(s);
+        rs_set_err(c, RUSTSQL_ERROR, "out of memory");
+        return RUSTSQL_ERROR;
+    }
+    s->stmt_id = stmt_id;
+    s->param_count = (int)pcount_u32;
     s->hint = c->default_hint;
-    free(payload);
 
     if (s->param_count > 0) {
         s->pos_params = (rs_val *)calloc((size_t)s->param_count, sizeof(rs_val));
+        if (!s->pos_params) {
+            free(s->sql);
+            free(s);
+            rs_set_err(c, RUSTSQL_ERROR, "out of memory");
+            return RUSTSQL_ERROR;
+        }
         s->pos_count = (size_t)s->param_count;
         for (size_t i = 0; i < s->pos_count; ++i) s->pos_params[i].type = RUSTSQL_NULL;
     }
@@ -1139,12 +1541,17 @@ static rs_val *rs_ensure_named_slot(rustsql_stmt *s, const char *name) {
             return &s->named_params[i].val;
         }
     }
-    rs_named_param *np = (rs_named_param *)realloc(s->named_params, (s->named_count + 1) * sizeof(rs_named_param));
-    if (!np) return NULL;
+    char *dup = rs_strdup_n(name, strlen(name));
+    if (!dup) return NULL;
+    rs_named_param *np = (rs_named_param *)realloc(s->named_params, (s->named_count + 1u) * sizeof(rs_named_param));
+    if (!np) {
+        free(dup);
+        return NULL;
+    }
     s->named_params = np;
     rs_named_param *slot = &s->named_params[s->named_count++];
     memset(slot, 0, sizeof(*slot));
-    slot->name = rs_strdup_n(name, strlen(name));
+    slot->name = dup;
     slot->val.type = RUSTSQL_NULL;
     return &slot->val;
 }
@@ -1185,11 +1592,12 @@ int rustsql_bind_text(rustsql_stmt *s, int idx, const char *val, int nbytes) {
 }
 
 int rustsql_bind_blob(rustsql_stmt *s, int idx, const void *val, int nbytes) {
+    if (nbytes < 0 || (!val && nbytes > 0)) return RUSTSQL_MISUSE;
     rs_val *v = rs_ensure_pos_slot(s, idx);
     if (!v) return RUSTSQL_MISUSE;
-    if (!val && nbytes <= 0) { v->type = RUSTSQL_NULL; return RUSTSQL_OK; }
-    size_t len = (nbytes > 0) ? (size_t)nbytes : 0;
-    v->bytes = (uint8_t *)malloc(len + 1);
+    if (!val && nbytes == 0) { v->type = RUSTSQL_NULL; return RUSTSQL_OK; }
+    size_t len = (size_t)nbytes;
+    v->bytes = (uint8_t *)malloc(len + 1u);
     if (!v->bytes) return RUSTSQL_ERROR;
     if (len > 0) memcpy(v->bytes, val, len);
     v->bytes[len] = '\0';
@@ -1233,11 +1641,12 @@ int rustsql_bind_named_text(rustsql_stmt *s, const char *name, const char *val, 
 }
 
 int rustsql_bind_named_blob(rustsql_stmt *s, const char *name, const void *val, int nbytes) {
+    if (nbytes < 0 || (!val && nbytes > 0)) return RUSTSQL_MISUSE;
     rs_val *v = rs_ensure_named_slot(s, name);
     if (!v) return RUSTSQL_MISUSE;
-    if (!val && nbytes <= 0) { v->type = RUSTSQL_NULL; return RUSTSQL_OK; }
-    size_t len = (nbytes > 0) ? (size_t)nbytes : 0;
-    v->bytes = (uint8_t *)malloc(len + 1);
+    if (!val && nbytes == 0) { v->type = RUSTSQL_NULL; return RUSTSQL_OK; }
+    size_t len = (size_t)nbytes;
+    v->bytes = (uint8_t *)malloc(len + 1u);
     if (!v->bytes) return RUSTSQL_ERROR;
     if (len > 0) memcpy(v->bytes, val, len);
     v->bytes[len] = '\0';
@@ -1252,29 +1661,49 @@ int rustsql_step(rustsql_stmt *s) {
         rs_buf b = {0};
         if (!rs_buf_u32(&b, s->stmt_id) || !rs_buf_u8(&b, (uint8_t)s->hint)) {
             rs_buf_free(&b);
+            rs_set_err(s->conn, RUSTSQL_ERROR, "out of memory");
             return RUSTSQL_ERROR;
         }
         if (s->use_named && s->named_count > 0) {
-            rs_buf_u8(&b, 2);
-            rs_buf_u32(&b, (uint32_t)s->named_count);
+            if (!rs_buf_u8(&b, 2) || !rs_buf_u32(&b, (uint32_t)s->named_count)) {
+                rs_buf_free(&b);
+                rs_set_err(s->conn, RUSTSQL_ERROR, "out of memory");
+                return RUSTSQL_ERROR;
+            }
             for (size_t i = 0; i < s->named_count; ++i) {
-                rs_buf_str(&b, s->named_params[i].name, strlen(s->named_params[i].name));
-                rs_pack_val(&b, &s->named_params[i].val);
+                if (!rs_buf_str(&b, s->named_params[i].name, strlen(s->named_params[i].name)) ||
+                    !rs_pack_val(&b, &s->named_params[i].val)) {
+                    rs_buf_free(&b);
+                    rs_set_err(s->conn, RUSTSQL_ERROR, "failed encoding named parameters");
+                    return RUSTSQL_ERROR;
+                }
             }
         } else if (s->pos_count > 0) {
-            rs_buf_u8(&b, 1);
-            rs_buf_u32(&b, (uint32_t)s->pos_count);
+            if (!rs_buf_u8(&b, 1) || !rs_buf_u32(&b, (uint32_t)s->pos_count)) {
+                rs_buf_free(&b);
+                rs_set_err(s->conn, RUSTSQL_ERROR, "out of memory");
+                return RUSTSQL_ERROR;
+            }
             for (size_t i = 0; i < s->pos_count; ++i) {
-                rs_pack_val(&b, &s->pos_params[i]);
+                if (!rs_pack_val(&b, &s->pos_params[i])) {
+                    rs_buf_free(&b);
+                    rs_set_err(s->conn, RUSTSQL_ERROR, "failed encoding positional parameters");
+                    return RUSTSQL_ERROR;
+                }
             }
         } else {
-            rs_buf_u8(&b, 0);
+            if (!rs_buf_u8(&b, 0)) {
+                rs_buf_free(&b);
+                rs_set_err(s->conn, RUSTSQL_ERROR, "out of memory");
+                return RUSTSQL_ERROR;
+            }
         }
-        int ok = rs_write_frame(s->conn, RS_MSG_EXECUTE, 0, b.data, (uint32_t)b.len);
+        int ok = rs_write_frame(s->conn, RS_MSG_EXECUTE, 0, b.data, b.len);
         rs_buf_free(&b);
         if (!ok) return RUSTSQL_ERROR;
         int rc = rs_read_result_into(s->conn, s);
         if (rc != RUSTSQL_OK) return rc;
+        rs_update_tx_state(s->conn, s->sql);
     } else {
         s->row_idx++;
     }
@@ -1302,6 +1731,7 @@ int rustsql_finalize(rustsql_stmt *s) {
     rs_stmt_clear_result(s);
     rustsql_clear_bindings(s);
     free(s->pos_params);
+    free(s->sql);
     free(s);
     return RUSTSQL_OK;
 }
@@ -1349,23 +1779,44 @@ double rustsql_column_double(const rustsql_stmt *s, int col) {
     return 0.0;
 }
 
-const char *rustsql_column_text(const rustsql_stmt *s, int col) {
-    const rs_val *v = rs_cur_cell(s, col);
+static const char *rs_val_ensure_text(rs_val *v) {
     if (!v || v->type == RUSTSQL_NULL) return NULL;
     if (v->type == RUSTSQL_TEXT || v->type == RUSTSQL_BLOB) return (const char *)v->bytes;
-    return NULL;
+    if (!v->text_cache) {
+        char buf[64];
+        int n = 0;
+        if (v->type == RUSTSQL_INTEGER) {
+            n = snprintf(buf, sizeof(buf), "%lld", (long long)v->i64);
+        } else if (v->type == RUSTSQL_FLOAT) {
+            n = snprintf(buf, sizeof(buf), "%.17g", v->f64);
+        }
+        if (n < 0) return NULL;
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1u;
+        v->text_cache = rs_strdup_n(buf, len);
+        if (!v->text_cache) return NULL;
+        v->text_cache_len = len;
+    }
+    return v->text_cache;
+}
+
+const char *rustsql_column_text(const rustsql_stmt *s, int col) {
+    const rs_val *v = rs_cur_cell(s, col);
+    return rs_val_ensure_text((rs_val *)v);
 }
 
 const void *rustsql_column_blob(const rustsql_stmt *s, int col) {
     const rs_val *v = rs_cur_cell(s, col);
     if (!v || v->type == RUSTSQL_NULL) return NULL;
-    return v->bytes;
+    if (v->type == RUSTSQL_TEXT || v->type == RUSTSQL_BLOB) return v->bytes;
+    return rs_val_ensure_text((rs_val *)v);
 }
 
 int rustsql_column_bytes(const rustsql_stmt *s, int col) {
     const rs_val *v = rs_cur_cell(s, col);
     if (!v || v->type == RUSTSQL_NULL) return 0;
-    return (int)v->len;
+    if (v->type == RUSTSQL_TEXT || v->type == RUSTSQL_BLOB) return (int)v->len;
+    if (rs_val_ensure_text((rs_val *)v)) return (int)v->text_cache_len;
+    return 0;
 }
 
 /* =========================================================================
@@ -1396,12 +1847,14 @@ int rustsql_serialize(rustsql_conn *c, uint8_t **out_bytes, size_t *out_len) {
             free(payload);
             rs_buf_free(&all);
             rs_set_err(c, RUSTSQL_ERROR, "unexpected message during DumpDb");
+            rs_mark_broken(c);
             return RUSTSQL_ERROR;
         }
         if (plen > 0 && !rs_buf_bytes(&all, payload, plen)) {
             free(payload);
             rs_buf_free(&all);
             rs_set_err(c, RUSTSQL_ERROR, "OOM during DumpDb");
+            rs_mark_broken(c);
             return RUSTSQL_ERROR;
         }
         free(payload);
@@ -1413,34 +1866,86 @@ int rustsql_serialize(rustsql_conn *c, uint8_t **out_bytes, size_t *out_len) {
 }
 
 int rustsql_backup(rustsql_conn *c, const char *dest_path) {
-    if (!c || !dest_path) return RUSTSQL_MISUSE;
-    uint8_t *bytes = NULL;
-    size_t len = 0;
-    int rc = rustsql_serialize(c, &bytes, &len);
-    if (rc != RUSTSQL_OK) return rc;
+    if (!c || !dest_path || !*dest_path) return RUSTSQL_MISUSE;
 
-    char tmp_path[1024];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.rustsql.tmp", dest_path);
+    static unsigned long backup_seq = 0;
+    size_t dlen = strlen(dest_path);
+    char *tmp_path = (char *)malloc(dlen + 64u);
+    if (!tmp_path) {
+        rs_set_err(c, RUSTSQL_ERROR, "out of memory");
+        return RUSTSQL_ERROR;
+    }
+    snprintf(tmp_path, dlen + 64u, "%s.rustsql.%ld.%lu.tmp",
+             dest_path, (long)getpid(), ++backup_seq);
+
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
-        free(bytes);
+        free(tmp_path);
         rs_set_err(c, RUSTSQL_ERROR, "failed opening backup temp file");
         return RUSTSQL_ERROR;
     }
-    if (len > 0 && fwrite(bytes, 1, len, fp) != len) {
+
+    if (!rs_write_frame(c, RS_MSG_DUMP_DB, 0, NULL, 0)) {
         fclose(fp);
         remove(tmp_path);
-        free(bytes);
-        rs_set_err(c, RUSTSQL_ERROR, "failed writing backup file");
+        free(tmp_path);
         return RUSTSQL_ERROR;
     }
-    fclose(fp);
-    free(bytes);
+
+    int rc = RUSTSQL_OK;
+    for (;;) {
+        uint8_t mt = 0, flags = 0;
+        uint8_t *payload = NULL;
+        uint32_t plen = 0;
+        if (!rs_read_frame(c, &mt, &flags, &payload, &plen)) {
+            rc = RUSTSQL_ERROR;
+            break;
+        }
+        if (mt == RS_MSG_ERROR) {
+            rc = rs_decode_server_error(c, payload, plen);
+            free(payload);
+            break;
+        }
+        if (mt != RS_MSG_DUMP_CHUNK) {
+            free(payload);
+            rs_set_err(c, RUSTSQL_ERROR, "unexpected message during DumpDb");
+            rs_mark_broken(c);
+            rc = RUSTSQL_ERROR;
+            break;
+        }
+        if (plen > 0 && fwrite(payload, 1, plen, fp) != plen) {
+            free(payload);
+            rs_set_err(c, RUSTSQL_ERROR, "failed writing backup file");
+            /* Drain or close connection since remaining DumpChunks may still be in flight */
+            if ((flags & RS_FLAG_MORE) != 0) rs_mark_broken(c);
+            rc = RUSTSQL_ERROR;
+            break;
+        }
+        free(payload);
+        if ((flags & RS_FLAG_MORE) == 0) break;
+    }
+
+    if (rc != RUSTSQL_OK) {
+        fclose(fp);
+        remove(tmp_path);
+        free(tmp_path);
+        return rc;
+    }
+
+    if (fflush(fp) != 0 || fsync(fileno(fp)) != 0 || fclose(fp) != 0) {
+        remove(tmp_path);
+        free(tmp_path);
+        rs_set_err(c, RUSTSQL_ERROR, "failed flushing/closing backup file");
+        return RUSTSQL_ERROR;
+    }
+
     if (rename(tmp_path, dest_path) != 0) {
         remove(tmp_path);
+        free(tmp_path);
         rs_set_err(c, RUSTSQL_ERROR, "failed renaming backup file");
         return RUSTSQL_ERROR;
     }
+    free(tmp_path);
     return RUSTSQL_OK;
 }
 

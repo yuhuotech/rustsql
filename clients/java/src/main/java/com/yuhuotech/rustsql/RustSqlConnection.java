@@ -1,6 +1,9 @@
 package com.yuhuotech.rustsql;
 
+import java.io.BufferedOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -34,10 +37,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class RustSqlConnection implements Connection {
     private final String url;
     private final WireProtocol wire;
-    private boolean autoCommit = true;
-    private boolean inTx = false;
-    private boolean readOnly = false;
-    private int isolationLevel = Connection.TRANSACTION_SERIALIZABLE;
+    private final Object txLock = new Object();
+    private volatile boolean autoCommit = true;
+    private volatile boolean inTx = false;
+    private volatile boolean readOnly = false;
+    private volatile int isolationLevel = Connection.TRANSACTION_SERIALIZABLE;
     private final AtomicInteger savepointSeq = new AtomicInteger(1);
     private final Properties clientInfo = new Properties();
 
@@ -56,13 +60,52 @@ public final class RustSqlConnection implements Connection {
     }
 
     void ensureTransactionIfNeeded(String sql) throws SQLException {
-        if (!autoCommit && !inTx) {
-            String trimmed = sql == null ? "" : sql.trim().toUpperCase();
-            if (!trimmed.startsWith("BEGIN") && !trimmed.startsWith("COMMIT") && !trimmed.startsWith("ROLLBACK")) {
-                wire.query("BEGIN", null, (byte) 2);
-                inTx = true;
+        synchronized (txLock) {
+            if (!autoCommit && !inTx) {
+                String trimmed = sql == null ? "" : sql.trim().toUpperCase(java.util.Locale.ROOT);
+                if (!trimmed.startsWith("BEGIN") && !trimmed.startsWith("COMMIT")
+                        && !trimmed.startsWith("END") && !trimmed.startsWith("ROLLBACK")) {
+                    wire.query("BEGIN", null, (byte) 2);
+                    inTx = true;
+                }
             }
         }
+    }
+
+    void updateTxStateAfterSql(String sql) {
+        if (sql == null) return;
+        String trimmed = stripLeadingSqlComments(sql).toUpperCase(java.util.Locale.ROOT);
+        synchronized (txLock) {
+            if (trimmed.startsWith("BEGIN")) {
+                inTx = true;
+            } else if (trimmed.startsWith("COMMIT") || trimmed.startsWith("END")) {
+                inTx = false;
+            } else if (trimmed.startsWith("ROLLBACK") && !trimmed.startsWith("ROLLBACK TO")) {
+                String rest = trimmed.substring("ROLLBACK".length()).trim();
+                if (!rest.startsWith("TO")) {
+                    inTx = false;
+                }
+            }
+        }
+    }
+
+    private static String stripLeadingSqlComments(String sql) {
+        int i = 0;
+        int n = sql.length();
+        while (i < n) {
+            while (i < n && Character.isWhitespace(sql.charAt(i))) i++;
+            if (i + 1 < n && sql.charAt(i) == '-' && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < n && sql.charAt(i) != '\n') i++;
+            } else if (i + 1 < n && sql.charAt(i) == '/' && sql.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < n && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) i++;
+                i = (i + 1 < n) ? i + 2 : n;
+            } else {
+                break;
+            }
+        }
+        return sql.substring(i);
     }
 
     // --- Extended RustSQL-specific methods (accessible via conn.unwrap(RustSqlConnection.class)) ---
@@ -83,20 +126,36 @@ public final class RustSqlConnection implements Connection {
      * Download a consistent remote SQLite snapshot and write it atomically to {@code destPath}.
      */
     public long backup(Path destPath) throws SQLException {
-        byte[] bytes = serialize();
+        ensureOpen();
+        Path absDest = destPath.toAbsolutePath();
+        Path parent = absDest.getParent();
+        Path tmp = null;
+        boolean moved = false;
         try {
-            Path parent = destPath.toAbsolutePath().getParent();
             if (parent != null) Files.createDirectories(parent);
-            Path tmp = Files.createTempFile(parent, ".rustsql-backup-", ".tmp");
-            try {
-                Files.write(tmp, bytes);
-                Files.move(tmp, destPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (IOException moveErr) {
-                Files.move(tmp, destPath, StandardCopyOption.REPLACE_EXISTING);
+            tmp = Files.createTempFile(parent, ".rustsql-backup-", ".tmp");
+            long written;
+            try (FileOutputStream fos = new FileOutputStream(tmp.toFile());
+                 BufferedOutputStream bos = new BufferedOutputStream(fos, 65536)) {
+                written = wire.dumpDatabaseTo(bos);
+                bos.flush();
+                fos.getChannel().force(true);
             }
-            return bytes.length;
+            try {
+                Files.move(tmp, absDest, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, absDest, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+            return written;
+        } catch (SQLException e) {
+            throw e;
         } catch (IOException e) {
             throw new SQLException("Failed writing backup file: " + e.getMessage(), e);
+        } finally {
+            if (!moved && tmp != null) {
+                try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
+            }
         }
     }
 
@@ -144,12 +203,14 @@ public final class RustSqlConnection implements Connection {
     @Override
     public void setAutoCommit(boolean autoCommit) throws SQLException {
         ensureOpen();
-        if (this.autoCommit == autoCommit) return;
-        if (autoCommit && inTx) {
-            wire.query("COMMIT", null, (byte) 2);
-            inTx = false;
+        synchronized (txLock) {
+            if (this.autoCommit == autoCommit) return;
+            if (autoCommit && inTx) {
+                wire.query("COMMIT", null, (byte) 2);
+                inTx = false;
+            }
+            this.autoCommit = autoCommit;
         }
-        this.autoCommit = autoCommit;
     }
 
     @Override
@@ -161,66 +222,78 @@ public final class RustSqlConnection implements Connection {
     @Override
     public void commit() throws SQLException {
         ensureOpen();
-        if (autoCommit) {
-            throw new SQLException("Cannot commit when autoCommit is enabled");
-        }
-        if (inTx) {
-            wire.query("COMMIT", null, (byte) 2);
-            inTx = false;
+        synchronized (txLock) {
+            if (autoCommit) {
+                throw new SQLException("Cannot commit when autoCommit is enabled");
+            }
+            if (inTx) {
+                wire.query("COMMIT", null, (byte) 2);
+                inTx = false;
+            }
         }
     }
 
     @Override
     public void rollback() throws SQLException {
         ensureOpen();
-        if (autoCommit) {
-            throw new SQLException("Cannot rollback when autoCommit is enabled");
-        }
-        if (inTx) {
-            wire.query("ROLLBACK", null, (byte) 2);
-            inTx = false;
+        synchronized (txLock) {
+            if (autoCommit) {
+                throw new SQLException("Cannot rollback when autoCommit is enabled");
+            }
+            if (inTx) {
+                wire.query("ROLLBACK", null, (byte) 2);
+                inTx = false;
+            }
         }
     }
 
     @Override
     public Savepoint setSavepoint() throws SQLException {
         ensureOpen();
-        if (autoCommit) throw new SQLException("Savepoints require autoCommit=false");
-        ensureTransactionIfNeeded("SAVEPOINT");
-        RustSqlSavepoint sp = new RustSqlSavepoint(savepointSeq.getAndIncrement());
-        wire.query("SAVEPOINT \"" + sp.internalName() + "\"", null, (byte) 2);
-        return sp;
+        synchronized (txLock) {
+            if (autoCommit) throw new SQLException("Savepoints require autoCommit=false");
+            ensureTransactionIfNeeded("SAVEPOINT");
+            RustSqlSavepoint sp = new RustSqlSavepoint(savepointSeq.getAndIncrement());
+            wire.query("SAVEPOINT \"" + sp.internalName() + "\"", null, (byte) 2);
+            return sp;
+        }
     }
 
     @Override
     public Savepoint setSavepoint(String name) throws SQLException {
         ensureOpen();
-        if (autoCommit) throw new SQLException("Savepoints require autoCommit=false");
-        if (name == null || name.isEmpty()) throw new SQLException("Savepoint name cannot be empty");
-        ensureTransactionIfNeeded("SAVEPOINT");
-        String escaped = name.replace("\"", "\"\"");
-        wire.query("SAVEPOINT \"" + escaped + "\"", null, (byte) 2);
-        return new RustSqlSavepoint(name);
+        synchronized (txLock) {
+            if (autoCommit) throw new SQLException("Savepoints require autoCommit=false");
+            if (name == null || name.isEmpty()) throw new SQLException("Savepoint name cannot be empty");
+            ensureTransactionIfNeeded("SAVEPOINT");
+            String escaped = name.replace("\"", "\"\"");
+            wire.query("SAVEPOINT \"" + escaped + "\"", null, (byte) 2);
+            return new RustSqlSavepoint(name);
+        }
     }
 
     @Override
     public void rollback(Savepoint savepoint) throws SQLException {
         ensureOpen();
-        if (!(savepoint instanceof RustSqlSavepoint)) {
-            throw new SQLException("Foreign Savepoint instance");
+        synchronized (txLock) {
+            if (!(savepoint instanceof RustSqlSavepoint)) {
+                throw new SQLException("Foreign Savepoint instance");
+            }
+            String escaped = ((RustSqlSavepoint) savepoint).internalName().replace("\"", "\"\"");
+            wire.query("ROLLBACK TO SAVEPOINT \"" + escaped + "\"", null, (byte) 2);
         }
-        String escaped = ((RustSqlSavepoint) savepoint).internalName().replace("\"", "\"\"");
-        wire.query("ROLLBACK TO SAVEPOINT \"" + escaped + "\"", null, (byte) 2);
     }
 
     @Override
     public void releaseSavepoint(Savepoint savepoint) throws SQLException {
         ensureOpen();
-        if (!(savepoint instanceof RustSqlSavepoint)) {
-            throw new SQLException("Foreign Savepoint instance");
+        synchronized (txLock) {
+            if (!(savepoint instanceof RustSqlSavepoint)) {
+                throw new SQLException("Foreign Savepoint instance");
+            }
+            String escaped = ((RustSqlSavepoint) savepoint).internalName().replace("\"", "\"\"");
+            wire.query("RELEASE SAVEPOINT \"" + escaped + "\"", null, (byte) 2);
         }
-        String escaped = ((RustSqlSavepoint) savepoint).internalName().replace("\"", "\"\"");
-        wire.query("RELEASE SAVEPOINT \"" + escaped + "\"", null, (byte) 2);
     }
 
     @Override
@@ -295,8 +368,17 @@ public final class RustSqlConnection implements Connection {
     @Override public void setSchema(String schema) {}
     @Override public String getSchema() { return null; }
     @Override public void abort(Executor executor) { wire.close(); }
-    @Override public void setNetworkTimeout(Executor executor, int milliseconds) {}
-    @Override public int getNetworkTimeout() { return 0; }
+    @Override
+    public void setNetworkTimeout(Executor executor, int milliseconds) throws SQLException {
+        ensureOpen();
+        wire.setNetworkTimeout(milliseconds);
+    }
+
+    @Override
+    public int getNetworkTimeout() throws SQLException {
+        ensureOpen();
+        return wire.getNetworkTimeout();
+    }
 
     @Override public Clob createClob() throws SQLException { throw new SQLFeatureNotSupportedException(); }
     @Override public Blob createBlob() throws SQLException { throw new SQLFeatureNotSupportedException(); }

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import hmac
 import os
@@ -14,6 +15,7 @@ import sqlite3 as _stdlib_sqlite3
 import ssl
 import struct
 import tempfile
+import threading
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -50,7 +52,25 @@ SQLITE_CONSTANTS: Dict[str, Any] = {
 PROTO_VERSION = 1
 FRAME_MAGIC = b"RS"
 MAX_PAYLOAD_LEN = 64 * 1024 * 1024
+FLAG_COMPRESSED = 0x01
+FLAG_ARROW_IPC = 0x02
 FLAG_MORE = 0x04
+
+_UNSET = object()
+_VALID_ISOLATION_LEVELS = {None, "", "DEFERRED", "IMMEDIATE", "EXCLUSIVE"}
+
+
+def _validate_isolation_level(val: Optional[str]) -> Optional[str]:
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise TypeError(f"isolation_level must be str or None, not {type(val).__name__}")
+    norm = val.strip().upper()
+    if norm not in ("", "DEFERRED", "IMMEDIATE", "EXCLUSIVE"):
+        raise ValueError(
+            f"Invalid isolation_level {val!r}: expected None, '', 'DEFERRED', 'IMMEDIATE', or 'EXCLUSIVE'"
+        )
+    return norm
 
 MSG_AUTH_HELLO = 0x01
 MSG_AUTH_CHALLENGE = 0x02
@@ -124,7 +144,10 @@ class Row:
         desc = cursor.description or []
         keys = tuple(col[0] for col in desc)
         self._keys = keys
-        self._lower_map = {k.lower(): i for i, k in enumerate(keys)}
+        lower_map: Dict[str, int] = {}
+        for i, k in enumerate(keys):
+            lower_map.setdefault(k.lower(), i)
+        self._lower_map = lower_map
         self._values = tuple(values)
 
     def keys(self) -> List[str]:
@@ -149,8 +172,6 @@ class Row:
     def __eq__(self, other: object) -> bool:
         if isinstance(other, Row):
             return self._keys == other._keys and self._values == other._values
-        if isinstance(other, tuple):
-            return self._values == other
         return NotImplemented
 
     def __hash__(self) -> int:
@@ -178,6 +199,8 @@ def _pack_value(v: Any) -> bytes:
     if isinstance(v, bool):
         return struct.pack(">Bq", 1, 1 if v else 0)
     if isinstance(v, int):
+        if v < -(1 << 63) or v >= (1 << 63):
+            raise OverflowError(f"Python int too large to convert to SQLite int64: {v}")
         return struct.pack(">Bq", 1, v)
     if isinstance(v, float):
         return struct.pack(">Bd", 2, v)
@@ -185,6 +208,10 @@ def _pack_value(v: Any) -> bytes:
         return b"\x03" + _pack_str(v)
     if isinstance(v, (bytes, bytearray, memoryview)):
         return b"\x04" + _pack_bytes(bytes(v))
+    if isinstance(v, datetime.datetime):
+        return b"\x03" + _pack_str(v.isoformat(sep=" "))
+    if isinstance(v, datetime.date):
+        return b"\x03" + _pack_str(v.isoformat())
     raise InterfaceError(f"Unsupported parameter type: {type(v).__name__}")
 
 
@@ -204,26 +231,40 @@ def _pack_params(params: Optional[Union[Sequence[Any], Dict[str, Any]]]) -> byte
 
 
 def _unpack_str(buf: memoryview, pos: int) -> Tuple[str, int]:
+    if pos + 4 > len(buf):
+        raise DatabaseError("Truncated string length in wire frame")
     (n,) = struct.unpack_from(">I", buf, pos)
     pos += 4
+    if n > len(buf) - pos:
+        raise DatabaseError(f"Truncated string bytes in wire frame (need {n})")
     s = bytes(buf[pos : pos + n]).decode("utf-8")
     return s, pos + n
 
 
 def _unpack_value(buf: memoryview, pos: int, text_factory: Any) -> Tuple[Any, int]:
+    if pos >= len(buf):
+        raise DatabaseError("Truncated value tag in wire frame")
     tag = buf[pos]
     pos += 1
     if tag == 0:
         return None, pos
     if tag == 1:
+        if len(buf) - pos < 8:
+            raise DatabaseError("Truncated int64 value in wire frame")
         (v,) = struct.unpack_from(">q", buf, pos)
         return v, pos + 8
     if tag == 2:
+        if len(buf) - pos < 8:
+            raise DatabaseError("Truncated float64 value in wire frame")
         (v,) = struct.unpack_from(">d", buf, pos)
         return v, pos + 8
     if tag == 3:
+        if len(buf) - pos < 4:
+            raise DatabaseError("Truncated text length in wire frame")
         (n,) = struct.unpack_from(">I", buf, pos)
         pos += 4
+        if n > len(buf) - pos:
+            raise DatabaseError(f"Truncated text bytes in wire frame (need {n})")
         raw = bytes(buf[pos : pos + n])
         if text_factory is str or text_factory is None:
             return raw.decode("utf-8"), pos + n
@@ -231,8 +272,12 @@ def _unpack_value(buf: memoryview, pos: int, text_factory: Any) -> Tuple[Any, in
             return raw, pos + n
         return text_factory(raw), pos + n
     if tag == 4:
+        if len(buf) - pos < 4:
+            raise DatabaseError("Truncated blob length in wire frame")
         (n,) = struct.unpack_from(">I", buf, pos)
         pos += 4
+        if n > len(buf) - pos:
+            raise DatabaseError(f"Truncated blob bytes in wire frame (need {n})")
         return bytes(buf[pos : pos + n]), pos + n
     raise DatabaseError(f"Invalid value tag: {tag}")
 
@@ -247,7 +292,7 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(chunks)
 
 
-def _leading_keyword(sql: str) -> str:
+def _strip_leading_comments(sql: str) -> str:
     s = sql.lstrip()
     while True:
         if s.startswith("--"):
@@ -257,7 +302,11 @@ def _leading_keyword(sql: str) -> str:
             end = s.find("*/")
             s = "" if end == -1 else s[end + 2 :].lstrip()
         else:
-            break
+            return s
+
+
+def _leading_keyword(sql: str) -> str:
+    s = _strip_leading_comments(sql)
     out = []
     for ch in s:
         if ch.isalpha() or ch == "_":
@@ -265,6 +314,121 @@ def _leading_keyword(sql: str) -> str:
         else:
             break
     return "".join(out)
+
+
+def _split_sql_statements(sql: str) -> List[str]:
+    stmts: List[str] = []
+    n = len(sql)
+    i = 0
+    start = 0
+    in_sq = False
+    in_dq = False
+    in_bt = False
+    in_line = False
+    in_block = False
+    while i < n:
+        ch = sql[i]
+        if in_line:
+            if ch == "\n":
+                in_line = False
+            i += 1
+            continue
+        if in_block:
+            if ch == "*" and i + 1 < n and sql[i + 1] == "/":
+                in_block = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_sq:
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == '"':
+                if i + 1 < n and sql[i + 1] == '"':
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+        if in_bt:
+            if ch == "`":
+                if i + 1 < n and sql[i + 1] == "`":
+                    i += 2
+                    continue
+                in_bt = False
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            in_line = True
+            i += 2
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            in_block = True
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        elif ch == "`":
+            in_bt = True
+        elif ch == ";":
+            part = _strip_leading_comments(sql[start:i]).strip()
+            if part:
+                stmts.append(part)
+            start = i + 1
+        i += 1
+    if start < n:
+        part = _strip_leading_comments(sql[start:]).strip()
+        if part:
+            stmts.append(part)
+    return stmts
+
+
+def _is_dml_or_with_dml(sql: str) -> bool:
+    kw = _leading_keyword(sql)
+    if kw in ("INSERT", "UPDATE", "DELETE", "REPLACE"):
+        return True
+    if kw == "WITH":
+        # Check if a CTE wraps INSERT/UPDATE/DELETE/REPLACE outside string literals
+        depth = 0
+        in_sq = False
+        in_dq = False
+        i = 0
+        n = len(sql)
+        while i < n:
+            ch = sql[i]
+            if in_sq:
+                if ch == "'":
+                    in_sq = False
+            elif in_dq:
+                if ch == '"':
+                    in_dq = False
+            elif ch == "'":
+                in_sq = True
+            elif ch == '"':
+                in_dq = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0 and (ch.isalpha() or ch == "_"):
+                j = i
+                while j < n and (sql[j].isalnum() or sql[j] == "_"):
+                    j += 1
+                tok = sql[i:j].upper()
+                if tok in ("INSERT", "UPDATE", "DELETE", "REPLACE"):
+                    return True
+                i = j
+                continue
+            i += 1
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +439,7 @@ class Cursor:
         self._conn = conn
         self._local_cur = local_cursor
         self.arraysize: int = 1
-        self.row_factory: Optional[Callable[["Cursor", Tuple[Any, ...]], Any]] = conn.row_factory
+        self._row_factory: Any = _UNSET
         self.description: Optional[List[Tuple[str, Optional[str], None, None, None, None, None]]] = None
         self.rowcount: int = -1
         self.lastrowid: Optional[int] = None
@@ -284,6 +448,14 @@ class Cursor:
         self._rows: List[Tuple[Any, ...]] = []
         self._pos: int = 0
         self._closed: bool = False
+
+    @property
+    def row_factory(self) -> Optional[Callable[["Cursor", Tuple[Any, ...]], Any]]:
+        return self._conn.row_factory if self._row_factory is _UNSET else self._row_factory
+
+    @row_factory.setter
+    def row_factory(self, val: Optional[Callable[["Cursor", Tuple[Any, ...]], Any]]) -> None:
+        self._row_factory = val
 
     @property
     def connection(self) -> "Connection":
@@ -295,7 +467,9 @@ class Cursor:
         self._conn._check_open()
 
     def _effective_row_factory(self) -> Optional[Callable[..., Any]]:
-        return self.row_factory if self.row_factory is not None else self._conn.row_factory
+        if self._row_factory is not _UNSET:
+            return self._row_factory
+        return self._conn.row_factory
 
     def _apply_row_factory(self, raw_row: Tuple[Any, ...]) -> Any:
         rf = self._effective_row_factory()
@@ -328,19 +502,20 @@ class Cursor:
             self._sync_from_local_cursor()
             return self
 
-        self._conn._maybe_implicit_begin(sql)
-        hint = self._conn._engine_hint
-        if engine == "olap":
-            hint = 1
-        elif engine == "sqlite":
-            hint = 2
-        elif engine == "auto":
-            hint = 0
+        with self._conn._lock:
+            self._conn._maybe_implicit_begin(sql)
+            hint = self._conn._engine_hint
+            if engine == "olap":
+                hint = 1
+            elif engine == "sqlite":
+                hint = 2
+            elif engine == "auto":
+                hint = 0
 
-        payload = bytes([hint]) + _pack_str(sql) + _pack_params(parameters)
-        self._conn._write_frame(MSG_QUERY, 0, payload)
-        self._read_remote_result(sql)
-        return self
+            payload = bytes([hint]) + _pack_str(sql) + _pack_params(parameters)
+            self._conn._write_frame(MSG_QUERY, 0, payload)
+            self._read_remote_result(sql)
+            return self
 
     def executemany(self, sql: str, seq_of_parameters: Sequence[Any]) -> "Cursor":
         self._check_open()
@@ -356,24 +531,32 @@ class Cursor:
             self._sync_from_local_cursor()
             return self
 
-        self._conn._maybe_implicit_begin(sql)
-        self._conn._write_frame(MSG_PREPARE, 0, _pack_str(sql))
-        mt, _, resp = self._conn._read_frame()
-        if mt == MSG_ERROR:
-            self._conn._raise_error(resp)
-        stmt_id, _ = struct.unpack_from(">II", resp, 0)
-        total_affected = 0
-        try:
-            for p in seq_of_parameters:
-                payload = struct.pack(">IB", stmt_id, self._conn._engine_hint) + _pack_params(p)
-                self._conn._write_frame(MSG_EXECUTE, 0, payload)
-                self._read_remote_result(sql)
-                if self.rowcount > 0:
-                    total_affected += self.rowcount
-        finally:
-            self._conn._write_frame(MSG_CLOSE_STMT, 0, struct.pack(">I", stmt_id))
-        self.rowcount = total_affected
-        return self
+        with self._conn._lock:
+            self._conn._maybe_implicit_begin(sql)
+            self._conn._write_frame(MSG_PREPARE, 0, _pack_str(sql))
+            mt, _, resp = self._conn._read_frame()
+            if mt == MSG_ERROR:
+                self._conn._raise_error(resp)
+            if mt != MSG_PREPARE_OK or len(resp) < 8:
+                self._conn._mark_broken()
+                raise DatabaseError(f"Unexpected prepare reply 0x{mt:02x}")
+            stmt_id, _ = struct.unpack_from(">II", resp, 0)
+            total_affected = 0
+            try:
+                for p in seq_of_parameters:
+                    payload = struct.pack(">IB", stmt_id, self._conn._engine_hint) + _pack_params(p)
+                    self._conn._write_frame(MSG_EXECUTE, 0, payload)
+                    self._read_remote_result(sql)
+                    if self.rowcount > 0:
+                        total_affected += self.rowcount
+            finally:
+                if not self._conn._broken and self._conn._sock is not None:
+                    try:
+                        self._conn._write_frame(MSG_CLOSE_STMT, 0, struct.pack(">I", stmt_id))
+                    except Exception:
+                        pass
+            self.rowcount = total_affected
+            return self
 
     def executescript(self, sql_script: str) -> "Cursor":
         self._check_open()
@@ -389,13 +572,14 @@ class Cursor:
             self._sync_from_local_cursor()
             return self
 
-        # Per sqlite3 spec, executescript commits any open implicit transaction first
-        if self._conn._in_transaction:
-            self._conn.commit()
-        payload = bytes([2]) + _pack_str(sql_script) + b"\x00"
-        self._conn._write_frame(MSG_QUERY, 0, payload)
-        self._read_remote_result(sql_script)
-        return self
+        with self._conn._lock:
+            # Per sqlite3 spec, executescript commits any open implicit transaction first
+            if self._conn._in_transaction:
+                self._conn.commit()
+            payload = bytes([2]) + _pack_str(sql_script) + b"\x00"
+            self._conn._write_frame(MSG_QUERY, 0, payload)
+            self._read_remote_result(sql_script)
+            return self
 
     def _sync_from_local_cursor(self) -> None:
         assert self._local_cur is not None
@@ -415,43 +599,59 @@ class Cursor:
         while True:
             mt, _, payload = self._conn._read_frame()
             mv = memoryview(payload)
-            if mt == MSG_RESULT_HEADER:
-                engine_byte, col_count = struct.unpack_from(">BI", mv, 0)
-                self.last_engine = "OLAP" if engine_byte == 1 else "SQLITE"
-                pos = 5
-                desc = []
-                for _ in range(col_count):
-                    name, pos = _unpack_str(mv, pos)
-                    decl, pos = _unpack_str(mv, pos)
-                    desc.append((name, decl or None, None, None, None, None, None))
-                self.description = desc
-            elif mt == MSG_ROW_CHUNK:
-                row_count, col_count = struct.unpack_from(">II", mv, 0)
-                pos = 8
-                for _ in range(row_count):
-                    row = []
+            try:
+                if mt == MSG_RESULT_HEADER:
+                    if len(mv) < 5:
+                        raise DatabaseError("Truncated ResultHeader")
+                    engine_byte, col_count = struct.unpack_from(">BI", mv, 0)
+                    if col_count > (len(mv) - 5) // 8:
+                        raise DatabaseError(f"Invalid ResultHeader col_count: {col_count}")
+                    self.last_engine = "OLAP" if engine_byte == 1 else "SQLITE"
+                    pos = 5
+                    desc = []
                     for _ in range(col_count):
-                        val, pos = _unpack_value(mv, pos, tf)
-                        row.append(val)
-                    self._rows.append(tuple(row))
-            elif mt == MSG_RESULT_END:
-                engine_byte, affected, last_id, total_rows, elapsed_us = struct.unpack_from(
-                    ">BQqQQ", mv, 0
-                )
-                self.last_engine = "OLAP" if engine_byte == 1 else "SQLITE"
-                self.lastrowid = last_id if self.description is None else self.lastrowid
-                self.last_elapsed_us = elapsed_us
-                if self.description is not None:
-                    self.rowcount = -1
+                        name, pos = _unpack_str(mv, pos)
+                        decl, pos = _unpack_str(mv, pos)
+                        desc.append((name, decl or None, None, None, None, None, None))
+                    self.description = desc
+                elif mt == MSG_ROW_CHUNK:
+                    if len(mv) < 8:
+                        raise DatabaseError("Truncated RowChunk")
+                    row_count, col_count = struct.unpack_from(">II", mv, 0)
+                    rem = len(mv) - 8
+                    if row_count > 0 and (col_count == 0 or row_count * col_count > rem):
+                        raise DatabaseError(f"Invalid RowChunk dims: {row_count}x{col_count}")
+                    pos = 8
+                    for _ in range(row_count):
+                        row = []
+                        for _ in range(col_count):
+                            val, pos = _unpack_value(mv, pos, tf)
+                            row.append(val)
+                        self._rows.append(tuple(row))
+                elif mt == MSG_RESULT_END:
+                    if len(mv) < 33:
+                        raise DatabaseError("Truncated ResultEnd")
+                    engine_byte, affected, last_id, total_rows, elapsed_us = struct.unpack_from(
+                        ">BQqQQ", mv, 0
+                    )
+                    self.last_engine = "OLAP" if engine_byte == 1 else "SQLITE"
+                    self.lastrowid = last_id if self.description is None else self.lastrowid
+                    self.last_elapsed_us = elapsed_us
+                    if self.description is not None:
+                        self.rowcount = -1
+                    else:
+                        self.rowcount = int(affected)
+                        self._conn._total_changes += int(affected)
+                    self._conn._update_tx_state_after_sql(sql)
+                    return
+                elif mt == MSG_ERROR:
+                    self._conn._raise_error(payload)
                 else:
-                    self.rowcount = int(affected)
-                    self._conn._total_changes += int(affected)
-                self._conn._update_tx_state_after_sql(sql)
-                return
-            elif mt == MSG_ERROR:
-                self._conn._raise_error(payload)
-            else:
-                raise DatabaseError(f"Unexpected message type 0x{mt:02x}")
+                    raise DatabaseError(f"Unexpected message type 0x{mt:02x}")
+            except Error:
+                if mt != MSG_ERROR:
+                    self._conn._mark_broken()
+                raise
 
     def fetchone(self) -> Any:
         self._check_open()
@@ -468,6 +668,8 @@ class Cursor:
     def fetchmany(self, size: Optional[int] = None) -> List[Any]:
         self._check_open()
         n = self.arraysize if size is None else size
+        if n <= 0:
+            return []
         if not self._conn.is_remote:
             assert self._local_cur is not None
             return [self._apply_row_factory(tuple(r)) for r in self._local_cur.fetchmany(n)]
@@ -543,12 +745,17 @@ class Connection:
         autocommit: Union[bool, int] = LEGACY_TRANSACTION_CONTROL,
     ) -> None:
         db_str = os.fspath(database)
+        validated_iso = _validate_isolation_level(isolation_level)
         self._dsn = db_str
         self._closed = False
+        self._broken = False
+        self._check_same_thread = check_same_thread
+        self._thread_id = threading.get_ident()
+        self._lock = threading.RLock()
         self.row_factory: Optional[Callable[..., Any]] = None
         self._text_factory: Any = str
         self._trace_callback: Optional[Callable[[str], Any]] = None
-        self._isolation_level: Optional[str] = isolation_level
+        self._isolation_level: Optional[str] = validated_iso
         self._autocommit: Union[bool, int] = autocommit
         self._in_transaction: bool = False
         self._total_changes: int = 0
@@ -568,7 +775,7 @@ class Connection:
             kwargs: Dict[str, Any] = {
                 "timeout": timeout,
                 "detect_types": detect_types,
-                "isolation_level": isolation_level,
+                "isolation_level": validated_iso,
                 "check_same_thread": check_same_thread,
                 "cached_statements": cached_statements,
                 "uri": uri,
@@ -586,54 +793,113 @@ class Connection:
         port = u.port or 6330
         username = unquote(u.username) if u.username else "root"
         password = unquote(u.password) if u.password else ""
-        database = u.path.lstrip("/").split("/")[0] or "default"
+        raw_db = u.path.lstrip("/").split("/")[0]
+        database = unquote(raw_db) if raw_db else "default"
         qs = parse_qs(u.query)
-        timeout_sec = (
-            int(qs["timeout_ms"][0]) / 1000.0 if "timeout_ms" in qs else default_timeout
-        )
+        if "timeout_ms" in qs:
+            try:
+                ms = int(qs["timeout_ms"][0])
+            except ValueError as exc:
+                raise ProgrammingError(f"Invalid timeout_ms: {qs['timeout_ms'][0]!r}") from exc
+            if ms <= 0:
+                raise ProgrammingError(f"timeout_ms must be > 0, got {ms}")
+            timeout_sec = ms / 1000.0
+        else:
+            if default_timeout <= 0:
+                raise ProgrammingError(f"timeout must be > 0, got {default_timeout}")
+            timeout_sec = default_timeout
+
         eng = qs.get("engine", ["auto"])[0].lower()
-        self._engine_hint = 1 if eng == "olap" else (2 if eng == "sqlite" else 0)
+        if eng in ("", "auto"):
+            self._engine_hint = 0
+        elif eng == "olap":
+            self._engine_hint = 1
+        elif eng == "sqlite":
+            self._engine_hint = 2
+        else:
+            raise ProgrammingError(f"Invalid engine hint: {eng!r}")
 
-        self._sock = socket.create_connection((host, port), timeout=timeout_sec)
-        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         tls_mode = qs.get("tls", ["off"])[0].lower()
-        if tls_mode in ("require", "on", "true", "insecure"):
-            ctx = ssl.create_default_context()
-            if tls_mode == "insecure":
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-            self._sock = ctx.wrap_socket(self._sock, server_hostname=host)
+        if tls_mode in ("", "off", "false", "0"):
+            use_tls = False
+            insecure = False
+        elif tls_mode in ("require", "on", "true", "1", "prefer"):
+            use_tls = True
+            insecure = False
+        elif tls_mode == "insecure":
+            use_tls = True
+            insecure = True
+        else:
+            raise ProgrammingError(f"Invalid tls mode: {tls_mode!r}")
 
-        hello = (
-            struct.pack(">H", PROTO_VERSION)
-            + _pack_str(username)
-            + _pack_str(database)
-            + struct.pack(">I", 0)
-        )
-        self._write_frame(MSG_AUTH_HELLO, 0, hello)
+        ca_pem = qs.get("ca_pem", [None])[0]
 
-        mt, _, payload = self._read_frame()
-        if mt == MSG_ERROR:
-            self._raise_error(payload)
-        if mt != MSG_AUTH_CHALLENGE:
-            raise OperationalError(f"Expected AuthChallenge, got 0x{mt:02x}")
-        nonce = payload[:32]
+        sock = socket.create_connection((host, port), timeout=timeout_sec)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if use_tls:
+                ctx = ssl.create_default_context(cafile=ca_pem) if ca_pem else ssl.create_default_context()
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                if insecure:
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                sock = ctx.wrap_socket(sock, server_hostname=host)
+            self._sock = sock
 
-        key = hashlib.sha256(password.encode("utf-8")).digest()
-        mac = hmac.new(key, nonce, hashlib.sha256).digest()
-        self._write_frame(MSG_AUTH_RESPONSE, 0, mac)
+            hello = (
+                struct.pack(">H", PROTO_VERSION)
+                + _pack_str(username)
+                + _pack_str(database)
+                + struct.pack(">I", 0)
+            )
+            self._write_frame(MSG_AUTH_HELLO, 0, hello)
 
-        mt, _, payload = self._read_frame()
-        if mt == MSG_ERROR:
-            self._raise_error(payload)
-        if mt != MSG_AUTH_OK:
-            raise OperationalError(f"Expected AuthOk, got 0x{mt:02x}")
-        (self.session_id,) = struct.unpack_from(">Q", payload, 0)
-        self.database, _ = _unpack_str(memoryview(payload), 8)
+            mt, _, payload = self._read_frame()
+            if mt == MSG_ERROR:
+                self._raise_error(payload)
+            if mt != MSG_AUTH_CHALLENGE or len(payload) < 32:
+                raise OperationalError(f"Expected AuthChallenge, got 0x{mt:02x}")
+            nonce = payload[:32]
+
+            key = hashlib.sha256(password.encode("utf-8")).digest()
+            mac = hmac.new(key, nonce, hashlib.sha256).digest()
+            self._write_frame(MSG_AUTH_RESPONSE, 0, mac)
+
+            mt, _, payload = self._read_frame()
+            if mt == MSG_ERROR:
+                self._raise_error(payload)
+            if mt != MSG_AUTH_OK or len(payload) < 8:
+                raise OperationalError(f"Expected AuthOk, got 0x{mt:02x}")
+            (self.session_id,) = struct.unpack_from(">Q", payload, 0)
+            self.database, _ = _unpack_str(memoryview(payload), 8)
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            self._sock = None
+            self._broken = True
+            raise
+
+    def _mark_broken(self) -> None:
+        self._broken = True
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
 
     def _check_open(self) -> None:
         if self._closed:
             raise ProgrammingError("Cannot operate on a closed database.")
+        if self.is_remote:
+            if self._check_same_thread and threading.get_ident() != self._thread_id:
+                raise ProgrammingError(
+                    "SQLite objects created in a thread can only be used in that same thread."
+                )
+            if self._broken or self._sock is None:
+                raise OperationalError("Remote connection is broken or closed.")
 
     @property
     def text_factory(self) -> Any:
@@ -655,9 +921,10 @@ class Connection:
 
     @isolation_level.setter
     def isolation_level(self, val: Optional[str]) -> None:
-        self._isolation_level = val
+        validated = _validate_isolation_level(val)
+        self._isolation_level = validated
         if not self.is_remote and self._local_conn is not None:
-            self._local_conn.isolation_level = val
+            self._local_conn.isolation_level = validated
 
     @property
     def autocommit(self) -> Union[bool, int]:
@@ -670,8 +937,12 @@ class Connection:
         self._autocommit = val
         if not self.is_remote and self._local_conn is not None and hasattr(self._local_conn, "autocommit"):
             self._local_conn.autocommit = val
-        elif self.is_remote and val is True and self._in_transaction:
-            self.commit()
+        elif self.is_remote:
+            with self._lock:
+                if val is True and self._in_transaction:
+                    self.commit()
+                elif val is False and not self._in_transaction:
+                    self._begin_remote("BEGIN")
 
     @property
     def in_transaction(self) -> bool:
@@ -694,8 +965,7 @@ class Connection:
             return
         if self._autocommit == LEGACY_TRANSACTION_CONTROL and self._isolation_level is None:
             return
-        kw = _leading_keyword(sql)
-        if kw in ("INSERT", "UPDATE", "DELETE", "REPLACE"):
+        if _is_dml_or_with_dml(sql):
             begin_stmt = "BEGIN" if not self._isolation_level else f"BEGIN {self._isolation_level}"
             self._begin_remote(begin_stmt)
 
@@ -705,14 +975,26 @@ class Connection:
         mt, _, resp = self._read_frame()
         if mt == MSG_ERROR:
             self._raise_error(resp)
+        if mt != MSG_RESULT_END:
+            self._mark_broken()
+            raise OperationalError(f"Unexpected BEGIN reply 0x{mt:02x}")
         self._in_transaction = True
 
     def _update_tx_state_after_sql(self, sql: str) -> None:
-        kw = _leading_keyword(sql)
-        if kw == "BEGIN":
-            self._in_transaction = True
-        elif kw in ("COMMIT", "END", "ROLLBACK") and " TO " not in sql.upper():
-            self._in_transaction = False
+        for stmt in _split_sql_statements(sql):
+            kw = _leading_keyword(stmt)
+            if kw in ("BEGIN", "SAVEPOINT"):
+                self._in_transaction = True
+            elif kw in ("COMMIT", "END"):
+                self._in_transaction = False
+            elif kw == "ROLLBACK":
+                tokens = stmt.upper().split()
+                # `ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>` does NOT end outer transaction
+                if len(tokens) >= 2 and tokens[1] == "TO":
+                    continue
+                if len(tokens) >= 3 and tokens[1] == "TRANSACTION" and tokens[2] == "TO":
+                    continue
+                self._in_transaction = False
 
     def cursor(self, factory: Optional[Callable[..., Any]] = None) -> Cursor:
         self._check_open()
@@ -744,15 +1026,19 @@ class Connection:
             assert self._local_conn is not None
             self._local_conn.commit()
             return
-        if self._in_transaction:
-            payload = bytes([2]) + _pack_str("COMMIT") + b"\x00"
-            self._write_frame(MSG_QUERY, 0, payload)
-            mt, _, resp = self._read_frame()
-            if mt == MSG_ERROR:
-                self._raise_error(resp)
-            self._in_transaction = False
-            if self._autocommit is False:
-                self._begin_remote("BEGIN")
+        with self._lock:
+            if self._in_transaction:
+                payload = bytes([2]) + _pack_str("COMMIT") + b"\x00"
+                self._write_frame(MSG_QUERY, 0, payload)
+                mt, _, resp = self._read_frame()
+                if mt == MSG_ERROR:
+                    self._raise_error(resp)
+                if mt != MSG_RESULT_END:
+                    self._mark_broken()
+                    raise OperationalError(f"Unexpected COMMIT reply 0x{mt:02x}")
+                self._in_transaction = False
+                if self._autocommit is False:
+                    self._begin_remote("BEGIN")
 
     def rollback(self) -> None:
         self._check_open()
@@ -760,55 +1046,67 @@ class Connection:
             assert self._local_conn is not None
             self._local_conn.rollback()
             return
-        if self._in_transaction:
-            payload = bytes([2]) + _pack_str("ROLLBACK") + b"\x00"
-            self._write_frame(MSG_QUERY, 0, payload)
-            mt, _, resp = self._read_frame()
-            if mt == MSG_ERROR:
-                self._raise_error(resp)
-            self._in_transaction = False
-            if self._autocommit is False:
-                self._begin_remote("BEGIN")
+        with self._lock:
+            if self._in_transaction:
+                payload = bytes([2]) + _pack_str("ROLLBACK") + b"\x00"
+                self._write_frame(MSG_QUERY, 0, payload)
+                mt, _, resp = self._read_frame()
+                if mt == MSG_ERROR:
+                    self._raise_error(resp)
+                if mt != MSG_RESULT_END:
+                    self._mark_broken()
+                    raise OperationalError(f"Unexpected ROLLBACK reply 0x{mt:02x}")
+                self._in_transaction = False
+                if self._autocommit is False:
+                    self._begin_remote("BEGIN")
 
     def ping(self) -> None:
         self._check_open()
         if not self.is_remote:
             self.execute("SELECT 1")
             return
-        self._write_frame(MSG_PING, 0, b"")
-        mt, _, payload = self._read_frame()
-        if mt == MSG_ERROR:
-            self._raise_error(payload)
-        if mt != MSG_PONG:
-            raise OperationalError(f"Unexpected ping reply 0x{mt:02x}")
+        with self._lock:
+            self._write_frame(MSG_PING, 0, b"")
+            mt, _, payload = self._read_frame()
+            if mt == MSG_ERROR:
+                self._raise_error(payload)
+            if mt != MSG_PONG:
+                self._mark_broken()
+                raise OperationalError(f"Unexpected ping reply 0x{mt:02x}")
 
     def use_database(self, database: str) -> None:
         self._check_open()
         if not self.is_remote:
             raise NotSupportedError("use_database() is only supported for remote rustsql:// connections")
-        self._write_frame(MSG_USE_DB, 0, _pack_str(database))
-        mt, _, payload = self._read_frame()
-        if mt == MSG_ERROR:
-            self._raise_error(payload)
-        self.database, _ = _unpack_str(memoryview(payload), 8)
+        with self._lock:
+            self._write_frame(MSG_USE_DB, 0, _pack_str(database))
+            mt, _, payload = self._read_frame()
+            if mt == MSG_ERROR:
+                self._raise_error(payload)
+            if mt != MSG_AUTH_OK or len(payload) < 8:
+                self._mark_broken()
+                raise OperationalError(f"Unexpected UseDb reply 0x{mt:02x}")
+            self.database, _ = _unpack_str(memoryview(payload), 8)
 
     def serialize(self, *, name: str = "main") -> bytes:
         self._check_open()
         if not self.is_remote:
             assert self._local_conn is not None
             return self._local_conn.serialize(name=name)
-        self._write_frame(MSG_DUMP_DB, 0, b"")
-        chunks = bytearray()
-        while True:
-            mt, flags, payload = self._read_frame()
-            if mt == MSG_ERROR:
-                self._raise_error(payload)
-            if mt != MSG_DUMP_CHUNK:
-                raise OperationalError(f"Unexpected dump message 0x{mt:02x}")
-            chunks.extend(payload)
-            if (flags & FLAG_MORE) == 0:
-                break
-        return bytes(chunks)
+        with self._lock:
+            self._write_frame(MSG_DUMP_DB, 0, b"")
+            chunks = bytearray()
+            while True:
+                mt, flags, payload = self._read_frame()
+                if mt == MSG_ERROR:
+                    self._raise_error(payload)
+                if mt != MSG_DUMP_CHUNK:
+                    self._mark_broken()
+                    raise OperationalError(f"Unexpected dump message 0x{mt:02x}")
+                chunks.extend(payload)
+                if (flags & FLAG_MORE) == 0:
+                    break
+            return bytes(chunks)
 
     def backup(
         self,
@@ -822,11 +1120,37 @@ class Connection:
         self._check_open()
         if isinstance(target, (str, os.PathLike)):
             if self.is_remote:
-                raw = self.serialize(name=name)
-                with open(target, "wb") as f:
-                    f.write(raw)
+                target_path = os.fspath(target)
+                dest_dir = os.path.dirname(os.path.abspath(target_path)) or "."
+                fd, tmp_path = tempfile.mkstemp(prefix=".rustsql-backup-", suffix=".tmp", dir=dest_dir)
+                total_bytes = 0
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        with self._lock:
+                            self._write_frame(MSG_DUMP_DB, 0, b"")
+                            while True:
+                                mt, flags, payload = self._read_frame()
+                                if mt == MSG_ERROR:
+                                    self._raise_error(payload)
+                                if mt != MSG_DUMP_CHUNK:
+                                    self._mark_broken()
+                                    raise OperationalError(f"Unexpected dump message 0x{mt:02x}")
+                                if payload:
+                                    f.write(payload)
+                                    total_bytes += len(payload)
+                                if (flags & FLAG_MORE) == 0:
+                                    break
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp_path, target_path)
+                except Exception:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
                 if progress is not None:
-                    total = max(1, (len(raw) + 4095) // 4096)
+                    total = max(1, (total_bytes + 4095) // 4096)
                     progress(0, 0, total)
                 return
             dst = _stdlib_sqlite3.connect(os.fspath(target))
@@ -865,8 +1189,15 @@ class Connection:
         try:
             mem.deserialize(data)
             for line in mem.iterdump():
-                if "_rustsql_meta" not in line:
-                    yield line
+                stripped = line.lstrip()
+                if (
+                    stripped.startswith('CREATE TABLE _rustsql_meta')
+                    or stripped.startswith('CREATE TABLE "_rustsql_meta"')
+                    or stripped.startswith('INSERT INTO "_rustsql_meta"')
+                    or stripped.startswith('INSERT INTO _rustsql_meta')
+                ):
+                    continue
+                yield line
         finally:
             mem.close()
 
@@ -1005,22 +1336,41 @@ class Connection:
             self.rollback()
 
     def _write_frame(self, msg_type: int, flags: int, payload: bytes) -> None:
-        assert self._sock is not None
+        if len(payload) > MAX_PAYLOAD_LEN:
+            raise InterfaceError(f"Outbound payload exceeds 64 MiB limit: {len(payload)}")
+        if self._sock is None or self._broken:
+            raise OperationalError("Remote connection is broken or closed.")
         hdr = FRAME_MAGIC + struct.pack(">BBI", msg_type, flags, len(payload))
-        self._sock.sendall(hdr + payload)
+        try:
+            self._sock.sendall(hdr + payload)
+        except OSError as exc:
+            self._mark_broken()
+            raise OperationalError(f"Socket write failed: {exc}") from exc
 
     def _read_frame(self) -> Tuple[int, int, bytes]:
-        assert self._sock is not None
-        hdr = _recv_exact(self._sock, 8)
-        if hdr[:2] != FRAME_MAGIC:
-            raise OperationalError(f"Invalid frame magic: {hdr[:2]!r}")
-        msg_type, flags, length = struct.unpack(">BBI", hdr[2:8])
-        if length > MAX_PAYLOAD_LEN:
-            raise OperationalError(f"Frame payload too large: {length}")
-        payload = _recv_exact(self._sock, length) if length > 0 else b""
-        return msg_type, flags, payload
+        if self._sock is None or self._broken:
+            raise OperationalError("Remote connection is broken or closed.")
+        try:
+            hdr = _recv_exact(self._sock, 8)
+            if hdr[:2] != FRAME_MAGIC:
+                raise OperationalError(f"Invalid frame magic: {hdr[:2]!r}")
+            msg_type, flags, length = struct.unpack(">BBI", hdr[2:8])
+            if flags & (FLAG_COMPRESSED | FLAG_ARROW_IPC):
+                raise OperationalError(f"Unsupported frame flags: 0x{flags:02x}")
+            if length > MAX_PAYLOAD_LEN:
+                raise OperationalError(f"Frame payload too large: {length}")
+            payload = _recv_exact(self._sock, length) if length > 0 else b""
+            return msg_type, flags, payload
+        except (OSError, OperationalError) as exc:
+            self._mark_broken()
+            if isinstance(exc, OperationalError):
+                raise
+            raise OperationalError(f"Socket read failed: {exc}") from exc
 
     def _raise_error(self, payload: bytes) -> None:
+        if len(payload) < 8:
+            self._mark_broken()
+            raise DatabaseError("Truncated error payload")
         code, sqlite_code = struct.unpack_from(">Ii", payload, 0)
         msg, _ = _unpack_str(memoryview(payload), 8)
         raise _map_remote_error(msg, code=code, sqlite_code=sqlite_code)

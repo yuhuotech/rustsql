@@ -236,18 +236,18 @@ impl ChangeSink for ColumnarStore {
                     schemas_guard.insert(key, info);
                 }
                 Some(prev) => {
-                    if is_same_columns(&prev.columns, &info.columns) {
+                    if is_same_table_schema(prev, &info) {
                         continue;
                     }
-                    if is_pure_append_columns(&prev.columns, &info.columns) {
-                        // Zero-rewrite hot ALTER TABLE ADD COLUMN!
+                    if is_pure_append_null_columns(prev, &info) {
+                        // Zero-rewrite hot ALTER TABLE ADD COLUMN (only safe when new columns default to NULL)!
                         if let Some(tbl) = tables_guard.get(&key) {
                             tbl.apply_add_columns(&info, new_schema_version);
                             info!("hot-synced ADD COLUMN for columnar table '{}'", info.name);
                         }
                         schemas_guard.insert(key, info);
                     } else {
-                        // Breaking schema change -> rebuild cleanly from SQLite
+                        // Breaking schema change, rootpage replacement (DROP+CREATE), or ADD COLUMN DEFAULT <non-null>
                         let seq = meta_seqs.get(&info.name).copied().unwrap_or(0);
                         if let Some(tbl) = tables_guard.get(&key)
                             && let Err(e) =
@@ -284,6 +284,51 @@ impl ChangeSink for ColumnarStore {
     fn on_optimize_table(&self, _conn: &Connection, table: Option<&str>) -> Result<()> {
         self.optimize(table)
     }
+
+    fn on_force_rebuild_tables(&self, conn: &Connection, tables: Option<&[String]>) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let Ok(schema_ver) = get_schema_version(conn) else {
+            return;
+        };
+        let Ok(current_tables) = introspect_user_tables(conn) else {
+            return;
+        };
+        let meta_seqs = read_meta_seqs(conn).unwrap_or_default();
+        let filter: Option<HashSet<String>> = tables.map(|list| {
+            list.iter().map(|t| t.to_ascii_lowercase()).collect()
+        });
+
+        let mut tables_guard = self.tables.write();
+        let mut schemas_guard = self.known_schemas.write();
+        for info in current_tables {
+            let key = info.name.to_ascii_lowercase();
+            if let Some(ref f) = filter
+                && !f.contains(&key)
+            {
+                continue;
+            }
+            let seq = meta_seqs.get(&info.name).copied().unwrap_or(0);
+            let tbl = tables_guard
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    Arc::new(ColumnarTable::new_empty(
+                        &info,
+                        schema_ver,
+                        self.base_dir.join(&key),
+                        Arc::clone(&self.budget),
+                        self.cfg.clone(),
+                        false,
+                    ))
+                })
+                .clone();
+            if let Err(e) = tbl.rebuild_from_sqlite(conn, &info, schema_ver, seq) {
+                error!("failed forced columnar rebuild for '{}': {e}", info.name);
+            }
+            schemas_guard.insert(key, info);
+        }
+    }
 }
 
 fn is_same_columns(
@@ -296,12 +341,32 @@ fn is_same_columns(
     a.iter().zip(b.iter()).all(|(x, y)| {
         x.name.eq_ignore_ascii_case(&y.name)
             && x.decl_type.eq_ignore_ascii_case(&y.decl_type)
+            && x.pk == y.pk
     })
 }
 
-fn is_pure_append_columns(
-    old: &[crate::sqlite_util::TableColumnInfo],
-    new: &[crate::sqlite_util::TableColumnInfo],
-) -> bool {
-    new.len() > old.len() && is_same_columns(old, &new[..old.len()])
+fn is_same_table_schema(prev: &TableSchemaInfo, cur: &TableSchemaInfo) -> bool {
+    prev.has_rowid == cur.has_rowid
+        && prev.rootpage == cur.rootpage
+        && is_same_columns(&prev.columns, &cur.columns)
+}
+
+fn is_null_default(def: &Option<String>) -> bool {
+    match def {
+        None => true,
+        Some(v) => {
+            let t = v.trim();
+            t.is_empty() || t.eq_ignore_ascii_case("NULL")
+        }
+    }
+}
+
+fn is_pure_append_null_columns(prev: &TableSchemaInfo, cur: &TableSchemaInfo) -> bool {
+    prev.has_rowid == cur.has_rowid
+        && prev.rootpage == cur.rootpage
+        && cur.columns.len() > prev.columns.len()
+        && is_same_columns(&prev.columns, &cur.columns[..prev.columns.len()])
+        && cur.columns[prev.columns.len()..]
+            .iter()
+            .all(|c| is_null_default(&c.default_value))
 }

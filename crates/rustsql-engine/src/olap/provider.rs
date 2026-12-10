@@ -40,7 +40,7 @@ impl RustSqlTableProvider {
 #[async_trait]
 impl TableProvider for RustSqlTableProvider {
     fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.snapshot.user_schema)
+        Arc::clone(&self.snapshot.olap_schema)
     }
 
     fn table_type(&self) -> TableType {
@@ -65,10 +65,10 @@ impl TableProvider for RustSqlTableProvider {
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let proj_indices: Vec<usize> = match projection {
             Some(p) => p.to_vec(),
-            None => (0..self.snapshot.user_schema.fields().len()).collect(),
+            None => (0..self.snapshot.olap_schema.fields().len()).collect(),
         };
 
-        let projected_schema = Arc::new(self.snapshot.user_schema.project(&proj_indices)?);
+        let projected_schema = Arc::new(self.snapshot.olap_schema.project(&proj_indices)?);
 
         // Segment-level Min/Max ZoneMap pruning using pushed-down filters!
         let eligible_segments: Vec<Arc<SegmentEntry>> = self
@@ -108,14 +108,18 @@ impl TableProvider for RustSqlTableProvider {
             Boundedness::Bounded,
         ));
 
+        // Only push limit into scan when there are no Inexact filters; otherwise an early scan
+        // cutoff could discard matching rows before DataFusion's FilterExec runs.
+        let effective_limit = if filters.is_empty() { limit } else { None };
+
         Ok(Arc::new(RustSqlColumnarExec {
             table_name: self.snapshot.table_name.clone(),
-            user_schema: Arc::clone(&self.snapshot.user_schema),
+            target_schema: Arc::clone(&self.snapshot.olap_schema),
             projected_schema,
             projection: proj_indices,
             part_segments,
             part_deltas,
-            limit,
+            limit: effective_limit,
             properties: props,
         }))
     }
@@ -124,7 +128,7 @@ impl TableProvider for RustSqlTableProvider {
 #[derive(Debug)]
 struct RustSqlColumnarExec {
     table_name: String,
-    user_schema: SchemaRef,
+    target_schema: SchemaRef,
     projected_schema: SchemaRef,
     projection: Vec<usize>,
     part_segments: Vec<Vec<Arc<SegmentEntry>>>,
@@ -196,41 +200,53 @@ impl ExecutionPlan for RustSqlColumnarExec {
             .get(partition)
             .cloned()
             .unwrap_or_default();
-        let user_schema = Arc::clone(&self.user_schema);
+        let target_schema = Arc::clone(&self.target_schema);
         let projected_schema = Arc::clone(&self.projected_schema);
         let projection = self.projection.clone();
         let limit = self.limit;
 
-        // Read assigned segments & deltas for this partition on a streaming task so CPU/IO
-        // stays parallel across partitions without blocking Tokio worker threads.
-        let batches_fut = tokio::task::spawn_blocking(move || -> DfResult<Vec<RecordBatch>> {
-            let mut out = Vec::new();
+        // Stream batches incrementally through a bounded channel so memory usage stays bounded
+        // and early termination (e.g. LIMIT) immediately halts Parquet reading.
+        let (tx, rx) = tokio::sync::mpsc::channel::<DfResult<RecordBatch>>(4);
+        tokio::task::spawn_blocking(move || {
             let mut produced = 0usize;
 
             for seg in segs {
                 if let Some(lim) = limit
                     && produced >= lim
                 {
-                    break;
+                    return;
                 }
-                let batches = seg
-                    .read_projected(&user_schema, &projection)
-                    .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                let batches = match seg.read_projected(&target_schema, &projection) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(DataFusionError::Execution(e.to_string())));
+                        return;
+                    }
+                };
                 for b in batches {
                     let n = b.num_rows();
                     if n == 0 {
                         continue;
                     }
-                    if let Some(lim) = limit
+                    let to_send = if let Some(lim) = limit
                         && produced + n > lim
                     {
                         let keep = lim - produced;
-                        out.push(b.slice(0, keep));
                         produced += keep;
-                        break;
+                        b.slice(0, keep)
+                    } else {
+                        produced += n;
+                        b
+                    };
+                    if tx.blocking_send(Ok(to_send)).is_err() {
+                        return;
                     }
-                    produced += n;
-                    out.push(b);
+                    if let Some(lim) = limit
+                        && produced >= lim
+                    {
+                        return;
+                    }
                 }
             }
 
@@ -238,40 +254,48 @@ impl ExecutionPlan for RustSqlColumnarExec {
                 if let Some(lim) = limit
                     && produced >= lim
                 {
-                    break;
+                    return;
                 }
-                let batch = align_and_filter_batch(
+                let batch = match align_and_filter_batch(
                     &delta.batch,
-                    &user_schema,
+                    &target_schema,
                     &projection,
                     &delta.deleted,
-                )
-                .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(DataFusionError::Execution(e.to_string())));
+                        return;
+                    }
+                };
                 let n = batch.num_rows();
                 if n == 0 {
                     continue;
                 }
-                if let Some(lim) = limit
+                let to_send = if let Some(lim) = limit
                     && produced + n > lim
                 {
                     let keep = lim - produced;
-                    out.push(batch.slice(0, keep));
-                    break;
+                    produced += keep;
+                    batch.slice(0, keep)
+                } else {
+                    produced += n;
+                    batch
+                };
+                if tx.blocking_send(Ok(to_send)).is_err() {
+                    return;
                 }
-                produced += n;
-                out.push(batch);
+                if let Some(lim) = limit
+                    && produced >= lim
+                {
+                    return;
+                }
             }
-
-            Ok(out)
         });
 
-        let batch_stream = stream::once(async move {
-            let batches = batches_fut
-                .await
-                .map_err(|e| DataFusionError::Execution(format!("scan task join error: {e}")))??;
-            Ok::<_, DataFusionError>(stream::iter(batches.into_iter().map(Ok)))
-        })
-        .try_flatten();
+        let batch_stream = stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             projected_schema,
@@ -279,8 +303,6 @@ impl ExecutionPlan for RustSqlColumnarExec {
         )))
     }
 }
-
-use futures::TryStreamExt;
 
 /// Fast ZoneMap pruning: return `false` ONLY when Min/Max stats prove NO row in `seg` can match.
 fn segment_might_match(seg: &SegmentEntry, filters: &[Expr]) -> bool {

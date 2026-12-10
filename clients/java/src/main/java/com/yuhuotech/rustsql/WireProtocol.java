@@ -3,6 +3,7 @@ package com.yuhuotech.rustsql;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
@@ -13,14 +14,14 @@ import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
-import java.io.EOFException;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
-import java.net.URLDecoder;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -48,6 +49,8 @@ import java.util.Properties;
 final class WireProtocol implements AutoCloseable {
     static final int PROTO_VERSION = 1;
     static final int MAX_PAYLOAD_LEN = 64 * 1024 * 1024;
+    static final byte FLAG_COMPRESSED = 0x01;
+    static final byte FLAG_ARROW_IPC = 0x02;
     static final byte FLAG_MORE = 0x04;
 
     static final byte MSG_AUTH_HELLO = 0x01;
@@ -151,10 +154,12 @@ final class WireProtocol implements AutoCloseable {
     private final DataInputStream in;
     private final DataOutputStream out;
     final long sessionId;
-    String database;
+    final String username;
+    volatile String database;
     final byte defaultEngineHint;
-    String lastEngine = "SQLITE";
-    long lastElapsedUs = 0;
+    volatile String lastEngine = "SQLITE";
+    volatile long lastElapsedUs = 0;
+    private volatile int networkTimeoutMs;
     private volatile boolean closed = false;
 
     static DsnConfig parseDsn(String rawUrl, Properties info) throws SQLException {
@@ -180,7 +185,10 @@ final class WireProtocol implements AutoCloseable {
 
         String host = uri.getHost();
         if (host == null || host.isEmpty()) {
-            throw new SQLException("Missing host in RustSQL URL: " + rawUrl, "08001");
+            throw new SQLException("Missing host in RustSQL URL: " + redactUrl(rawUrl), "08001");
+        }
+        if (host.startsWith("[") && host.endsWith("]") && host.length() >= 2) {
+            host = host.substring(1, host.length() - 1);
         }
         int port = uri.getPort() > 0 ? uri.getPort() : 6330;
 
@@ -190,36 +198,31 @@ final class WireProtocol implements AutoCloseable {
         if (rawUserInfo != null && !rawUserInfo.isEmpty()) {
             int colon = rawUserInfo.indexOf(':');
             if (colon >= 0) {
-                String u = urlDecode(rawUserInfo.substring(0, colon));
+                String u = percentDecode(rawUserInfo.substring(0, colon));
                 if (!u.isEmpty()) user = u;
-                password = urlDecode(rawUserInfo.substring(colon + 1));
+                password = percentDecode(rawUserInfo.substring(colon + 1));
             } else {
-                user = urlDecode(rawUserInfo);
+                String u = percentDecode(rawUserInfo);
+                if (!u.isEmpty()) user = u;
             }
         }
 
-        String path = uri.getPath();
+        String rawPath = uri.getRawPath();
         String db = "default";
-        if (path != null && !path.isEmpty()) {
-            String trimmed = path.startsWith("/") ? path.substring(1) : path;
+        if (rawPath != null && !rawPath.isEmpty()) {
+            String trimmed = rawPath.startsWith("/") ? rawPath.substring(1) : rawPath;
             int slash = trimmed.indexOf('/');
             if (slash >= 0) trimmed = trimmed.substring(0, slash);
+            trimmed = percentDecode(trimmed);
             if (!trimmed.isEmpty()) db = trimmed;
         }
 
         Map<String, String> query = parseQuery(uri.getRawQuery());
         int timeoutMs = 10_000;
         if (query.containsKey("timeout_ms")) {
-            try {
-                timeoutMs = Math.max(500, Integer.parseInt(query.get("timeout_ms")));
-            } catch (NumberFormatException ignored) {
-            }
+            timeoutMs = parsePositiveTimeoutMs(query.get("timeout_ms"));
         }
-        byte hint = 0;
         String eng = query.getOrDefault("engine", "auto").toLowerCase(Locale.ROOT);
-        if ("olap".equals(eng)) hint = 1;
-        else if ("sqlite".equals(eng)) hint = 2;
-
         String tlsMode = query.getOrDefault("tls", "off").toLowerCase(Locale.ROOT);
         String caPem = query.get("ca_pem");
 
@@ -236,29 +239,92 @@ final class WireProtocol implements AutoCloseable {
             if (info.getProperty("ca_pem") != null) {
                 caPem = info.getProperty("ca_pem");
             }
+            if (info.getProperty("engine") != null) {
+                eng = info.getProperty("engine").toLowerCase(Locale.ROOT);
+            }
             if (info.getProperty("timeout_ms") != null) {
-                try {
-                    timeoutMs = Math.max(500, Integer.parseInt(info.getProperty("timeout_ms")));
-                } catch (NumberFormatException ignored) {
-                }
+                timeoutMs = parsePositiveTimeoutMs(info.getProperty("timeout_ms"));
             }
         }
 
+        byte hint = parseEngineHint(eng);
+        tlsMode = normalizeTlsMode(tlsMode);
+
         return new DsnConfig(host, port, user, password, db, timeoutMs, hint, tlsMode, caPem);
+    }
+
+    private static int parsePositiveTimeoutMs(String raw) throws SQLException {
+        try {
+            int v = Integer.parseInt(raw.trim());
+            if (v <= 0) {
+                throw new SQLException("timeout_ms must be > 0, got: " + raw, "08001");
+            }
+            return v;
+        } catch (NumberFormatException e) {
+            throw new SQLException("Invalid timeout_ms value: " + raw, "08001", e);
+        }
+    }
+
+    private static byte parseEngineHint(String eng) throws SQLException {
+        switch (eng) {
+            case "":
+            case "auto":
+                return 0;
+            case "olap":
+                return 1;
+            case "sqlite":
+                return 2;
+            default:
+                throw new SQLException("Unsupported RustSQL engine hint: " + eng, "08001");
+        }
+    }
+
+    private static String normalizeTlsMode(String raw) throws SQLException {
+        switch (raw) {
+            case "":
+            case "off":
+            case "false":
+            case "0":
+                return "off";
+            case "require":
+            case "on":
+            case "true":
+            case "1":
+            case "prefer":
+                return "require";
+            case "insecure":
+                return "insecure";
+            default:
+                throw new SQLException("Unsupported RustSQL tls mode: " + raw, "08001");
+        }
+    }
+
+    static String redactUrl(String rawUrl) {
+        if (rawUrl == null) return "";
+        int schemeIdx = rawUrl.indexOf("://");
+        if (schemeIdx < 0) return rawUrl;
+        int authStart = schemeIdx + 3;
+        int slashIdx = rawUrl.indexOf('/', authStart);
+        int qIdx = rawUrl.indexOf('?', authStart);
+        int authorityEnd = rawUrl.length();
+        if (slashIdx >= 0 && slashIdx < authorityEnd) authorityEnd = slashIdx;
+        if (qIdx >= 0 && qIdx < authorityEnd) authorityEnd = qIdx;
+        int atIdx = rawUrl.lastIndexOf('@', authorityEnd - 1);
+        if (atIdx < authStart) return rawUrl;
+        int colonIdx = rawUrl.indexOf(':', authStart);
+        if (colonIdx < 0 || colonIdx > atIdx) return rawUrl;
+        return rawUrl.substring(0, colonIdx + 1) + "***" + rawUrl.substring(atIdx);
     }
 
     static WireProtocol connect(DsnConfig cfg, SSLContext customSslContext) throws SQLException {
         Socket sock = null;
         try {
-            boolean useTls = customSslContext != null
-                    || "require".equals(cfg.tlsMode)
-                    || "on".equals(cfg.tlsMode)
-                    || "true".equals(cfg.tlsMode)
-                    || "insecure".equals(cfg.tlsMode);
+            boolean useTls = customSslContext != null || !"off".equals(cfg.tlsMode);
 
             Socket rawSock = new Socket();
             rawSock.connect(new InetSocketAddress(cfg.host, cfg.port), cfg.timeoutMs);
             rawSock.setTcpNoDelay(true);
+            rawSock.setSoTimeout(cfg.timeoutMs);
             sock = rawSock;
 
             if (useTls) {
@@ -274,6 +340,8 @@ final class WireProtocol implements AutoCloseable {
                 }
                 SSLSocketFactory factory = sslCtx.getSocketFactory();
                 SSLSocket tlsSock = (SSLSocket) factory.createSocket(rawSock, cfg.host, cfg.port, true);
+                tlsSock.setSoTimeout(cfg.timeoutMs);
+                configureTlsSocket(tlsSock, !"insecure".equals(cfg.tlsMode));
                 tlsSock.startHandshake();
                 sock = tlsSock;
             }
@@ -286,6 +354,23 @@ final class WireProtocol implements AutoCloseable {
             closeQuietly(sock);
             throw new SQLNonTransientConnectionException("RustSQL connect failed: " + e.getMessage(), "08001", e);
         }
+    }
+
+    private static void configureTlsSocket(SSLSocket tlsSock, boolean verifyHostname) {
+        List<String> enabled = new ArrayList<>();
+        for (String proto : tlsSock.getSupportedProtocols()) {
+            if ("TLSv1.3".equals(proto) || "TLSv1.2".equals(proto)) {
+                enabled.add(proto);
+            }
+        }
+        if (!enabled.isEmpty()) {
+            tlsSock.setEnabledProtocols(enabled.toArray(new String[0]));
+        }
+        SSLParameters params = tlsSock.getSSLParameters();
+        if (verifyHostname) {
+            params.setEndpointIdentificationAlgorithm("HTTPS");
+        }
+        tlsSock.setSSLParameters(params);
     }
 
     static SSLContext buildSslContextFromCaPem(Path caPemPath) throws Exception {
@@ -323,7 +408,9 @@ final class WireProtocol implements AutoCloseable {
         this.socket = sock;
         this.in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 65536));
         this.out = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream(), 65536));
+        this.username = cfg.username;
         this.defaultEngineHint = cfg.engineHint;
+        this.networkTimeoutMs = cfg.timeoutMs;
 
         // 1. AuthHello (client_caps = 0 -> pure uncompressed stdlib framing)
         ByteArrayOutputStream hello = new ByteArrayOutputStream();
@@ -358,7 +445,7 @@ final class WireProtocol implements AutoCloseable {
         // 4. AuthOk
         Frame ok = readFrame();
         if (ok.msgType == MSG_ERROR) throw decodeError(ok.payload);
-        if (ok.msgType != MSG_AUTH_OK || ok.payload.length < 8) {
+        if (ok.msgType != MSG_AUTH_OK || ok.payload.length < 12) {
             throw new SQLException("Authentication failed (msg=0x" + Integer.toHexString(ok.msgType & 0xFF) + ")", "28000");
         }
         ByteBuffer bb = ByteBuffer.wrap(ok.payload);
@@ -366,51 +453,92 @@ final class WireProtocol implements AutoCloseable {
         this.database = readStr(bb);
     }
 
+    synchronized void setNetworkTimeout(int milliseconds) throws SQLException {
+        ensureOpen();
+        if (milliseconds < 0) {
+            throw new SQLException("Network timeout must be >= 0");
+        }
+        this.networkTimeoutMs = milliseconds;
+        try {
+            socket.setSoTimeout(milliseconds);
+        } catch (IOException e) {
+            close();
+            throw new SQLNonTransientConnectionException("Failed to set network timeout: " + e.getMessage(), "08006", e);
+        }
+    }
+
+    int getNetworkTimeout() {
+        return networkTimeoutMs;
+    }
+
+    private void applyTimeout(int overrideMs) throws IOException {
+        int target = overrideMs > 0 ? overrideMs : networkTimeoutMs;
+        socket.setSoTimeout(target);
+    }
+
+    private void restoreTimeout() {
+        if (!closed) {
+            try {
+                socket.setSoTimeout(networkTimeoutMs);
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
     synchronized void ping(int timeoutSec) throws SQLException {
         ensureOpen();
-        int prevTimeout = 0;
         try {
             if (timeoutSec > 0) {
-                prevTimeout = socket.getSoTimeout();
-                socket.setSoTimeout(timeoutSec * 1000);
+                socket.setSoTimeout((int) Math.min((long) timeoutSec * 1000L, Integer.MAX_VALUE));
+            } else {
+                socket.setSoTimeout(networkTimeoutMs);
             }
             writeFrame(MSG_PING, (byte) 0, new byte[0]);
             Frame f = readFrame();
             if (f.msgType == MSG_ERROR) throw decodeError(f.payload);
             if (f.msgType != MSG_PONG) {
+                close();
                 throw new SQLException("Unexpected ping reply: 0x" + Integer.toHexString(f.msgType & 0xFF));
             }
         } catch (IOException e) {
+            close();
             throw new SQLNonTransientConnectionException("Ping failed: " + e.getMessage(), "08006", e);
         } finally {
-            if (timeoutSec > 0) {
-                try { socket.setSoTimeout(prevTimeout); } catch (IOException ignored) {}
-            }
+            restoreTimeout();
         }
     }
 
     synchronized void useDatabase(String db) throws SQLException {
         ensureOpen();
         try {
+            applyTimeout(0);
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             writeStr(buf, db);
             writeFrame(MSG_USE_DB, (byte) 0, buf.toByteArray());
             Frame f = readFrame();
             if (f.msgType == MSG_ERROR) throw decodeError(f.payload);
-            if (f.msgType != MSG_AUTH_OK || f.payload.length < 8) {
+            if (f.msgType != MSG_AUTH_OK || f.payload.length < 12) {
+                close();
                 throw new SQLException("Unexpected UseDb reply");
             }
             ByteBuffer bb = ByteBuffer.wrap(f.payload);
             bb.getLong(); // sessionId
             this.database = readStr(bb);
         } catch (IOException e) {
+            close();
             throw new SQLNonTransientConnectionException("UseDb failed: " + e.getMessage(), "08006", e);
         }
     }
 
     synchronized QueryResponse query(String sql, List<Object> positionalParams, byte hint) throws SQLException {
+        return query(sql, positionalParams, hint, 0);
+    }
+
+    synchronized QueryResponse query(String sql, List<Object> positionalParams, byte hint, int queryTimeoutSec) throws SQLException {
         ensureOpen();
+        int overrideMs = queryTimeoutSec > 0 ? (int) Math.min((long) queryTimeoutSec * 1000L, Integer.MAX_VALUE) : 0;
         try {
+            applyTimeout(overrideMs);
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             buf.write(hint);
             writeStr(buf, sql);
@@ -418,31 +546,49 @@ final class WireProtocol implements AutoCloseable {
             writeFrame(MSG_QUERY, (byte) 0, buf.toByteArray());
             return readQueryResponse();
         } catch (IOException e) {
+            close();
             throw new SQLNonTransientConnectionException("Query I/O error: " + e.getMessage(), "08006", e);
+        } finally {
+            if (overrideMs > 0) restoreTimeout();
         }
     }
 
     synchronized PreparedInfo prepare(String sql) throws SQLException {
         ensureOpen();
         try {
+            applyTimeout(0);
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             writeStr(buf, sql);
             writeFrame(MSG_PREPARE, (byte) 0, buf.toByteArray());
             Frame f = readFrame();
             if (f.msgType == MSG_ERROR) throw decodeError(f.payload);
             if (f.msgType != MSG_PREPARE_OK || f.payload.length < 8) {
+                close();
                 throw new SQLException("Unexpected Prepare reply");
             }
             ByteBuffer bb = ByteBuffer.wrap(f.payload);
-            return new PreparedInfo(bb.getInt(), bb.getInt());
+            int stmtId = bb.getInt();
+            int paramCount = bb.getInt();
+            if (paramCount < 0) {
+                close();
+                throw new SQLException("Invalid prepared parameter count: " + paramCount);
+            }
+            return new PreparedInfo(stmtId, paramCount);
         } catch (IOException e) {
+            close();
             throw new SQLNonTransientConnectionException("Prepare I/O error: " + e.getMessage(), "08006", e);
         }
     }
 
     synchronized QueryResponse executePrepared(int stmtId, List<Object> positionalParams, byte hint) throws SQLException {
+        return executePrepared(stmtId, positionalParams, hint, 0);
+    }
+
+    synchronized QueryResponse executePrepared(int stmtId, List<Object> positionalParams, byte hint, int queryTimeoutSec) throws SQLException {
         ensureOpen();
+        int overrideMs = queryTimeoutSec > 0 ? (int) Math.min((long) queryTimeoutSec * 1000L, Integer.MAX_VALUE) : 0;
         try {
+            applyTimeout(overrideMs);
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             writeU32(buf, stmtId);
             buf.write(hint);
@@ -450,7 +596,10 @@ final class WireProtocol implements AutoCloseable {
             writeFrame(MSG_EXECUTE, (byte) 0, buf.toByteArray());
             return readQueryResponse();
         } catch (IOException e) {
+            close();
             throw new SQLNonTransientConnectionException("Execute I/O error: " + e.getMessage(), "08006", e);
+        } finally {
+            if (overrideMs > 0) restoreTimeout();
         }
     }
 
@@ -460,27 +609,40 @@ final class WireProtocol implements AutoCloseable {
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             writeU32(buf, stmtId);
             writeFrame(MSG_CLOSE_STMT, (byte) 0, buf.toByteArray());
-        } catch (IOException ignored) {
+        } catch (IOException | SQLException ignored) {
+            close();
         }
     }
 
     synchronized byte[] dumpDatabase() throws SQLException {
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        dumpDatabaseTo(all);
+        return all.toByteArray();
+    }
+
+    synchronized long dumpDatabaseTo(OutputStream dest) throws SQLException {
         ensureOpen();
+        long total = 0L;
         try {
+            applyTimeout(0);
             writeFrame(MSG_DUMP_DB, (byte) 0, new byte[0]);
-            ByteArrayOutputStream all = new ByteArrayOutputStream();
             while (true) {
                 Frame f = readFrame();
                 if (f.msgType == MSG_ERROR) throw decodeError(f.payload);
                 if (f.msgType != MSG_DUMP_CHUNK) {
+                    close();
                     throw new SQLException("Unexpected dump message: 0x" + Integer.toHexString(f.msgType & 0xFF));
                 }
-                all.write(f.payload);
+                if (f.payload.length > 0) {
+                    dest.write(f.payload);
+                    total += f.payload.length;
+                }
                 if ((f.flags & FLAG_MORE) == 0) {
-                    return all.toByteArray();
+                    return total;
                 }
             }
         } catch (IOException e) {
+            close();
             throw new SQLNonTransientConnectionException("DumpDb I/O error: " + e.getMessage(), "08006", e);
         }
     }
@@ -488,56 +650,93 @@ final class WireProtocol implements AutoCloseable {
     private QueryResponse readQueryResponse() throws IOException, SQLException {
         List<ColumnDef> columns = null;
         List<Object[]> rows = new ArrayList<>();
-        while (true) {
-            Frame f = readFrame();
-            ByteBuffer bb = ByteBuffer.wrap(f.payload);
-            if (f.msgType == MSG_RESULT_HEADER) {
-                byte engByte = bb.get();
-                this.lastEngine = engByte == 1 ? "OLAP" : "SQLITE";
-                int colCount = bb.getInt();
-                columns = new ArrayList<>(colCount);
-                for (int i = 0; i < colCount; i++) {
-                    String name = readStr(bb);
-                    String decl = readStr(bb);
-                    columns.add(new ColumnDef(name, decl));
-                }
-            } else if (f.msgType == MSG_ROW_CHUNK) {
-                int rowCount = bb.getInt();
-                int colCount = bb.getInt();
-                for (int r = 0; r < rowCount; r++) {
-                    Object[] row = new Object[colCount];
-                    for (int c = 0; c < colCount; c++) {
-                        row[c] = readValue(bb);
+        try {
+            while (true) {
+                Frame f = readFrame();
+                ByteBuffer bb = ByteBuffer.wrap(f.payload);
+                if (f.msgType == MSG_RESULT_HEADER) {
+                    if (bb.remaining() < 5) {
+                        close();
+                        throw new SQLException("Truncated ResultHeader frame");
                     }
-                    rows.add(row);
+                    byte engByte = bb.get();
+                    this.lastEngine = engByte == 1 ? "OLAP" : "SQLITE";
+                    int colCount = bb.getInt();
+                    if (colCount < 0 || (long) colCount * 8L > bb.remaining()) {
+                        close();
+                        throw new SQLException("Invalid ResultHeader column count: " + colCount);
+                    }
+                    columns = new ArrayList<>(colCount);
+                    for (int i = 0; i < colCount; i++) {
+                        String name = readStr(bb);
+                        String decl = readStr(bb);
+                        columns.add(new ColumnDef(name, decl));
+                    }
+                } else if (f.msgType == MSG_ROW_CHUNK) {
+                    if (bb.remaining() < 8) {
+                        close();
+                        throw new SQLException("Truncated RowChunk frame");
+                    }
+                    int rowCount = bb.getInt();
+                    int colCount = bb.getInt();
+                    if (rowCount < 0 || colCount < 0) {
+                        close();
+                        throw new SQLException("Invalid RowChunk dimensions: " + rowCount + "x" + colCount);
+                    }
+                    if (columns != null && colCount != columns.size()) {
+                        close();
+                        throw new SQLException("RowChunk column count mismatch: " + colCount + " != " + columns.size());
+                    }
+                    if ((long) rowCount * (long) colCount > bb.remaining()) {
+                        close();
+                        throw new SQLException("RowChunk exceeds payload size: " + rowCount + "x" + colCount);
+                    }
+                    for (int r = 0; r < rowCount; r++) {
+                        Object[] row = new Object[colCount];
+                        for (int c = 0; c < colCount; c++) {
+                            row[c] = readValue(bb);
+                        }
+                        rows.add(row);
+                    }
+                } else if (f.msgType == MSG_RESULT_END) {
+                    if (bb.remaining() < 33) {
+                        close();
+                        throw new SQLException("Truncated ResultEnd frame");
+                    }
+                    byte engByte = bb.get();
+                    long affected = bb.getLong();
+                    long lastId = bb.getLong();
+                    bb.getLong(); // totalRows
+                    long elapsedUs = bb.getLong();
+                    this.lastEngine = engByte == 1 ? "OLAP" : "SQLITE";
+                    this.lastElapsedUs = elapsedUs;
+                    boolean hasRs = columns != null;
+                    return new QueryResponse(
+                            hasRs ? columns : List.of(),
+                            rows,
+                            hasRs,
+                            affected,
+                            lastId,
+                            this.lastEngine,
+                            elapsedUs
+                    );
+                } else if (f.msgType == MSG_ERROR) {
+                    throw decodeError(f.payload);
+                } else {
+                    close();
+                    throw new SQLException("Unexpected result message: 0x" + Integer.toHexString(f.msgType & 0xFF));
                 }
-            } else if (f.msgType == MSG_RESULT_END) {
-                byte engByte = bb.get();
-                long affected = bb.getLong();
-                long lastId = bb.getLong();
-                bb.getLong(); // totalRows
-                long elapsedUs = bb.getLong();
-                this.lastEngine = engByte == 1 ? "OLAP" : "SQLITE";
-                this.lastElapsedUs = elapsedUs;
-                boolean hasRs = columns != null;
-                return new QueryResponse(
-                        hasRs ? columns : List.of(),
-                        rows,
-                        hasRs,
-                        affected,
-                        lastId,
-                        this.lastEngine,
-                        elapsedUs
-                );
-            } else if (f.msgType == MSG_ERROR) {
-                throw decodeError(f.payload);
-            } else {
-                throw new SQLException("Unexpected result message: 0x" + Integer.toHexString(f.msgType & 0xFF));
             }
+        } catch (BufferUnderflowException e) {
+            close();
+            throw new SQLException("Truncated wire frame payload", "08006", e);
         }
     }
 
-    private void writeFrame(byte msgType, byte flags, byte[] payload) throws IOException {
+    private void writeFrame(byte msgType, byte flags, byte[] payload) throws IOException, SQLException {
+        if (payload.length > MAX_PAYLOAD_LEN) {
+            throw new SQLException("Outbound frame payload too large: " + payload.length + " > " + MAX_PAYLOAD_LEN);
+        }
         out.write(0x52);
         out.write(0x53);
         out.write(msgType);
@@ -553,12 +752,18 @@ final class WireProtocol implements AutoCloseable {
         byte m0 = in.readByte();
         byte m1 = in.readByte();
         if (m0 != 0x52 || m1 != 0x53) {
+            close();
             throw new SQLException("Bad RustSQL frame magic");
         }
         byte msgType = in.readByte();
         byte flags = in.readByte();
+        if ((flags & (FLAG_COMPRESSED | FLAG_ARROW_IPC)) != 0) {
+            close();
+            throw new SQLException("Unsupported server frame flags: 0x" + Integer.toHexString(flags & 0xFF));
+        }
         int len = in.readInt();
         if (len < 0 || len > MAX_PAYLOAD_LEN) {
+            close();
             throw new SQLException("Frame payload too large: " + len);
         }
         byte[] payload = new byte[len];
@@ -658,22 +863,39 @@ final class WireProtocol implements AutoCloseable {
         }
     }
 
-    private static String readStr(ByteBuffer bb) {
+    private static String readStr(ByteBuffer bb) throws SQLException {
+        if (bb.remaining() < 4) {
+            throw new SQLException("Truncated string length in wire frame");
+        }
         int len = bb.getInt();
+        if (len < 0 || len > bb.remaining()) {
+            throw new SQLException("Invalid string length in wire frame: " + len);
+        }
         byte[] b = new byte[len];
         bb.get(b);
         return new String(b, StandardCharsets.UTF_8);
     }
 
     private static Object readValue(ByteBuffer bb) throws SQLException {
+        if (bb.remaining() < 1) {
+            throw new SQLException("Truncated value tag in wire frame");
+        }
         byte tag = bb.get();
         switch (tag) {
             case 0: return null;
-            case 1: return bb.getLong();
-            case 2: return Double.longBitsToDouble(bb.getLong());
+            case 1:
+                if (bb.remaining() < 8) throw new SQLException("Truncated int64 value in wire frame");
+                return bb.getLong();
+            case 2:
+                if (bb.remaining() < 8) throw new SQLException("Truncated float64 value in wire frame");
+                return Double.longBitsToDouble(bb.getLong());
             case 3: return readStr(bb);
             case 4: {
+                if (bb.remaining() < 4) throw new SQLException("Truncated blob length in wire frame");
                 int len = bb.getInt();
+                if (len < 0 || len > bb.remaining()) {
+                    throw new SQLException("Invalid blob length in wire frame: " + len);
+                }
                 byte[] b = new byte[len];
                 bb.get(b);
                 return b;
@@ -690,7 +912,14 @@ final class WireProtocol implements AutoCloseable {
         ByteBuffer bb = ByteBuffer.wrap(payload);
         int code = bb.getInt();
         int sqliteCode = bb.getInt();
-        String msg = bb.remaining() >= 4 ? readStr(bb) : "RustSQL error";
+        String msg = "RustSQL error";
+        if (bb.remaining() >= 4) {
+            try {
+                msg = readStr(bb);
+            } catch (SQLException ignored) {
+                msg = "RustSQL error (malformed error message)";
+            }
+        }
         int base = sqliteCode & 0xFF;
         if (base == 19) {
             return new SQLIntegrityConstraintViolationException(msg, "23000", sqliteCode);
@@ -704,19 +933,40 @@ final class WireProtocol implements AutoCloseable {
         return new SQLException(msg, "HY000", sqliteCode != 0 ? sqliteCode : code);
     }
 
-    private static String urlDecode(String s) {
-        return URLDecoder.decode(s, StandardCharsets.UTF_8);
+    static String percentDecode(String s) throws SQLException {
+        if (s == null || s.indexOf('%') < 0) {
+            return s == null ? "" : s;
+        }
+        byte[] raw = s.getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(raw.length);
+        for (int i = 0; i < raw.length; i++) {
+            if (raw[i] == '%') {
+                if (i + 2 >= raw.length) {
+                    throw new SQLException("Invalid percent-encoding in URL: " + s, "08001");
+                }
+                int hi = Character.digit((char) (raw[i + 1] & 0xFF), 16);
+                int lo = Character.digit((char) (raw[i + 2] & 0xFF), 16);
+                if (hi < 0 || lo < 0) {
+                    throw new SQLException("Invalid percent-encoding in URL: " + s, "08001");
+                }
+                out.write((hi << 4) | lo);
+                i += 2;
+            } else {
+                out.write(raw[i]);
+            }
+        }
+        return out.toString(StandardCharsets.UTF_8);
     }
 
-    private static Map<String, String> parseQuery(String rawQuery) {
+    private static Map<String, String> parseQuery(String rawQuery) throws SQLException {
         Map<String, String> map = new LinkedHashMap<>();
         if (rawQuery == null || rawQuery.isEmpty()) return map;
         for (String pair : rawQuery.split("&")) {
             int eq = pair.indexOf('=');
             if (eq >= 0) {
-                map.put(urlDecode(pair.substring(0, eq)), urlDecode(pair.substring(eq + 1)));
+                map.put(percentDecode(pair.substring(0, eq)), percentDecode(pair.substring(eq + 1)));
             } else if (!pair.isEmpty()) {
-                map.put(urlDecode(pair), "");
+                map.put(percentDecode(pair), "");
             }
         }
         return map;

@@ -9,6 +9,7 @@ rustsql-common = { workspace = true }
 rustsql-engine = { workspace = true }
 rusqlite = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 bytes = { workspace = true }
 rand = { workspace = true }
 tracing = { workspace = true }

@@ -6,6 +6,6 @@
   "types": "./index.d.ts",
   "description": "Zero-dependency native Node.js client for RustSQL (rustsql://)",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.5.0"
   }
 }

@@ -3,9 +3,11 @@ package com.yuhuotech.rustsql;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.Reader;
 import java.math.BigDecimal;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.sql.Array;
 import java.sql.BatchUpdateException;
 import java.sql.Blob;
@@ -28,6 +30,8 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
@@ -67,8 +71,8 @@ final class RustSqlPreparedStatement extends RustSqlStatement implements Prepare
     public ResultSet executeQuery() throws SQLException {
         ensureOpen();
         conn.ensureTransactionIfNeeded(sql);
-        WireProtocol.QueryResponse resp = conn.wire().executePrepared(stmtId, params, conn.wire().defaultEngineHint);
-        applyResponse(resp);
+        WireProtocol.QueryResponse resp = conn.wire().executePrepared(stmtId, params, conn.wire().defaultEngineHint, queryTimeout);
+        applyResponse(resp, sql);
         if (currentResultSet == null) {
             return new RustSqlResultSet(this, List.of(), List.of());
         }
@@ -84,8 +88,8 @@ final class RustSqlPreparedStatement extends RustSqlStatement implements Prepare
     public long executeLargeUpdate() throws SQLException {
         ensureOpen();
         conn.ensureTransactionIfNeeded(sql);
-        WireProtocol.QueryResponse resp = conn.wire().executePrepared(stmtId, params, conn.wire().defaultEngineHint);
-        applyResponse(resp);
+        WireProtocol.QueryResponse resp = conn.wire().executePrepared(stmtId, params, conn.wire().defaultEngineHint, queryTimeout);
+        applyResponse(resp, sql);
         return Math.max(0L, resp.rowsAffected);
     }
 
@@ -93,8 +97,8 @@ final class RustSqlPreparedStatement extends RustSqlStatement implements Prepare
     public boolean execute() throws SQLException {
         ensureOpen();
         conn.ensureTransactionIfNeeded(sql);
-        WireProtocol.QueryResponse resp = conn.wire().executePrepared(stmtId, params, conn.wire().defaultEngineHint);
-        applyResponse(resp);
+        WireProtocol.QueryResponse resp = conn.wire().executePrepared(stmtId, params, conn.wire().defaultEngineHint, queryTimeout);
+        applyResponse(resp, sql);
         return resp.hasResultSet;
     }
 
@@ -113,14 +117,17 @@ final class RustSqlPreparedStatement extends RustSqlStatement implements Prepare
     @Override
     public int[] executeBatch() throws SQLException {
         ensureOpen();
+        if (paramBatches.isEmpty()) {
+            return new int[0];
+        }
         conn.ensureTransactionIfNeeded(sql);
         int[] counts = new int[paramBatches.size()];
         for (int i = 0; i < paramBatches.size(); i++) {
             try {
                 WireProtocol.QueryResponse resp = conn.wire().executePrepared(
-                        stmtId, paramBatches.get(i), conn.wire().defaultEngineHint
+                        stmtId, paramBatches.get(i), conn.wire().defaultEngineHint, queryTimeout
                 );
-                applyResponse(resp);
+                applyResponse(resp, sql);
                 counts[i] = (int) Math.max(0L, resp.rowsAffected);
             } catch (SQLException e) {
                 int[] partial = new int[i];
@@ -162,11 +169,36 @@ final class RustSqlPreparedStatement extends RustSqlStatement implements Prepare
     @Override public void setNString(int i, String x) throws SQLException { setParam(i, x); }
     @Override public void setBytes(int i, byte[] x) throws SQLException { setParam(i, x); }
     @Override public void setDate(int i, Date x) throws SQLException { setParam(i, x == null ? null : x.toString()); }
-    @Override public void setDate(int i, Date x, Calendar cal) throws SQLException { setDate(i, x); }
+    @Override
+    public void setDate(int i, Date x, Calendar cal) throws SQLException {
+        if (x == null) { setParam(i, null); return; }
+        if (cal == null || cal.getTimeZone() == null) { setDate(i, x); return; }
+        ZonedDateTime zdt = Instant.ofEpochMilli(x.getTime()).atZone(cal.getTimeZone().toZoneId());
+        setParam(i, zdt.toLocalDate().toString());
+    }
     @Override public void setTime(int i, Time x) throws SQLException { setParam(i, x == null ? null : x.toString()); }
-    @Override public void setTime(int i, Time x, Calendar cal) throws SQLException { setTime(i, x); }
+    @Override
+    public void setTime(int i, Time x, Calendar cal) throws SQLException {
+        if (x == null) { setParam(i, null); return; }
+        if (cal == null || cal.getTimeZone() == null) { setTime(i, x); return; }
+        ZonedDateTime zdt = Instant.ofEpochMilli(x.getTime()).atZone(cal.getTimeZone().toZoneId());
+        setParam(i, zdt.toLocalTime().format(DateTimeFormatter.ofPattern("HH:mm:ss")));
+    }
     @Override public void setTimestamp(int i, Timestamp x) throws SQLException { setParam(i, x == null ? null : x.toString()); }
-    @Override public void setTimestamp(int i, Timestamp x, Calendar cal) throws SQLException { setTimestamp(i, x); }
+    @Override
+    public void setTimestamp(int i, Timestamp x, Calendar cal) throws SQLException {
+        if (x == null) { setParam(i, null); return; }
+        if (cal == null || cal.getTimeZone() == null) { setTimestamp(i, x); return; }
+        ZonedDateTime zdt = x.toInstant().atZone(cal.getTimeZone().toZoneId());
+        String base = zdt.toLocalDateTime().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+        int nanos = x.getNanos();
+        if (nanos != 0) {
+            String frac = String.format("%09d", nanos).replaceAll("0+$", "");
+            setParam(i, base + "." + frac);
+        } else {
+            setParam(i, base);
+        }
+    }
     @Override public void setURL(int i, URL x) throws SQLException { setParam(i, x == null ? null : x.toString()); }
 
     @Override
@@ -221,10 +253,19 @@ final class RustSqlPreparedStatement extends RustSqlStatement implements Prepare
 
     @Override public void setBinaryStream(int i, InputStream x, int length) throws SQLException { setBinaryStream(i, x, (long) length); }
     @Override public void setBinaryStream(int i, InputStream x) throws SQLException { setBinaryStream(i, x, -1L); }
-    @Override public void setAsciiStream(int i, InputStream x, int length) throws SQLException { setBinaryStream(i, x, (long) length); }
-    @Override public void setAsciiStream(int i, InputStream x, long length) throws SQLException { setBinaryStream(i, x, length); }
-    @Override public void setAsciiStream(int i, InputStream x) throws SQLException { setBinaryStream(i, x, -1L); }
-    @Override @SuppressWarnings("deprecation") public void setUnicodeStream(int i, InputStream x, int length) throws SQLException { setBinaryStream(i, x, (long) length); }
+    @Override public void setAsciiStream(int i, InputStream x, int length) throws SQLException { setAsciiStream(i, x, (long) length); }
+    @Override
+    public void setAsciiStream(int i, InputStream x, long length) throws SQLException {
+        if (x == null) { setParam(i, null); return; }
+        setCharacterStream(i, new InputStreamReader(x, StandardCharsets.US_ASCII), length);
+    }
+    @Override public void setAsciiStream(int i, InputStream x) throws SQLException { setAsciiStream(i, x, -1L); }
+    @Override
+    @SuppressWarnings("deprecation")
+    public void setUnicodeStream(int i, InputStream x, int length) throws SQLException {
+        if (x == null) { setParam(i, null); return; }
+        setCharacterStream(i, new InputStreamReader(x, StandardCharsets.UTF_8), (long) length);
+    }
 
     @Override
     public void setCharacterStream(int i, Reader reader, long length) throws SQLException {

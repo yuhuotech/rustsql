@@ -7,6 +7,7 @@ pub enum TlsMode {
     Off,
     Prefer,
     Require,
+    Insecure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +55,8 @@ impl Dsn {
             .split('/')
             .next()
             .filter(|s| !s.is_empty())
-            .unwrap_or("default")
-            .to_string();
+            .map(percent_decode_simple)
+            .unwrap_or_else(|| "default".to_string());
 
         let mut tls = TlsMode::Off;
         let mut timeout_ms = 10_000u64;
@@ -64,22 +65,36 @@ impl Dsn {
         for (k, v) in url.query_pairs() {
             match k.as_ref() {
                 "tls" => {
-                    tls = match v.as_ref() {
-                        "require" | "true" | "1" => TlsMode::Require,
+                    tls = match v.to_ascii_lowercase().as_str() {
+                        "require" | "true" | "1" | "on" => TlsMode::Require,
                         "prefer" => TlsMode::Prefer,
-                        _ => TlsMode::Off,
+                        "insecure" => TlsMode::Insecure,
+                        "" | "off" | "false" | "0" => TlsMode::Off,
+                        other => {
+                            return Err(RustSqlError::Config(format!(
+                                "invalid tls mode '{other}': expected off|prefer|require|insecure"
+                            )));
+                        }
                     };
                 }
                 "timeout_ms" => {
                     timeout_ms = v
                         .parse()
                         .map_err(|_| RustSqlError::Config(format!("invalid timeout_ms: {v}")))?;
+                    if timeout_ms == 0 {
+                        return Err(RustSqlError::Config("timeout_ms must be > 0".to_string()));
+                    }
                 }
                 "engine" => {
                     engine_hint = match v.to_ascii_lowercase().as_str() {
                         "olap" => EngineHint::Olap,
                         "sqlite" => EngineHint::Sqlite,
-                        _ => EngineHint::Auto,
+                        "" | "auto" => EngineHint::Auto,
+                        other => {
+                            return Err(RustSqlError::Config(format!(
+                                "invalid engine hint '{other}': expected auto|olap|sqlite"
+                            )));
+                        }
                     };
                 }
                 _ => {}
@@ -108,14 +123,14 @@ fn percent_decode_simple(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-                && let Ok(val) = u8::from_str_radix(hex_str, 16)
-            {
-                out.push(val);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -141,5 +156,10 @@ mod tests {
         assert_eq!(dsn.tls, TlsMode::Require);
         assert_eq!(dsn.timeout_ms, 3000);
         assert_eq!(dsn.engine_hint, EngineHint::Olap);
+
+        let insecure = Dsn::parse("rustsql://127.0.0.1/my%5Fdb?tls=insecure").unwrap();
+        assert_eq!(insecure.tls, TlsMode::Insecure);
+        assert_eq!(insecure.database, "my_db");
+        assert!(Dsn::parse("rustsql://127.0.0.1/default?tls=bogus").is_err());
     }
 }

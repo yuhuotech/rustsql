@@ -1,13 +1,14 @@
 use crate::columnar::ColumnarStore;
 use crate::olap::provider::RustSqlTableProvider;
-use crate::olap::sqlite_udfs::register_sqlite_udfs;
+use crate::olap::sqlite_udfs::build_sqlite_udfs;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch,
-    StringArray, StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, BinaryArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray,
+    RecordBatch, StringArray, StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::logical_expr::{AggregateUDF, ScalarUDF};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use rustsql_common::{
     ColumnMeta, EngineKind, OlapConfig, QueryResult, Result, RustSqlError, SqlValue,
@@ -20,6 +21,8 @@ pub struct OlapEngine {
     cfg: OlapConfig,
     runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
     target_partitions: usize,
+    scalar_udfs: Vec<ScalarUDF>,
+    agg_udfs: Vec<AggregateUDF>,
 }
 
 impl OlapEngine {
@@ -43,11 +46,24 @@ impl OlapEngine {
             .build_arc()
             .map_err(|e| RustSqlError::Olap(format!("failed to build DataFusion runtime: {e}")))?;
 
+        let (scalar_udfs, agg_udfs) = build_sqlite_udfs();
+
         Ok(Self {
             cfg,
             runtime_env,
             target_partitions,
+            scalar_udfs,
+            agg_udfs,
         })
+    }
+
+    fn register_cached_udfs(&self, ctx: &SessionContext) {
+        for u in &self.scalar_udfs {
+            ctx.register_udf(u.clone());
+        }
+        for a in &self.agg_udfs {
+            ctx.register_udaf(a.clone());
+        }
     }
 
     pub fn min_rows_for_olap(&self) -> u64 {
@@ -67,7 +83,7 @@ impl OlapEngine {
             .with_batch_size(16384);
 
         let ctx = SessionContext::new_with_config_rt(session_cfg, Arc::clone(&self.runtime_env));
-        register_sqlite_udfs(&ctx);
+        self.register_cached_udfs(&ctx);
 
         // Register snapshots for all referenced tables (or all ready tables if unspecified)
         if referenced_tables.is_empty() {
@@ -75,7 +91,7 @@ impl OlapEngine {
                 if snap.columnar_ready {
                     let provider =
                         Arc::new(RustSqlTableProvider::new(snap, self.target_partitions));
-                    let _ = ctx.register_table(&name, provider);
+                    let _ = ctx.register_table(name, provider);
                 }
             }
         } else {
@@ -90,8 +106,8 @@ impl OlapEngine {
                     )));
                 }
                 let provider = Arc::new(RustSqlTableProvider::new(snap, self.target_partitions));
-                // Register under lowercase key (DataFusion normalizes unquoted SQL identifiers to lowercase)
-                ctx.register_table(&tbl_name.to_ascii_lowercase(), provider)
+                // Register under lowercase key (DataFusion normalizes SQL identifiers to lowercase)
+                ctx.register_table(tbl_name.to_ascii_lowercase(), provider)
                     .map_err(|e| RustSqlError::Olap(format!("register table error: {e}")))?;
             }
         }
@@ -156,7 +172,7 @@ impl OlapEngine {
             .with_batch_size(16384);
 
         let ctx = SessionContext::new_with_config_rt(session_cfg, Arc::clone(&self.runtime_env));
-        register_sqlite_udfs(&ctx);
+        self.register_cached_udfs(&ctx);
 
         for tbl_name in referenced_tables {
             let tbl = store.get_table(tbl_name).ok_or_else(|| {
@@ -169,7 +185,7 @@ impl OlapEngine {
                 )));
             }
             let provider = Arc::new(RustSqlTableProvider::new(snap, self.target_partitions));
-            ctx.register_table(&tbl_name.to_ascii_lowercase(), provider)
+            ctx.register_table(tbl_name.to_ascii_lowercase(), provider)
                 .map_err(|e| RustSqlError::Olap(format!("register table error: {e}")))?;
         }
 

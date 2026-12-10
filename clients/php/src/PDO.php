@@ -97,7 +97,8 @@ class PDO
             $this->wire = new WireClient($dsn, $username, $password, $wireOpts);
         } else {
             $this->isRemote = false;
-            $localDsn = str_contains($dsn, ':') && !str_starts_with($dsn, ':memory:')
+            $lowerDsn = strtolower($dsn);
+            $localDsn = (str_starts_with($lowerDsn, 'sqlite:') || str_starts_with($lowerDsn, 'sqlite2:'))
                 ? $dsn
                 : 'sqlite:' . $dsn;
             $pdoOpts = [];
@@ -382,10 +383,25 @@ class PDO
     {
         if (!$this->isRemote) {
             assert($this->localPdo !== null);
-            $escaped = str_replace("'", "''", $destPath);
-            $this->localPdo->exec("VACUUM INTO '{$escaped}'");
-            $sz = @filesize($destPath);
-            return $sz === false ? 0 : $sz;
+            $tmpPath = $destPath . '.rustsql.' . getmypid() . '.' . bin2hex(random_bytes(8)) . '.tmp';
+            $escaped = str_replace("'", "''", $tmpPath);
+            $moved = false;
+            try {
+                $this->localPdo->exec("VACUUM INTO '{$escaped}'");
+                $sz = @filesize($tmpPath);
+                if ($sz === false) {
+                    throw new Exception("Failed reading temporary backup file: {$tmpPath}");
+                }
+                if (!@rename($tmpPath, $destPath)) {
+                    throw new Exception("Failed moving local backup file into place: {$destPath}");
+                }
+                $moved = true;
+                return $sz;
+            } finally {
+                if (!$moved) {
+                    @unlink($tmpPath);
+                }
+            }
         }
         assert($this->wire !== null);
         return $this->wire->backup($destPath);

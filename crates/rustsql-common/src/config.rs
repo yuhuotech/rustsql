@@ -48,10 +48,62 @@ impl Config {
                     .to_string(),
             ));
         }
+        if self.server.max_connections == 0 {
+            return Err(RustSqlError::Config(
+                "server.max_connections must be >= 1".to_string(),
+            ));
+        }
+        let default_db = self.server.default_database.trim();
+        if default_db.is_empty()
+            || default_db.len() > 64
+            || !default_db
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(RustSqlError::Config(format!(
+                "invalid server.default_database '{}'",
+                self.server.default_database
+            )));
+        }
         if self.sqlite.read_pool_size == 0 {
             return Err(RustSqlError::Config(
                 "sqlite.read_pool_size must be >= 1".to_string(),
             ));
+        }
+        if self.sqlite.group_commit_max_batch == 0 {
+            return Err(RustSqlError::Config(
+                "sqlite.group_commit_max_batch must be >= 1".to_string(),
+            ));
+        }
+        if !matches!(
+            self.sqlite.synchronous.to_ascii_uppercase().as_str(),
+            "OFF" | "NORMAL" | "FULL" | "EXTRA"
+        ) {
+            return Err(RustSqlError::Config(format!(
+                "invalid sqlite.synchronous '{}': expected OFF, NORMAL, FULL, or EXTRA",
+                self.sqlite.synchronous
+            )));
+        }
+        if self.columnar.flush_max_rows == 0 {
+            return Err(RustSqlError::Config(
+                "columnar.flush_max_rows must be >= 1".to_string(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.columnar.compact_delete_ratio)
+            || self.columnar.compact_delete_ratio <= 0.0
+        {
+            return Err(RustSqlError::Config(
+                "columnar.compact_delete_ratio must be in (0.0, 1.0]".to_string(),
+            ));
+        }
+        if !matches!(
+            self.columnar.compression.to_ascii_lowercase().as_str(),
+            "zstd" | "lz4" | "snappy" | "none" | "uncompressed"
+        ) {
+            return Err(RustSqlError::Config(format!(
+                "invalid columnar.compression '{}': expected zstd, lz4, snappy, or none",
+                self.columnar.compression
+            )));
         }
         if self.tls.enabled && (self.tls.cert_path.is_empty() || self.tls.key_path.is_empty()) {
             return Err(RustSqlError::Config(

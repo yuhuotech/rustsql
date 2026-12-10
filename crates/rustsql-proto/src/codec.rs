@@ -91,8 +91,7 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
     }
 
     let decoded_payload = if flags & FLAG_COMPRESSED != 0 {
-        zstd::stream::decode_all(payload.as_slice())
-            .map_err(|e| RustSqlError::Protocol(format!("zstd decompress failed: {e}")))?
+        decompress_zstd_bounded(&payload, MAX_PAYLOAD_LEN)?
     } else {
         payload
     };
@@ -298,6 +297,12 @@ fn decode_payload(msg_type: MsgType, flags: u8, data: &[u8]) -> Result<Message> 
         MsgType::ResultHeader => {
             let engine = EngineKind::from_u8(get_u8(&mut cur)?);
             let col_count = get_u32(&mut cur)? as usize;
+            // Each ColumnDef requires at least 8 bytes (two u32 lengths)
+            if col_count > cur.len() / 8 {
+                return Err(RustSqlError::Protocol(format!(
+                    "ResultHeader col_count {col_count} exceeds frame bounds"
+                )));
+            }
             let mut columns = Vec::with_capacity(col_count);
             for _ in 0..col_count {
                 let name = get_str(&mut cur)?;
@@ -316,6 +321,15 @@ fn decode_payload(msg_type: MsgType, flags: u8, data: &[u8]) -> Result<Message> 
             } else {
                 let row_count = get_u32(&mut cur)? as usize;
                 let col_count = get_u32(&mut cur)? as usize;
+                // Each cell takes at least 1 byte (type tag)
+                let min_bytes = row_count.checked_mul(col_count).ok_or_else(|| {
+                    RustSqlError::Protocol("RowChunk dimensions overflow".to_string())
+                })?;
+                if min_bytes > cur.len() {
+                    return Err(RustSqlError::Protocol(format!(
+                        "RowChunk cells ({row_count}x{col_count}) exceed frame bounds"
+                    )));
+                }
                 let mut rows = Vec::with_capacity(row_count);
                 for _ in 0..row_count {
                     let mut row = Vec::with_capacity(col_count);
@@ -508,6 +522,12 @@ fn get_params(cur: &mut &[u8]) -> Result<QueryParams> {
         0 => Ok(QueryParams::None),
         1 => {
             let count = get_u32(cur)? as usize;
+            // Each positional value requires at least 1 byte (type tag)
+            if count > cur.len() {
+                return Err(RustSqlError::Protocol(format!(
+                    "positional param count {count} exceeds frame bounds"
+                )));
+            }
             let mut vals = Vec::with_capacity(count);
             for _ in 0..count {
                 vals.push(get_value(cur)?);
@@ -516,6 +536,12 @@ fn get_params(cur: &mut &[u8]) -> Result<QueryParams> {
         }
         2 => {
             let count = get_u32(cur)? as usize;
+            // Each named param requires at least 4-byte name len + 1-byte value tag
+            if count > cur.len() / 5 {
+                return Err(RustSqlError::Protocol(format!(
+                    "named param count {count} exceeds frame bounds"
+                )));
+            }
             let mut pairs = Vec::with_capacity(count);
             for _ in 0..count {
                 let k = get_str(cur)?;
@@ -528,6 +554,23 @@ fn get_params(cur: &mut &[u8]) -> Result<QueryParams> {
             "invalid param mode: {other}"
         ))),
     }
+}
+
+fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|e| RustSqlError::Protocol(format!("zstd decoder init failed: {e}")))?;
+    let mut limited = decoder.take((max_bytes as u64).saturating_add(1));
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| RustSqlError::Protocol(format!("zstd decompress failed: {e}")))?;
+    if out.len() > max_bytes {
+        return Err(RustSqlError::Protocol(format!(
+            "decompressed zstd payload exceeds limit {max_bytes}"
+        )));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -559,5 +602,33 @@ mod tests {
         let mut slice = buf.as_slice();
         let decoded = read_message(&mut slice).await.unwrap().unwrap();
         assert_eq!(decoded, original);
+    }
+
+    #[tokio::test]
+    async fn reject_malicious_counts_and_zstd_bomb() {
+        // 1. Forged ResultHeader claiming 0xFFFF_FFFF columns in 5-byte payload
+        let mut frame = vec![0x52, 0x53, MsgType::ResultHeader as u8, 0, 0, 0, 0, 5];
+        frame.push(0); // engine
+        frame.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut slice = frame.as_slice();
+        assert!(read_message(&mut slice).await.is_err());
+
+        // 2. Forged Query with 0xFFFF_FFFF positional params
+        let mut qframe = vec![0x52, 0x53, MsgType::Query as u8, 0, 0, 0, 0, 10];
+        qframe.push(0); // hint
+        qframe.extend_from_slice(&0u32.to_be_bytes()); // empty sql
+        qframe.push(1); // positional
+        qframe.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut slice = qframe.as_slice();
+        assert!(read_message(&mut slice).await.is_err());
+
+        // 3. Zstd decompression limit enforcement
+        let raw = vec![b'A'; 64 * 1024];
+        let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+        assert!(decompress_zstd_bounded(&compressed, 1024).is_err());
+        assert_eq!(
+            decompress_zstd_bounded(&compressed, 64 * 1024).unwrap().len(),
+            64 * 1024
+        );
     }
 }

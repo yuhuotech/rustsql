@@ -18,6 +18,7 @@ class RustSqlStatement implements Statement {
     protected ResultSet currentResultSet;
     protected long currentUpdateCount = -1;
     protected long lastInsertRowid = 0;
+    protected boolean hasGeneratedKey = false;
     protected boolean closed = false;
     protected int maxRows = 0;
     protected int queryTimeout = 0;
@@ -33,7 +34,12 @@ class RustSqlStatement implements Statement {
         if (conn.isClosed()) throw new SQLException("Connection is closed", "08003");
     }
 
-    protected void applyResponse(WireProtocol.QueryResponse resp) {
+    protected void applyResponse(WireProtocol.QueryResponse resp, String sql) throws SQLException {
+        if (this.currentResultSet != null) {
+            this.currentResultSet.close();
+            this.currentResultSet = null;
+        }
+        conn.updateTxStateAfterSql(sql);
         if (resp.hasResultSet) {
             List<Object[]> rows = resp.rows;
             if (maxRows > 0 && rows.size() > maxRows) {
@@ -41,19 +47,43 @@ class RustSqlStatement implements Statement {
             }
             this.currentResultSet = new RustSqlResultSet(this, resp.columns, rows);
             this.currentUpdateCount = -1;
+            this.lastInsertRowid = 0;
+            this.hasGeneratedKey = false;
         } else {
             this.currentResultSet = null;
             this.currentUpdateCount = resp.rowsAffected;
             this.lastInsertRowid = resp.lastInsertRowid;
+            this.hasGeneratedKey = resp.rowsAffected > 0 && isInsertLikeSql(sql);
         }
+    }
+
+    private static boolean isInsertLikeSql(String sql) {
+        if (sql == null) return false;
+        int i = 0;
+        int n = sql.length();
+        while (i < n) {
+            while (i < n && Character.isWhitespace(sql.charAt(i))) i++;
+            if (i + 1 < n && sql.charAt(i) == '-' && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < n && sql.charAt(i) != '\n') i++;
+            } else if (i + 1 < n && sql.charAt(i) == '/' && sql.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < n && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) i++;
+                i = (i + 1 < n) ? i + 2 : n;
+            } else {
+                break;
+            }
+        }
+        String up = sql.substring(i).toUpperCase(java.util.Locale.ROOT);
+        return up.startsWith("INSERT") || up.startsWith("REPLACE");
     }
 
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
         ensureOpen();
         conn.ensureTransactionIfNeeded(sql);
-        WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint);
-        applyResponse(resp);
+        WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint, queryTimeout);
+        applyResponse(resp, sql);
         if (currentResultSet == null) {
             return new RustSqlResultSet(this, List.of(), List.of());
         }
@@ -69,8 +99,8 @@ class RustSqlStatement implements Statement {
     public long executeLargeUpdate(String sql) throws SQLException {
         ensureOpen();
         conn.ensureTransactionIfNeeded(sql);
-        WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint);
-        applyResponse(resp);
+        WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint, queryTimeout);
+        applyResponse(resp, sql);
         return Math.max(0L, resp.rowsAffected);
     }
 
@@ -78,8 +108,8 @@ class RustSqlStatement implements Statement {
     public boolean execute(String sql) throws SQLException {
         ensureOpen();
         conn.ensureTransactionIfNeeded(sql);
-        WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint);
-        applyResponse(resp);
+        WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint, queryTimeout);
+        applyResponse(resp, sql);
         return resp.hasResultSet;
     }
 
@@ -124,7 +154,7 @@ class RustSqlStatement implements Statement {
     public ResultSet getGeneratedKeys() throws SQLException {
         ensureOpen();
         List<WireProtocol.ColumnDef> cols = List.of(new WireProtocol.ColumnDef("last_insert_rowid()", "INTEGER"));
-        List<Object[]> rows = lastInsertRowid > 0
+        List<Object[]> rows = hasGeneratedKey
                 ? List.<Object[]>of(new Object[]{lastInsertRowid})
                 : List.of();
         return new RustSqlResultSet(this, cols, rows);

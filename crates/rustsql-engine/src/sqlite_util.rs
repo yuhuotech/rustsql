@@ -176,14 +176,7 @@ fn query_rows_with_params(
         QueryParams::Named(pairs) => {
             let normalized: Vec<(String, SqlParamRef<'_>)> = pairs
                 .iter()
-                .map(|(k, v)| {
-                    let key = if k.starts_with(':') || k.starts_with('@') || k.starts_with('$') {
-                        k.clone()
-                    } else {
-                        format!(":{k}")
-                    };
-                    (key, SqlParamRef(v))
-                })
+                .map(|(k, v)| (resolve_named_param_key(stmt, k), SqlParamRef(v)))
                 .collect();
             let named_refs: Vec<(&str, &dyn ToSql)> = normalized
                 .iter()
@@ -209,14 +202,7 @@ fn exec_with_params(stmt: &mut rusqlite::Statement<'_>, params: &QueryParams) ->
         QueryParams::Named(pairs) => {
             let normalized: Vec<(String, SqlParamRef<'_>)> = pairs
                 .iter()
-                .map(|(k, v)| {
-                    let key = if k.starts_with(':') || k.starts_with('@') || k.starts_with('$') {
-                        k.clone()
-                    } else {
-                        format!(":{k}")
-                    };
-                    (key, SqlParamRef(v))
-                })
+                .map(|(k, v)| (resolve_named_param_key(stmt, k), SqlParamRef(v)))
                 .collect();
             let named_refs: Vec<(&str, &dyn ToSql)> = normalized
                 .iter()
@@ -225,6 +211,20 @@ fn exec_with_params(stmt: &mut rusqlite::Statement<'_>, params: &QueryParams) ->
             stmt.execute(named_refs.as_slice()).map_err(map_sqlite_err)
         }
     }
+}
+
+/// Resolve a named parameter key against the prepared statement so bare keys match `:k`, `@k`, or `$k`.
+fn resolve_named_param_key(stmt: &rusqlite::Statement<'_>, key: &str) -> String {
+    if key.starts_with(':') || key.starts_with('@') || key.starts_with('$') {
+        return key.to_string();
+    }
+    for prefix in [':', '@', '$'] {
+        let candidate = format!("{prefix}{key}");
+        if matches!(stmt.parameter_index(&candidate), Ok(Some(_))) {
+            return candidate;
+        }
+    }
+    format!(":{key}")
 }
 
 fn extract_row(row: &rusqlite::Row<'_>, col_count: usize) -> Result<Vec<SqlValue>> {
@@ -236,15 +236,33 @@ fn extract_row(row: &rusqlite::Row<'_>, col_count: usize) -> Result<Vec<SqlValue
     Ok(vals)
 }
 
-/// Detect if SQL contains multiple semicolon-separated statements outside quotes/comments.
-pub fn has_multiple_statements(sql: &str) -> bool {
+/// Strip leading whitespace and SQL comments (`-- ...` and `/* ... */`).
+pub fn strip_leading_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            sql = rest.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
+        } else if let Some(rest) = sql.strip_prefix("/*") {
+            sql = rest.split_once("*/").map(|(_, tail)| tail).unwrap_or("");
+        } else {
+            return sql;
+        }
+    }
+}
+
+/// Split SQL text into individual non-empty statements outside quotes (`'`, `"`, `` ` ``, `[...]`)
+/// and SQL comments (`--`, `/* ... */`).
+pub fn split_sql_statements(sql: &str) -> Vec<&str> {
     let bytes = sql.as_bytes();
-    let mut i = 0;
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_bracket = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
-    let mut saw_semi = false;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -286,6 +304,24 @@ pub fn has_multiple_statements(sql: &str) -> bool {
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bracket {
+            if b == b']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
 
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             in_line_comment = true;
@@ -307,17 +343,38 @@ pub fn has_multiple_statements(sql: &str) -> bool {
             i += 1;
             continue;
         }
-        if b == b';' {
-            saw_semi = true;
+        if b == b'`' {
+            in_backtick = true;
             i += 1;
             continue;
         }
-        if saw_semi && !b.is_ascii_whitespace() {
-            return true;
+        if b == b'[' {
+            in_bracket = true;
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            let part = strip_leading_comments(&sql[start..i]).trim();
+            if !part.is_empty() {
+                out.push(part);
+            }
+            start = i + 1;
         }
         i += 1;
     }
-    false
+
+    if start < sql.len() {
+        let part = strip_leading_comments(&sql[start..]).trim();
+        if !part.is_empty() {
+            out.push(part);
+        }
+    }
+    out
+}
+
+/// Detect if SQL contains multiple semicolon-separated statements outside quotes/comments.
+pub fn has_multiple_statements(sql: &str) -> bool {
+    split_sql_statements(sql).len() > 1
 }
 
 /// Authoritative SQLite check: does a table have an integer rowid?
@@ -346,14 +403,38 @@ pub struct TableColumnInfo {
 pub struct TableSchemaInfo {
     pub name: String,
     pub has_rowid: bool,
+    pub rootpage: i64,
     pub columns: Vec<TableColumnInfo>,
     pub create_sql: String,
+}
+
+impl TableSchemaInfo {
+    /// Per-table structural fingerprint so unrelated DDL elsewhere in the DB
+    /// does not force this table to rebuild on restart.
+    pub fn schema_fingerprint(&self) -> String {
+        let mut s = format!(
+            "rowid={};root={};",
+            if self.has_rowid { 1 } else { 0 },
+            self.rootpage
+        );
+        for c in &self.columns {
+            s.push_str(&c.name.to_ascii_lowercase());
+            s.push(':');
+            s.push_str(&c.decl_type.to_ascii_uppercase());
+            s.push(':');
+            s.push_str(c.default_value.as_deref().unwrap_or(""));
+            s.push(':');
+            s.push_str(&c.pk.to_string());
+            s.push(';');
+        }
+        s
+    }
 }
 
 pub fn introspect_user_tables(conn: &Connection) -> Result<Vec<TableSchemaInfo>> {
     let mut stmt = conn
         .prepare(
-            "SELECT name, COALESCE(sql, '') FROM sqlite_master \
+            "SELECT name, COALESCE(sql, ''), COALESCE(rootpage, 0) FROM sqlite_master \
              WHERE type = 'table' \
                AND name NOT LIKE 'sqlite_%' \
                AND name NOT LIKE '_rustsql_%' \
@@ -363,13 +444,17 @@ pub fn introspect_user_tables(conn: &Connection) -> Result<Vec<TableSchemaInfo>>
 
     let rows = stmt
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })
         .map_err(map_sqlite_err)?;
 
     let mut tables = Vec::new();
     for item in rows {
-        let (name, create_sql) = item.map_err(map_sqlite_err)?;
+        let (name, create_sql, rootpage) = item.map_err(map_sqlite_err)?;
         // Skip virtual tables
         if create_sql
             .trim_start()
@@ -383,6 +468,7 @@ pub fn introspect_user_tables(conn: &Connection) -> Result<Vec<TableSchemaInfo>>
         tables.push(TableSchemaInfo {
             name,
             has_rowid,
+            rootpage,
             columns,
             create_sql,
         });

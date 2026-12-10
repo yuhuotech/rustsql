@@ -1,5 +1,7 @@
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use parking_lot::Mutex as SyncMutex;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use rustsql_common::auth::compute_native_auth_mac;
 pub use rustsql_common::{
     ColumnMeta, EngineHint, EngineKind, QueryParams, QueryResult, Result, RustSqlError, SqlValue,
@@ -13,12 +15,15 @@ use std::io::BufReader;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsConnector;
+
+static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Build positional [`QueryParams`] ergonomically, similar to `rusqlite::params!`.
 ///
@@ -279,6 +284,82 @@ impl Row {
 // Official Async Rust Client
 // ---------------------------------------------------------------------------
 
+/// Build an explicit opt-in insecure TLS config for `tls=insecure` (testing / self-signed certs only).
+fn build_insecure_tls_config() -> Arc<ClientConfig> {
+    #[derive(Debug)]
+    struct InsecureServerVerifier;
+
+    impl ServerCertVerifier for InsecureServerVerifier {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![
+                SignatureScheme::RSA_PKCS1_SHA256,
+                SignatureScheme::RSA_PKCS1_SHA384,
+                SignatureScheme::RSA_PKCS1_SHA512,
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+                SignatureScheme::ECDSA_NISTP521_SHA512,
+                SignatureScheme::RSA_PSS_SHA256,
+                SignatureScheme::RSA_PSS_SHA384,
+                SignatureScheme::RSA_PSS_SHA512,
+                SignatureScheme::ED25519,
+            ]
+        }
+    }
+
+    let cfg = ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(InsecureServerVerifier))
+        .with_no_client_auth();
+    Arc::new(cfg)
+}
+
+fn map_server_error(code: u32, sqlite_code: i32, message: String) -> RustSqlError {
+    match code {
+        1001 => RustSqlError::Sqlite {
+            code: sqlite_code,
+            message,
+        },
+        1002 => RustSqlError::Olap(message),
+        1003 => RustSqlError::Protocol(message),
+        1004 => RustSqlError::Auth(message),
+        1005 => RustSqlError::Permission(message),
+        1006 => RustSqlError::DatabaseNotFound(message),
+        1007 => RustSqlError::Config(message),
+        1008 => RustSqlError::Timeout(message),
+        1009 => RustSqlError::Io(message),
+        _ => RustSqlError::Internal(message),
+    }
+}
+
 /// Official async Rust client for RustSQL (`rustsql://user:pass@host:6330/db`).
 pub struct Client {
     stream: ClientStream,
@@ -291,6 +372,7 @@ pub struct Client {
     in_transaction: bool,
     pending_rollback: bool,
     pending_savepoint_rollbacks: Vec<String>,
+    broken: bool,
 }
 
 impl Client {
@@ -323,19 +405,25 @@ impl Client {
         dsn: Dsn,
         tls_config: Option<Arc<ClientConfig>>,
     ) -> Result<Self> {
-        if dsn.tls == TlsMode::Require && tls_config.is_none() {
-            return Err(RustSqlError::Config(
-                "tls=require needs connect_with_ca_pem() or connect_with_tls_config()".to_string(),
-            ));
-        }
+        let effective_tls = match (dsn.tls, tls_config) {
+            (_, Some(cfg)) => Some(cfg),
+            (TlsMode::Insecure, None) => Some(build_insecure_tls_config()),
+            (TlsMode::Require, None) => {
+                return Err(RustSqlError::Config(
+                    "tls=require needs connect_with_ca_pem() or connect_with_tls_config()"
+                        .to_string(),
+                ));
+            }
+            (TlsMode::Off | TlsMode::Prefer, None) => None,
+        };
 
-        let timeout = Duration::from_millis(dsn.timeout_ms.max(1000));
+        let timeout = Duration::from_millis(dsn.timeout_ms.max(100));
         let tcp = tokio::time::timeout(timeout, TcpStream::connect(dsn.addr()))
             .await
             .map_err(|_| RustSqlError::Timeout(format!("connect timeout to {}", dsn.addr())))??;
         let _ = tcp.set_nodelay(true);
 
-        let mut stream = if let Some(cfg) = tls_config {
+        let mut stream = if let Some(cfg) = effective_tls {
             let server_name = ServerName::try_from(dsn.host.clone()).map_err(|e| {
                 RustSqlError::Config(format!("invalid TLS server name '{}': {e}", dsn.host))
             })?;
@@ -349,58 +437,65 @@ impl Client {
             ClientStream::Plain(tcp)
         };
 
-        // 1. AuthHello
-        let client_caps = CAP_ZSTD;
-        write_message(
-            &mut stream,
-            &Message::AuthHello {
-                proto_version: PROTO_VERSION,
-                username: dsn.username.clone(),
-                database: dsn.database.clone(),
-                client_caps,
-            },
-            false,
-        )
-        .await?;
+        // 1-4. Handshake within timeout
+        let (session_id, database, server_caps) = tokio::time::timeout(timeout, async {
+            let client_caps = CAP_ZSTD;
+            write_message(
+                &mut stream,
+                &Message::AuthHello {
+                    proto_version: PROTO_VERSION,
+                    username: dsn.username.clone(),
+                    database: dsn.database.clone(),
+                    client_caps,
+                },
+                false,
+            )
+            .await?;
 
-        // 2. AuthChallenge
-        let challenge = read_message(&mut stream)
-            .await?
-            .ok_or_else(|| RustSqlError::Protocol("connection closed during handshake".into()))?;
-        let (nonce, server_caps) = match challenge {
-            Message::AuthChallenge {
-                nonce, server_caps, ..
-            } => (nonce, server_caps),
-            Message::Error { message, .. } => return Err(RustSqlError::Auth(message)),
-            other => {
-                return Err(RustSqlError::Protocol(format!(
-                    "expected AuthChallenge, got {:?}",
-                    other.msg_type()
-                )));
-            }
-        };
+            let challenge = read_message(&mut stream).await?.ok_or_else(|| {
+                RustSqlError::Protocol("connection closed during handshake".into())
+            })?;
+            let (nonce, server_caps) = match challenge {
+                Message::AuthChallenge {
+                    nonce, server_caps, ..
+                } => (nonce, server_caps),
+                Message::Error {
+                    code,
+                    sqlite_code,
+                    message,
+                } => return Err(map_server_error(code, sqlite_code, message)),
+                other => {
+                    return Err(RustSqlError::Protocol(format!(
+                        "expected AuthChallenge, got {:?}",
+                        other.msg_type()
+                    )));
+                }
+            };
 
-        // 3. AuthResponse (HMAC-SHA256)
-        let auth_mac = compute_native_auth_mac(&dsn.password, &nonce);
-        write_message(&mut stream, &Message::AuthResponse { auth_mac }, false).await?;
+            let auth_mac = compute_native_auth_mac(&dsn.password, &nonce);
+            write_message(&mut stream, &Message::AuthResponse { auth_mac }, false).await?;
 
-        // 4. AuthOk
-        let resp = read_message(&mut stream)
-            .await?
-            .ok_or_else(|| RustSqlError::Protocol("connection closed waiting for AuthOk".into()))?;
-        let (session_id, database) = match resp {
-            Message::AuthOk {
-                session_id,
-                database,
-            } => (session_id, database),
-            Message::Error { message, .. } => return Err(RustSqlError::Auth(message)),
-            other => {
-                return Err(RustSqlError::Protocol(format!(
+            let resp = read_message(&mut stream).await?.ok_or_else(|| {
+                RustSqlError::Protocol("connection closed waiting for AuthOk".into())
+            })?;
+            match resp {
+                Message::AuthOk {
+                    session_id,
+                    database,
+                } => Ok((session_id, database, server_caps)),
+                Message::Error {
+                    code,
+                    sqlite_code,
+                    message,
+                } => Err(map_server_error(code, sqlite_code, message)),
+                other => Err(RustSqlError::Protocol(format!(
                     "expected AuthOk, got {:?}",
                     other.msg_type()
-                )));
+                ))),
             }
-        };
+        })
+        .await
+        .map_err(|_| RustSqlError::Timeout("authentication handshake timeout".to_string()))??;
 
         let allow_zstd = (server_caps & CAP_ZSTD) != 0;
         Ok(Self {
@@ -414,7 +509,57 @@ impl Client {
             in_transaction: false,
             pending_rollback: false,
             pending_savepoint_rollbacks: Vec::new(),
+            broken: false,
         })
+    }
+
+    fn io_timeout(&self) -> Duration {
+        Duration::from_millis(self.dsn.timeout_ms.max(100))
+    }
+
+    async fn send_frame(&mut self, msg: &Message, compress: bool) -> Result<()> {
+        if self.broken {
+            return Err(RustSqlError::Io("connection is closed or broken".into()));
+        }
+        let res = tokio::time::timeout(
+            self.io_timeout(),
+            write_message(&mut self.stream, msg, compress),
+        )
+        .await;
+        match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.broken = true;
+                Err(e)
+            }
+            Err(_) => {
+                self.broken = true;
+                Err(RustSqlError::Timeout("write frame timed out".into()))
+            }
+        }
+    }
+
+    async fn recv_frame(&mut self) -> Result<Option<Message>> {
+        if self.broken {
+            return Err(RustSqlError::Io("connection is closed or broken".into()));
+        }
+        let res = tokio::time::timeout(self.io_timeout(), read_message(&mut self.stream)).await;
+        match res {
+            Ok(Ok(m)) => {
+                if m.is_none() {
+                    self.broken = true;
+                }
+                Ok(m)
+            }
+            Ok(Err(e)) => {
+                self.broken = true;
+                Err(e)
+            }
+            Err(_) => {
+                self.broken = true;
+                Err(RustSqlError::Timeout("read frame timed out".into()))
+            }
+        }
     }
 
     pub fn session_id(&self) -> u64 {
@@ -459,31 +604,44 @@ impl Client {
 
     pub async fn ping(&mut self) -> Result<()> {
         self.flush_pending_cleanup().await?;
-        write_message(&mut self.stream, &Message::Ping, false).await?;
-        match read_message(&mut self.stream).await? {
+        self.send_frame(&Message::Ping, false).await?;
+        match self.recv_frame().await? {
             Some(Message::Pong) => Ok(()),
-            Some(Message::Error { message, .. }) => Err(RustSqlError::Protocol(message)),
-            _ => Err(RustSqlError::Protocol("unexpected ping response".into())),
+            Some(Message::Error {
+                code,
+                sqlite_code,
+                message,
+            }) => Err(map_server_error(code, sqlite_code, message)),
+            _ => {
+                self.broken = true;
+                Err(RustSqlError::Protocol("unexpected ping response".into()))
+            }
         }
     }
 
     pub async fn use_database(&mut self, database: &str) -> Result<()> {
         self.flush_pending_cleanup().await?;
-        write_message(
-            &mut self.stream,
+        self.send_frame(
             &Message::UseDb {
                 database: database.to_string(),
             },
             false,
         )
         .await?;
-        match read_message(&mut self.stream).await? {
+        match self.recv_frame().await? {
             Some(Message::AuthOk { database, .. }) => {
                 self.database = database;
                 Ok(())
             }
-            Some(Message::Error { message, .. }) => Err(RustSqlError::DatabaseNotFound(message)),
-            _ => Err(RustSqlError::Protocol("unexpected UseDb response".into())),
+            Some(Message::Error {
+                code,
+                sqlite_code,
+                message,
+            }) => Err(map_server_error(code, sqlite_code, message)),
+            _ => {
+                self.broken = true;
+                Err(RustSqlError::Protocol("unexpected UseDb response".into()))
+            }
         }
     }
 
@@ -509,16 +667,13 @@ impl Client {
         params: QueryParams,
         hint: EngineHint,
     ) -> Result<QueryResult> {
-        write_message(
-            &mut self.stream,
-            &Message::Query {
-                hint,
-                sql: sql.to_string(),
-                params,
-            },
-            self.allow_zstd,
-        )
-        .await?;
+        let msg = Message::Query {
+            hint,
+            sql: sql.to_string(),
+            params,
+        };
+        let compress = self.allow_zstd;
+        self.send_frame(&msg, compress).await?;
         self.read_query_result().await
     }
 
@@ -654,10 +809,11 @@ impl Client {
     /// Download a consistent SQLite binary snapshot of the current database via Online Backup API.
     pub async fn serialize(&mut self) -> Result<Vec<u8>> {
         self.flush_pending_cleanup().await?;
-        write_message(&mut self.stream, &Message::DumpDb, false).await?;
+        self.send_frame(&Message::DumpDb, false).await?;
         let mut out = Vec::new();
         loop {
-            let msg = read_message(&mut self.stream)
+            let msg = self
+                .recv_frame()
                 .await?
                 .ok_or_else(|| RustSqlError::Protocol("connection closed during DumpDb".into()))?;
             match msg {
@@ -668,16 +824,14 @@ impl Client {
                     }
                 }
                 Message::Error {
+                    code,
                     sqlite_code,
                     message,
-                    ..
                 } => {
-                    return Err(RustSqlError::Sqlite {
-                        code: sqlite_code,
-                        message,
-                    });
+                    return Err(map_server_error(code, sqlite_code, message));
                 }
                 other => {
+                    self.broken = true;
                     return Err(RustSqlError::Protocol(format!(
                         "unexpected message {:?} during DumpDb",
                         other.msg_type()
@@ -692,14 +846,12 @@ impl Client {
         let dest = dest_path.as_ref();
         let bytes = self.serialize().await?;
         let len = bytes.len() as u64;
-        let tmp = dest.with_extension(format!(
-            "tmp.{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        tokio::fs::write(&tmp, &bytes).await?;
+        let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dest.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
+        if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
         if let Err(e) = tokio::fs::rename(&tmp, dest).await {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(e.into());
@@ -709,15 +861,14 @@ impl Client {
 
     pub async fn prepare(&mut self, sql: &str) -> Result<PreparedHandle> {
         self.flush_pending_cleanup().await?;
-        write_message(
-            &mut self.stream,
+        self.send_frame(
             &Message::Prepare {
                 sql: sql.to_string(),
             },
             false,
         )
         .await?;
-        match read_message(&mut self.stream).await? {
+        match self.recv_frame().await? {
             Some(Message::PrepareOk {
                 stmt_id,
                 param_count,
@@ -726,14 +877,14 @@ impl Client {
                 param_count,
             }),
             Some(Message::Error {
+                code,
                 sqlite_code,
                 message,
-                ..
-            }) => Err(RustSqlError::Sqlite {
-                code: sqlite_code,
-                message,
-            }),
-            _ => Err(RustSqlError::Protocol("unexpected Prepare response".into())),
+            }) => Err(map_server_error(code, sqlite_code, message)),
+            _ => {
+                self.broken = true;
+                Err(RustSqlError::Protocol("unexpected Prepare response".into()))
+            }
         }
     }
 
@@ -743,22 +894,18 @@ impl Client {
         params: QueryParams,
     ) -> Result<QueryResult> {
         self.flush_pending_cleanup().await?;
-        write_message(
-            &mut self.stream,
-            &Message::Execute {
-                stmt_id: stmt.stmt_id,
-                hint: self.dsn.engine_hint,
-                params,
-            },
-            self.allow_zstd,
-        )
-        .await?;
+        let msg = Message::Execute {
+            stmt_id: stmt.stmt_id,
+            hint: self.dsn.engine_hint,
+            params,
+        };
+        let compress = self.allow_zstd;
+        self.send_frame(&msg, compress).await?;
         self.read_query_result().await
     }
 
     pub async fn close_prepared(&mut self, stmt: PreparedHandle) -> Result<()> {
-        write_message(
-            &mut self.stream,
+        self.send_frame(
             &Message::CloseStmt {
                 stmt_id: stmt.stmt_id,
             },
@@ -768,13 +915,31 @@ impl Client {
     }
 
     fn update_tx_state(&mut self, sql: &str) {
-        let up = sql.trim_start().to_ascii_uppercase();
-        if up.starts_with("BEGIN") {
+        let mut s = sql.trim();
+        loop {
+            s = s.trim_start();
+            if let Some(rest) = s.strip_prefix("--") {
+                s = rest.split_once('\n').map(|(_, t)| t).unwrap_or("");
+            } else if let Some(rest) = s.strip_prefix("/*") {
+                s = rest.split_once("*/").map(|(_, t)| t).unwrap_or("");
+            } else {
+                break;
+            }
+        }
+        let up = s.to_ascii_uppercase();
+        if up.starts_with("BEGIN") || up.starts_with("SAVEPOINT") {
             self.in_transaction = true;
-        } else if (up.starts_with("COMMIT") || up.starts_with("END") || up.starts_with("ROLLBACK"))
-            && !up.contains(" TO ")
-        {
+        } else if up.starts_with("COMMIT") || up.starts_with("END") {
             self.in_transaction = false;
+        } else if let Some(rest) = up.strip_prefix("ROLLBACK") {
+            let after = rest.trim_start();
+            let after_tx = after
+                .strip_prefix("TRANSACTION")
+                .map(|r| r.trim_start())
+                .unwrap_or(after);
+            if !after_tx.starts_with("TO") {
+                self.in_transaction = false;
+            }
         }
     }
 
@@ -783,7 +948,8 @@ impl Client {
         let mut rows: Vec<Vec<SqlValue>> = Vec::new();
 
         loop {
-            let msg = read_message(&mut self.stream)
+            let msg = self
+                .recv_frame()
                 .await?
                 .ok_or_else(|| RustSqlError::Protocol("connection closed reading result".into()))?;
             match msg {
@@ -799,6 +965,7 @@ impl Client {
                 Message::RowChunk { data, .. } => match data {
                     RowChunkData::CompactRows(mut chunk) => rows.append(&mut chunk),
                     RowChunkData::ArrowIpc(_) => {
+                        self.broken = true;
                         return Err(RustSqlError::Protocol(
                             "unexpected ArrowIpc chunk when CAP_ARROW_IPC not requested".into(),
                         ));
@@ -829,16 +996,14 @@ impl Client {
                     });
                 }
                 Message::Error {
+                    code,
                     sqlite_code,
                     message,
-                    ..
                 } => {
-                    return Err(RustSqlError::Sqlite {
-                        code: sqlite_code,
-                        message,
-                    });
+                    return Err(map_server_error(code, sqlite_code, message));
                 }
                 other => {
+                    self.broken = true;
                     return Err(RustSqlError::Protocol(format!(
                         "unexpected message {:?} in result stream",
                         other.msg_type()
@@ -1092,7 +1257,7 @@ pub struct PreparedHandle {
 pub struct ClientPool {
     dsn: Dsn,
     tls_config: Option<Arc<ClientConfig>>,
-    idle: Arc<Mutex<VecDeque<Client>>>,
+    idle: Arc<SyncMutex<VecDeque<Client>>>,
     permits: Arc<Semaphore>,
 }
 
@@ -1102,7 +1267,7 @@ impl ClientPool {
         Ok(Self {
             dsn,
             tls_config: None,
-            idle: Arc::new(Mutex::new(VecDeque::new())),
+            idle: Arc::new(SyncMutex::new(VecDeque::new())),
             permits: Arc::new(Semaphore::new(max_size.max(1))),
         })
     }
@@ -1116,7 +1281,7 @@ impl ClientPool {
         Ok(Self {
             dsn,
             tls_config: Some(tls_config),
-            idle: Arc::new(Mutex::new(VecDeque::new())),
+            idle: Arc::new(SyncMutex::new(VecDeque::new())),
             permits: Arc::new(Semaphore::new(max_size.max(1))),
         })
     }
@@ -1138,10 +1303,10 @@ impl ClientPool {
             .await
             .map_err(|_| RustSqlError::Internal("pool closed".into()))?;
 
-        let existing = self.idle.lock().await.pop_front();
+        let existing = self.idle.lock().pop_front();
         let client = match existing {
             Some(mut c) => {
-                if c.flush_pending_cleanup().await.is_ok() && c.ping().await.is_ok() {
+                if !c.broken && c.flush_pending_cleanup().await.is_ok() && c.ping().await.is_ok() {
                     c
                 } else {
                     Client::connect_dsn_with_tls(self.dsn.clone(), self.tls_config.clone()).await?
@@ -1160,7 +1325,7 @@ impl ClientPool {
 
 pub struct PooledClient {
     client: Option<Client>,
-    idle: Arc<Mutex<VecDeque<Client>>>,
+    idle: Arc<SyncMutex<VecDeque<Client>>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -1180,10 +1345,15 @@ impl std::ops::DerefMut for PooledClient {
 impl Drop for PooledClient {
     fn drop(&mut self) {
         if let Some(c) = self.client.take() {
-            let idle = Arc::clone(&self.idle);
-            tokio::spawn(async move {
-                idle.lock().await.push_back(c);
-            });
+            // Never park broken or dirty-transaction connections in the pool; dropping them closes
+            // the TCP socket immediately so the server releases any held Writer lock right away.
+            if !c.broken
+                && !c.in_transaction
+                && !c.pending_rollback
+                && c.pending_savepoint_rollbacks.is_empty()
+            {
+                self.idle.lock().push_back(c);
+            }
         }
     }
 }

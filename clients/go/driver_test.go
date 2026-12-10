@@ -133,8 +133,8 @@ func TestRustSQLGoDriverExhaustive(t *testing.T) {
 	if colTypes[3].DatabaseTypeName() != "BLOB" || colTypes[3].ScanType() != reflect.TypeOf([]byte(nil)) {
 		t.Fatalf("unexpected col[3] metadata: type=%s scan=%v", colTypes[3].DatabaseTypeName(), colTypes[3].ScanType())
 	}
-	if nullable, ok := colTypes[0].Nullable(); !ok || !nullable {
-		t.Fatalf("expected nullable=(true,true), got (%v,%v)", nullable, ok)
+	if nullable, ok := colTypes[0].Nullable(); ok || nullable {
+		t.Fatalf("expected nullable=(false,false), got (%v,%v)", nullable, ok)
 	}
 	var ids []int64
 	for rows.Next() {
@@ -236,5 +236,16 @@ func TestRustSQLGoDriverExhaustive(t *testing.T) {
 	}
 	if total != 100 {
 		t.Fatalf("expected 100 rows via sql.Open, got %d", total)
+	}
+
+	// 8. Regression checks: invalid TLS / timeout_ms fail fast; mixed positional+named rejected
+	if _, err := rustsql.OpenConnector("rustsql://root:root@127.0.0.1:6330/default?tls=bogus"); err == nil {
+		t.Fatalf("expected error for unknown tls mode")
+	}
+	if _, err := rustsql.OpenConnector("rustsql://root:root@127.0.0.1:6330/default?timeout_ms=0"); err == nil {
+		t.Fatalf("expected error for non-positive timeout_ms")
+	}
+	if _, err := db2.QueryContext(ctx, `SELECT ?, :b`, 1, sql.Named("b", 2)); err == nil {
+		t.Fatalf("expected error for mixed positional and named params")
 	}
 }

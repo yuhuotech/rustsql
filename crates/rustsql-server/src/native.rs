@@ -1,18 +1,34 @@
 use rand::RngCore;
 use rustsql_common::auth::verify_native_auth;
 use rustsql_common::{
-    EngineHint, QueryParams, QueryResult, Result, RustSqlError, UserConfig,
+    EngineHint, QueryParams, QueryResult, Result, RustSqlError, SqlValue, UserConfig,
 };
 use rustsql_engine::DatabaseManager;
+use rustsql_engine::router::{SqlAccess, classify_sql_access};
 use rustsql_proto::{
     CAP_ZSTD, ColumnDef, Message, PROTO_VERSION, RowChunkData, read_message, write_message,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{debug, warn};
 
 const ROW_CHUNK_SIZE: usize = 4096;
+const ROW_CHUNK_MAX_BYTES: usize = 8 * 1024 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PREPARED_STMTS: usize = 1024;
+
+struct SessionGuard {
+    mgr: Arc<DatabaseManager>,
+    session_id: u64,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.mgr.session_closed(self.session_id);
+    }
+}
 
 /// Handle a single `rustsql://` native binary protocol connection.
 pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
@@ -20,118 +36,133 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mgr: Arc<DatabaseManager>,
     session_id: u64,
 ) -> Result<()> {
-    // 1. Read AuthHello
-    let Some(hello) = read_message(&mut stream).await? else {
-        return Ok(());
+    let _guard = SessionGuard {
+        mgr: Arc::clone(&mgr),
+        session_id,
     };
-    let (proto_version, username, req_db, client_caps) = match hello {
-        Message::AuthHello {
-            proto_version,
-            username,
-            database,
-            client_caps,
-        } => (proto_version, username, database, client_caps),
-        other => {
+
+    // 1-4. Complete authentication handshake within HANDSHAKE_TIMEOUT
+    let auth_outcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let Some(hello) = read_message(&mut stream).await? else {
+            return Ok::<_, RustSqlError>(None);
+        };
+        let (proto_version, username, req_db, client_caps) = match hello {
+            Message::AuthHello {
+                proto_version,
+                username,
+                database,
+                client_caps,
+            } => (proto_version, username, database, client_caps),
+            other => {
+                send_error(
+                    &mut stream,
+                    &RustSqlError::Protocol(format!(
+                        "expected AuthHello, got {:?}",
+                        other.msg_type()
+                    )),
+                    false,
+                )
+                .await?;
+                return Ok(None);
+            }
+        };
+
+        if proto_version != PROTO_VERSION {
             send_error(
                 &mut stream,
-                &RustSqlError::Protocol(format!("expected AuthHello, got {:?}", other.msg_type())),
+                &RustSqlError::Protocol(format!("unsupported protocol version {proto_version}")),
                 false,
             )
             .await?;
-            return Ok(());
+            return Ok(None);
         }
-    };
 
-    if proto_version != PROTO_VERSION {
-        send_error(
+        let allow_zstd = (client_caps & CAP_ZSTD) != 0;
+        let server_caps = CAP_ZSTD;
+
+        let mut nonce = [0u8; 32];
+        rand::rng().fill_bytes(&mut nonce);
+        write_message(
             &mut stream,
-            &RustSqlError::Protocol(format!("unsupported protocol version {proto_version}")),
+            &Message::AuthChallenge {
+                nonce,
+                server_version: format!("rustsql/{}", env!("CARGO_PKG_VERSION")),
+                server_caps,
+            },
             false,
         )
         .await?;
-        return Ok(());
-    }
 
-    let allow_zstd = (client_caps & CAP_ZSTD) != 0;
-    let server_caps = CAP_ZSTD;
+        let Some(auth_resp) = read_message(&mut stream).await? else {
+            return Ok(None);
+        };
+        let client_mac = match auth_resp {
+            Message::AuthResponse { auth_mac } => auth_mac,
+            _ => {
+                send_error(
+                    &mut stream,
+                    &RustSqlError::Auth("expected AuthResponse".into()),
+                    false,
+                )
+                .await?;
+                return Ok(None);
+            }
+        };
 
-    // 2. Send AuthChallenge (32-byte random nonce)
-    let mut nonce = [0u8; 32];
-    rand::rng().fill_bytes(&mut nonce);
-    write_message(
-        &mut stream,
-        &Message::AuthChallenge {
-            nonce,
-            server_version: format!("rustsql/{}", env!("CARGO_PKG_VERSION")),
-            server_caps,
-        },
-        false,
-    )
-    .await?;
+        let user: UserConfig = match mgr.config().find_user(&username) {
+            Some(u) if verify_native_auth(&u.password_hash, &nonce, &client_mac) => u.clone(),
+            _ => {
+                send_error(
+                    &mut stream,
+                    &RustSqlError::Auth(format!("authentication failed for user '{username}'")),
+                    false,
+                )
+                .await?;
+                return Ok(None);
+            }
+        };
 
-    // 3. Read AuthResponse & verify HMAC-SHA256
-    let Some(auth_resp) = read_message(&mut stream).await? else {
-        return Ok(());
-    };
-    let client_mac = match auth_resp {
-        Message::AuthResponse { auth_mac } => auth_mac,
-        _ => {
+        let current_db = if req_db.is_empty() {
+            mgr.config().server.default_database.clone()
+        } else {
+            req_db
+        };
+
+        if !user.can_access_db(&current_db) {
             send_error(
                 &mut stream,
-                &RustSqlError::Auth("expected AuthResponse".into()),
+                &RustSqlError::Permission(format!(
+                    "user '{}' cannot access database '{current_db}'",
+                    user.username
+                )),
                 false,
             )
             .await?;
-            return Ok(());
+            return Ok(None);
         }
-    };
-
-    let user: UserConfig = match mgr.config().find_user(&username) {
-        Some(u) if verify_native_auth(&u.password_hash, &nonce, &client_mac) => u.clone(),
-        _ => {
-            send_error(
-                &mut stream,
-                &RustSqlError::Auth(format!("authentication failed for user '{username}'")),
-                false,
-            )
-            .await?;
-            return Ok(());
+        if let Err(e) = mgr.get_db(&current_db) {
+            send_error(&mut stream, &e, false).await?;
+            return Ok(None);
         }
-    };
 
-    let mut current_db = if req_db.is_empty() {
-        mgr.config().server.default_database.clone()
-    } else {
-        req_db
-    };
-
-    if !user.can_access_db(&current_db) {
-        send_error(
+        write_message(
             &mut stream,
-            &RustSqlError::Permission(format!(
-                "user '{}' cannot access database '{current_db}'",
-                user.username
-            )),
+            &Message::AuthOk {
+                session_id,
+                database: current_db.clone(),
+            },
             false,
         )
         .await?;
-        return Ok(());
-    }
-    if let Err(e) = mgr.get_db(&current_db) {
-        send_error(&mut stream, &e, false).await?;
-        return Ok(());
-    }
 
-    // 4. Send AuthOk
-    write_message(
-        &mut stream,
-        &Message::AuthOk {
-            session_id,
-            database: current_db.clone(),
-        },
-        false,
-    )
-    .await?;
+        Ok(Some((user, current_db, allow_zstd)))
+    })
+    .await
+    .map_err(|_| RustSqlError::Timeout("native authentication handshake timed out".to_string()))??;
+
+    let Some((user, mut current_db, allow_zstd)) = auth_outcome else {
+        return Ok(());
+    };
 
     let mut prepared: HashMap<u32, String> = HashMap::new();
     let mut next_stmt_id = 1u32;
@@ -186,6 +217,9 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 match mgr.get_db(&database) {
                     Ok(_) => {
+                        if current_db != database {
+                            prepared.clear();
+                        }
                         current_db = database.clone();
                         write_message(
                             &mut stream,
@@ -200,23 +234,36 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     Err(e) => send_error(&mut stream, &e, allow_zstd).await?,
                 }
             }
-            Message::Prepare { sql } => match mgr.prepare_param_count(&current_db, &sql).await {
-                Ok(param_count) => {
-                    let stmt_id = next_stmt_id;
-                    next_stmt_id += 1;
-                    prepared.insert(stmt_id, sql);
-                    write_message(
+            Message::Prepare { sql } => {
+                if prepared.len() >= MAX_PREPARED_STMTS {
+                    send_error(
                         &mut stream,
-                        &Message::PrepareOk {
-                            stmt_id,
-                            param_count,
-                        },
-                        false,
+                        &RustSqlError::Protocol(
+                            "max prepared statements per connection exceeded".into(),
+                        ),
+                        allow_zstd,
                     )
                     .await?;
+                    continue;
                 }
-                Err(e) => send_error(&mut stream, &e, allow_zstd).await?,
-            },
+                match mgr.prepare_param_count(&current_db, &sql).await {
+                    Ok(param_count) => {
+                        let stmt_id = next_stmt_id;
+                        next_stmt_id = next_stmt_id.wrapping_add(1).max(1);
+                        prepared.insert(stmt_id, sql);
+                        write_message(
+                            &mut stream,
+                            &Message::PrepareOk {
+                                stmt_id,
+                                param_count,
+                            },
+                            false,
+                        )
+                        .await?;
+                    }
+                    Err(e) => send_error(&mut stream, &e, allow_zstd).await?,
+                }
+            }
             Message::CloseStmt { stmt_id } => {
                 prepared.remove(&stmt_id);
             }
@@ -278,7 +325,6 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    mgr.session_closed(session_id);
     Ok(())
 }
 
@@ -295,13 +341,31 @@ async fn run_and_send<S: AsyncRead + AsyncWrite + Unpin>(
     allow_zstd: bool,
     slow_us: u64,
 ) -> Result<()> {
-    if !user.role.can_write() && !is_read_only_sql(sql) {
-        return send_error(
-            stream,
-            &RustSqlError::Permission(format!("user '{}' is read-only", user.username)),
-            allow_zstd,
-        )
-        .await;
+    match classify_sql_access(sql) {
+        SqlAccess::ReadOnly => {}
+        SqlAccess::Write => {
+            if !user.role.can_write() {
+                return send_error(
+                    stream,
+                    &RustSqlError::Permission(format!("user '{}' is read-only", user.username)),
+                    allow_zstd,
+                )
+                .await;
+            }
+        }
+        SqlAccess::AdminDb { target } => {
+            if !user.role.is_admin() || !user.can_access_db(&target) {
+                return send_error(
+                    stream,
+                    &RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for database '{target}'",
+                        user.username
+                    )),
+                    allow_zstd,
+                )
+                .await;
+            }
+        }
     }
 
     match mgr.execute(current_db, session_id, sql, params, hint).await {
@@ -374,7 +438,19 @@ async fn send_query_result<S: AsyncRead + AsyncWrite + Unpin>(
             if !rows.is_empty() {
                 let mut iter = rows.into_iter().peekable();
                 while iter.peek().is_some() {
-                    let chunk: Vec<_> = iter.by_ref().take(ROW_CHUNK_SIZE).collect();
+                    let mut chunk = Vec::new();
+                    let mut chunk_bytes = 0usize;
+                    while let Some(next_row) = iter.peek() {
+                        let row_bytes = estimate_row_wire_bytes(next_row);
+                        if !chunk.is_empty()
+                            && (chunk.len() >= ROW_CHUNK_SIZE
+                                || chunk_bytes.saturating_add(row_bytes) > ROW_CHUNK_MAX_BYTES)
+                        {
+                            break;
+                        }
+                        chunk_bytes = chunk_bytes.saturating_add(row_bytes);
+                        chunk.push(iter.next().unwrap());
+                    }
                     let more = iter.peek().is_some();
                     write_message(
                         stream,
@@ -421,15 +497,15 @@ async fn send_error<S: AsyncRead + AsyncWrite + Unpin>(
     .await
 }
 
-fn is_read_only_sql(sql: &str) -> bool {
-    let mut s = sql.trim_start();
-    while let Some(rest) = s.strip_prefix("/*") {
-        s = rest.split_once("*/").map(|(_, t)| t).unwrap_or("").trim_start();
+fn estimate_row_wire_bytes(row: &[SqlValue]) -> usize {
+    let mut total = 4usize;
+    for v in row {
+        total = total.saturating_add(match v {
+            SqlValue::Null => 1,
+            SqlValue::Integer(_) | SqlValue::Real(_) => 9,
+            SqlValue::Text(s) => 5 + s.len(),
+            SqlValue::Blob(b) => 5 + b.len(),
+        });
     }
-    let up = s.to_ascii_uppercase();
-    up.starts_with("SELECT")
-        || up.starts_with("WITH")
-        || up.starts_with("EXPLAIN")
-        || up.starts_with("SHOW")
-        || (up.starts_with("PRAGMA") && !up.contains('='))
+    total
 }

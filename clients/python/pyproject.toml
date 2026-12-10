@@ -6,5 +6,5 @@ build-backend = "setuptools.build_meta"
 name = "rustsql-client"
 version = "0.1.0"
 description = "Pure-Python DB-API 2.0 native driver for RustSQL (rustsql://)"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = []

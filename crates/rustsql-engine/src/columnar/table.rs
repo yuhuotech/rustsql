@@ -1,6 +1,6 @@
 use crate::columnar::segment::{
     ROWID_COL_NAME, SegmentCacheBudget, SegmentEntry, SegmentManifestEntry, encode_rowid,
-    write_parquet_segment,
+    extract_rowids_from_batch, write_parquet_segment,
 };
 use crate::sqlite_util::{TableSchemaInfo, map_sqlite_err, rusqlite_ref_to_sql_value};
 use crate::writer::RowChange;
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -26,6 +27,8 @@ use tracing::{debug, info, warn};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableManifest {
     pub table_name: String,
+    #[serde(default)]
+    pub schema_fingerprint: String,
     pub schema_version: i64,
     pub next_seg_id: u64,
     pub flushed_seq: u64,
@@ -107,8 +110,11 @@ pub struct TableSnapshot {
     pub table_name: String,
     pub has_rowid: bool,
     pub pk_col_indices: Vec<usize>,
+    pub schema_fingerprint: String,
     pub schema_version: i64,
     pub user_schema: SchemaRef,
+    /// Lowercased column-name schema exposed to DataFusion for SQLite case-insensitive matching.
+    pub olap_schema: SchemaRef,
     pub storage_schema: SchemaRef,
     pub column_affinities: Vec<ColumnAffinity>,
     pub dirty_columns: HashSet<String>,
@@ -165,8 +171,11 @@ impl TableSnapshot {
     }
 }
 
-pub fn build_arrow_schemas(info: &TableSchemaInfo) -> (SchemaRef, SchemaRef, Vec<ColumnAffinity>) {
+pub fn build_arrow_schemas(
+    info: &TableSchemaInfo,
+) -> (SchemaRef, SchemaRef, SchemaRef, Vec<ColumnAffinity>) {
     let mut user_fields = Vec::with_capacity(info.columns.len());
+    let mut olap_fields = Vec::with_capacity(info.columns.len());
     let mut storage_fields = Vec::with_capacity(info.columns.len() + 1);
     let mut affinities = Vec::with_capacity(info.columns.len());
 
@@ -175,14 +184,17 @@ pub fn build_arrow_schemas(info: &TableSchemaInfo) -> (SchemaRef, SchemaRef, Vec
     for col in &info.columns {
         let aff = ColumnAffinity::from_decl_type(&col.decl_type);
         let dt = affinity_to_arrow_type(aff);
-        let f = Field::new(&col.name, dt, true);
+        let f = Field::new(&col.name, dt.clone(), true);
+        let olap_f = Field::new(col.name.to_ascii_lowercase(), dt, true);
         user_fields.push(f.clone());
+        olap_fields.push(olap_f);
         storage_fields.push(f);
         affinities.push(aff);
     }
 
     (
         Arc::new(Schema::new(user_fields)),
+        Arc::new(Schema::new(olap_fields)),
         Arc::new(Schema::new(storage_fields)),
         affinities,
     )
@@ -202,8 +214,12 @@ pub struct ColumnarTable {
     pub table_name: String,
     pub dir: PathBuf,
     snapshot: ArcSwap<TableSnapshot>,
-    /// Serializes snapshot mutations (writer commits, flushes, compactions) while readers stay lock-free.
+    /// Serializes short in-memory snapshot commits & flushes while readers stay lock-free.
     mutate_lock: Mutex<()>,
+    /// Serializes background compaction disk I/O without blocking writer commits.
+    compact_lock: Mutex<()>,
+    /// Monotonic segment ID generator shared across flush, rebuild, and off-lock compaction.
+    next_seg_id: AtomicU64,
     budget: Arc<SegmentCacheBudget>,
     cfg: ColumnarConfig,
 }
@@ -217,13 +233,16 @@ impl ColumnarTable {
         cfg: ColumnarConfig,
         columnar_ready: bool,
     ) -> Self {
-        let (user_schema, storage_schema, column_affinities) = build_arrow_schemas(info);
+        let (user_schema, olap_schema, storage_schema, column_affinities) =
+            build_arrow_schemas(info);
         let snap = TableSnapshot {
             table_name: info.name.clone(),
             has_rowid: info.has_rowid,
             pk_col_indices: extract_pk_indices(info),
+            schema_fingerprint: info.schema_fingerprint(),
             schema_version,
             user_schema,
+            olap_schema,
             storage_schema,
             column_affinities,
             dirty_columns: HashSet::new(),
@@ -240,12 +259,19 @@ impl ColumnarTable {
             dir,
             snapshot: ArcSwap::from_pointee(snap),
             mutate_lock: Mutex::new(()),
+            compact_lock: Mutex::new(()),
+            next_seg_id: AtomicU64::new(1),
             budget,
             cfg,
         }
     }
 
-    /// Try restoring existing Parquet segments from `manifest.json` if it matches SQLite's committed_seq.
+    fn alloc_seg_id(&self) -> u64 {
+        self.next_seg_id.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// Try restoring existing Parquet segments from `manifest.json` if it matches this table's
+    /// per-table `schema_fingerprint` and SQLite's `committed_seq`.
     pub fn load_or_init(
         info: &TableSchemaInfo,
         schema_version: i64,
@@ -255,15 +281,19 @@ impl ColumnarTable {
         cfg: ColumnarConfig,
     ) -> (Self, bool) {
         let manifest_path = dir.join("manifest.json");
+        let expected_fp = info.schema_fingerprint();
         if manifest_path.exists()
             && let Ok(raw) = std::fs::read_to_string(&manifest_path)
             && let Ok(manifest) = serde_json::from_str::<TableManifest>(&raw)
-            && manifest.schema_version == schema_version
+            && !manifest.schema_fingerprint.is_empty()
+            && manifest.schema_fingerprint == expected_fp
             && manifest.flushed_seq == sqlite_committed_seq
         {
             let mut segments = Vec::with_capacity(manifest.segments.len());
             let mut all_ok = true;
+            let mut max_id = manifest.next_seg_id.max(1);
             for entry in manifest.segments {
+                max_id = max_id.max(entry.seg_id.saturating_add(1));
                 let seg_path = dir.join(&entry.file_name);
                 if !seg_path.exists() {
                     all_ok = false;
@@ -281,23 +311,27 @@ impl ColumnarTable {
                     seg_path,
                     Arc::new(deleted),
                     None,
+                    None,
                     Arc::clone(&budget),
                 )));
             }
             if all_ok {
-                let (user_schema, storage_schema, column_affinities) = build_arrow_schemas(info);
+                let (user_schema, olap_schema, storage_schema, column_affinities) =
+                    build_arrow_schemas(info);
                 let snap = TableSnapshot {
                     table_name: info.name.clone(),
                     has_rowid: info.has_rowid,
                     pk_col_indices: extract_pk_indices(info),
+                    schema_fingerprint: expected_fp,
                     schema_version,
                     user_schema,
+                    olap_schema,
                     storage_schema,
                     column_affinities,
                     dirty_columns: manifest.dirty_columns.into_iter().collect(),
                     segments,
                     deltas: Vec::new(),
-                    next_seg_id: manifest.next_seg_id,
+                    next_seg_id: max_id,
                     committed_seq: sqlite_committed_seq,
                     flushed_seq: manifest.flushed_seq,
                     columnar_ready: true,
@@ -315,6 +349,8 @@ impl ColumnarTable {
                         dir,
                         snapshot: ArcSwap::from_pointee(snap),
                         mutate_lock: Mutex::new(()),
+                        compact_lock: Mutex::new(()),
+                        next_seg_id: AtomicU64::new(max_id),
                         budget,
                         cfg,
                     },
@@ -337,8 +373,32 @@ impl ColumnarTable {
     pub fn apply_changes(&self, changes: &[&RowChange], committed_seq: u64) -> Result<()> {
         let _guard = self.mutate_lock.lock();
         let old = self.snapshot.load_full();
+        if committed_seq > 0 && committed_seq <= old.flushed_seq {
+            // Already captured by a full rebuild_from_sqlite at this or newer sequence.
+            return Ok(());
+        }
         if !old.columnar_ready {
-            // Table is currently rebuilding; just bump committed_seq so rebuild knows.
+            // Table is currently rebuilding; update committed_seq so readers/rebuilds observe progress.
+            let next = TableSnapshot {
+                table_name: old.table_name.clone(),
+                has_rowid: old.has_rowid,
+                pk_col_indices: old.pk_col_indices.clone(),
+                schema_fingerprint: old.schema_fingerprint.clone(),
+                schema_version: old.schema_version,
+                user_schema: Arc::clone(&old.user_schema),
+                olap_schema: Arc::clone(&old.olap_schema),
+                storage_schema: Arc::clone(&old.storage_schema),
+                column_affinities: old.column_affinities.clone(),
+                dirty_columns: old.dirty_columns.clone(),
+                segments: old.segments.clone(),
+                deltas: old.deltas.clone(),
+                next_seg_id: self.next_seg_id.load(Ordering::Acquire),
+                committed_seq,
+                flushed_seq: old.flushed_seq,
+                columnar_ready: false,
+                last_flush: old.last_flush,
+            };
+            self.snapshot.store(Arc::new(next));
             return Ok(());
         }
 
@@ -415,21 +475,20 @@ impl ColumnarTable {
             for seg in &mut new_segments {
                 let seg_min = encode_rowid(seg.meta.min_rowid);
                 let seg_max = encode_rowid(seg.meta.max_rowid);
-                let mut touched = false;
-                for enc in deleted_old_rowids.iter() {
-                    if enc >= seg_min && enc <= seg_max && !seg.deleted.contains(enc) {
-                        touched = true;
-                        break;
+                // Fast O(1) range pre-check before intersecting with the segment's exact rowid set.
+                let range_overlaps = deleted_old_rowids
+                    .iter()
+                    .any(|enc| enc >= seg_min && enc <= seg_max && !seg.deleted.contains(enc));
+                if range_overlaps {
+                    // Exact intersection prevents phantom deletes from corrupting `seg.live_rows()`,
+                    // which is critical for WITHOUT ROWID tables (64-bit hash rowids) and sparse segments.
+                    let seg_rowids = seg.rowids()?;
+                    let exact_hits = seg_rowids.as_ref() & &deleted_old_rowids;
+                    if !exact_hits.is_empty() && !exact_hits.is_subset(&seg.deleted) {
+                        let mut next_del = (*seg.deleted).clone();
+                        next_del |= exact_hits;
+                        *seg = Arc::new(seg.with_deleted(Arc::new(next_del)));
                     }
-                }
-                if touched {
-                    let mut next_del = (*seg.deleted).clone();
-                    for enc in deleted_old_rowids.iter() {
-                        if enc >= seg_min && enc <= seg_max {
-                            next_del.insert(enc);
-                        }
-                    }
-                    *seg = Arc::new(seg.with_deleted(Arc::new(next_del)));
                 }
             }
 
@@ -469,14 +528,16 @@ impl ColumnarTable {
             table_name: old.table_name.clone(),
             has_rowid: old.has_rowid,
             pk_col_indices: old.pk_col_indices.clone(),
+            schema_fingerprint: old.schema_fingerprint.clone(),
             schema_version: old.schema_version,
             user_schema: Arc::clone(&old.user_schema),
+            olap_schema: Arc::clone(&old.olap_schema),
             storage_schema: Arc::clone(&old.storage_schema),
             column_affinities: old.column_affinities.clone(),
             dirty_columns: new_dirty,
             segments: new_segments,
             deltas: new_deltas,
-            next_seg_id: old.next_seg_id,
+            next_seg_id: self.next_seg_id.load(Ordering::Acquire),
             committed_seq,
             flushed_seq: old.flushed_seq,
             columnar_ready: old.columnar_ready,
@@ -486,34 +547,42 @@ impl ColumnarTable {
         Ok(())
     }
 
-    /// Update schema after `ALTER TABLE ADD COLUMN` without rewriting historical Parquet files.
+    /// Update schema after `ALTER TABLE ADD COLUMN` (with NULL default) without rewriting historical Parquet files.
     pub fn apply_add_columns(&self, new_info: &TableSchemaInfo, new_schema_version: i64) {
         let _guard = self.mutate_lock.lock();
         let old = self.snapshot.load_full();
-        let (user_schema, storage_schema, column_affinities) = build_arrow_schemas(new_info);
+        let (user_schema, olap_schema, storage_schema, column_affinities) =
+            build_arrow_schemas(new_info);
 
         let next = TableSnapshot {
             table_name: old.table_name.clone(),
             has_rowid: new_info.has_rowid,
             pk_col_indices: extract_pk_indices(new_info),
+            schema_fingerprint: new_info.schema_fingerprint(),
             schema_version: new_schema_version,
             user_schema,
+            olap_schema,
             storage_schema,
             column_affinities,
             dirty_columns: old.dirty_columns.clone(),
             segments: old.segments.clone(),
             deltas: old.deltas.clone(),
-            next_seg_id: old.next_seg_id,
+            next_seg_id: self.next_seg_id.load(Ordering::Acquire),
             committed_seq: old.committed_seq,
             flushed_seq: old.flushed_seq,
             columnar_ready: old.columnar_ready,
             last_flush: old.last_flush,
         };
+        if let Err(e) = persist_manifest(&self.dir, &next) {
+            warn!("failed to persist manifest after ADD COLUMN for '{}': {e}", next.table_name);
+        }
         self.snapshot.store(Arc::new(next));
     }
 
     /// Export the entire SQLite table cleanly into Parquet segments (used on initial load,
-    /// crash recovery when manifest lags SQLite, or breaking DDL rebuild).
+    /// crash recovery when manifest lags SQLite, VACUUM, or breaking DDL rebuild).
+    /// Writes new segment IDs and atomically swaps snapshot + manifest BEFORE deleting old files
+    /// so concurrent cold readers never encounter ENOENT.
     pub fn rebuild_from_sqlite(
         &self,
         conn: &Connection,
@@ -521,14 +590,23 @@ impl ColumnarTable {
         schema_version: i64,
         committed_seq: u64,
     ) -> Result<()> {
+        let _compact_guard = self.compact_lock.lock();
         let _guard = self.mutate_lock.lock();
-        let (user_schema, storage_schema, column_affinities) = build_arrow_schemas(info);
+        let (user_schema, olap_schema, storage_schema, column_affinities) =
+            build_arrow_schemas(info);
 
-        // Clean old segment files
-        if self.dir.exists() {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
         std::fs::create_dir_all(&self.dir)?;
+
+        // Collect all existing parquet files in dir to delete only AFTER new snapshot is live
+        let mut stale_files: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("parquet") {
+                    stale_files.push(p);
+                }
+            }
+        }
 
         let pk_indices = extract_pk_indices(info);
         let escaped = info.name.replace('"', "\"\"");
@@ -554,8 +632,6 @@ impl ColumnarTable {
 
         let mut dirty_columns = HashSet::new();
         let mut segments = Vec::new();
-        let mut next_seg_id = 1u64;
-        // Target 512K rows per bulk segment to keep segment file count & FD usage tiny on multi-million-row tables.
         let chunk_size = (self.cfg.flush_max_rows * 8).max(524_288);
         let mut buf: Vec<(i64, Vec<SqlValue>)> = Vec::with_capacity(chunk_size.min(524_288));
 
@@ -577,55 +653,63 @@ impl ColumnarTable {
             };
             buf.push((rid, vals));
             if buf.len() >= chunk_size {
-                let (batch, _) =
-                    build_storage_batch(&storage_schema, &column_affinities, &buf, &mut dirty_columns)?;
-                let meta = write_parquet_segment(
-                    &self.dir,
-                    next_seg_id,
-                    &batch,
-                    &self.cfg.compression,
+                let (batch, rowids) = build_storage_batch(
+                    &storage_schema,
+                    &column_affinities,
+                    &buf,
+                    &mut dirty_columns,
                 )?;
+                let seg_id = self.alloc_seg_id();
+                let meta =
+                    write_parquet_segment(&self.dir, seg_id, &batch, &self.cfg.compression)?;
                 let seg_path = self.dir.join(&meta.file_name);
                 segments.push(Arc::new(SegmentEntry::new(
                     meta,
                     seg_path,
                     Arc::new(RoaringTreemap::new()),
+                    Some(Arc::new(rowids)),
                     Some(Arc::new(batch)),
                     Arc::clone(&self.budget),
                 )));
-                next_seg_id += 1;
                 buf.clear();
             }
         }
 
         if !buf.is_empty() {
-            let (batch, _) =
-                build_storage_batch(&storage_schema, &column_affinities, &buf, &mut dirty_columns)?;
-            let meta =
-                write_parquet_segment(&self.dir, next_seg_id, &batch, &self.cfg.compression)?;
+            let (batch, rowids) = build_storage_batch(
+                &storage_schema,
+                &column_affinities,
+                &buf,
+                &mut dirty_columns,
+            )?;
+            let seg_id = self.alloc_seg_id();
+            let meta = write_parquet_segment(&self.dir, seg_id, &batch, &self.cfg.compression)?;
             let seg_path = self.dir.join(&meta.file_name);
             segments.push(Arc::new(SegmentEntry::new(
                 meta,
                 seg_path,
                 Arc::new(RoaringTreemap::new()),
+                Some(Arc::new(rowids)),
                 Some(Arc::new(batch)),
                 Arc::clone(&self.budget),
             )));
-            next_seg_id += 1;
         }
 
+        let new_paths: HashSet<PathBuf> = segments.iter().map(|s| s.path.clone()).collect();
         let snap = TableSnapshot {
             table_name: info.name.clone(),
             has_rowid: info.has_rowid,
             pk_col_indices: pk_indices,
+            schema_fingerprint: info.schema_fingerprint(),
             schema_version,
             user_schema,
+            olap_schema,
             storage_schema,
             column_affinities,
             dirty_columns,
             segments,
             deltas: Vec::new(),
-            next_seg_id,
+            next_seg_id: self.next_seg_id.load(Ordering::Acquire),
             committed_seq,
             flushed_seq: committed_seq,
             columnar_ready: true,
@@ -639,6 +723,12 @@ impl ColumnarTable {
             snap.segments.len()
         );
         self.snapshot.store(Arc::new(snap));
+
+        for p in stale_files {
+            if !new_paths.contains(&p) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
         Ok(())
     }
 
@@ -684,7 +774,6 @@ impl ColumnarTable {
         }
 
         let mut new_segments = old.segments.clone();
-        let mut next_seg_id = old.next_seg_id;
 
         if !live_batches.is_empty() {
             let combined = if live_batches.len() == 1 {
@@ -695,9 +784,11 @@ impl ColumnarTable {
             };
 
             if combined.num_rows() > 0 {
+                let rowids = extract_rowids_from_batch(&combined)?;
+                let seg_id = self.alloc_seg_id();
                 let meta = write_parquet_segment(
                     &self.dir,
-                    next_seg_id,
+                    seg_id,
                     &combined,
                     &self.cfg.compression,
                 )?;
@@ -706,10 +797,10 @@ impl ColumnarTable {
                     meta,
                     seg_path,
                     Arc::new(RoaringTreemap::new()),
+                    Some(Arc::new(rowids)),
                     Some(Arc::new(combined)),
                     Arc::clone(&self.budget),
                 )));
-                next_seg_id += 1;
             }
         }
 
@@ -717,14 +808,16 @@ impl ColumnarTable {
             table_name: old.table_name.clone(),
             has_rowid: old.has_rowid,
             pk_col_indices: old.pk_col_indices.clone(),
+            schema_fingerprint: old.schema_fingerprint.clone(),
             schema_version: old.schema_version,
             user_schema: Arc::clone(&old.user_schema),
+            olap_schema: Arc::clone(&old.olap_schema),
             storage_schema: Arc::clone(&old.storage_schema),
             column_affinities: old.column_affinities.clone(),
             dirty_columns: old.dirty_columns.clone(),
             segments: new_segments,
             deltas: Vec::new(),
-            next_seg_id,
+            next_seg_id: self.next_seg_id.load(Ordering::Acquire),
             committed_seq: old.committed_seq,
             flushed_seq: old.committed_seq,
             columnar_ready: true,
@@ -736,8 +829,11 @@ impl ColumnarTable {
     }
 
     /// Compact multiple segments and physically reclaim deleted rows.
+    /// Heavy Parquet read/concat/compress I/O runs WITHOUT holding `mutate_lock` so writer commits
+    /// are never blocked; any deletes or newly flushed segments arriving during compaction are merged
+    /// atomically under a brief `mutate_lock` critical section.
     pub fn compact(&self, force: bool) -> Result<bool> {
-        let _guard = self.mutate_lock.lock();
+        let _compact_guard = self.compact_lock.lock();
         let old = self.snapshot.load_full();
         if !old.columnar_ready || old.segments.is_empty() {
             return Ok(false);
@@ -753,15 +849,22 @@ impl ColumnarTable {
             return Ok(false);
         }
 
+        let compacted_old_deletes: HashMap<u64, Arc<RoaringTreemap>> = old
+            .segments
+            .iter()
+            .map(|s| (s.meta.seg_id, Arc::clone(&s.deleted)))
+            .collect();
+        let old_paths: Vec<PathBuf> = old.segments.iter().map(|s| s.path.clone()).collect();
+
+        // Phase 1 (off mutate_lock): read live rows & write compacted Parquet segments
         let mut all_live = Vec::new();
         for seg in &old.segments {
             let batches = seg.read_all_live(&old.storage_schema)?;
             all_live.extend(batches);
         }
 
-        let old_paths: Vec<PathBuf> = old.segments.iter().map(|s| s.path.clone()).collect();
-        let mut new_segments = Vec::new();
-        let mut next_seg_id = old.next_seg_id;
+        let mut new_segments: Vec<Arc<SegmentEntry>> = Vec::new();
+        let mut written_paths: Vec<PathBuf> = Vec::new();
 
         if !all_live.is_empty() {
             let combined = if all_live.len() == 1 {
@@ -771,52 +874,95 @@ impl ColumnarTable {
                     .map_err(|e| RustSqlError::Olap(format!("compaction concat error: {e}")))?
             };
 
-            // Split compacted data into balanced segments (~512K rows per segment for parallel scans & low FD count)
             let target_seg_rows = (self.cfg.flush_max_rows * 8).max(524_288);
             let mut offset = 0usize;
             while offset < combined.num_rows() {
                 let len = target_seg_rows.min(combined.num_rows() - offset);
                 let slice = combined.slice(offset, len);
+                let rowids = extract_rowids_from_batch(&slice)?;
+                let seg_id = self.alloc_seg_id();
                 let meta = write_parquet_segment(
                     &self.dir,
-                    next_seg_id,
+                    seg_id,
                     &slice,
                     &self.cfg.compression,
                 )?;
                 let seg_path = self.dir.join(&meta.file_name);
+                written_paths.push(seg_path.clone());
                 new_segments.push(Arc::new(SegmentEntry::new(
                     meta,
                     seg_path,
                     Arc::new(RoaringTreemap::new()),
+                    Some(Arc::new(rowids)),
                     Some(Arc::new(slice)),
                     Arc::clone(&self.budget),
                 )));
-                next_seg_id += 1;
                 offset += len;
             }
         }
 
-        let next = TableSnapshot {
-            table_name: old.table_name.clone(),
-            has_rowid: old.has_rowid,
-            pk_col_indices: old.pk_col_indices.clone(),
-            schema_version: old.schema_version,
-            user_schema: Arc::clone(&old.user_schema),
-            storage_schema: Arc::clone(&old.storage_schema),
-            column_affinities: old.column_affinities.clone(),
-            dirty_columns: old.dirty_columns.clone(),
-            segments: new_segments,
-            deltas: old.deltas.clone(),
-            next_seg_id,
-            committed_seq: old.committed_seq,
-            flushed_seq: old.flushed_seq,
-            columnar_ready: true,
-            last_flush: old.last_flush,
-        };
-        persist_manifest(&self.dir, &next)?;
-        self.snapshot.store(Arc::new(next));
+        // Phase 2 (brief mutate_lock): reconcile concurrent deletes/flushes and swap snapshot
+        {
+            let _guard = self.mutate_lock.lock();
+            let cur = self.snapshot.load_full();
+            if !cur.columnar_ready || cur.schema_fingerprint != old.schema_fingerprint {
+                // Schema changed or table rebuilt concurrently; discard our compacted files cleanly.
+                for p in written_paths {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Ok(false);
+            }
 
-        // Remove superseded segment files (safe on Unix even if an in-flight reader holds an fd)
+            // Collect any deletes applied to the compacted segments while we were compacting
+            let mut concurrent_deletes = RoaringTreemap::new();
+            let mut trailing_segments = Vec::new();
+            for cur_seg in &cur.segments {
+                if let Some(prev_del) = compacted_old_deletes.get(&cur_seg.meta.seg_id) {
+                    if cur_seg.deleted.len() > prev_del.len() {
+                        concurrent_deletes |= cur_seg.deleted.as_ref() - prev_del.as_ref();
+                    }
+                } else {
+                    // Segment added by flush_deltas during compaction; preserve it!
+                    trailing_segments.push(Arc::clone(cur_seg));
+                }
+            }
+
+            if !concurrent_deletes.is_empty() {
+                for seg in &mut new_segments {
+                    let seg_rowids = seg.rowids()?;
+                    let exact_hits = seg_rowids.as_ref() & &concurrent_deletes;
+                    if !exact_hits.is_empty() {
+                        *seg = Arc::new(seg.with_deleted(Arc::new(exact_hits)));
+                    }
+                }
+            }
+
+            new_segments.extend(trailing_segments);
+
+            let next = TableSnapshot {
+                table_name: cur.table_name.clone(),
+                has_rowid: cur.has_rowid,
+                pk_col_indices: cur.pk_col_indices.clone(),
+                schema_fingerprint: cur.schema_fingerprint.clone(),
+                schema_version: cur.schema_version,
+                user_schema: Arc::clone(&cur.user_schema),
+                olap_schema: Arc::clone(&cur.olap_schema),
+                storage_schema: Arc::clone(&cur.storage_schema),
+                column_affinities: cur.column_affinities.clone(),
+                dirty_columns: cur.dirty_columns.clone(),
+                segments: new_segments,
+                deltas: cur.deltas.clone(),
+                next_seg_id: self.next_seg_id.load(Ordering::Acquire),
+                committed_seq: cur.committed_seq,
+                flushed_seq: cur.flushed_seq,
+                columnar_ready: true,
+                last_flush: cur.last_flush,
+            };
+            persist_manifest(&self.dir, &next)?;
+            self.snapshot.store(Arc::new(next));
+        }
+
+        // Phase 3 (off mutate_lock): remove superseded segment files
         for p in old_paths {
             if let Err(e) = std::fs::remove_file(&p) {
                 warn!("failed to remove compacted segment {}: {e}", p.display());
@@ -841,6 +987,7 @@ fn persist_manifest(dir: &Path, snap: &TableSnapshot) -> Result<()> {
 
     let manifest = TableManifest {
         table_name: snap.table_name.clone(),
+        schema_fingerprint: snap.schema_fingerprint.clone(),
         schema_version: snap.schema_version,
         next_seg_id: snap.next_seg_id,
         flushed_seq: snap.flushed_seq,

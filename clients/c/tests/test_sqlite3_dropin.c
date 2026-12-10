@@ -58,6 +58,24 @@ static void run_sqlite3_dropin_suite(const char *target, int expect_remote) {
     CHECK(sqlite3_step(sel) == SQLITE_DONE);
     CHECK(sqlite3_finalize(sel) == SQLITE_OK);
 
+    /* Regression: errmsg freed via sqlite3_free (both local and remote) + prepare_v2 nByte/pzTail safety */
+    {
+        char *err = NULL;
+        int bad_rc = sqlite3_exec(db, "SELECT * FROM nonexistent_table_xyz", NULL, NULL, &err);
+        CHECK(bad_rc != SQLITE_OK);
+        CHECK(err != NULL && strlen(err) > 0);
+        sqlite3_free(err);
+
+        const char *multi = "SELECT 10; SELECT 20;";
+        const char *tail = NULL;
+        sqlite3_stmt *s1 = NULL;
+        CHECK(sqlite3_prepare_v2(db, multi, 1000, &s1, &tail) == SQLITE_OK);
+        CHECK(tail != NULL && strstr(tail, "SELECT 20") != NULL);
+        CHECK(sqlite3_step(s1) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(s1, 0) == 10);
+        CHECK(sqlite3_finalize(s1) == SQLITE_OK);
+    }
+
     /* Online serialize works in BOTH local :memory: and remote rustsql:// */
     uint8_t *raw = NULL;
     size_t len = 0;

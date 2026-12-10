@@ -125,6 +125,59 @@ def run_exhaustive_suite(target: str, expect_remote: bool) -> None:
 
     conn.close()
 
+    # 8. Regression checks: isolation_level whitelist, TLS/timeout validation,
+    #    Cursor.row_factory=None override, fetchmany(<=0), check_same_thread, date/OverflowError
+    try:
+        rustsql.connect(target, isolation_level="DEFERRED; DROP TABLE py_full")
+        assert False, "expected ValueError on SQL-injected isolation_level"
+    except ValueError:
+        pass
+
+    if expect_remote:
+        try:
+            rustsql.connect("rustsql://127.0.0.1:1/default?tls=bogus")
+            assert False, "expected ProgrammingError on unknown tls mode"
+        except rustsql.ProgrammingError:
+            pass
+        try:
+            rustsql.connect("rustsql://127.0.0.1:1/default?timeout_ms=0")
+            assert False, "expected ProgrammingError on timeout_ms=0"
+        except rustsql.ProgrammingError:
+            pass
+
+        import datetime
+        import threading
+
+        c_reg = rustsql.connect(target, check_same_thread=True)
+        err_box = []
+
+        def _other_thread() -> None:
+            try:
+                c_reg.execute("SELECT 1")
+            except rustsql.ProgrammingError as e:
+                err_box.append(e)
+
+        t = threading.Thread(target=_other_thread)
+        t.start()
+        t.join()
+        assert len(err_box) == 1, "check_same_thread=True must reject cross-thread access"
+
+        c_reg.row_factory = rustsql.Row
+        cur_none = c_reg.cursor()
+        cur_none.row_factory = None
+        row_t = cur_none.execute("SELECT 1 AS a, 2 AS b").fetchone()
+        assert isinstance(row_t, tuple), "cur.row_factory=None must override conn.row_factory"
+        assert cur_none.fetchmany(0) == [] and cur_none.fetchmany(-5) == []
+
+        d_row = c_reg.execute("SELECT ?", [datetime.date(2026, 6, 15)]).fetchone()
+        assert d_row[0] == "2026-06-15"
+        try:
+            c_reg.execute("SELECT ?", [1 << 100])
+            assert False, "expected OverflowError for >int64"
+        except OverflowError:
+            pass
+        c_reg.close()
+
 
 def main() -> None:
     run_exhaustive_suite(":memory:", expect_remote=False)

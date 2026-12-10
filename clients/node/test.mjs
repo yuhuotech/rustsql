@@ -264,7 +264,7 @@ if (!dsn) {
 await runExhaustiveSuite(dsn, true);
 console.log("Exhaustive Node.js suite (remote rustsql://) PASSED!");
 
-// 3. Async RustSqlClient smoke check
+// 3. Async RustSqlClient smoke check + concurrent Promise.all serialization (NODE-01) + serialize()
 const client = await RustSqlClient.connect(dsn);
 await client.ping();
 const res = await client.query(
@@ -278,5 +278,47 @@ assert.deepEqual(res.rows, [
   ["ios", 30],
   ["web", 30],
 ]);
+
+// Concurrent Promise.all on single RustSqlClient must never interleave responses (NODE-01)
+const concurrent = await Promise.all(
+  Array.from({ length: 10 }, (_, idx) => client.query("SELECT ?", [idx + 100]))
+);
+for (let i = 0; i < 10; i++) {
+  assert.deepEqual(concurrent[i].rows, [[i + 100]]);
+}
+const asyncImg = await client.serialize();
+assert.ok(Buffer.isBuffer(asyncImg));
+assert.equal(asyncImg.subarray(0, 16).toString("utf8"), "SQLite format 3\0");
 await client.close();
+
+// 4. Regression checks: nested tx rollback preserves outer inTransaction (NODE-02),
+//    rejects async tx fn, remote BLOB is Buffer, unknown tls rejected, local returnArrays + expand
+await assert.rejects(() => RustSqlClient.connect("rustsql://127.0.0.1:1/default?tls=bogus"));
+await assert.rejects(() => RustSqlClient.connect("rustsql://127.0.0.1:1/default?timeout_ms=0"));
+const regDb = new Database(dsn);
+const blobRow = regDb.prepare("SELECT X'DEADBEEF' AS b").get();
+assert.ok(Buffer.isBuffer(blobRow.b), "remote BLOB must be Buffer, not plain Uint8Array");
+assert.throws(
+  () => regDb.transaction(async () => {})(),
+  TypeError,
+  "async transaction function must be rejected"
+);
+const outerTx = regDb.transaction(() => {
+  try {
+    regDb.transaction(() => {
+      throw new Error("inner_fail");
+    })();
+  } catch (_) {}
+  assert.equal(regDb.inTransaction, true, "outer tx must remain active after nested savepoint rollback");
+});
+outerTx();
+assert.equal(regDb.inTransaction, false);
+regDb.close();
+
+const arrDb = new Database(":memory:", { returnArrays: true });
+arrDb.exec("CREATE TABLE arr_t (id INTEGER, v TEXT); INSERT INTO arr_t VALUES (1, 'ok');");
+assert.deepEqual(arrDb.prepare("SELECT id, v FROM arr_t").raw(false).get(), { id: 1, v: "ok" });
+assert.deepEqual(arrDb.prepare("SELECT id, v FROM arr_t").expand(true).get(), { arr_t: { id: 1, v: "ok" } });
+arrDb.close();
+
 console.log(`Async RustSqlClient PASSED! OLAP=${JSON.stringify(res.rows)} (${res.elapsedUs} us)`);

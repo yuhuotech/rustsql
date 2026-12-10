@@ -26,6 +26,7 @@ import java.sql.SQLXML;
 import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -146,10 +147,15 @@ final class RustSqlResultSet implements ResultSet {
         Object v = rawGet(columnIndex);
         if (v == null) return 0L;
         if (v instanceof Number) return ((Number) v).longValue();
+        String s = v.toString().trim();
         try {
-            return Long.parseLong(v.toString().trim());
+            return Long.parseLong(s);
         } catch (NumberFormatException e) {
-            return (long) Double.parseDouble(v.toString().trim());
+            try {
+                return (long) Double.parseDouble(s);
+            } catch (NumberFormatException e2) {
+                throw new SQLException("Cannot convert value to long: " + v, "22003", e2);
+            }
         }
     }
 
@@ -166,7 +172,7 @@ final class RustSqlResultSet implements ResultSet {
         try {
             return Double.parseDouble(v.toString().trim());
         } catch (NumberFormatException e) {
-            throw new SQLException("Cannot convert value to double: " + v, e);
+            throw new SQLException("Cannot convert value to double: " + v, "22003", e);
         }
     }
 
@@ -174,7 +180,12 @@ final class RustSqlResultSet implements ResultSet {
     @SuppressWarnings("deprecation")
     public BigDecimal getBigDecimal(int columnIndex, int scale) throws SQLException {
         BigDecimal bd = getBigDecimal(columnIndex);
-        return bd == null ? null : bd.setScale(scale, RoundingMode.HALF_UP);
+        if (bd == null) return null;
+        try {
+            return bd.setScale(scale, RoundingMode.HALF_UP);
+        } catch (ArithmeticException e) {
+            throw new SQLException("Cannot scale BigDecimal: " + e.getMessage(), "22003", e);
+        }
     }
 
     @Override
@@ -182,8 +193,18 @@ final class RustSqlResultSet implements ResultSet {
         Object v = rawGet(columnIndex);
         if (v == null) return null;
         if (v instanceof Long) return BigDecimal.valueOf((Long) v);
-        if (v instanceof Double) return BigDecimal.valueOf((Double) v);
-        return new BigDecimal(v.toString().trim());
+        if (v instanceof Double) {
+            double d = (Double) v;
+            if (Double.isNaN(d) || Double.isInfinite(d)) {
+                throw new SQLException("Cannot convert non-finite double to BigDecimal: " + d, "22003");
+            }
+            return BigDecimal.valueOf(d);
+        }
+        try {
+            return new BigDecimal(v.toString().trim());
+        } catch (NumberFormatException e) {
+            throw new SQLException("Cannot convert value to BigDecimal: " + v, "22003", e);
+        }
     }
 
     @Override
@@ -196,44 +217,30 @@ final class RustSqlResultSet implements ResultSet {
 
     @Override
     public Date getDate(int columnIndex) throws SQLException {
-        Object v = rawGet(columnIndex);
-        if (v == null) return null;
-        if (v instanceof Number) return new Date(((Number) v).longValue());
-        String s = v.toString().trim();
-        if (s.length() >= 10) return Date.valueOf(s.substring(0, 10));
-        return Date.valueOf(s);
+        return getDate(columnIndex, null);
     }
 
     @Override
     public Time getTime(int columnIndex) throws SQLException {
-        Object v = rawGet(columnIndex);
-        if (v == null) return null;
-        if (v instanceof Number) return new Time(((Number) v).longValue());
-        String s = v.toString().trim();
-        if (s.length() >= 19) return Time.valueOf(s.substring(11, 19));
-        return Time.valueOf(s);
+        return getTime(columnIndex, null);
     }
 
     @Override
     public Timestamp getTimestamp(int columnIndex) throws SQLException {
-        Object v = rawGet(columnIndex);
-        if (v == null) return null;
-        if (v instanceof Number) return new Timestamp(((Number) v).longValue());
-        String s = v.toString().trim().replace('T', ' ');
-        if (s.endsWith("Z")) s = s.substring(0, s.length() - 1);
-        if (s.length() == 10) s = s + " 00:00:00";
-        return Timestamp.valueOf(s);
+        return getTimestamp(columnIndex, null);
     }
 
     @Override
     public InputStream getAsciiStream(int columnIndex) throws SQLException {
-        return getBinaryStream(columnIndex);
+        String s = getString(columnIndex);
+        return s == null ? null : new ByteArrayInputStream(s.getBytes(StandardCharsets.US_ASCII));
     }
 
     @Override
     @SuppressWarnings("deprecation")
     public InputStream getUnicodeStream(int columnIndex) throws SQLException {
-        return getBinaryStream(columnIndex);
+        String s = getString(columnIndex);
+        return s == null ? null : new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8));
     }
 
     @Override
@@ -356,12 +363,68 @@ final class RustSqlResultSet implements ResultSet {
     @Override public boolean isClosed() { return closed; }
     @Override public int getHoldability() { return HOLD_CURSORS_OVER_COMMIT; }
 
-    @Override public Date getDate(int columnIndex, Calendar cal) throws SQLException { return getDate(columnIndex); }
-    @Override public Date getDate(String columnLabel, Calendar cal) throws SQLException { return getDate(columnLabel); }
-    @Override public Time getTime(int columnIndex, Calendar cal) throws SQLException { return getTime(columnIndex); }
-    @Override public Time getTime(String columnLabel, Calendar cal) throws SQLException { return getTime(columnLabel); }
-    @Override public Timestamp getTimestamp(int columnIndex, Calendar cal) throws SQLException { return getTimestamp(columnIndex); }
-    @Override public Timestamp getTimestamp(String columnLabel, Calendar cal) throws SQLException { return getTimestamp(columnLabel); }
+    @Override
+    public Date getDate(int columnIndex, Calendar cal) throws SQLException {
+        Object v = rawGet(columnIndex);
+        if (v == null) return null;
+        if (v instanceof Number) return new Date(((Number) v).longValue());
+        String s = v.toString().trim();
+        String datePart = s.length() >= 10 ? s.substring(0, 10) : s;
+        try {
+            if (cal != null && cal.getTimeZone() != null) {
+                LocalDate ld = LocalDate.parse(datePart);
+                return new Date(ld.atStartOfDay(cal.getTimeZone().toZoneId()).toInstant().toEpochMilli());
+            }
+            return Date.valueOf(datePart);
+        } catch (IllegalArgumentException | DateTimeException e) {
+            throw new SQLException("Cannot convert value to Date: " + v, "22007", e);
+        }
+    }
+
+    @Override public Date getDate(String columnLabel, Calendar cal) throws SQLException { return getDate(findColumn(columnLabel), cal); }
+
+    @Override
+    public Time getTime(int columnIndex, Calendar cal) throws SQLException {
+        Object v = rawGet(columnIndex);
+        if (v == null) return null;
+        if (v instanceof Number) return new Time(((Number) v).longValue());
+        String s = v.toString().trim();
+        String timePart = s.length() >= 19 ? s.substring(11, 19) : s;
+        try {
+            if (cal != null && cal.getTimeZone() != null) {
+                LocalTime lt = LocalTime.parse(timePart);
+                long ms = LocalDate.of(1970, 1, 1).atTime(lt).atZone(cal.getTimeZone().toZoneId()).toInstant().toEpochMilli();
+                return new Time(ms);
+            }
+            return Time.valueOf(timePart);
+        } catch (IllegalArgumentException | DateTimeException e) {
+            throw new SQLException("Cannot convert value to Time: " + v, "22007", e);
+        }
+    }
+
+    @Override public Time getTime(String columnLabel, Calendar cal) throws SQLException { return getTime(findColumn(columnLabel), cal); }
+
+    @Override
+    public Timestamp getTimestamp(int columnIndex, Calendar cal) throws SQLException {
+        Object v = rawGet(columnIndex);
+        if (v == null) return null;
+        if (v instanceof Number) return new Timestamp(((Number) v).longValue());
+        String s = v.toString().trim().replace('T', ' ');
+        if (s.endsWith("Z")) s = s.substring(0, s.length() - 1);
+        if (s.length() == 10) s = s + " 00:00:00";
+        try {
+            Timestamp ts = Timestamp.valueOf(s);
+            if (cal != null && cal.getTimeZone() != null) {
+                LocalDateTime ldt = ts.toLocalDateTime();
+                return Timestamp.from(ldt.atZone(cal.getTimeZone().toZoneId()).toInstant());
+            }
+            return ts;
+        } catch (IllegalArgumentException | DateTimeException e) {
+            throw new SQLException("Cannot convert value to Timestamp: " + v, "22007", e);
+        }
+    }
+
+    @Override public Timestamp getTimestamp(String columnLabel, Calendar cal) throws SQLException { return getTimestamp(findColumn(columnLabel), cal); }
     @Override public String getNString(int columnIndex) throws SQLException { return getString(columnIndex); }
     @Override public String getNString(String columnLabel) throws SQLException { return getString(columnLabel); }
     @Override public Reader getNCharacterStream(int columnIndex) throws SQLException { return getCharacterStream(columnIndex); }

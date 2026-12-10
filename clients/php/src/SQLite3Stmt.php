@@ -45,6 +45,7 @@ class SQLite3Stmt
         if ($this->local !== null) {
             return $this->local->bindValue($param, $value, $type);
         }
+        unset($this->boundParams[$param]);
         $this->boundValues[$param] = self::coerce($value, $type);
         return true;
     }
@@ -54,6 +55,7 @@ class SQLite3Stmt
         if ($this->local !== null) {
             return $this->local->bindParam($param, $var, $type);
         }
+        unset($this->boundValues[$param]);
         $this->boundParams[$param] = ['ref' => &$var, 'type' => $type];
         return true;
     }
@@ -101,6 +103,9 @@ class SQLite3Stmt
     public function execute(): SQLite3Result|false
     {
         try {
+            if ($this->closed) {
+                throw new Exception('SQLite3Stmt is closed');
+            }
             if ($this->local !== null) {
                 $res = $this->local->execute();
                 return $res === false ? false : new SQLite3Result($res, null);
@@ -112,21 +117,36 @@ class SQLite3Stmt
             $params = null;
             if ($merged !== []) {
                 $hasNamed = false;
+                $hasPos = false;
                 foreach (array_keys($merged) as $k) {
                     if (is_string($k)) {
                         $hasNamed = true;
-                        break;
+                    } else {
+                        $hasPos = true;
                     }
                 }
+                if ($hasNamed && $hasPos) {
+                    throw new Exception('Cannot mix positional and named parameters');
+                }
                 if (!$hasNamed) {
-                    ksort($merged);
-                    $params = array_values($merged);
+                    $keys = array_keys($merged);
+                    $minKey = min($keys);
+                    $maxKey = max($keys);
+                    if ($minKey < 0) {
+                        throw new Exception("Invalid positional parameter index: {$minKey}");
+                    }
+                    $start = $minKey === 0 ? 0 : 1;
+                    $dense = [];
+                    for ($i = $start; $i <= $maxKey; $i++) {
+                        $dense[] = array_key_exists($i, $merged) ? $merged[$i] : null;
+                    }
+                    $params = $dense;
                 } else {
                     $params = $merged;
                 }
             }
             assert($this->remoteStmtId !== null);
-            $res = $this->db->wire()->executePrepared($this->remoteStmtId, $params);
+            $res = $this->db->wire()->executePrepared($this->remoteStmtId, $params, null, $this->sql);
             return new SQLite3Result(null, $res);
         } catch (\Throwable $e) {
             return $this->db->handleError($e, false);

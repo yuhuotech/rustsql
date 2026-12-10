@@ -1,7 +1,10 @@
 use rusqlite::Connection;
-use rustsql_common::{ColumnMeta, EngineKind, QueryParams, QueryResult, Result, SqlValue};
+use rustsql_common::{
+    ColumnMeta, EngineKind, QueryParams, QueryResult, Result, RustSqlError, SqlValue, UserConfig,
+};
 use rustsql_engine::DatabaseManager;
 use rustsql_engine::sqlite_util::{execute_on_conn, introspect_user_tables, map_sqlite_err};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub enum CompatOutcome {
@@ -13,9 +16,10 @@ pub enum CompatOutcome {
 /// Intercept MySQL administrative / metadata / session-probe statements so Navicat, DBeaver,
 /// DataGrip, `mysql` CLI, and BI tools manage RustSQL smoothly while business SQLite SQL passes through.
 pub async fn intercept_mysql_compat(
-    mgr: &DatabaseManager,
+    mgr: &Arc<DatabaseManager>,
     current_db: &str,
-    username: &str,
+    user: &UserConfig,
+    session_id: u64,
     raw_sql: &str,
 ) -> Result<CompatOutcome> {
     let start = Instant::now();
@@ -38,18 +42,31 @@ pub async fn intercept_mysql_compat(
     }
 
     // 3. Virtual `information_schema` queries (powers Navicat / DBeaver / DataGrip tree views!)
+    //    Runs on a blocking thread and filters strictly by `user.can_access_db()`.
     if upper.contains("INFORMATION_SCHEMA.") {
-        let res = query_virtual_information_schema(mgr, trimmed)?;
+        let mgr_c = Arc::clone(mgr);
+        let user_c = user.clone();
+        let sql_owned = trimmed.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            query_virtual_information_schema(&mgr_c, &user_c, &sql_owned)
+        })
+        .await
+        .map_err(|e| RustSqlError::Internal(format!("information_schema task error: {e}")))??;
         return Ok(CompatOutcome::Handled(res));
     }
 
     // 4. Common MySQL driver handshake & session probe SELECTs (SELECT @@..., SELECT DATABASE(), etc.)
-    if upper.starts_with("SELECT ") && (upper.contains("@@") || upper.contains("DATABASE()") || upper.contains("USER()") || upper.contains("VERSION()"))
+    if upper.starts_with("SELECT ")
+        && (upper.contains("@@")
+            || upper.contains("DATABASE()")
+            || upper.contains("USER()")
+            || upper.contains("VERSION()")
+            || upper.contains("CONNECTION_ID()"))
         && !upper.contains(" FROM ")
+        && let Some(res) =
+            eval_mysql_probe_select(trimmed, current_db, &user.username, session_id, start)
     {
-        if let Some(res) = eval_mysql_probe_select(trimmed, current_db, username, start) {
-            return Ok(CompatOutcome::Handled(res));
-        }
+        return Ok(CompatOutcome::Handled(res));
     }
 
     // 5. SHOW ... commands
@@ -58,13 +75,13 @@ pub async fn intercept_mysql_compat(
         if upper.starts_with("SHOW RUSTSQL") {
             return Ok(CompatOutcome::PassThrough(raw_sql.to_string()));
         }
-        return handle_show_command(mgr, current_db, trimmed, &upper, start).await;
+        return handle_show_command(mgr, current_db, user, trimmed, &upper, start).await;
     }
 
     // 6. DESCRIBE / DESC <table>
     if upper.starts_with("DESCRIBE ") || upper.starts_with("DESC ") {
         let tbl = unquote_ident(trimmed.split_whitespace().nth(1).unwrap_or(""));
-        let res = show_columns_for_table(mgr, current_db, &tbl, false, start).await?;
+        let res = show_columns_for_table(mgr, current_db, user, &tbl, false, start).await?;
         return Ok(CompatOutcome::Handled(res));
     }
 
@@ -94,6 +111,7 @@ fn eval_mysql_probe_select(
     sql: &str,
     current_db: &str,
     username: &str,
+    session_id: u64,
     start: Instant,
 ) -> Option<QueryResult> {
     let body = sql.trim()[6..].trim(); // after "SELECT"
@@ -144,7 +162,7 @@ fn eval_mysql_probe_select(
             "USER()" | "CURRENT_USER()" | "SESSION_USER()" => {
                 SqlValue::Text(format!("{username}@%"))
             }
-            "CONNECTION_ID()" => SqlValue::Integer(1),
+            "CONNECTION_ID()" => SqlValue::Integer(session_id as i64),
             _ => {
                 if expr_up.starts_with("@@") {
                     SqlValue::Text(String::new())
@@ -165,16 +183,31 @@ fn eval_mysql_probe_select(
     })
 }
 
+fn check_db_access(user: &UserConfig, db_name: &str) -> Result<()> {
+    if !user.can_access_db(db_name) {
+        return Err(RustSqlError::Permission(format!(
+            "user '{}' cannot access database '{db_name}'",
+            user.username
+        )));
+    }
+    Ok(())
+}
+
 async fn handle_show_command(
     mgr: &DatabaseManager,
     current_db: &str,
+    user: &UserConfig,
     sql: &str,
     upper: &str,
     start: Instant,
 ) -> Result<CompatOutcome> {
     if upper.starts_with("SHOW DATABASES") || upper.starts_with("SHOW SCHEMAS") {
         let dbs = mgr.list_databases();
-        let rows = dbs.into_iter().map(|d| vec![SqlValue::Text(d)]).collect();
+        let rows = dbs
+            .into_iter()
+            .filter(|d| user.can_access_db(d))
+            .map(|d| vec![SqlValue::Text(d)])
+            .collect();
         return Ok(CompatOutcome::Handled(QueryResult::Rows {
             columns: vec![ColumnMeta::new("Database", "TEXT")],
             rows,
@@ -186,6 +219,7 @@ async fn handle_show_command(
     if upper.starts_with("SHOW TABLES") || upper.starts_with("SHOW FULL TABLES") {
         let full = upper.starts_with("SHOW FULL TABLES");
         let target_db = extract_from_db(sql).unwrap_or_else(|| current_db.to_string());
+        check_db_access(user, &target_db)?;
         let db = mgr.get_db(&target_db)?;
         let res = db
             .readers
@@ -235,13 +269,14 @@ async fn handle_show_command(
         let full = upper.contains(" FULL ");
         let after_from = split_ci_once(sql, " FROM ").map(|(_, r)| r).unwrap_or("");
         let (tbl, target_db) = parse_table_and_opt_db(after_from, current_db);
-        let res = show_columns_for_table(mgr, &target_db, &tbl, full, start).await?;
+        let res = show_columns_for_table(mgr, &target_db, user, &tbl, full, start).await?;
         return Ok(CompatOutcome::Handled(res));
     }
 
     if upper.starts_with("SHOW CREATE TABLE ") {
         let rest = sql[18..].trim();
         let (tbl, target_db) = parse_qualified_table(rest, current_db);
+        check_db_access(user, &target_db)?;
         let db = mgr.get_db(&target_db)?;
         let res = db
             .readers
@@ -272,12 +307,14 @@ async fn handle_show_command(
             .map(|(_, r)| r)
             .unwrap_or("");
         let (tbl, target_db) = parse_table_and_opt_db(after_from, current_db);
+        check_db_access(user, &target_db)?;
         let res = show_indexes_for_table(mgr, &target_db, &tbl, start).await?;
         return Ok(CompatOutcome::Handled(res));
     }
 
     if upper.starts_with("SHOW TABLE STATUS") {
         let target_db = extract_from_db(sql).unwrap_or_else(|| current_db.to_string());
+        check_db_access(user, &target_db)?;
         let db = mgr.get_db(&target_db)?;
         let stats = db.columnar.table_stats();
         let rows = stats
@@ -478,10 +515,12 @@ async fn handle_show_command(
 async fn show_columns_for_table(
     mgr: &DatabaseManager,
     db_name: &str,
+    user: &UserConfig,
     table: &str,
     full: bool,
     start: Instant,
 ) -> Result<QueryResult> {
+    check_db_access(user, db_name)?;
     let db = mgr.get_db(db_name)?;
     let escaped = table.replace('"', "\"\"");
     let res = db
@@ -577,7 +616,7 @@ async fn show_indexes_for_table(
                 .await?;
             if let QueryResult::Rows { rows: c_rows, .. } = cols {
                 for c in c_rows {
-                    let seqno = c.get(0).and_then(|v| v.as_i64()).unwrap_or(0) + 1;
+                    let seqno = c.first().and_then(|v| v.as_i64()).unwrap_or(0) + 1;
                     let col_name = c.get(2).cloned().unwrap_or(SqlValue::Null);
                     rows.push(vec![
                         SqlValue::Text(table.to_string()),
@@ -628,7 +667,11 @@ async fn show_indexes_for_table(
 
 /// Populate a lightweight ephemeral in-memory SQLite DB with live `information_schema` tables
 /// so arbitrary SQL queries from Navicat / DBeaver / DataGrip / SQLAlchemy execute natively.
-fn query_virtual_information_schema(mgr: &DatabaseManager, sql: &str) -> Result<QueryResult> {
+fn query_virtual_information_schema(
+    mgr: &DatabaseManager,
+    user: &UserConfig,
+    sql: &str,
+) -> Result<QueryResult> {
     let mem = Connection::open_in_memory().map_err(map_sqlite_err)?;
     mem.execute_batch(
         "CREATE TABLE SCHEMATA (
@@ -673,6 +716,9 @@ fn query_virtual_information_schema(mgr: &DatabaseManager, sql: &str) -> Result<
     .map_err(map_sqlite_err)?;
 
     for db_name in mgr.list_databases() {
+        if !user.can_access_db(&db_name) {
+            continue;
+        }
         mem.execute(
             "INSERT INTO SCHEMATA VALUES ('def', ?, 'utf8mb4', 'utf8mb4_general_ci', NULL)",
             rusqlite::params![db_name],

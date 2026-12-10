@@ -88,6 +88,40 @@ int main(void) {
     CHECK(strcmp(rustsql_last_engine(conn), "OLAP") == 0);
     CHECK(rustsql_finalize(olap) == RUSTSQL_OK);
 
+    /* Regression: unknown tls / invalid timeout_ms must fail-fast */
+    {
+        rustsql_conn *bad = NULL;
+        CHECK(rustsql_open("rustsql://127.0.0.1:6330/default?tls=bogus", &bad) != RUSTSQL_OK);
+        CHECK(rustsql_open("rustsql://127.0.0.1:6330/default?timeout_ms=0", &bad) != RUSTSQL_OK);
+    }
+
+    /* Regression: quoted savepoint name must not inject SQL, bind_blob(NULL, >0) must return MISUSE,
+       column_text must format numeric columns, SELECT must not clear changes/last_insert_rowid */
+    {
+        CHECK(rustsql_begin(conn) == RUSTSQL_OK);
+        CHECK(rustsql_savepoint(conn, "sp\"inject; DROP TABLE c_metrics; --") == RUSTSQL_OK);
+        CHECK(rustsql_rollback_to_savepoint(conn, "sp\"inject; DROP TABLE c_metrics; --") == RUSTSQL_OK);
+        CHECK(rustsql_release_savepoint(conn, "sp\"inject; DROP TABLE c_metrics; --") == RUSTSQL_OK);
+        CHECK(rustsql_commit(conn) == RUSTSQL_OK);
+
+        rustsql_stmt *chk = NULL;
+        CHECK(rustsql_prepare(conn, "SELECT COUNT(*) FROM c_metrics", &chk) == RUSTSQL_OK);
+        CHECK(rustsql_bind_blob(chk, 1, NULL, 10) == RUSTSQL_MISUSE);
+        CHECK(rustsql_step(chk) == RUSTSQL_ROW);
+        const char *cnt_txt = rustsql_column_text(chk, 0);
+        CHECK(cnt_txt != NULL && strcmp(cnt_txt, "40") == 0);
+        CHECK(rustsql_finalize(chk) == RUSTSQL_OK);
+
+        CHECK(rustsql_exec(conn, "INSERT INTO c_metrics (id, svc, val, raw) VALUES (1000, 'keep', 1.0, NULL)", NULL, NULL) == RUSTSQL_OK);
+        CHECK(rustsql_changes(conn) == 1 && rustsql_last_insert_rowid(conn) == 1000);
+        rustsql_stmt *sel = NULL;
+        CHECK(rustsql_prepare(conn, "SELECT 1", &sel) == RUSTSQL_OK);
+        CHECK(rustsql_step(sel) == RUSTSQL_ROW);
+        CHECK(rustsql_finalize(sel) == RUSTSQL_OK);
+        CHECK(rustsql_changes(conn) == 1 && rustsql_last_insert_rowid(conn) == 1000);
+        CHECK(rustsql_exec(conn, "DELETE FROM c_metrics WHERE id = 1000", NULL, NULL) == RUSTSQL_OK);
+    }
+
     /* Online serialize() & backup() */
     uint8_t *raw = NULL;
     size_t raw_len = 0;

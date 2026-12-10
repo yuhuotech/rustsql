@@ -14,10 +14,12 @@ class SQLite3Result
     private array $columns = [];
     /** @var array<int, array<int, mixed>> */
     private array $rows = [];
+    /** @var array<int, array<int, int>> */
+    private array $rowTypes = [];
     private int $cursor = 0;
 
     /**
-     * @param array{columns: array<int, array{name: string, declType: string}>, rows: array<int, array<int, mixed>>}|null $remoteResult
+     * @param array{columns: array<int, array{name: string, declType: string}>, rows: array<int, array<int, mixed>>, rowTypes?: array<int, array<int, int>>}|null $remoteResult
      */
     public function __construct(?\SQLite3Result $local, ?array $remoteResult)
     {
@@ -25,6 +27,7 @@ class SQLite3Result
         if ($remoteResult !== null) {
             $this->columns = $remoteResult['columns'];
             $this->rows = $remoteResult['rows'];
+            $this->rowTypes = $remoteResult['rowTypes'] ?? [];
         }
     }
 
@@ -78,6 +81,15 @@ class SQLite3Result
             return false;
         }
         $idx = max(0, $this->cursor - 1);
+        if (isset($this->rowTypes[$idx][$column])) {
+            return match ($this->rowTypes[$idx][$column]) {
+                0 => SQLite3::NULL,
+                1 => SQLite3::INTEGER,
+                2 => SQLite3::FLOAT,
+                4 => SQLite3::BLOB,
+                default => SQLite3::TEXT,
+            };
+        }
         $val = $this->rows[$idx][$column] ?? null;
         if ($val === null) {
             return SQLite3::NULL;
@@ -106,6 +118,7 @@ class SQLite3Result
             return $this->local->finalize();
         }
         $this->rows = [];
+        $this->rowTypes = [];
         $this->cursor = 0;
         return true;
     }

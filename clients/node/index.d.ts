@@ -10,8 +10,8 @@ export interface ColumnDef {
 export interface QueryResult {
   columns: ColumnDef[];
   rows: SqlValue[][];
-  rowsAffected: number;
-  lastInsertRowid: number;
+  rowsAffected: number | bigint;
+  lastInsertRowid: number | bigint;
   engine: EngineKind;
   elapsedUs: number;
 }
@@ -43,6 +43,7 @@ export class RustSqlClient {
   exec(sql: string, params?: SqlValue[] | Record<string, SqlValue>): Promise<QueryResult>;
   prepare(sql: string): Promise<PreparedStatement>;
   useDatabase(database: string): Promise<void>;
+  serialize(): Promise<Buffer>;
   close(): Promise<void>;
 }
 
@@ -157,6 +158,7 @@ export interface Transaction<F extends (...args: any[]) => any> {
 
 interface BaseDatabaseMethods {
   readonly name: string;
+  readonly isRemote: boolean;
   readonly memory: boolean;
   readonly readonly: boolean;
   readonly isOpen: boolean;
@@ -208,6 +210,7 @@ export const Database: DatabaseConstructor;
  */
 export class DatabaseSync implements BaseDatabaseMethods {
   readonly name: string;
+  readonly isRemote: boolean;
   readonly memory: boolean;
   readonly readonly: boolean;
   readonly isOpen: boolean;

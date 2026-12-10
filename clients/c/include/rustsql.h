@@ -42,6 +42,7 @@ int rustsql_use_database(rustsql_conn *conn, const char *database);
 uint64_t    rustsql_session_id(const rustsql_conn *conn);
 const char *rustsql_database(const rustsql_conn *conn);
 int         rustsql_errcode(const rustsql_conn *conn);
+int         rustsql_extended_errcode(const rustsql_conn *conn);
 const char *rustsql_errmsg(const rustsql_conn *conn);
 int64_t     rustsql_changes(const rustsql_conn *conn);
 int64_t     rustsql_last_insert_rowid(const rustsql_conn *conn);

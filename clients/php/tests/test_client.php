@@ -64,12 +64,25 @@ function runPdoSuite(string $dsn, bool $expectRemote): void
     }
     check($caughtPdoEx, 'UNIQUE violation must be catchable as \\PDOException');
 
-    // Named params + FETCH_ASSOC + FETCH_OBJ + FETCH_KEY_PAIR
+    // Named params + FETCH_ASSOC + FETCH_OBJ + FETCH_KEY_PAIR + FETCH_UNIQUE + FETCH_GROUP + fetchColumn(NULL)
     $q = $pdo->prepare('SELECT region, COUNT(*) AS cnt FROM php_orders WHERE id <= :max_id GROUP BY region ORDER BY region');
     $q->bindValue(':max_id', 30, PDO::PARAM_INT);
     $q->execute();
     $pairs = $q->fetchAll(PDO::FETCH_KEY_PAIR);
     check(($pairs['APAC'] ?? 0) == 15 && ($pairs['EMEA'] ?? 0) == 15, 'FETCH_KEY_PAIR aggregation');
+
+    $uq = $pdo->query('SELECT region, COUNT(*) AS cnt FROM php_orders GROUP BY region ORDER BY region');
+    $unique = $uq->fetchAll(PDO::FETCH_UNIQUE | PDO::FETCH_ASSOC);
+    check(isset($unique['APAC']['cnt']) && !array_key_exists('region', $unique['APAC']), 'FETCH_UNIQUE must key by col 0 and strip col 0');
+
+    $gq = $pdo->query('SELECT region, id FROM php_orders WHERE id <= 4 ORDER BY id');
+    $grouped = $gq->fetchAll(PDO::FETCH_GROUP | PDO::FETCH_COLUMN);
+    check(count($grouped['APAC'] ?? []) === 2 && count($grouped['EMEA'] ?? []) === 2, 'FETCH_GROUP | FETCH_COLUMN');
+
+    $nullStmt = $pdo->query('SELECT NULL AS n UNION ALL SELECT 42');
+    check($nullStmt->fetchColumn(0) === null, 'fetchColumn must return null for SQL NULL, not false');
+    check((int)$nullStmt->fetchColumn(0) === 42, 'fetchColumn must continue after SQL NULL');
+    check($nullStmt->fetchColumn(0) === false, 'fetchColumn must return false at EOF');
 
     if ($expectRemote) {
         $olap = $pdo->query('/*+ ENGINE(OLAP) */ SELECT COUNT(*) FROM php_orders');
@@ -106,6 +119,14 @@ function runSqlite3Suite(string $target, bool $expectRemote): void
 
     $name = $db->querySingle('SELECT name FROM php_s3 WHERE id = 1');
     check($name === 'alice', 'querySingle expected alice');
+
+    $blobRes = $db->query("SELECT X'DEADBEEF' AS b, 'txt' AS t");
+    check($blobRes !== false, 'blob query');
+    $blobRow = $blobRes->fetchArray(SQLite3::ASSOC);
+    check($blobRow !== false && $blobRow['b'] === "\xDE\xAD\xBE\xEF", 'blob content');
+    check($blobRes->columnType(0) === SQLite3::BLOB, 'columnType(0) must be SQLite3::BLOB');
+    check($blobRes->columnType(1) === SQLite3::TEXT, 'columnType(1) must be SQLite3::TEXT');
+    $blobRes->finalize();
     $db->close();
 }
 

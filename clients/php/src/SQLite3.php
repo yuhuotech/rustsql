@@ -46,6 +46,7 @@ class SQLite3
         int $flags = self::OPEN_READWRITE | self::OPEN_CREATE,
         string $encryptionKey = ''
     ): void {
+        $this->close();
         if (str_starts_with($filename, 'rustsql://') || str_starts_with($filename, 'rustsql:')) {
             $this->isRemote = true;
             $this->wire = new WireClient($filename);
@@ -75,10 +76,13 @@ class SQLite3
     public function close(): bool
     {
         if (!$this->isRemote) {
-            return $this->local !== null ? $this->local->close() : true;
+            $ok = $this->local !== null ? $this->local->close() : true;
+            $this->local = null;
+            return $ok;
         }
         if ($this->wire !== null) {
             $this->wire->close();
+            $this->wire = null;
         }
         return true;
     }

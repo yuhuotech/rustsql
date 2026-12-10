@@ -429,13 +429,20 @@ async fn rust_client_exhaustive_tx_helpers_backup_and_tls() {
         let mut tls_cfg = Config::default();
         tls_cfg.server.data_dir = tls_dir.path().join("data");
         tls_cfg.server.native_listen = "127.0.0.1:0".to_string();
-        tls_cfg.server.mysql_listen = String::new();
+        tls_cfg.server.mysql_listen = "127.0.0.1:0".to_string();
         tls_cfg.tls.enabled = true;
         tls_cfg.tls.cert_path = srv_cert.to_string_lossy().into_owned();
         tls_cfg.tls.key_path = srv_key.to_string_lossy().into_owned();
+        tls_cfg.users.push(rustsql_common::UserConfig {
+            username: "mysql_tls_user".to_string(),
+            password_hash: rustsql_common::auth::hash_password(""),
+            role: rustsql_common::UserRole::Admin,
+            databases: vec!["*".to_string()],
+        });
 
         let tls_server = start_server(tls_cfg).await.unwrap();
         let tls_addr = tls_server.native_addr.unwrap();
+        let mysql_tls_addr = tls_server.mysql_addr.unwrap();
         let tls_dsn = format!("rustsql://root:root@{tls_addr}/default?tls=require");
 
         // Plain connect must refuse tls=require without CA config
@@ -460,6 +467,258 @@ async fn rust_client_exhaustive_tx_helpers_backup_and_tls() {
             .unwrap();
         assert_eq!(v2, 42);
 
+        // Verify tls=insecure connects directly without CA PEM
+        let insecure_dsn = format!("rustsql://root:root@{tls_addr}/default?tls=insecure");
+        let mut insecure_client = Client::connect(&insecure_dsn).await.unwrap();
+        let v3: i64 = insecure_client
+            .query_scalar("SELECT 99", QueryParams::None)
+            .await
+            .unwrap();
+        assert_eq!(v3, 99);
+
+        // Verify MySQL port advertises CLIENT_SSL and upgrades cleanly via SSLRequest + TLS (SRV-06 + SRV-01)
+        {
+            use std::sync::Arc;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpStream;
+
+            let mut tcp = TcpStream::connect(mysql_tls_addr).await.unwrap();
+            let mut hdr = [0u8; 4];
+            tcp.read_exact(&mut hdr).await.unwrap();
+            let plen = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+            let mut hs = vec![0u8; plen];
+            tcp.read_exact(&mut hs).await.unwrap();
+            let nul_pos = hs[1..].iter().position(|&b| b == 0).unwrap() + 1;
+            let cap_low_off = nul_pos + 1 + 4 + 8 + 1;
+            let cap_low = u16::from_le_bytes([hs[cap_low_off], hs[cap_low_off + 1]]) as u32;
+            assert_ne!(cap_low & 0x0800, 0, "MySQL server must advertise CLIENT_SSL");
+
+            // Send 32-byte SSLRequest (seq=1)
+            let mut ssl_req = Vec::with_capacity(36);
+            ssl_req.extend_from_slice(&[32, 0, 0, 1]);
+            let client_flags: u32 = 0x0000_0200 | 0x0000_0800 | 0x0000_8000 | 0x0008_0000;
+            ssl_req.extend_from_slice(&client_flags.to_le_bytes());
+            ssl_req.extend_from_slice(&0x0100_0000u32.to_le_bytes());
+            ssl_req.push(45); // utf8mb4
+            ssl_req.extend_from_slice(&[0u8; 23]);
+            tcp.write_all(&ssl_req).await.unwrap();
+
+            // Perform real CA-verified TLS handshake
+            let mut root_store = rustls::RootCertStore::empty();
+            let ca_bytes = std::fs::read(&ca_cert).unwrap();
+            let mut ca_reader = std::io::BufReader::new(ca_bytes.as_slice());
+            for cert in rustls_pemfile::certs(&mut ca_reader) {
+                root_store.add(cert.unwrap()).unwrap();
+            }
+            let client_cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+            let sni = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+            let mut tls_stream = connector.connect(sni, tcp).await.unwrap();
+
+            // Send HandshakeResponse41 (seq=2) for empty-password rustsql: user
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&client_flags.to_le_bytes());
+            resp.extend_from_slice(&0x0100_0000u32.to_le_bytes());
+            resp.push(45);
+            resp.extend_from_slice(&[0u8; 23]);
+            resp.extend_from_slice(b"mysql_tls_user\0");
+            resp.push(0); // 0-length auth response for empty password
+            resp.extend_from_slice(b"mysql_native_password\0");
+            let rlen = resp.len();
+            let rhdr = [
+                (rlen & 0xff) as u8,
+                ((rlen >> 8) & 0xff) as u8,
+                ((rlen >> 16) & 0xff) as u8,
+                2,
+            ];
+            tls_stream.write_all(&rhdr).await.unwrap();
+            tls_stream.write_all(&resp).await.unwrap();
+            tls_stream.flush().await.unwrap();
+
+            // Expect OK packet (0x00)
+            tls_stream.read_exact(&mut hdr).await.unwrap();
+            let ok_len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+            let mut ok_body = vec![0u8; ok_len];
+            tls_stream.read_exact(&mut ok_body).await.unwrap();
+            assert_eq!(ok_body[0], 0x00, "MySQL TLS auth must succeed with OK packet");
+
+            // Send COM_PING (0x0e) over TLS and expect OK packet
+            tls_stream.write_all(&[1, 0, 0, 0, 0x0e]).await.unwrap();
+            tls_stream.flush().await.unwrap();
+            tls_stream.read_exact(&mut hdr).await.unwrap();
+            let ping_len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+            let mut ping_body = vec![0u8; ping_len];
+            tls_stream.read_exact(&mut ping_body).await.unwrap();
+            assert_eq!(ping_body[0], 0x00, "MySQL COM_PING over TLS must return OK");
+        }
+
+        drop(tls_client);
+        drop(pooled);
+        drop(tls_pool);
+        drop(insecure_client);
         tls_server.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn security_rbac_session_guard_and_mysql_isolation() {
+    use rustsql_common::RustSqlError;
+
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.server.native_listen = "127.0.0.1:0".to_string();
+    cfg.server.mysql_listen = "127.0.0.1:0".to_string();
+    cfg.users = vec![
+        UserConfig {
+            username: "admin".to_string(),
+            password_hash: hash_password("adm123"),
+            role: UserRole::Admin,
+            databases: vec!["*".to_string()],
+        },
+        UserConfig {
+            username: "writer".to_string(),
+            password_hash: hash_password("wr123"),
+            role: UserRole::ReadWrite,
+            databases: vec!["default".to_string()],
+        },
+        UserConfig {
+            username: "reader".to_string(),
+            password_hash: hash_password("ro123"),
+            role: UserRole::ReadOnly,
+            databases: vec!["default".to_string()],
+        },
+    ];
+
+    let server = start_server(cfg).await.unwrap();
+    let native_addr = server.native_addr.unwrap();
+    let mysql_addr = server.mysql_addr.unwrap();
+
+    // Admin creates secret_db + table in default
+    let admin_dsn = format!("rustsql://admin:adm123@{native_addr}/default");
+    let mut admin = Client::connect(&admin_dsn).await.unwrap();
+    admin
+        .execute("CREATE DATABASE secret_db", QueryParams::None)
+        .await
+        .unwrap();
+    admin
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", QueryParams::None)
+        .await
+        .unwrap();
+    admin
+        .execute("INSERT INTO t VALUES (1, 'a')", QueryParams::None)
+        .await
+        .unwrap();
+
+    // 1. ReadWrite user MUST NOT be able to CREATE/DROP DATABASE (SRV-02)
+    let wr_dsn = format!("rustsql://writer:wr123@{native_addr}/default");
+    let mut writer = Client::connect(&wr_dsn).await.unwrap();
+    let drop_err = writer
+        .execute("DROP DATABASE secret_db", QueryParams::None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(drop_err, RustSqlError::Permission(_)),
+        "expected Permission error, got {drop_err:?}"
+    );
+    let create_err = writer
+        .execute("CREATE DATABASE rogue_db", QueryParams::None)
+        .await
+        .unwrap_err();
+    assert!(matches!(create_err, RustSqlError::Permission(_)));
+
+    // 2. ReadOnly user MUST be blocked from all bypass vectors (SRV-02)
+    let ro_dsn = format!("rustsql://reader:ro123@{native_addr}/default");
+    let mut reader = Client::connect(&ro_dsn).await.unwrap();
+    for bypass in [
+        "WITH cte AS (SELECT 1) DELETE FROM t",
+        "SELECT 1; DROP TABLE t",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+        "PRAGMA optimize",
+        "OPTIMIZE TABLE t",
+        "DROP DATABASE default",
+    ] {
+        let err = reader.query(bypass, QueryParams::None).await.unwrap_err();
+        assert!(
+            matches!(err, RustSqlError::Permission(_)),
+            "readonly bypass `{bypass}` must fail with Permission, got {err:?}"
+        );
+    }
+
+    // 3. Dropping a pooled client with an open tx must immediately close connection & release Writer lock (SRV-04 + CLI-01)
+    let pool = ClientPool::new(&wr_dsn, 2).unwrap();
+    {
+        let mut dirty = pool.get().await.unwrap();
+        dirty.execute("BEGIN IMMEDIATE", QueryParams::None).await.unwrap();
+        dirty
+            .execute("INSERT INTO t VALUES (999, 'uncommitted')", QueryParams::None)
+            .await
+            .unwrap();
+        // Dropped without COMMIT/ROLLBACK!
+    }
+    // Writer lock must be released promptly by SessionGuard (well under 30s tx_timeout)
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        admin.execute("INSERT INTO t VALUES (2, 'b')", QueryParams::None),
+    )
+    .await
+    .expect("writer lock must not hang after dirty client disconnect")
+    .unwrap();
+    let cnt: i64 = admin
+        .query_scalar("SELECT COUNT(*) FROM t", QueryParams::None)
+        .await
+        .unwrap();
+    assert_eq!(cnt, 2, "uncommitted row 999 must have been rolled back");
+
+    // 4. MySQL compat DB isolation: reader only sees `default`, never `secret_db` (SRV-05)
+    let reader_user = server.mgr.config().find_user("reader").unwrap().clone();
+    let show_dbs = rustsql_mysql::compat::intercept_mysql_compat(
+        &server.mgr,
+        "default",
+        &reader_user,
+        42,
+        "SHOW DATABASES",
+    )
+    .await
+    .unwrap();
+    match show_dbs {
+        rustsql_mysql::compat::CompatOutcome::Handled(QueryResult::Rows { rows, .. }) => {
+            assert_eq!(rows, vec![vec![SqlValue::Text("default".into())]]);
+        }
+        _ => panic!("expected SHOW DATABASES rows"),
+    }
+    let denied_show = rustsql_mysql::compat::intercept_mysql_compat(
+        &server.mgr,
+        "default",
+        &reader_user,
+        42,
+        "SHOW TABLES FROM secret_db",
+    )
+    .await;
+    assert!(matches!(denied_show, Err(RustSqlError::Permission(_))));
+
+    let info_schema = rustsql_mysql::compat::intercept_mysql_compat(
+        &server.mgr,
+        "default",
+        &reader_user,
+        42,
+        "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA",
+    )
+    .await
+    .unwrap();
+    match info_schema {
+        rustsql_mysql::compat::CompatOutcome::Handled(QueryResult::Rows { rows, .. }) => {
+            assert_eq!(rows, vec![vec![SqlValue::Text("default".into())]]);
+        }
+        _ => panic!("expected information_schema rows"),
+    }
+
+    let _ = mysql_addr;
+    drop(admin);
+    drop(writer);
+    drop(reader);
+    drop(pool);
+    server.shutdown().await;
 }

@@ -37,7 +37,7 @@ min_rows_for_olap = 5000
 
 [[users]]
 username = "root"
-# Use `rustsql hash-password <password>` to generate sha256:<hex>
+# Use `rustsql hash-password <password>` to generate `rustsql:<sha256>:<mysql_sha1>`
 # Plaintext password is also accepted for quick local testing (prefix `plain:`)
 password_hash = "plain:root"
 role = "admin"

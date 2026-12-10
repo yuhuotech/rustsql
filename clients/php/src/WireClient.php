@@ -11,6 +11,9 @@ final class WireClient
 {
     private const PROTO_VERSION = 1;
     private const MAX_PAYLOAD_LEN = 67108864; // 64 MiB
+    private const WRITE_CHUNK_SIZE = 65536;
+    private const FLAG_COMPRESSED = 0x01;
+    private const FLAG_ARROW_IPC = 0x02;
     private const FLAG_MORE = 0x04;
 
     private const MSG_AUTH_HELLO = 0x01;
@@ -58,7 +61,11 @@ final class WireClient
             throw new Exception("Invalid RustSQL DSN: {$dsn}");
         }
 
-        $host = $parts['host'] ?? '127.0.0.1';
+        $rawHost = $parts['host'] ?? '127.0.0.1';
+        $peerName = (str_starts_with($rawHost, '[') && str_ends_with($rawHost, ']'))
+            ? substr($rawHost, 1, -1)
+            : $rawHost;
+        $connectHost = str_contains($peerName, ':') ? "[{$peerName}]" : $peerName;
         $port = (int)($parts['port'] ?? 6330);
         $user = $username !== null && $username !== ''
             ? $username
@@ -69,7 +76,7 @@ final class WireClient
 
         $path = ltrim($parts['path'] ?? '', '/');
         $slashPos = strpos($path, '/');
-        $db = $slashPos === false ? $path : substr($path, 0, $slashPos);
+        $db = rawurldecode($slashPos === false ? $path : substr($path, 0, $slashPos));
         if ($db === '') {
             $db = 'default';
         }
@@ -79,27 +86,55 @@ final class WireClient
             parse_str($parts['query'], $query);
         }
 
-        $timeoutSec = isset($query['timeout_ms']) ? max(1.0, ((float)$query['timeout_ms']) / 1000.0) : 10.0;
-        if (isset($options['timeout']) && is_numeric($options['timeout'])) {
-            $timeoutSec = max(1.0, (float)$options['timeout']);
+        $timeoutSec = 10.0;
+        if (array_key_exists('timeout_ms', $query)) {
+            $rawTimeout = $query['timeout_ms'];
+            if (!is_numeric($rawTimeout) || (float)$rawTimeout <= 0.0) {
+                throw new Exception("Invalid RustSQL timeout_ms: " . (string)$rawTimeout);
+            }
+            $timeoutSec = ((float)$rawTimeout) / 1000.0;
+        }
+        if (array_key_exists('timeout', $options)) {
+            if (!is_numeric($options['timeout']) || (float)$options['timeout'] <= 0.0) {
+                throw new Exception("Invalid RustSQL timeout option");
+            }
+            $timeoutSec = (float)$options['timeout'];
         }
 
         $eng = strtolower((string)($query['engine'] ?? 'auto'));
-        $this->defaultEngineHint = $eng === 'olap' ? 1 : ($eng === 'sqlite' ? 2 : 0);
+        $this->defaultEngineHint = match ($eng) {
+            '', 'auto' => 0,
+            'olap' => 1,
+            'sqlite' => 2,
+            default => throw new Exception("Unsupported RustSQL engine hint: {$eng}"),
+        };
 
-        $tlsMode = strtolower((string)($options['tls'] ?? $query['tls'] ?? 'off'));
+        $tlsRaw = strtolower((string)($options['tls'] ?? $query['tls'] ?? 'off'));
+        $tlsMode = match ($tlsRaw) {
+            '', 'off', 'false', '0' => 'off',
+            'require', 'on', 'true', '1', 'prefer' => 'require',
+            'insecure' => 'insecure',
+            default => throw new Exception("Unsupported RustSQL tls mode: {$tlsRaw}"),
+        };
         $caFile = (string)($options['ca_pem'] ?? $query['ca_pem'] ?? '');
-        $useTls = in_array($tlsMode, ['require', 'on', 'true', 'insecure'], true) || $caFile !== '';
+        if ($caFile !== '' && $tlsMode === 'off') {
+            $tlsMode = 'require';
+        }
+        $useTls = $tlsMode !== 'off';
 
         $scheme = $useTls ? 'tls' : 'tcp';
         $contextOpts = [];
         if ($useTls) {
             $verify = $tlsMode !== 'insecure';
+            $cryptoMethod = defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT')
+                ? (STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT)
+                : STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT;
             $sslOpts = [
                 'verify_peer' => $verify,
                 'verify_peer_name' => $verify,
                 'allow_self_signed' => !$verify,
-                'peer_name' => $host,
+                'peer_name' => $peerName,
+                'crypto_method' => $cryptoMethod,
             ];
             if ($caFile !== '') {
                 $sslOpts['cafile'] = $caFile;
@@ -111,7 +146,7 @@ final class WireClient
         $errno = 0;
         $errstr = '';
         $sock = @stream_socket_client(
-            "{$scheme}://{$host}:{$port}",
+            "{$scheme}://{$connectHost}:{$port}",
             $errno,
             $errstr,
             $timeoutSec,
@@ -119,10 +154,17 @@ final class WireClient
             $ctx
         );
         if ($sock === false) {
-            throw new Exception("RustSQL connect failed ({$errno}): {$errstr}");
+            $lastErr = error_get_last();
+            $detail = $errstr !== '' ? $errstr : (is_array($lastErr) ? (string)($lastErr['message'] ?? 'unknown error') : 'unknown error');
+            throw new Exception("RustSQL connect failed ({$errno}): {$detail}");
         }
         stream_set_blocking($sock, true);
-        stream_set_timeout($sock, (int)ceil($timeoutSec), 0);
+        $sec = (int)floor($timeoutSec);
+        $usec = (int)round(($timeoutSec - $sec) * 1000000);
+        if ($sec === 0 && $usec === 0) {
+            $usec = 1000;
+        }
+        stream_set_timeout($sock, $sec, $usec);
         $this->socket = $sock;
 
         try {
@@ -197,6 +239,7 @@ final class WireClient
             $this->throwServerError($payload);
         }
         if ($mt !== self::MSG_PONG) {
+            $this->close();
             throw new Exception(sprintf('Unexpected ping reply 0x%02x', $mt));
         }
     }
@@ -210,15 +253,21 @@ final class WireClient
             $this->throwServerError($payload);
         }
         if ($mt !== self::MSG_AUTH_OK || strlen($payload) < 12) {
+            $this->close();
             throw new Exception(sprintf('Unexpected UseDb reply 0x%02x', $mt));
         }
-        [$dbName] = self::unpackStr($payload, 8);
+        try {
+            [$dbName] = self::unpackStr($payload, 8);
+        } catch (\Throwable $e) {
+            $this->close();
+            throw $e;
+        }
         $this->database = $dbName;
     }
 
     /**
      * @param array<int|string, mixed>|null $params
-     * @return array{columns: array<int, array{name: string, declType: string}>, rows: array<int, array<int, mixed>>, hasResultSet: bool, rowsAffected: int, lastInsertRowid: int, engine: string, elapsedUs: int}
+     * @return array{columns: array<int, array{name: string, declType: string}>, rows: array<int, array<int, mixed>>, rowTypes: array<int, array<int, int>>, hasResultSet: bool, rowsAffected: int, lastInsertRowid: int, engine: string, elapsedUs: int}
      */
     public function query(string $sql, ?array $params = null, ?int $engineHint = null): array
     {
@@ -243,6 +292,7 @@ final class WireClient
             $this->throwServerError($payload);
         }
         if ($mt !== self::MSG_PREPARE_OK || strlen($payload) < 8) {
+            $this->close();
             throw new Exception(sprintf('Unexpected Prepare reply 0x%02x', $mt));
         }
         $u = unpack('NstmtId/NparamCount', $payload);
@@ -254,15 +304,19 @@ final class WireClient
 
     /**
      * @param array<int|string, mixed>|null $params
-     * @return array{columns: array<int, array{name: string, declType: string}>, rows: array<int, array<int, mixed>>, hasResultSet: bool, rowsAffected: int, lastInsertRowid: int, engine: string, elapsedUs: int}
+     * @return array{columns: array<int, array{name: string, declType: string}>, rows: array<int, array<int, mixed>>, rowTypes: array<int, array<int, int>>, hasResultSet: bool, rowsAffected: int, lastInsertRowid: int, engine: string, elapsedUs: int}
      */
-    public function executePrepared(int $stmtId, ?array $params = null, ?int $engineHint = null): array
+    public function executePrepared(int $stmtId, ?array $params = null, ?int $engineHint = null, ?string $sql = null): array
     {
         $this->ensureOpen();
         $hint = $engineHint ?? $this->defaultEngineHint;
         $payload = pack('NC', $stmtId, $hint) . self::packParams($params);
         $this->writeFrame(self::MSG_EXECUTE, 0, $payload);
-        return $this->readQueryResult();
+        $res = $this->readQueryResult();
+        if ($sql !== null) {
+            $this->updateTxState($sql);
+        }
+        return $res;
     }
 
     public function closePrepared(int $stmtId): void
@@ -273,6 +327,7 @@ final class WireClient
         try {
             $this->writeFrame(self::MSG_CLOSE_STMT, 0, pack('N', $stmtId));
         } catch (\Throwable) {
+            $this->close();
         }
     }
 
@@ -287,6 +342,7 @@ final class WireClient
                 $this->throwServerError($payload);
             }
             if ($mt !== self::MSG_DUMP_CHUNK) {
+                $this->close();
                 throw new Exception(sprintf('Unexpected dump message 0x%02x', $mt));
             }
             $chunks[] = $payload;
@@ -299,56 +355,141 @@ final class WireClient
 
     public function backup(string $destPath): int
     {
-        $bytes = $this->dumpDatabase();
-        $tmpPath = $destPath . '.rustsql.' . getmypid() . '.tmp';
-        $written = @file_put_contents($tmpPath, $bytes);
-        if ($written === false) {
-            throw new Exception("Failed writing backup file: {$destPath}");
+        $this->ensureOpen();
+        $tmpPath = $destPath . '.rustsql.' . getmypid() . '.' . bin2hex(random_bytes(8)) . '.tmp';
+        $fh = @fopen($tmpPath, 'wb');
+        if ($fh === false) {
+            throw new Exception("Failed opening temporary backup file: {$tmpPath}");
         }
-        if (!@rename($tmpPath, $destPath)) {
-            @unlink($tmpPath);
-            throw new Exception("Failed moving backup file into place: {$destPath}");
+        $written = 0;
+        $moved = false;
+        try {
+            $this->writeFrame(self::MSG_DUMP_DB, 0, '');
+            while (true) {
+                [$mt, $flags, $payload] = $this->readFrame();
+                if ($mt === self::MSG_ERROR) {
+                    $this->throwServerError($payload);
+                }
+                if ($mt !== self::MSG_DUMP_CHUNK) {
+                    $this->close();
+                    throw new Exception(sprintf('Unexpected dump message 0x%02x', $mt));
+                }
+                $len = strlen($payload);
+                $off = 0;
+                while ($off < $len) {
+                    $n = @fwrite($fh, substr($payload, $off, self::WRITE_CHUNK_SIZE));
+                    if ($n === false || $n === 0) {
+                        throw new Exception("Failed writing backup file: {$destPath}");
+                    }
+                    $off += $n;
+                }
+                $written += $len;
+                if (($flags & self::FLAG_MORE) === 0) {
+                    break;
+                }
+            }
+            if (!@fflush($fh)) {
+                throw new Exception("Failed flushing backup file: {$destPath}");
+            }
+            if (function_exists('fsync')) {
+                @fsync($fh);
+            }
+            if (!@fclose($fh)) {
+                $fh = null;
+                throw new Exception("Failed closing backup file: {$destPath}");
+            }
+            $fh = null;
+            if (!@rename($tmpPath, $destPath)) {
+                throw new Exception("Failed moving backup file into place: {$destPath}");
+            }
+            $moved = true;
+            return $written;
+        } finally {
+            if ($fh !== null) {
+                @fclose($fh);
+            }
+            if (!$moved) {
+                @unlink($tmpPath);
+            }
         }
-        return $written;
     }
 
     /**
-     * @return array{columns: array<int, array{name: string, declType: string}>, rows: array<int, array<int, mixed>>, hasResultSet: bool, rowsAffected: int, lastInsertRowid: int, engine: string, elapsedUs: int}
+     * @return array{columns: array<int, array{name: string, declType: string}>, rows: array<int, array<int, mixed>>, rowTypes: array<int, array<int, int>>, hasResultSet: bool, rowsAffected: int, lastInsertRowid: int, engine: string, elapsedUs: int}
      */
     private function readQueryResult(): array
     {
         $columns = [];
         $hasResultSet = false;
         $rows = [];
+        $rowTypes = [];
 
         while (true) {
             [$mt, , $payload] = $this->readFrame();
+            $plen = strlen($payload);
             if ($mt === self::MSG_RESULT_HEADER) {
+                if ($plen < 5) {
+                    $this->close();
+                    throw new Exception('Truncated ResultHeader frame');
+                }
                 $hasResultSet = true;
                 $engByte = ord($payload[0]);
                 $this->lastEngine = $engByte === 1 ? 'OLAP' : 'SQLITE';
-                $colCount = unpack('N', substr($payload, 1, 4))[1];
+                $colCount = (int)unpack('N', substr($payload, 1, 4))[1];
+                if ($colCount * 8 > $plen - 5) {
+                    $this->close();
+                    throw new Exception("Invalid ResultHeader column count: {$colCount}");
+                }
                 $pos = 5;
                 $columns = [];
-                for ($i = 0; $i < $colCount; $i++) {
-                    [$name, $pos] = self::unpackStr($payload, $pos);
-                    [$decl, $pos] = self::unpackStr($payload, $pos);
-                    $columns[] = ['name' => $name, 'declType' => $decl];
+                try {
+                    for ($i = 0; $i < $colCount; $i++) {
+                        [$name, $pos] = self::unpackStr($payload, $pos);
+                        [$decl, $pos] = self::unpackStr($payload, $pos);
+                        $columns[] = ['name' => $name, 'declType' => $decl];
+                    }
+                } catch (\Throwable $e) {
+                    $this->close();
+                    throw $e;
                 }
             } elseif ($mt === self::MSG_ROW_CHUNK) {
+                if ($plen < 8) {
+                    $this->close();
+                    throw new Exception('Truncated RowChunk frame');
+                }
                 $hdr = unpack('Nrc/Ncc', substr($payload, 0, 8));
-                $rc = $hdr['rc'];
-                $cc = $hdr['cc'];
+                $rc = (int)$hdr['rc'];
+                $cc = (int)$hdr['cc'];
+                if ($hasResultSet && $cc !== count($columns)) {
+                    $this->close();
+                    throw new Exception("RowChunk column count mismatch: {$cc} != " . count($columns));
+                }
+                if ($cc > 0 && $rc > intdiv($plen - 8, $cc)) {
+                    $this->close();
+                    throw new Exception("RowChunk exceeds payload size: {$rc}x{$cc}");
+                }
                 $pos = 8;
-                for ($r = 0; $r < $rc; $r++) {
-                    $row = [];
-                    for ($c = 0; $c < $cc; $c++) {
-                        [$val, $pos] = self::unpackValue($payload, $pos);
-                        $row[] = $val;
+                try {
+                    for ($r = 0; $r < $rc; $r++) {
+                        $row = [];
+                        $types = [];
+                        for ($c = 0; $c < $cc; $c++) {
+                            [$val, $tag, $pos] = self::unpackValue($payload, $pos);
+                            $row[] = $val;
+                            $types[] = $tag;
+                        }
+                        $rows[] = $row;
+                        $rowTypes[] = $types;
                     }
-                    $rows[] = $row;
+                } catch (\Throwable $e) {
+                    $this->close();
+                    throw $e;
                 }
             } elseif ($mt === self::MSG_RESULT_END) {
+                if ($plen < 33) {
+                    $this->close();
+                    throw new Exception('Truncated ResultEnd frame');
+                }
                 $engByte = ord($payload[0]);
                 $affected = (int)unpack('J', substr($payload, 1, 8))[1];
                 $lastId = (int)unpack('J', substr($payload, 9, 8))[1];
@@ -362,6 +503,7 @@ final class WireClient
                 return [
                     'columns' => $columns,
                     'rows' => $rows,
+                    'rowTypes' => $rowTypes,
                     'hasResultSet' => $hasResultSet,
                     'rowsAffected' => $affected,
                     'lastInsertRowid' => $lastId,
@@ -371,6 +513,7 @@ final class WireClient
             } elseif ($mt === self::MSG_ERROR) {
                 $this->throwServerError($payload);
             } else {
+                $this->close();
                 throw new Exception(sprintf('Unexpected result message 0x%02x', $mt));
             }
         }
@@ -378,15 +521,44 @@ final class WireClient
 
     private function updateTxState(string $sql): void
     {
-        $up = strtoupper(ltrim($sql));
+        $stripped = self::stripLeadingComments($sql);
+        $up = strtoupper($stripped);
         if (str_starts_with($up, 'BEGIN')) {
             $this->inTransaction = true;
-        } elseif (
-            (str_starts_with($up, 'COMMIT') || str_starts_with($up, 'END') || str_starts_with($up, 'ROLLBACK'))
-            && !str_contains($up, ' TO ')
-        ) {
+        } elseif (str_starts_with($up, 'COMMIT') || str_starts_with($up, 'END')) {
             $this->inTransaction = false;
+        } elseif (str_starts_with($up, 'ROLLBACK')) {
+            $rest = ltrim(substr($up, 8));
+            if (!str_starts_with($rest, 'TO')) {
+                $this->inTransaction = false;
+            }
         }
+    }
+
+    private static function stripLeadingComments(string $sql): string
+    {
+        $len = strlen($sql);
+        $i = 0;
+        while ($i < $len) {
+            while ($i < $len && ctype_space($sql[$i])) {
+                $i++;
+            }
+            if ($i + 1 < $len && $sql[$i] === '-' && $sql[$i + 1] === '-') {
+                $i += 2;
+                while ($i < $len && $sql[$i] !== "\n") {
+                    $i++;
+                }
+            } elseif ($i + 1 < $len && $sql[$i] === '/' && $sql[$i + 1] === '*') {
+                $i += 2;
+                while ($i + 1 < $len && !($sql[$i] === '*' && $sql[$i + 1] === '/')) {
+                    $i++;
+                }
+                $i = ($i + 1 < $len) ? $i + 2 : $len;
+            } else {
+                break;
+            }
+        }
+        return substr($sql, $i);
     }
 
     private function ensureOpen(): void
@@ -398,13 +570,20 @@ final class WireClient
 
     private function writeFrame(int $msgType, int $flags, string $payload): void
     {
-        $frame = "RS" . pack('CCN', $msgType, $flags, strlen($payload)) . $payload;
+        $payloadLen = strlen($payload);
+        if ($payloadLen > self::MAX_PAYLOAD_LEN) {
+            throw new Exception("RustSQL outbound frame payload too large: {$payloadLen}");
+        }
+        $frame = "RS" . pack('CCN', $msgType, $flags, $payloadLen) . $payload;
         $total = strlen($frame);
         $sent = 0;
         while ($sent < $total) {
-            $n = @fwrite($this->socket, substr($frame, $sent));
+            $chunk = substr($frame, $sent, self::WRITE_CHUNK_SIZE);
+            $n = @fwrite($this->socket, $chunk);
             if ($n === false || $n === 0) {
-                throw new Exception('Failed writing frame to RustSQL server');
+                $timedOut = is_resource($this->socket) && !empty(stream_get_meta_data($this->socket)['timed_out']);
+                $this->close();
+                throw new Exception($timedOut ? 'RustSQL socket write timed out' : 'Failed writing frame to RustSQL server');
             }
             $sent += $n;
         }
@@ -418,15 +597,22 @@ final class WireClient
     {
         $hdr = $this->recvExact(8);
         if ($hdr[0] !== 'R' || $hdr[1] !== 'S') {
+            $this->close();
             throw new Exception('Invalid RustSQL frame magic');
         }
         $u = unpack('Cmt/Cflags/Nlen', substr($hdr, 2, 6));
+        $flags = (int)$u['flags'];
+        if (($flags & (self::FLAG_COMPRESSED | self::FLAG_ARROW_IPC)) !== 0) {
+            $this->close();
+            throw new Exception(sprintf('Unsupported RustSQL server frame flags: 0x%02x', $flags));
+        }
         $len = (int)$u['len'];
         if ($len > self::MAX_PAYLOAD_LEN) {
+            $this->close();
             throw new Exception("RustSQL frame payload too large: {$len}");
         }
         $payload = $len > 0 ? $this->recvExact($len) : '';
-        return [(int)$u['mt'], (int)$u['flags'], $payload];
+        return [(int)$u['mt'], $flags, $payload];
     }
 
     private function recvExact(int $n): string
@@ -436,7 +622,9 @@ final class WireClient
         while ($rem > 0) {
             $chunk = @fread($this->socket, $rem);
             if ($chunk === false || $chunk === '') {
-                throw new Exception('RustSQL connection closed unexpectedly');
+                $timedOut = is_resource($this->socket) && !empty(stream_get_meta_data($this->socket)['timed_out']);
+                $this->close();
+                throw new Exception($timedOut ? 'RustSQL socket read timed out' : 'RustSQL connection closed unexpectedly');
             }
             $buf .= $chunk;
             $rem -= strlen($chunk);
@@ -454,7 +642,11 @@ final class WireClient
         $sqliteCode = $sqliteRaw >= 0x80000000 ? $sqliteRaw - 0x100000000 : $sqliteRaw;
         $msg = 'RustSQL error';
         if (strlen($payload) >= 12) {
-            [$msg] = self::unpackStr($payload, 8);
+            try {
+                [$msg] = self::unpackStr($payload, 8);
+            } catch (\Throwable) {
+                $msg = 'RustSQL error (malformed error message)';
+            }
         }
         throw new Exception($msg, $code, $sqliteCode);
     }
@@ -519,24 +711,48 @@ final class WireClient
      */
     private static function unpackStr(string $buf, int $pos): array
     {
+        $bufLen = strlen($buf);
+        if ($pos < 0 || $bufLen - $pos < 4) {
+            throw new Exception('Truncated string length in wire frame');
+        }
         $len = (int)unpack('N', substr($buf, $pos, 4))[1];
         $pos += 4;
+        if ($len > $bufLen - $pos) {
+            throw new Exception("Truncated string payload in wire frame (need {$len})");
+        }
         return [substr($buf, $pos, $len), $pos + $len];
     }
 
     /**
-     * @return array{0: mixed, 1: int}
+     * @return array{0: mixed, 1: int, 2: int}
      */
     private static function unpackValue(string $buf, int $pos): array
     {
+        $bufLen = strlen($buf);
+        if ($pos < 0 || $pos >= $bufLen) {
+            throw new Exception('Truncated value tag in wire frame');
+        }
         $tag = ord($buf[$pos]);
         $pos++;
-        return match ($tag) {
-            0 => [null, $pos],
-            1 => [(int)unpack('J', substr($buf, $pos, 8))[1], $pos + 8],
-            2 => [(float)unpack('E', substr($buf, $pos, 8))[1], $pos + 8],
-            3, 4 => self::unpackStr($buf, $pos),
-            default => throw new Exception("Unknown RustSQL value tag: {$tag}"),
-        };
+        if ($tag === 0) {
+            return [null, 0, $pos];
+        }
+        if ($tag === 1) {
+            if ($bufLen - $pos < 8) {
+                throw new Exception('Truncated int64 value in wire frame');
+            }
+            return [(int)unpack('J', substr($buf, $pos, 8))[1], 1, $pos + 8];
+        }
+        if ($tag === 2) {
+            if ($bufLen - $pos < 8) {
+                throw new Exception('Truncated float64 value in wire frame');
+            }
+            return [(float)unpack('E', substr($buf, $pos, 8))[1], 2, $pos + 8];
+        }
+        if ($tag === 3 || $tag === 4) {
+            [$s, $nextPos] = self::unpackStr($buf, $pos);
+            return [$s, $tag, $nextPos];
+        }
+        throw new Exception("Unknown RustSQL value tag: {$tag}");
     }
 }

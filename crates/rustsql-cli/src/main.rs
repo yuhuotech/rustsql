@@ -17,12 +17,21 @@ struct Args {
     /// Execute a single SQL query and exit
     #[arg(short = 'e', long = "execute")]
     execute: Option<String>,
+
+    /// Path to PEM-encoded CA certificate for TLS verification
+    #[arg(long = "ca-pem")]
+    ca_pem: Option<String>,
 }
 
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let mut client = match Client::connect(&args.dsn).await {
+    let connect_res = if let Some(ref ca) = args.ca_pem {
+        Client::connect_with_ca_pem(&args.dsn, ca).await
+    } else {
+        Client::connect(&args.dsn).await
+    };
+    let mut client = match connect_res {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Connection failed: {e}");
@@ -82,6 +91,16 @@ async fn main() {
         if buf.trim_end().ends_with(';') {
             let sql = buf.trim().to_string();
             buf.clear();
+            let clean = sql.trim_end_matches(';').trim();
+            let tokens: Vec<&str> = clean.split_whitespace().collect();
+            if tokens.len() == 2 && tokens[0].eq_ignore_ascii_case("USE") {
+                let db = tokens[1].trim_matches(['"', '`', '[', ']']);
+                match client.use_database(db).await {
+                    Ok(()) => println!("Database changed to '{}'.", client.database()),
+                    Err(e) => eprintln!("Error: {e}"),
+                }
+                continue;
+            }
             match client.query(&sql, QueryParams::None).await {
                 Ok(res) => print_result(&res),
                 Err(e) => eprintln!("Error: {e}"),
@@ -115,7 +134,10 @@ fn print_result(res: &QueryResult) {
                 return;
             }
 
-            let mut widths: Vec<usize> = columns.iter().map(|c| c.name.len()).collect();
+            let mut widths: Vec<usize> = columns
+                .iter()
+                .map(|c| c.name.chars().count())
+                .collect();
             let str_rows: Vec<Vec<String>> = rows
                 .iter()
                 .map(|r| {
@@ -123,8 +145,9 @@ fn print_result(res: &QueryResult) {
                         .enumerate()
                         .map(|(i, v)| {
                             let s = v.to_string();
-                            if i < widths.len() && s.len() > widths[i] {
-                                widths[i] = s.len().min(64);
+                            let w = s.chars().count();
+                            if i < widths.len() && w > widths[i] {
+                                widths[i] = w.min(64);
                             }
                             s
                         })
@@ -144,7 +167,7 @@ fn print_result(res: &QueryResult) {
             let header = columns
                 .iter()
                 .enumerate()
-                .map(|(i, c)| format!(" {:<w$} ", c.name, w = widths[i]))
+                .map(|(i, c)| format!(" {} ", pad_right(&c.name, widths[i])))
                 .collect::<Vec<_>>()
                 .join("|");
             println!("|{header}|");
@@ -153,7 +176,7 @@ fn print_result(res: &QueryResult) {
                 let line = r
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| format!(" {:<w$} ", s, w = widths[i]))
+                    .map(|(i, s)| format!(" {} ", pad_right(s, widths[i])))
                     .collect::<Vec<_>>()
                     .join("|");
                 println!("|{line}|");
@@ -166,5 +189,14 @@ fn print_result(res: &QueryResult) {
                 *elapsed_us as f64 / 1000.0
             );
         }
+    }
+}
+
+fn pad_right(s: &str, width: usize) -> String {
+    let len = s.chars().count();
+    if len >= width {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(width - len))
     }
 }

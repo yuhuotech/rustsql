@@ -1,18 +1,18 @@
 use crate::columnar::ColumnarStore;
 use crate::olap::OlapEngine;
 use crate::reader_pool::ReaderPool;
-use crate::router::{AdminCommand, RouteDecision, route_sql};
+use crate::router::{AdminCommand, DbAdminCommand, RouteDecision, parse_db_admin_sql, route_sql};
 use crate::sqlite_util::open_sqlite_conn;
 use crate::writer::WriterHandle;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustsql_common::{
     ColumnMeta, Config, DatabaseStats, EngineHint, EngineKind, QueryParams, QueryResult, Result,
     RustSqlError, ServerStats, SqlValue,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -24,7 +24,8 @@ pub struct Database {
     pub olap: Arc<OlapEngine>,
     sqlite_queries: AtomicU64,
     olap_queries: AtomicU64,
-    stop_flag: Arc<AtomicBool>,
+    stop_signal: Arc<(std::sync::Mutex<bool>, Condvar)>,
+    bg_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Database {
@@ -67,26 +68,39 @@ impl Database {
         olap_cfg.spill_dir = db_dir.join(".spill");
         let olap = Arc::new(OlapEngine::new(olap_cfg)?);
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        if cfg.columnar.enabled {
+        let stop_signal = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+        let bg_handle = if cfg.columnar.enabled {
             let col_bg = Arc::clone(&columnar);
-            let stop_bg = Arc::clone(&stop_flag);
-            let interval_ms = cfg.columnar.flush_interval_ms.clamp(200, 10_000);
-            std::thread::Builder::new()
+            let stop_bg = Arc::clone(&stop_signal);
+            let interval = Duration::from_millis(cfg.columnar.flush_interval_ms.clamp(200, 10_000));
+            let handle = std::thread::Builder::new()
                 .name(format!("rustsql-col-{name}"))
                 .spawn(move || {
-                    while !stop_bg.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(interval_ms));
-                        if stop_bg.load(Ordering::Relaxed) {
+                    let (lock, cv) = &*stop_bg;
+                    loop {
+                        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        if *guard {
                             break;
                         }
+                        let (guard, _) = cv
+                            .wait_timeout(guard, interval)
+                            .unwrap_or_else(|p| p.into_inner());
+                        if *guard {
+                            break;
+                        }
+                        drop(guard);
                         col_bg.run_maintenance_tick();
                     }
                 })
                 .map_err(|e| {
-                    RustSqlError::Internal(format!("failed to spawn columnar maintenance thread: {e}"))
+                    RustSqlError::Internal(format!(
+                        "failed to spawn columnar maintenance thread: {e}"
+                    ))
                 })?;
-        }
+            Some(handle)
+        } else {
+            None
+        };
 
         info!("opened database '{name}' at {}", db_dir.display());
         Ok(Arc::new(Self {
@@ -97,7 +111,8 @@ impl Database {
             olap,
             sqlite_queries: AtomicU64::new(0),
             olap_queries: AtomicU64::new(0),
-            stop_flag,
+            stop_signal,
+            bg_handle: Mutex::new(bg_handle),
         }))
     }
 
@@ -272,7 +287,19 @@ impl Database {
     }
 
     pub async fn shutdown(&self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        {
+            let (lock, cv) = &*self.stop_signal;
+            let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *stopped = true;
+            cv.notify_all();
+        }
+        let handle = self.bg_handle.lock().take();
+        if let Some(handle) = handle {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
         self.writer.shutdown().await;
     }
 }
@@ -304,10 +331,10 @@ impl DatabaseManager {
                     if name.starts_with('.') {
                         continue;
                     }
-                    if path.join("main.db").exists() {
-                        if let Err(e) = mgr.get_or_create_db(name) {
-                            warn!("failed to open database '{name}': {e}");
-                        }
+                    if path.join("main.db").exists()
+                        && let Err(e) = mgr.get_or_create_db(name)
+                    {
+                        warn!("failed to open database '{name}': {e}");
                     }
                 }
             }
@@ -344,7 +371,7 @@ impl DatabaseManager {
             .read()
             .get(&key)
             .cloned()
-            .ok_or_else(|| RustSqlError::DatabaseNotFound(key))
+            .ok_or(RustSqlError::DatabaseNotFound(key))
     }
 
     pub fn get_or_create_db(&self, name: &str) -> Result<Arc<Database>> {
@@ -377,6 +404,12 @@ impl DatabaseManager {
         }
     }
 
+    pub fn is_session_in_tx(&self, db_name: &str, session_id: u64) -> bool {
+        self.get_db(db_name)
+            .map(|db| db.writer.is_session_in_tx(session_id))
+            .unwrap_or(false)
+    }
+
     pub async fn execute(
         &self,
         db_name: &str,
@@ -386,39 +419,19 @@ impl DatabaseManager {
         hint: EngineHint,
     ) -> Result<QueryResult> {
         // Handle CREATE DATABASE / DROP DATABASE at manager level
-        let trimmed = sql.trim().trim_end_matches(';').trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if upper.starts_with("CREATE DATABASE") {
+        if let Some(cmd) = parse_db_admin_sql(sql) {
             let start = Instant::now();
-            let rest = trimmed[15..].trim();
-            let target = if let Some(after) = rest.to_ascii_uppercase().strip_prefix("IF NOT EXISTS") {
-                let _ = after;
-                rest[13..].trim()
-            } else {
-                rest
-            };
-            let target = target.trim_matches(['"', '`', '[', ']']);
-            self.get_or_create_db(target)?;
-            return Ok(QueryResult::Exec {
-                rows_affected: 1,
-                last_insert_rowid: 0,
-                engine: EngineKind::Sqlite,
-                elapsed_us: start.elapsed().as_micros() as u64,
-            });
-        }
-        if upper.starts_with("DROP DATABASE") {
-            let start = Instant::now();
-            let rest = trimmed[13..].trim();
-            let (if_exists, target) = if rest.to_ascii_uppercase().starts_with("IF EXISTS") {
-                (true, rest[9..].trim())
-            } else {
-                (false, rest)
-            };
-            let target = target.trim_matches(['"', '`', '[', ']']);
-            match self.drop_database(target).await {
-                Ok(()) => {}
-                Err(RustSqlError::DatabaseNotFound(_)) if if_exists => {}
-                Err(e) => return Err(e),
+            match cmd {
+                DbAdminCommand::CreateDatabase { target, .. } => {
+                    self.get_or_create_db(&target)?;
+                }
+                DbAdminCommand::DropDatabase { target, if_exists } => {
+                    match self.drop_database(&target).await {
+                        Ok(()) => {}
+                        Err(RustSqlError::DatabaseNotFound(_)) if if_exists => {}
+                        Err(e) => return Err(e),
+                    }
+                }
             }
             return Ok(QueryResult::Exec {
                 rows_affected: 1,

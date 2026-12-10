@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const ROWID_COL_NAME: &str = "__rustsql_rowid__";
@@ -85,23 +85,33 @@ impl SegmentCacheBudget {
     }
 }
 
+/// Shared ref-counted cached RecordBatch so `SegmentEntry::with_deleted` can clone
+/// the `Arc<CachedBatch>` without double-charging `SegmentCacheBudget`.
+#[derive(Debug)]
+struct CachedBatch {
+    batch: Arc<RecordBatch>,
+    bytes: usize,
+    budget: Arc<SegmentCacheBudget>,
+}
+
+impl Drop for CachedBatch {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
 #[derive(Debug)]
 pub struct SegmentEntry {
     pub meta: SegmentManifestEntry,
     pub path: PathBuf,
     /// Deleted/overwritten encoded rowids inside this immutable Parquet segment.
     pub deleted: Arc<RoaringTreemap>,
+    /// Exact set of encoded rowids contained in this segment (populated eagerly on write/compact,
+    /// or lazily loaded from only `__rustsql_rowid__` after cold restart when a delete hits [min, max]).
+    rowids: OnceLock<Arc<RoaringTreemap>>,
     /// Optional hot in-memory decoded RecordBatch (full storage_schema).
-    cached_batch: RwLock<Option<(Arc<RecordBatch>, usize)>>,
+    cached_batch: RwLock<Option<Arc<CachedBatch>>>,
     budget: Arc<SegmentCacheBudget>,
-}
-
-impl Drop for SegmentEntry {
-    fn drop(&mut self) {
-        if let Some((_, bytes)) = self.cached_batch.get_mut().take() {
-            self.budget.release(bytes);
-        }
-    }
 }
 
 impl SegmentEntry {
@@ -109,41 +119,97 @@ impl SegmentEntry {
         meta: SegmentManifestEntry,
         path: PathBuf,
         deleted: Arc<RoaringTreemap>,
+        initial_rowids: Option<Arc<RoaringTreemap>>,
         initial_cache: Option<Arc<RecordBatch>>,
         budget: Arc<SegmentCacheBudget>,
     ) -> Self {
         let cached = initial_cache.and_then(|batch| {
             let sz = batch.get_array_memory_size();
             if budget.try_reserve(sz) {
-                Some((batch, sz))
+                Some(Arc::new(CachedBatch {
+                    batch,
+                    bytes: sz,
+                    budget: Arc::clone(&budget),
+                }))
             } else {
                 None
             }
         });
+        let rowids = OnceLock::new();
+        if let Some(r) = initial_rowids {
+            let _ = rowids.set(r);
+        }
         Self {
             meta,
             path,
             deleted,
+            rowids,
             cached_batch: RwLock::new(cached),
             budget,
         }
     }
 
     pub fn with_deleted(&self, new_deleted: Arc<RoaringTreemap>) -> Self {
-        let cached = self.cached_batch.read().as_ref().and_then(|(b, sz)| {
-            if self.budget.try_reserve(*sz) {
-                Some((Arc::clone(b), *sz))
-            } else {
-                None
-            }
-        });
+        let cached = self.cached_batch.read().as_ref().map(Arc::clone);
+        let rowids = OnceLock::new();
+        if let Some(r) = self.rowids.get() {
+            let _ = rowids.set(Arc::clone(r));
+        }
         Self {
             meta: self.meta.clone(),
             path: self.path.clone(),
             deleted: new_deleted,
+            rowids,
             cached_batch: RwLock::new(cached),
             budget: Arc::clone(&self.budget),
         }
+    }
+
+    /// Return the exact set of encoded rowids stored in this immutable Parquet segment.
+    pub fn rowids(&self) -> Result<Arc<RoaringTreemap>> {
+        if let Some(r) = self.rowids.get() {
+            return Ok(Arc::clone(r));
+        }
+        if let Some(cached) = self.cached_batch.read().as_ref() {
+            let map = Arc::new(extract_rowids_from_batch(&cached.batch)?);
+            let _ = self.rowids.set(Arc::clone(&map));
+            return Ok(map);
+        }
+        // Cold path: project ONLY `__rustsql_rowid__` from Parquet file
+        let file = File::open(&self.path).map_err(|e| {
+            RustSqlError::Io(format!("failed to open segment {}: {e}", self.path.display()))
+        })?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| RustSqlError::Olap(format!("parquet open error: {e}")))?;
+        let file_schema = builder.schema().clone();
+        let rid_idx = file_schema
+            .index_of(ROWID_COL_NAME)
+            .map_err(|_| RustSqlError::Olap("missing __rustsql_rowid__ column".to_string()))?;
+        let mask = datafusion::parquet::arrow::ProjectionMask::roots(
+            builder.parquet_schema(),
+            [rid_idx],
+        );
+        let reader = builder
+            .with_projection(mask)
+            .with_batch_size(65536)
+            .build()
+            .map_err(|e| RustSqlError::Olap(format!("parquet rowid reader error: {e}")))?;
+
+        let mut map = RoaringTreemap::new();
+        for b in reader {
+            let batch = b.map_err(|e| RustSqlError::Olap(format!("parquet rowid read error: {e}")))?;
+            let arr = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| RustSqlError::Olap("corrupt __rustsql_rowid__ column".to_string()))?;
+            for i in 0..arr.len() {
+                map.insert(encode_rowid(arr.value(i)));
+            }
+        }
+        let arc = Arc::new(map);
+        let _ = self.rowids.set(Arc::clone(&arc));
+        Ok(arc)
     }
 
     pub fn live_rows(&self) -> u64 {
@@ -162,9 +228,9 @@ impl SegmentEntry {
         }
 
         // Fast path: hot RAM cache hit -> pure zero-copy projection + optional Roaring filter
-        if let Some((batch, _)) = self.cached_batch.read().as_ref() {
+        if let Some(cached) = self.cached_batch.read().as_ref() {
             let aligned = align_and_filter_batch(
-                batch,
+                &cached.batch,
                 target_user_schema,
                 projection,
                 &self.deleted,
@@ -209,7 +275,11 @@ impl SegmentEntry {
                 if self.budget.try_reserve(sz) {
                     let mut guard = self.cached_batch.write();
                     if guard.is_none() {
-                        *guard = Some((Arc::new(combined.clone()), sz));
+                        *guard = Some(Arc::new(CachedBatch {
+                            batch: Arc::new(combined.clone()),
+                            bytes: sz,
+                            budget: Arc::clone(&self.budget),
+                        }));
                     } else {
                         self.budget.release(sz);
                     }
@@ -235,7 +305,7 @@ impl SegmentEntry {
         }
         for &target_col_idx in projection {
             let col_name = target_user_schema.field(target_col_idx).name();
-            if let Ok(file_idx) = file_schema.index_of(col_name)
+            if let Some(file_idx) = find_col_index_ci(&file_schema, col_name)
                 && !needed_file_indices.contains(&file_idx)
             {
                 needed_file_indices.push(file_idx);
@@ -272,9 +342,9 @@ impl SegmentEntry {
             return Ok(Vec::new());
         }
         let all_indices: Vec<usize> = (0..target_storage_schema.fields().len()).collect();
-        if let Some((batch, _)) = self.cached_batch.read().as_ref() {
+        if let Some(cached) = self.cached_batch.read().as_ref() {
             let out = align_and_filter_batch(
-                batch,
+                &cached.batch,
                 target_storage_schema,
                 &all_indices,
                 &self.deleted,
@@ -307,6 +377,31 @@ impl SegmentEntry {
         }
         Ok(out)
     }
+}
+
+fn find_col_index_ci(schema: &Schema, name: &str) -> Option<usize> {
+    schema
+        .index_of(name)
+        .ok()
+        .or_else(|| schema.fields().iter().position(|f| f.name().eq_ignore_ascii_case(name)))
+}
+
+/// Extract exact encoded rowid bitmap from a storage-schema RecordBatch.
+pub fn extract_rowids_from_batch(batch: &RecordBatch) -> Result<RoaringTreemap> {
+    let idx = batch
+        .schema()
+        .index_of(ROWID_COL_NAME)
+        .map_err(|_| RustSqlError::Olap("missing __rustsql_rowid__ column".to_string()))?;
+    let arr = batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| RustSqlError::Olap("invalid __rustsql_rowid__ array".to_string()))?;
+    let mut map = RoaringTreemap::new();
+    for i in 0..arr.len() {
+        map.insert(encode_rowid(arr.value(i)));
+    }
+    Ok(map)
 }
 
 /// Align a batch (possibly from an older schema prior to `ALTER TABLE ADD COLUMN`) to
@@ -364,7 +459,7 @@ pub fn align_and_filter_batch(
     for &idx in projection {
         let field = target_schema.field(idx);
         out_fields.push(Arc::new(field.clone()));
-        if let Ok(src_idx) = src_schema.index_of(field.name()) {
+        if let Some(src_idx) = find_col_index_ci(&src_schema, field.name()) {
             let col = filtered_batch.column(src_idx);
             if col.data_type() == field.data_type() {
                 out_cols.push(Arc::clone(col));

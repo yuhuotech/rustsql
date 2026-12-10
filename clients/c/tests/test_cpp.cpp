@@ -76,6 +76,38 @@ int main() {
     auto snap = conn.serialize();
     CHECK(snap.size() > 100 && std::memcmp(snap.data(), "SQLite format 3\0", 16) == 0);
 
+    // 4b. Regression: DSN redaction on error, empty string_view / vector bind as empty not NULL, named const char* & optional
+    {
+        bool caught = false;
+        try {
+            rustsql::Connection bad("rustsql://root:supersecretpw@127.0.0.1:1/default?tls=bogus");
+        } catch (const rustsql::Error &e) {
+            caught = true;
+            CHECK(std::string(e.what()).find("supersecretpw") == std::string::npos);
+        }
+        CHECK(caught);
+
+        std::string_view empty_sv{};
+        std::vector<uint8_t> empty_blob{};
+        auto r = conn.prepare("SELECT typeof(?), typeof(?)")
+                     .bind(1, empty_sv)
+                     .bind(2, empty_blob)
+                     .query_all();
+        CHECK(r.size() == 1);
+        CHECK(r[0].get<std::string>(0) == "text");
+        CHECK(r[0].get<std::string>(1) == "blob");
+
+        auto nr = conn.prepare("SELECT :s, :b, :o")
+                      .bind("s", "hello")
+                      .bind("b", true)
+                      .bind("o", std::optional<int>{})
+                      .query_all();
+        CHECK(nr.size() == 1);
+        CHECK(nr[0].get<std::string>(0) == "hello");
+        CHECK(nr[0].get<bool>(1) == true);
+        CHECK(nr[0].is_null(2));
+    }
+
     // 5. Real CA-verified TLS connection
     const char *tls_dsn = std::getenv("RUSTSQL_TEST_TLS_DSN");
     const char *ca_pem = std::getenv("RUSTSQL_TEST_CA_PEM");

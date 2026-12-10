@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -15,6 +17,24 @@
 #include <vector>
 
 namespace rustsql {
+
+namespace detail {
+inline std::string redact_dsn(const std::string &dsn) {
+    size_t scheme = dsn.find("://");
+    if (scheme == std::string::npos) return dsn;
+    size_t auth_start = scheme + 3;
+    size_t slash = dsn.find('/', auth_start);
+    size_t qmark = dsn.find('?', auth_start);
+    size_t auth_end = dsn.size();
+    if (slash != std::string::npos && slash < auth_end) auth_end = slash;
+    if (qmark != std::string::npos && qmark < auth_end) auth_end = qmark;
+    size_t at = dsn.rfind('@', auth_end > 0 ? auth_end - 1 : 0);
+    if (at == std::string::npos || at < auth_start) return dsn;
+    size_t colon = dsn.find(':', auth_start);
+    if (colon == std::string::npos || colon > at) return dsn;
+    return dsn.substr(0, colon + 1) + "***" + dsn.substr(at);
+}
+} // namespace detail
 
 class Error : public std::runtime_error {
 public:
@@ -135,11 +155,19 @@ public:
     Statement &bind(int idx, double v)       { check(rustsql_bind_double(stmt_, idx, v)); return *this; }
     Statement &bind(int idx, const char *v)  { check(rustsql_bind_text(stmt_, idx, v, -1)); return *this; }
     Statement &bind(int idx, std::string_view v) {
-        check(rustsql_bind_text(stmt_, idx, v.data(), static_cast<int>(v.size())));
+        if (v.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw Error(RUSTSQL_ERROR, "text parameter exceeds int max length");
+        }
+        const char *ptr = v.empty() ? "" : v.data();
+        check(rustsql_bind_text(stmt_, idx, ptr, static_cast<int>(v.size())));
         return *this;
     }
     Statement &bind(int idx, const std::vector<uint8_t> &v) {
-        check(rustsql_bind_blob(stmt_, idx, v.data(), static_cast<int>(v.size())));
+        if (v.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw Error(RUSTSQL_ERROR, "blob parameter exceeds int max length");
+        }
+        const void *ptr = v.empty() ? static_cast<const void *>("") : static_cast<const void *>(v.data());
+        check(rustsql_bind_blob(stmt_, idx, ptr, static_cast<int>(v.size())));
         return *this;
     }
     template <typename T>
@@ -150,14 +178,28 @@ public:
     Statement &bind(const std::string &name, std::nullptr_t) { check(rustsql_bind_named_null(stmt_, name.c_str())); return *this; }
     Statement &bind(const std::string &name, int64_t v)      { check(rustsql_bind_named_int64(stmt_, name.c_str(), v)); return *this; }
     Statement &bind(const std::string &name, int v)          { check(rustsql_bind_named_int64(stmt_, name.c_str(), static_cast<int64_t>(v))); return *this; }
+    Statement &bind(const std::string &name, bool v)         { check(rustsql_bind_named_int64(stmt_, name.c_str(), v ? 1 : 0)); return *this; }
     Statement &bind(const std::string &name, double v)       { check(rustsql_bind_named_double(stmt_, name.c_str(), v)); return *this; }
+    Statement &bind(const std::string &name, const char *v)  { check(rustsql_bind_named_text(stmt_, name.c_str(), v, -1)); return *this; }
     Statement &bind(const std::string &name, std::string_view v) {
-        check(rustsql_bind_named_text(stmt_, name.c_str(), v.data(), static_cast<int>(v.size())));
+        if (v.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw Error(RUSTSQL_ERROR, "text parameter exceeds int max length");
+        }
+        const char *ptr = v.empty() ? "" : v.data();
+        check(rustsql_bind_named_text(stmt_, name.c_str(), ptr, static_cast<int>(v.size())));
         return *this;
     }
     Statement &bind(const std::string &name, const std::vector<uint8_t> &v) {
-        check(rustsql_bind_named_blob(stmt_, name.c_str(), v.data(), static_cast<int>(v.size())));
+        if (v.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw Error(RUSTSQL_ERROR, "blob parameter exceeds int max length");
+        }
+        const void *ptr = v.empty() ? static_cast<const void *>("") : static_cast<const void *>(v.data());
+        check(rustsql_bind_named_blob(stmt_, name.c_str(), ptr, static_cast<int>(v.size())));
         return *this;
+    }
+    template <typename T>
+    Statement &bind(const std::string &name, const std::optional<T> &opt) {
+        return opt.has_value() ? bind(name, *opt) : bind(name, nullptr);
     }
 
     bool step() {
@@ -199,7 +241,7 @@ public:
                     case RUSTSQL_BLOB: {
                         const uint8_t *b = static_cast<const uint8_t *>(rustsql_column_blob(stmt_, i));
                         int len = rustsql_column_bytes(stmt_, i);
-                        vals.emplace_back(std::vector<uint8_t>(b, b + len));
+                        vals.emplace_back((b && len > 0) ? std::vector<uint8_t>(b, b + len) : std::vector<uint8_t>{});
                         break;
                     }
                     default:
@@ -247,9 +289,9 @@ public:
 
     void commit() {
         if (!active_) return;
-        active_ = false;
         int rc = rustsql_release_savepoint(conn_, name_.c_str());
         if (rc != RUSTSQL_OK) throw Error(rc, rustsql_errmsg(conn_));
+        active_ = false;
     }
     void rollback() {
         if (!active_) return;
@@ -283,9 +325,9 @@ public:
 
     void commit() {
         if (!active_) return;
-        active_ = false;
         int rc = rustsql_commit(conn_);
         if (rc != RUSTSQL_OK) throw Error(rc, rustsql_errmsg(conn_));
+        active_ = false;
     }
     void rollback() {
         if (!active_) return;
@@ -302,7 +344,7 @@ class Connection {
 public:
     explicit Connection(const std::string &dsn) {
         int rc = rustsql_open(dsn.c_str(), &conn_);
-        if (rc != RUSTSQL_OK) throw Error(rc, "rustsql_open failed for " + dsn);
+        if (rc != RUSTSQL_OK) throw Error(rc, "rustsql_open failed for " + detail::redact_dsn(dsn));
     }
 
     Connection(const std::string &dsn, const std::string &ca_pem_path, bool verify_peer = true) {
@@ -312,7 +354,7 @@ public:
             verify_peer ? 1 : 0,
             &conn_
         );
-        if (rc != RUSTSQL_OK) throw Error(rc, "rustsql_open_tls failed for " + dsn);
+        if (rc != RUSTSQL_OK) throw Error(rc, "rustsql_open_tls failed for " + detail::redact_dsn(dsn));
     }
 
     ~Connection() { if (conn_) rustsql_close(conn_); }
@@ -355,9 +397,8 @@ public:
         uint8_t *raw = nullptr;
         size_t len = 0;
         check(rustsql_serialize(conn_, &raw, &len));
-        std::vector<uint8_t> out(raw, raw + len);
-        rustsql_free(raw);
-        return out;
+        std::unique_ptr<uint8_t, decltype(&rustsql_free)> guard(raw, &rustsql_free);
+        return (raw && len > 0) ? std::vector<uint8_t>(raw, raw + len) : std::vector<uint8_t>{};
     }
 
     void backup(const std::string &dest_path) {

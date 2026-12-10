@@ -1,6 +1,6 @@
 use crate::sqlite_util::{
-    execute_on_conn, get_schema_version, map_sqlite_err, open_sqlite_conn,
-    rusqlite_ref_to_sql_value,
+    execute_on_conn, get_schema_version, has_multiple_statements, map_sqlite_err, open_sqlite_conn,
+    rusqlite_ref_to_sql_value, split_sql_statements, strip_leading_comments,
 };
 use flume::{Receiver, Sender};
 use parking_lot::Mutex;
@@ -45,6 +45,7 @@ pub trait ChangeSink: Send + Sync + 'static {
     fn on_commit(&self, conn: &Connection, changes: Vec<RowChange>, committed_seq: u64);
     fn on_schema_change(&self, conn: &Connection, new_schema_version: i64);
     fn on_optimize_table(&self, conn: &Connection, table: Option<&str>) -> Result<()>;
+    fn on_force_rebuild_tables(&self, _conn: &Connection, _tables: Option<&[String]>) {}
 }
 
 pub struct NoopChangeSink;
@@ -67,6 +68,9 @@ enum WriterCmd {
         table: Option<String>,
         reply: oneshot::Sender<Result<()>>,
     },
+}
+
+enum CtrlCmd {
     SessionClosed {
         session_id: u64,
     },
@@ -84,6 +88,8 @@ pub struct WriterStats {
 /// explicit transaction session binding, and synchronous CDC hook publishing.
 pub struct WriterHandle {
     tx: Sender<WriterCmd>,
+    /// Unbounded high-priority control channel so `session_closed` & `shutdown` NEVER block Tokio workers.
+    ctrl_tx: Sender<CtrlCmd>,
     stats: Arc<WriterStats>,
     /// Tracks active transaction owner sessions so the router can route reads inside a tx to Writer.
     tx_owners: Arc<Mutex<HashSet<u64>>>,
@@ -100,6 +106,7 @@ impl WriterHandle {
         init_internal_meta(&conn)?;
 
         let (tx, rx) = flume::bounded::<WriterCmd>(4096);
+        let (ctrl_tx, ctrl_rx) = flume::unbounded::<CtrlCmd>();
         let stats = Arc::new(WriterStats {
             write_batches: AtomicU64::new(0),
             write_ops: AtomicU64::new(0),
@@ -119,12 +126,22 @@ impl WriterHandle {
                     .unwrap_or("db")
             ))
             .spawn(move || {
-                run_writer_loop(&mut conn, &db_path, cfg, rx, sink, stats_clone, owners_clone);
+                run_writer_loop(
+                    &mut conn,
+                    &db_path,
+                    cfg,
+                    rx,
+                    ctrl_rx,
+                    sink,
+                    stats_clone,
+                    owners_clone,
+                );
             })
             .map_err(|e| RustSqlError::Internal(format!("failed to spawn writer thread: {e}")))?;
 
         Ok(Self {
             tx,
+            ctrl_tx,
             stats,
             tx_owners,
         })
@@ -172,16 +189,16 @@ impl WriterHandle {
 
     pub fn session_closed(&self, session_id: u64) {
         if self.tx_owners.lock().contains(&session_id) {
-            let _ = self.tx.send(WriterCmd::SessionClosed { session_id });
+            // Unbounded control channel: never blocks Tokio worker threads even if write queue is full
+            let _ = self.ctrl_tx.send(CtrlCmd::SessionClosed { session_id });
         }
     }
 
     pub async fn shutdown(&self) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
-            .tx
-            .send_async(WriterCmd::Shutdown { reply: reply_tx })
-            .await
+            .ctrl_tx
+            .send(CtrlCmd::Shutdown { reply: reply_tx })
             .is_ok()
         {
             let _ = reply_rx.await;
@@ -259,11 +276,13 @@ fn persist_committed_seq(conn: &Connection, changes: &[RowChange], seq: u64) -> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_writer_loop(
     conn: &mut Connection,
     _db_path: &Path,
     cfg: SqliteConfig,
     rx: Receiver<WriterCmd>,
+    ctrl_rx: Receiver<CtrlCmd>,
     sink: Arc<dyn ChangeSink>,
     stats: Arc<WriterStats>,
     tx_owners: Arc<Mutex<HashSet<u64>>>,
@@ -381,9 +400,52 @@ fn run_writer_loop(
     let max_wait = Duration::from_micros(cfg.group_commit_max_wait_us);
     let max_batch = cfg.group_commit_max_batch.max(1);
 
+    enum NextEvent {
+        Ctrl(CtrlCmd),
+        Work(WriterCmd),
+        Disconnected,
+    }
+
+    let mut pending_shutdown: Option<oneshot::Sender<()>> = None;
+
     loop {
+        if let Some(reply) = pending_shutdown.take() {
+            if active_tx.is_some() {
+                let _ = conn.execute_batch("ROLLBACK");
+                staged.lock().clear();
+                savepoint_marks.clear();
+                tx_owners.lock().clear();
+            } else {
+                let _ = sink.on_optimize_table(conn, None);
+            }
+            let _ = reply.send(());
+            break;
+        }
+
         // 1. Handle active explicit transaction mode
         if let Some((owner_sid, started_at)) = active_tx {
+            // Drain high-priority control events first (never starved by bounded write queue)
+            while let Ok(ctrl) = ctrl_rx.try_recv() {
+                match ctrl {
+                    CtrlCmd::SessionClosed { session_id } if session_id == owner_sid => {
+                        debug!("session {owner_sid} closed mid-transaction; rolling back");
+                        let _ = conn.execute_batch("ROLLBACK");
+                        staged.lock().clear();
+                        savepoint_marks.clear();
+                        active_tx = None;
+                        tx_owners.lock().remove(&owner_sid);
+                    }
+                    CtrlCmd::SessionClosed { .. } => {}
+                    CtrlCmd::Shutdown { reply } => {
+                        pending_shutdown = Some(reply);
+                        break;
+                    }
+                }
+            }
+            if pending_shutdown.is_some() || active_tx.is_none() {
+                continue;
+            }
+
             let remaining = tx_timeout.saturating_sub(started_at.elapsed());
             if remaining.is_zero() {
                 warn!("explicit transaction for session {owner_sid} timed out; auto-rolling back");
@@ -395,14 +457,25 @@ fn run_writer_loop(
                 continue;
             }
 
-            let cmd = match rx.recv_timeout(remaining.min(Duration::from_millis(200))) {
-                Ok(c) => c,
-                Err(flume::RecvTimeoutError::Timeout) => continue,
-                Err(flume::RecvTimeoutError::Disconnected) => break,
+            let wait = remaining.min(Duration::from_millis(200));
+            let event = match flume::Selector::new()
+                .recv(&ctrl_rx, |res| match res {
+                    Ok(c) => NextEvent::Ctrl(c),
+                    Err(_) => NextEvent::Disconnected,
+                })
+                .recv(&rx, |res| match res {
+                    Ok(w) => NextEvent::Work(w),
+                    Err(_) => NextEvent::Disconnected,
+                })
+                .wait_timeout(wait)
+            {
+                Ok(ev) => ev,
+                Err(flume::select::SelectError::Timeout) => continue,
             };
 
-            match cmd {
-                WriterCmd::SessionClosed { session_id } if session_id == owner_sid => {
+            match event {
+                NextEvent::Disconnected => break,
+                NextEvent::Ctrl(CtrlCmd::SessionClosed { session_id }) if session_id == owner_sid => {
                     debug!("session {owner_sid} closed mid-transaction; rolling back");
                     let _ = conn.execute_batch("ROLLBACK");
                     staged.lock().clear();
@@ -410,62 +483,36 @@ fn run_writer_loop(
                     active_tx = None;
                     tx_owners.lock().remove(&owner_sid);
                 }
-                WriterCmd::Shutdown { reply } => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    staged.lock().clear();
-                    savepoint_marks.clear();
-                    tx_owners.lock().clear();
-                    let _ = reply.send(());
-                    break;
+                NextEvent::Ctrl(CtrlCmd::SessionClosed { .. }) => {}
+                NextEvent::Ctrl(CtrlCmd::Shutdown { reply }) => {
+                    pending_shutdown = Some(reply);
                 }
-                WriterCmd::Exec {
+                NextEvent::Work(WriterCmd::Exec {
                     session_id,
                     sql,
                     params,
                     reply,
-                } if session_id == owner_sid => {
-                    // Check if user is ending transaction via COMMIT/END
-                    let is_commit = is_commit_sql(&sql);
-                    if is_commit {
-                        let changes_snapshot_empty = staged.lock().is_empty();
-                        if !changes_snapshot_empty {
-                            current_seq += 1;
-                            let changes_copy = staged.lock().clone();
-                            let _ = persist_committed_seq(conn, &changes_copy, current_seq);
-                        }
-                    }
-
-                    let pre_exec_mark = staged.lock().len();
-                    let res = execute_on_conn(conn, &sql, &params);
+                }) if session_id == owner_sid => {
+                    let res = execute_in_explicit_tx(
+                        conn,
+                        &sql,
+                        &params,
+                        &staged,
+                        &mut savepoint_marks,
+                        &mut current_seq,
+                        &mut last_schema_ver,
+                        &*sink,
+                    );
                     stats.write_ops.fetch_add(1, Ordering::Relaxed);
 
-                    if res.is_ok() {
-                        // Track nested SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE inside explicit tx
-                        update_savepoint_marks(&sql, pre_exec_mark, &staged, &mut savepoint_marks);
-                    } else if !conn.is_autocommit() {
-                        // Statement failed inside tx without aborting tx -> discard partial row changes
-                        staged.lock().truncate(pre_exec_mark);
-                    }
-
                     if conn.is_autocommit() {
-                        // Transaction ended (COMMIT, ROLLBACK, or ON CONFLICT ROLLBACK)
                         active_tx = None;
                         savepoint_marks.clear();
                         tx_owners.lock().remove(&owner_sid);
-
-                        if res.is_ok() {
-                            let changes = std::mem::take(&mut *staged.lock());
-                            if !changes.is_empty() {
-                                sink.on_commit(conn, changes, current_seq);
-                            }
-                            sync_schema_if_changed(conn, &mut last_schema_ver, &*sink);
-                        } else {
-                            staged.lock().clear();
-                        }
                     }
                     let _ = reply.send(res);
                 }
-                other => {
+                NextEvent::Work(other) => {
                     parked.push_back(other);
                 }
             }
@@ -473,22 +520,44 @@ fn run_writer_loop(
         }
 
         // 2. Normal auto-commit & Group Commit mode
+        while let Ok(ctrl) = ctrl_rx.try_recv() {
+            match ctrl {
+                CtrlCmd::Shutdown { reply } => {
+                    pending_shutdown = Some(reply);
+                    break;
+                }
+                CtrlCmd::SessionClosed { .. } => {}
+            }
+        }
+        if pending_shutdown.is_some() {
+            continue;
+        }
+
         let first_cmd = if let Some(c) = parked.pop_front() {
             c
         } else {
-            match rx.recv() {
-                Ok(c) => c,
-                Err(_) => break,
+            let ev = flume::Selector::new()
+                .recv(&ctrl_rx, |res| match res {
+                    Ok(c) => NextEvent::Ctrl(c),
+                    Err(_) => NextEvent::Disconnected,
+                })
+                .recv(&rx, |res| match res {
+                    Ok(w) => NextEvent::Work(w),
+                    Err(_) => NextEvent::Disconnected,
+                })
+                .wait();
+            match ev {
+                NextEvent::Disconnected => break,
+                NextEvent::Ctrl(CtrlCmd::Shutdown { reply }) => {
+                    pending_shutdown = Some(reply);
+                    continue;
+                }
+                NextEvent::Ctrl(CtrlCmd::SessionClosed { .. }) => continue,
+                NextEvent::Work(c) => c,
             }
         };
 
         match first_cmd {
-            WriterCmd::Shutdown { reply } => {
-                let _ = sink.on_optimize_table(conn, None);
-                let _ = reply.send(());
-                break;
-            }
-            WriterCmd::SessionClosed { .. } => continue,
             WriterCmd::Optimize { table, reply } => {
                 let res = sink.on_optimize_table(conn, table.as_deref());
                 let _ = reply.send(res);
@@ -508,6 +577,7 @@ fn run_writer_loop(
                         &sql,
                         &params,
                         &staged,
+                        &mut savepoint_marks,
                         &mut current_seq,
                         &mut last_schema_ver,
                         &*sink,
@@ -572,6 +642,147 @@ fn run_writer_loop(
     }
 }
 
+/// Execute SQL inside an already-active explicit transaction (supporting multi-statement scripts,
+/// nested SAVEPOINT/RELEASE/ROLLBACK TO, and atomic `_rustsql_meta` commit seq persistence).
+#[allow(clippy::too_many_arguments)]
+fn execute_in_explicit_tx(
+    conn: &Connection,
+    sql: &str,
+    params: &QueryParams,
+    staged: &Arc<Mutex<Vec<RowChange>>>,
+    savepoint_marks: &mut Vec<(String, usize)>,
+    current_seq: &mut u64,
+    last_schema_ver: &mut i64,
+    sink: &dyn ChangeSink,
+) -> Result<QueryResult> {
+    if params.is_empty() && has_multiple_statements(sql) {
+        let stmts = split_sql_statements(sql);
+        let start = Instant::now();
+        let before_changes = conn.total_changes();
+        for stmt_sql in stmts {
+            let res = execute_single_in_tx(
+                conn,
+                stmt_sql,
+                &QueryParams::None,
+                staged,
+                savepoint_marks,
+                current_seq,
+                last_schema_ver,
+                sink,
+            );
+            res?;
+            if conn.is_autocommit() {
+                // Transaction ended mid-script (e.g. `INSERT ...; COMMIT;`); continue remaining
+                // statements as standalone if any follow.
+                continue;
+            }
+        }
+        return Ok(QueryResult::Exec {
+            rows_affected: conn.total_changes().saturating_sub(before_changes),
+            last_insert_rowid: conn.last_insert_rowid(),
+            engine: rustsql_common::EngineKind::Sqlite,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        });
+    }
+
+    execute_single_in_tx(
+        conn,
+        sql,
+        params,
+        staged,
+        savepoint_marks,
+        current_seq,
+        last_schema_ver,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_in_tx(
+    conn: &Connection,
+    sql: &str,
+    params: &QueryParams,
+    staged: &Arc<Mutex<Vec<RowChange>>>,
+    savepoint_marks: &mut Vec<(String, usize)>,
+    current_seq: &mut u64,
+    last_schema_ver: &mut i64,
+    sink: &dyn ChangeSink,
+) -> Result<QueryResult> {
+    let was_in_tx = !conn.is_autocommit();
+    let may_commit = was_in_tx && (is_commit_sql(sql) || is_top_level_release_sql(sql, savepoint_marks));
+
+    let mut candidate_seq: Option<u64> = None;
+    let mut meta_sp_created = false;
+    if may_commit {
+        let changes_copy = staged.lock().clone();
+        if !changes_copy.is_empty() {
+            let next_seq = *current_seq + 1;
+            if conn.execute_batch("SAVEPOINT _rs_meta_seq").is_ok() {
+                meta_sp_created = true;
+            }
+            if persist_committed_seq(conn, &changes_copy, next_seq).is_ok() {
+                candidate_seq = Some(next_seq);
+            }
+            if meta_sp_created {
+                // Keep savepoint only if we might need to undo on failed COMMIT/RELEASE;
+                // SQLite COMMIT automatically commits inner savepoints, whereas top-level RELEASE
+                // would fail if an inner unnamed/named savepoint sits above it, so release right away
+                // for RELEASE statements.
+                if !is_commit_sql(sql) {
+                    let _ = conn.execute_batch("RELEASE SAVEPOINT _rs_meta_seq");
+                    meta_sp_created = false;
+                }
+            }
+        }
+    }
+
+    let pre_exec_mark = staged.lock().len();
+    let res = execute_on_conn(conn, sql, params);
+
+    if res.is_ok() {
+        if !conn.is_autocommit() {
+            update_savepoint_marks(sql, pre_exec_mark, staged, savepoint_marks);
+        } else {
+            // Transaction ended cleanly (COMMIT, top-level RELEASE, or explicit ROLLBACK).
+            // Note: on ROLLBACK, SQLite's rollback_hook already cleared `staged`.
+            if let Some(next_seq) = candidate_seq {
+                *current_seq = next_seq;
+            }
+            let changes = std::mem::take(&mut *staged.lock());
+            if !changes.is_empty() {
+                // If committed without pre-persisting (e.g. unexpected commit path), persist now
+                if candidate_seq.is_none() {
+                    *current_seq += 1;
+                    let _ = persist_committed_seq(conn, &changes, *current_seq);
+                }
+                let schema_changed = sync_schema_if_changed(conn, last_schema_ver, sink);
+                if !schema_changed {
+                    sink.on_commit(conn, changes, *current_seq);
+                } else {
+                    // For tables modified in-place without DDL rebuild, still apply changes
+                    // (newly rebuilt tables safely skip via flushed_seq guard).
+                    sink.on_commit(conn, changes, *current_seq);
+                }
+            } else {
+                sync_schema_if_changed(conn, last_schema_ver, sink);
+            }
+        }
+    } else if !conn.is_autocommit() {
+        // Statement failed inside tx without aborting tx: discard partial changes and undo meta seq write
+        if meta_sp_created {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT _rs_meta_seq; RELEASE SAVEPOINT _rs_meta_seq",
+            );
+        }
+        staged.lock().truncate(pre_exec_mark);
+    } else {
+        // Aborted transaction (e.g., ON CONFLICT ROLLBACK)
+        staged.lock().clear();
+    }
+
+    res
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_standalone(
     conn: &Connection,
@@ -579,6 +790,82 @@ fn execute_standalone(
     sql: &str,
     params: &QueryParams,
     staged: &Arc<Mutex<Vec<RowChange>>>,
+    savepoint_marks: &mut Vec<(String, usize)>,
+    current_seq: &mut u64,
+    last_schema_ver: &mut i64,
+    sink: &dyn ChangeSink,
+    active_tx: &mut Option<(u64, Instant)>,
+    tx_owners: &Arc<Mutex<HashSet<u64>>>,
+) -> Result<QueryResult> {
+    if params.is_empty() && has_multiple_statements(sql) {
+        let stmts = split_sql_statements(sql);
+        let start = Instant::now();
+        let before_changes = conn.total_changes();
+        for stmt_sql in stmts {
+            let res = if !conn.is_autocommit() {
+                execute_single_in_tx(
+                    conn,
+                    stmt_sql,
+                    &QueryParams::None,
+                    staged,
+                    savepoint_marks,
+                    current_seq,
+                    last_schema_ver,
+                    sink,
+                )
+            } else {
+                execute_single_standalone(
+                    conn,
+                    session_id,
+                    stmt_sql,
+                    &QueryParams::None,
+                    staged,
+                    savepoint_marks,
+                    current_seq,
+                    last_schema_ver,
+                    sink,
+                    active_tx,
+                    tx_owners,
+                )
+            };
+            if conn.is_autocommit() && active_tx.is_some() {
+                *active_tx = None;
+                savepoint_marks.clear();
+                tx_owners.lock().remove(&session_id);
+            }
+            res?;
+        }
+        return Ok(QueryResult::Exec {
+            rows_affected: conn.total_changes().saturating_sub(before_changes),
+            last_insert_rowid: conn.last_insert_rowid(),
+            engine: rustsql_common::EngineKind::Sqlite,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        });
+    }
+
+    execute_single_standalone(
+        conn,
+        session_id,
+        sql,
+        params,
+        staged,
+        savepoint_marks,
+        current_seq,
+        last_schema_ver,
+        sink,
+        active_tx,
+        tx_owners,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_standalone(
+    conn: &Connection,
+    session_id: u64,
+    sql: &str,
+    params: &QueryParams,
+    staged: &Arc<Mutex<Vec<RowChange>>>,
+    savepoint_marks: &mut Vec<(String, usize)>,
     current_seq: &mut u64,
     last_schema_ver: &mut i64,
     sink: &dyn ChangeSink,
@@ -589,9 +876,12 @@ fn execute_standalone(
     let res = execute_on_conn(conn, sql, params);
 
     if !conn.is_autocommit() {
-        // Explicit transaction started!
+        // Explicit transaction started (BEGIN or top-level SAVEPOINT)!
         *active_tx = Some((session_id, Instant::now()));
         tx_owners.lock().insert(session_id);
+        if res.is_ok() {
+            update_savepoint_marks(sql, 0, staged, savepoint_marks);
+        }
         return res;
     }
 
@@ -600,11 +890,17 @@ fn execute_standalone(
         if !changes.is_empty() {
             *current_seq += 1;
             let _ = persist_committed_seq(conn, &changes, *current_seq);
+        }
+        let _ = sync_schema_if_changed(conn, last_schema_ver, sink);
+        if is_vacuum_sql(sql) {
+            // VACUUM compacts and reassigns SQLite _rowid_ values; rebuild all columnar tables
+            sink.on_force_rebuild_tables(conn, None);
+        } else if !changes.is_empty() {
             sink.on_commit(conn, changes, *current_seq);
         }
-        sync_schema_if_changed(conn, last_schema_ver, sink);
     } else {
         staged.lock().clear();
+        let _ = sync_schema_if_changed(conn, last_schema_ver, sink);
     }
     res
 }
@@ -630,18 +926,62 @@ fn execute_group_commit(
         return;
     }
 
-    let mut replies: Vec<(oneshot::Sender<Result<QueryResult>>, Result<QueryResult>)> =
-        Vec::with_capacity(batch.len());
     let use_savepoints = batch.len() > 1;
+    struct CompletedBatchItem {
+        sql: String,
+        params: QueryParams,
+        reply: oneshot::Sender<Result<QueryResult>>,
+        res: Result<QueryResult>,
+    }
+    let mut completed: Vec<CompletedBatchItem> = Vec::with_capacity(batch.len());
 
-    for (sql, params, reply) in batch {
+    let mut iter = batch.into_iter();
+    while let Some((sql, params, reply)) = iter.next() {
         let mark = staged.lock().len();
         if use_savepoints && let Err(e) = conn.execute_batch("SAVEPOINT _rs_gc") {
-            replies.push((reply, Err(map_sqlite_err(e))));
+            completed.push(CompletedBatchItem {
+                sql,
+                params,
+                reply,
+                res: Err(map_sqlite_err(e)),
+            });
             continue;
         }
 
         let res = execute_on_conn(conn, &sql, &params);
+
+        // Detect `ON CONFLICT ROLLBACK` which aborts the entire enclosing transaction in SQLite!
+        if conn.is_autocommit() {
+            staged.lock().clear();
+            let _ = reply.send(res);
+            // Replay all previously executed (now rolled-back) items & remaining items individually
+            for item in completed {
+                replay_single_autocommit(
+                    conn,
+                    &item.sql,
+                    &item.params,
+                    item.reply,
+                    staged,
+                    current_seq,
+                    last_schema_ver,
+                    sink,
+                );
+            }
+            for (rem_sql, rem_params, rem_reply) in iter {
+                replay_single_autocommit(
+                    conn,
+                    &rem_sql,
+                    &rem_params,
+                    rem_reply,
+                    staged,
+                    current_seq,
+                    last_schema_ver,
+                    sink,
+                );
+            }
+            return;
+        }
+
         if use_savepoints {
             if res.is_ok() {
                 let _ = conn.execute_batch("RELEASE SAVEPOINT _rs_gc");
@@ -652,33 +992,44 @@ fn execute_group_commit(
         } else if res.is_err() {
             staged.lock().clear();
         }
-        replies.push((reply, res));
+        completed.push(CompletedBatchItem {
+            sql,
+            params,
+            reply,
+            res,
+        });
     }
 
     let has_changes = !staged.lock().is_empty();
-    if has_changes {
-        *current_seq += 1;
+    let candidate_seq = if has_changes {
+        let next = *current_seq + 1;
         let snapshot = staged.lock().clone();
-        let _ = persist_committed_seq(conn, &snapshot, *current_seq);
-    }
+        let _ = persist_committed_seq(conn, &snapshot, next);
+        Some(next)
+    } else {
+        None
+    };
 
     match conn.execute_batch("COMMIT") {
         Ok(()) => {
+            if let Some(next) = candidate_seq {
+                *current_seq = next;
+            }
             let changes = std::mem::take(&mut *staged.lock());
             if !changes.is_empty() {
                 sink.on_commit(conn, changes, *current_seq);
             }
             sync_schema_if_changed(conn, last_schema_ver, sink);
-            for (reply, res) in replies {
-                let _ = reply.send(res);
+            for item in completed {
+                let _ = item.reply.send(item.res);
             }
         }
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
             staged.lock().clear();
             let err_msg = format!("group commit failed: {e}");
-            for (reply, _) in replies {
-                let _ = reply.send(Err(RustSqlError::Sqlite {
+            for item in completed {
+                let _ = item.reply.send(Err(RustSqlError::Sqlite {
                     code: 1,
                     message: err_msg.clone(),
                 }));
@@ -687,27 +1038,46 @@ fn execute_group_commit(
     }
 }
 
-fn sync_schema_if_changed(conn: &Connection, last_schema_ver: &mut i64, sink: &dyn ChangeSink) {
+#[allow(clippy::too_many_arguments)]
+fn replay_single_autocommit(
+    conn: &Connection,
+    sql: &str,
+    params: &QueryParams,
+    reply: oneshot::Sender<Result<QueryResult>>,
+    staged: &Arc<Mutex<Vec<RowChange>>>,
+    current_seq: &mut u64,
+    last_schema_ver: &mut i64,
+    sink: &dyn ChangeSink,
+) {
+    staged.lock().clear();
+    let res = execute_on_conn(conn, sql, params);
+    if res.is_ok() {
+        let changes = std::mem::take(&mut *staged.lock());
+        if !changes.is_empty() {
+            *current_seq += 1;
+            let _ = persist_committed_seq(conn, &changes, *current_seq);
+            sink.on_commit(conn, changes, *current_seq);
+        }
+        sync_schema_if_changed(conn, last_schema_ver, sink);
+    } else {
+        staged.lock().clear();
+    }
+    let _ = reply.send(res);
+}
+
+fn sync_schema_if_changed(conn: &Connection, last_schema_ver: &mut i64, sink: &dyn ChangeSink) -> bool {
     if let Ok(ver) = get_schema_version(conn)
         && ver != *last_schema_ver
     {
         *last_schema_ver = ver;
         sink.on_schema_change(conn, ver);
+        return true;
     }
+    false
 }
 
 fn first_keyword(sql: &str) -> String {
-    // Strip leading whitespace and simple comments
-    let mut s = sql.trim_start();
-    loop {
-        if let Some(rest) = s.strip_prefix("--") {
-            s = rest.split_once('\n').map(|(_, tail)| tail).unwrap_or("").trim_start();
-        } else if let Some(rest) = s.strip_prefix("/*") {
-            s = rest.split_once("*/").map(|(_, tail)| tail).unwrap_or("").trim_start();
-        } else {
-            break;
-        }
-    }
+    let s = strip_leading_comments(sql);
     s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()
         .unwrap_or("")
@@ -718,15 +1088,42 @@ fn is_commit_sql(sql: &str) -> bool {
     matches!(first_keyword(sql).as_str(), "COMMIT" | "END")
 }
 
+fn is_vacuum_sql(sql: &str) -> bool {
+    split_sql_statements(sql)
+        .iter()
+        .any(|part| first_keyword(part) == "VACUUM")
+}
+
+/// Detect whether `sql` is a `RELEASE [SAVEPOINT] <name>` that releases the outermost savepoint
+/// (ending a transaction started by a top-level `SAVEPOINT`).
+fn is_top_level_release_sql(sql: &str, marks: &[(String, usize)]) -> bool {
+    let clean = strip_leading_comments(sql).trim().trim_end_matches(';').trim();
+    let tokens: Vec<String> = clean
+        .split_whitespace()
+        .map(|t| t.trim_matches(['"', '`', '[', ']']).to_ascii_lowercase())
+        .collect();
+    if tokens.first().map(|s| s.as_str()) != Some("release") {
+        return false;
+    }
+    let name = if tokens.len() >= 3 && tokens[1] == "savepoint" {
+        &tokens[2]
+    } else if tokens.len() >= 2 {
+        &tokens[1]
+    } else {
+        return false;
+    };
+    marks.first().is_some_and(|(n, _)| n == name)
+}
+
 /// Synchronize `staged` CDC buffer with explicit user `SAVEPOINT` / `ROLLBACK TO` / `RELEASE`
-/// commands inside an active transaction, since SQLite only invokes `rollback_hook` on top-level ROLLBACK.
+/// commands inside an active transaction, skipping quoted strings and SQL comments.
 fn update_savepoint_marks(
     sql: &str,
     pre_exec_mark: usize,
     staged: &Arc<Mutex<Vec<RowChange>>>,
     marks: &mut Vec<(String, usize)>,
 ) {
-    for part in sql.split(';') {
+    for part in split_sql_statements(sql) {
         let tokens: Vec<String> = part
             .split_whitespace()
             .map(|t| t.trim_matches(['"', '`', '[', ']']).to_ascii_lowercase())
@@ -774,7 +1171,7 @@ fn update_savepoint_marks(
 }
 
 fn is_group_committable(sql: &str) -> bool {
-    if crate::sqlite_util::has_multiple_statements(sql) {
+    if has_multiple_statements(sql) {
         return false;
     }
     matches!(

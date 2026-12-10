@@ -52,17 +52,68 @@ int rsqlite3_open_v2(const char *filename, rsqlite3 **ppDb, int flags, const cha
     return SQLITE_OK;
 }
 
+static char *rs_dup_errmsg(const char *m) {
+    if (!m) return NULL;
+    size_t n = strlen(m);
+    char *copy = (char *)malloc(n + 1u);
+    if (copy) memcpy(copy, m, n + 1u);
+    return copy;
+}
+
+/* Find byte offset of end of first SQL statement (inclusive of ';') within zSql[0..avail). */
+static size_t rs_first_stmt_len(const char *zSql, size_t avail) {
+    size_t i = 0;
+    while (i < avail) {
+        char ch = zSql[i];
+        if (ch == '\'' || ch == '"' || ch == '`') {
+            char q = ch;
+            i++;
+            while (i < avail) {
+                if (zSql[i] == q) {
+                    if (i + 1u < avail && zSql[i + 1u] == q) {
+                        i += 2u;
+                        continue;
+                    }
+                    i++;
+                    break;
+                }
+                i++;
+            }
+        } else if (ch == '[') {
+            i++;
+            while (i < avail && zSql[i] != ']') i++;
+            if (i < avail) i++;
+        } else if (ch == '-' && i + 1u < avail && zSql[i + 1u] == '-') {
+            i += 2u;
+            while (i < avail && zSql[i] != '\n') i++;
+        } else if (ch == '/' && i + 1u < avail && zSql[i + 1u] == '*') {
+            i += 2u;
+            while (i + 1u < avail && !(zSql[i] == '*' && zSql[i + 1u] == '/')) i++;
+            i = (i + 1u < avail) ? (i + 2u) : avail;
+        } else if (ch == ';') {
+            return i + 1u;
+        } else {
+            i++;
+        }
+    }
+    return avail;
+}
+
 int rsqlite3_close(rsqlite3 *db) {
     if (!db) return SQLITE_OK;
     int rc = db->is_remote ? rustsql_close(db->remote) : sqlite3_close(db->local);
-    free(db);
+    if (rc == SQLITE_OK) {
+        free(db);
+    }
     return rc;
 }
 
 int rsqlite3_close_v2(rsqlite3 *db) {
     if (!db) return SQLITE_OK;
     int rc = db->is_remote ? rustsql_close(db->remote) : sqlite3_close_v2(db->local);
-    free(db);
+    if (rc == SQLITE_OK) {
+        free(db);
+    }
     return rc;
 }
 
@@ -74,15 +125,19 @@ int rsqlite3_exec(rsqlite3 *db, const char *sql, rsqlite3_callback callback, voi
     if (!db || !sql) return SQLITE_MISUSE;
     if (errmsg) *errmsg = NULL;
     if (!db->is_remote) {
-        return sqlite3_exec(db->local, sql, callback, arg, errmsg);
+        /* Copy SQLite's sqlite3_malloc() errmsg into libc malloc() so rsqlite3_free() safely calls free(). */
+        char *local_err = NULL;
+        int rc = sqlite3_exec(db->local, sql, callback, arg, errmsg ? &local_err : NULL);
+        if (local_err) {
+            if (errmsg) *errmsg = rs_dup_errmsg(local_err);
+            sqlite3_free(local_err);
+        }
+        return rc;
     }
     if (!callback) {
         int rc = rustsql_exec(db->remote, sql, NULL, NULL);
         if (rc != RUSTSQL_OK && errmsg) {
-            const char *m = rustsql_errmsg(db->remote);
-            size_t n = strlen(m);
-            *errmsg = (char *)malloc(n + 1);
-            if (*errmsg) memcpy(*errmsg, m, n + 1);
+            *errmsg = rs_dup_errmsg(rustsql_errmsg(db->remote));
         }
         return rc;
     }
@@ -90,35 +145,41 @@ int rsqlite3_exec(rsqlite3 *db, const char *sql, rsqlite3_callback callback, voi
     rustsql_stmt *stmt = NULL;
     int rc = rustsql_prepare(db->remote, sql, &stmt);
     if (rc != RUSTSQL_OK) {
-        if (errmsg) {
-            const char *m = rustsql_errmsg(db->remote);
-            size_t n = strlen(m);
-            *errmsg = (char *)malloc(n + 1);
-            if (*errmsg) memcpy(*errmsg, m, n + 1);
-        }
+        if (errmsg) *errmsg = rs_dup_errmsg(rustsql_errmsg(db->remote));
         return rc;
     }
     while ((rc = rustsql_step(stmt)) == RUSTSQL_ROW) {
         int ncols = rustsql_column_count(stmt);
-        char **vals = (char **)calloc((size_t)ncols, sizeof(char *));
-        char **cols = (char **)calloc((size_t)ncols, sizeof(char *));
+        size_t alloc_n = ncols > 0 ? (size_t)ncols : 1u;
+        char **vals = (char **)calloc(alloc_n, sizeof(char *));
+        char **cols = (char **)calloc(alloc_n, sizeof(char *));
+        if (!vals || !cols) {
+            free(vals);
+            free(cols);
+            rustsql_finalize(stmt);
+            return SQLITE_NOMEM;
+        }
+        int oom = 0;
         for (int i = 0; i < ncols; ++i) {
             cols[i] = (char *)rustsql_column_name(stmt, i);
             int t = rustsql_column_type(stmt, i);
             if (t == RUSTSQL_NULL) {
                 vals[i] = NULL;
-            } else if (t == RUSTSQL_INTEGER) {
-                char buf[64];
-                snprintf(buf, sizeof(buf), "%lld", (long long)rustsql_column_int64(stmt, i));
-                vals[i] = strdup(buf);
-            } else if (t == RUSTSQL_FLOAT) {
-                char buf[64];
-                snprintf(buf, sizeof(buf), "%.17g", rustsql_column_double(stmt, i));
-                vals[i] = strdup(buf);
             } else {
                 const char *txt = rustsql_column_text(stmt, i);
-                vals[i] = txt ? strdup(txt) : strdup("");
+                vals[i] = strdup(txt ? txt : "");
+                if (!vals[i]) {
+                    oom = 1;
+                    break;
+                }
             }
+        }
+        if (oom) {
+            for (int i = 0; i < ncols; ++i) free(vals[i]);
+            free(vals);
+            free(cols);
+            rustsql_finalize(stmt);
+            return SQLITE_NOMEM;
         }
         int cb_rc = callback(arg, ncols, vals, cols);
         for (int i = 0; i < ncols; ++i) free(vals[i]);
@@ -128,6 +189,9 @@ int rsqlite3_exec(rsqlite3 *db, const char *sql, rsqlite3_callback callback, voi
             rustsql_finalize(stmt);
             return SQLITE_ABORT;
         }
+    }
+    if (rc != RUSTSQL_DONE && errmsg) {
+        *errmsg = rs_dup_errmsg(rustsql_errmsg(db->remote));
     }
     rustsql_finalize(stmt);
     return (rc == RUSTSQL_DONE) ? SQLITE_OK : rc;
@@ -144,25 +208,23 @@ int rsqlite3_prepare_v2(rsqlite3 *db, const char *zSql, int nByte, rsqlite3_stmt
     if (!db->is_remote) {
         s->is_remote = 0;
         int rc = sqlite3_prepare_v2(db->local, zSql, nByte, &s->local, pzTail);
-        if (rc != SQLITE_OK) {
+        if (rc != SQLITE_OK || !s->local) {
             free(s);
             return rc;
         }
     } else {
         s->is_remote = 1;
-        char *owned = NULL;
-        const char *sql_ptr = zSql;
-        if (nByte >= 0) {
-            owned = (char *)malloc((size_t)nByte + 1);
-            if (!owned) { free(s); return SQLITE_NOMEM; }
-            memcpy(owned, zSql, (size_t)nByte);
-            owned[nByte] = '\0';
-            sql_ptr = owned;
-            if (pzTail) *pzTail = zSql + nByte;
-        } else if (pzTail) {
-            *pzTail = zSql + strlen(zSql);
+        size_t avail = (nByte < 0) ? strlen(zSql) : strnlen(zSql, (size_t)nByte);
+        size_t stmt_len = rs_first_stmt_len(zSql, avail);
+        char *owned = (char *)malloc(stmt_len + 1u);
+        if (!owned) {
+            free(s);
+            return SQLITE_NOMEM;
         }
-        int rc = rustsql_prepare(db->remote, sql_ptr, &s->remote);
+        if (stmt_len > 0) memcpy(owned, zSql, stmt_len);
+        owned[stmt_len] = '\0';
+        if (pzTail) *pzTail = zSql + stmt_len;
+        int rc = rustsql_prepare(db->remote, owned, &s->remote);
         free(owned);
         if (rc != RUSTSQL_OK) {
             free(s);
@@ -303,7 +365,7 @@ int rsqlite3_errcode(rsqlite3 *db) {
 }
 
 int rsqlite3_extended_errcode(rsqlite3 *db) {
-    return db ? (db->is_remote ? rustsql_errcode(db->remote) : sqlite3_extended_errcode(db->local)) : SQLITE_MISUSE;
+    return db ? (db->is_remote ? rustsql_extended_errcode(db->remote) : sqlite3_extended_errcode(db->local)) : SQLITE_MISUSE;
 }
 
 const char *rsqlite3_errmsg(rsqlite3 *db) {

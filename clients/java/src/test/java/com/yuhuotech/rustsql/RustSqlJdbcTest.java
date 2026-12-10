@@ -1,5 +1,6 @@
 package com.yuhuotech.rustsql;
 
+import java.io.ByteArrayInputStream;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -10,6 +11,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.Savepoint;
 import java.sql.Statement;
@@ -27,6 +29,36 @@ public final class RustSqlJdbcTest {
     }
 
     public static void main(String[] args) throws Exception {
+        // 0. Offline unit checks for DSN / percent-decoding / sqlLikeMatch / URL redaction
+        WireProtocol.DsnConfig plusCfg = WireProtocol.parseDsn("jdbc:rustsql://alice:a+b%2Bc@127.0.0.1:6330/my%20db?tls=1&timeout_ms=2500", null);
+        check("a+b+c".equals(plusCfg.password), "password '+' must not become space: " + plusCfg.password);
+        check("my db".equals(plusCfg.database), "database percent-decode failed: " + plusCfg.database);
+        check("require".equals(plusCfg.tlsMode), "tls=1 must map to require");
+        check(plusCfg.timeoutMs == 2500, "timeout_ms expected 2500");
+
+        WireProtocol.DsnConfig ipv6Cfg = WireProtocol.parseDsn("jdbc:rustsql://[::1]:6330/default", null);
+        check("::1".equals(ipv6Cfg.host), "IPv6 host brackets must be stripped: " + ipv6Cfg.host);
+
+        boolean rejectedBadTls = false;
+        try {
+            WireProtocol.parseDsn("jdbc:rustsql://127.0.0.1:6330/default?tls=bogus", null);
+        } catch (SQLException e) {
+            rejectedBadTls = true;
+        }
+        check(rejectedBadTls, "unknown tls mode must fail-fast");
+
+        boolean rejectedZeroTimeout = false;
+        try {
+            WireProtocol.parseDsn("jdbc:rustsql://127.0.0.1:6330/default?timeout_ms=0", null);
+        } catch (SQLException e) {
+            rejectedZeroTimeout = true;
+        }
+        check(rejectedZeroTimeout, "timeout_ms=0 must fail-fast");
+
+        check(!RustSqlDatabaseMetaData.sqlLikeMatch("abc", "[a-z]"), "sqlLikeMatch must escape regex metacharacters");
+        check(RustSqlDatabaseMetaData.sqlLikeMatch("a[1]b", "a[1]%"), "sqlLikeMatch must match literal brackets");
+        check(!WireProtocol.redactUrl("jdbc:rustsql://root:secret123@127.0.0.1:6330/default").contains("secret123"), "URL password must be redacted");
+
         String dsn = System.getenv("RUSTSQL_TEST_DSN");
         if (dsn == null || dsn.isEmpty()) {
             System.out.println("RUSTSQL_TEST_DSN not set, skipping Java JDBC live tests.");
@@ -166,6 +198,39 @@ public final class RustSqlJdbcTest {
                 check(written == snapshot.length, "backup length matches serialize length");
             } finally {
                 Files.deleteIfExists(backupFile);
+            }
+
+            // 7b. Regression checks: setAsciiStream as TEXT, negative generated key, ResultSet SQLException, metadata URL redaction
+            try (PreparedStatement ps = conn.prepareStatement("SELECT typeof(?), ?")) {
+                ps.setAsciiStream(1, new ByteArrayInputStream("hello-ascii".getBytes(StandardCharsets.US_ASCII)));
+                ps.setAsciiStream(2, new ByteArrayInputStream("hello-ascii".getBytes(StandardCharsets.US_ASCII)));
+                try (ResultSet rs = ps.executeQuery()) {
+                    check(rs.next() && "text".equals(rs.getString(1)) && "hello-ascii".equals(rs.getString(2)),
+                            "setAsciiStream must bind as TEXT, not BLOB");
+                }
+            }
+            try (Statement st = conn.createStatement()) {
+                st.executeUpdate("INSERT INTO java_orders (id, region, amount, active) VALUES (-5, 'NEG', 1.0, 1)");
+                try (ResultSet keys = st.getGeneratedKeys()) {
+                    check(keys.next() && keys.getLong(1) == -5L, "getGeneratedKeys must support negative rowid");
+                }
+            }
+            boolean caughtBadNum = false;
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT 'not-a-number'")) {
+                check(rs.next(), "expected row");
+                try {
+                    rs.getLong(1);
+                } catch (SQLException e) {
+                    caughtBadNum = true;
+                }
+            }
+            check(caughtBadNum, "ResultSet.getLong on non-numeric string must throw SQLException");
+            check(!dmd.supportsNamedParameters(), "supportsNamedParameters must be false");
+            WireProtocol.DsnConfig liveCfg = WireProtocol.parseDsn(jdbcUrl, null);
+            if (!liveCfg.password.isEmpty()) {
+                check(dmd.getURL().contains(":***@") && !dmd.getURL().contains(":" + liveCfg.password + "@"),
+                        "DatabaseMetaData.getURL must redact password, got: " + dmd.getURL());
             }
         }
 

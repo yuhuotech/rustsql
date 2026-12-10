@@ -8,6 +8,7 @@ pub const CLIENT_FOUND_ROWS: u32 = 0x0000_0002;
 pub const CLIENT_LONG_FLAG: u32 = 0x0000_0004;
 pub const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
 pub const CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
+pub const CLIENT_SSL: u32 = 0x0000_0800;
 pub const CLIENT_TRANSACTIONS: u32 = 0x0000_2000;
 pub const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
 pub const CLIENT_MULTI_STATEMENTS: u32 = 0x0001_0000;
@@ -31,6 +32,7 @@ pub const SERVER_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
     | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
     | CLIENT_DEPRECATE_EOF;
 
+pub const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
 pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
 pub const CHARSET_UTF8MB4: u8 = 45;
 
@@ -58,6 +60,8 @@ pub const MYSQL_TYPE_VAR_STRING: u8 = 0xfd;
 pub const MYSQL_TYPE_STRING: u8 = 0xfe;
 
 pub const MAX_PACKET_LEN: usize = 0x00ff_ffff;
+/// Hard ceiling on a single logical MySQL packet (matches `@@max_allowed_packet = 64 MiB`).
+pub const MAX_ALLOWED_PACKET: usize = 64 * 1024 * 1024;
 
 pub struct PacketStream<S> {
     pub inner: S,
@@ -91,8 +95,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PacketStream<S> {
             let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
             self.seq = hdr[3].wrapping_add(1);
 
+            let new_total = payload.len().saturating_add(len);
+            if new_total > MAX_ALLOWED_PACKET {
+                return Err(RustSqlError::Protocol(format!(
+                    "mysql packet exceeds max_allowed_packet ({new_total} > {MAX_ALLOWED_PACKET})"
+                )));
+            }
+
             let start = payload.len();
-            payload.resize(start + len, 0);
+            payload.resize(new_total, 0);
             if len > 0 {
                 self.inner.read_exact(&mut payload[start..]).await?;
             }
@@ -134,17 +145,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PacketStream<S> {
     }
 }
 
-pub fn build_handshake_v10(conn_id: u32, scramble: &[u8; 20]) -> Vec<u8> {
+pub fn build_handshake_v10(conn_id: u32, scramble: &[u8; 20], tls_enabled: bool) -> Vec<u8> {
+    let caps = if tls_enabled {
+        SERVER_CAPABILITIES | CLIENT_SSL
+    } else {
+        SERVER_CAPABILITIES
+    };
     let mut buf = BytesMut::with_capacity(128);
     buf.put_u8(10); // protocol version 10
     buf.put_slice(b"8.0.36-rustsql-0.1.0\0");
     buf.put_u32_le(conn_id);
     buf.put_slice(&scramble[0..8]);
     buf.put_u8(0); // filler
-    buf.put_u16_le((SERVER_CAPABILITIES & 0xffff) as u16);
+    buf.put_u16_le((caps & 0xffff) as u16);
     buf.put_u8(CHARSET_UTF8MB4);
     buf.put_u16_le(SERVER_STATUS_AUTOCOMMIT);
-    buf.put_u16_le(((SERVER_CAPABILITIES >> 16) & 0xffff) as u16);
+    buf.put_u16_le(((caps >> 16) & 0xffff) as u16);
     buf.put_u8(21); // auth_plugin_data_len (20 + 1 NUL)
     buf.put_slice(&[0u8; 10]); // reserved
     buf.put_slice(&scramble[8..20]);
@@ -219,6 +235,15 @@ pub fn mysql_type_for_column(col: &ColumnMeta) -> u8 {
 }
 
 pub fn build_column_def41(schema: &str, table: &str, col: &ColumnMeta) -> Vec<u8> {
+    build_column_def41_with_type(schema, table, col, mysql_type_for_column(col))
+}
+
+pub fn build_column_def41_with_type(
+    schema: &str,
+    table: &str,
+    col: &ColumnMeta,
+    col_type: u8,
+) -> Vec<u8> {
     let mut buf = BytesMut::with_capacity(64);
     put_lenenc_str(&mut buf, b"def"); // catalog
     put_lenenc_str(&mut buf, schema.as_bytes());
@@ -227,7 +252,6 @@ pub fn build_column_def41(schema: &str, table: &str, col: &ColumnMeta) -> Vec<u8
     put_lenenc_str(&mut buf, col.name.as_bytes()); // name
     put_lenenc_str(&mut buf, col.name.as_bytes()); // org_name
     buf.put_u8(0x0c); // length of fixed-length fields
-    let col_type = mysql_type_for_column(col);
     let charset: u16 = if col_type == MYSQL_TYPE_BLOB {
         63 // binary
     } else {

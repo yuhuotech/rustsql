@@ -9,6 +9,7 @@ import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * JDBC {@link DatabaseMetaData} backed by live SQLite {@code sqlite_master} and {@code PRAGMA} introspection
@@ -206,23 +207,39 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
         return Types.VARCHAR;
     }
 
-    private static boolean sqlLikeMatch(String text, String pattern) {
-        if ("%".equals(pattern)) return true;
-        String regex = pattern.replace(".", "\\.").replace("%", ".*").replace("_", ".");
-        return text.toLowerCase(Locale.ROOT).matches(regex.toLowerCase(Locale.ROOT));
+    static boolean sqlLikeMatch(String text, String pattern) {
+        if (pattern == null || "%".equals(pattern)) return true;
+        if (text == null) return false;
+        StringBuilder regex = new StringBuilder("^");
+        for (int i = 0; i < pattern.length(); i++) {
+            char ch = pattern.charAt(i);
+            if (ch == '\\' && i + 1 < pattern.length()) {
+                regex.append(Pattern.quote(String.valueOf(pattern.charAt(++i))));
+            } else if (ch == '%') {
+                regex.append(".*");
+            } else if (ch == '_') {
+                regex.append('.');
+            } else {
+                regex.append(Pattern.quote(String.valueOf(ch)));
+            }
+        }
+        regex.append('$');
+        return Pattern.compile(regex.toString(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.DOTALL)
+                .matcher(text)
+                .matches();
     }
 
     @Override public Connection getConnection() { return conn; }
-    @Override public String getURL() { return conn.url(); }
-    @Override public String getUserName() { return ""; }
+    @Override public String getURL() { return WireProtocol.redactUrl(conn.url()); }
+    @Override public String getUserName() { return conn.wire().username; }
     @Override public String getDatabaseProductName() { return "RustSQL (SQLite + DataFusion)"; }
     @Override public String getDatabaseProductVersion() { return "0.1.0"; }
     @Override public String getDriverName() { return "RustSQL Native JDBC Driver"; }
     @Override public String getDriverVersion() { return "0.1.0"; }
     @Override public int getDriverMajorVersion() { return RustSqlDriver.MAJOR_VERSION; }
     @Override public int getDriverMinorVersion() { return RustSqlDriver.MINOR_VERSION; }
-    @Override public int getDatabaseMajorVersion() { return 3; }
-    @Override public int getDatabaseMinorVersion() { return 50; }
+    @Override public int getDatabaseMajorVersion() { return 0; }
+    @Override public int getDatabaseMinorVersion() { return 1; }
     @Override public int getJDBCMajorVersion() { return 4; }
     @Override public int getJDBCMinorVersion() { return 3; }
     @Override public int getSQLStateType() { return sqlStateSQL; }
@@ -350,7 +367,7 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
     @Override public boolean insertsAreDetected(int type) { return false; }
     @Override public boolean supportsBatchUpdates() { return true; }
     @Override public boolean supportsSavepoints() { return true; }
-    @Override public boolean supportsNamedParameters() { return true; }
+    @Override public boolean supportsNamedParameters() { return false; }
     @Override public boolean supportsMultipleOpenResults() { return false; }
     @Override public boolean supportsGetGeneratedKeys() { return true; }
     @Override public boolean supportsResultSetHoldability(int holdability) { return holdability == ResultSet.HOLD_CURSORS_OVER_COMMIT; }
@@ -362,16 +379,16 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
     @Override public boolean autoCommitFailureClosesAllResultSets() { return false; }
     @Override public boolean generatedKeyAlwaysReturned() { return true; }
 
-    @Override public ResultSet getProcedures(String c, String s, String p) { return emptyRs("PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME"); }
-    @Override public ResultSet getProcedureColumns(String c, String s, String p, String col) { return emptyRs("PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME", "COLUMN_NAME"); }
-    @Override public ResultSet getColumnPrivileges(String c, String s, String t, String col) { return emptyRs("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME"); }
-    @Override public ResultSet getTablePrivileges(String c, String s, String t) { return emptyRs("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME"); }
-    @Override public ResultSet getBestRowIdentifier(String c, String s, String t, int sc, boolean n) { return emptyRs("SCOPE", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME"); }
-    @Override public ResultSet getVersionColumns(String c, String s, String t) { return emptyRs("SCOPE", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME"); }
-    @Override public ResultSet getImportedKeys(String c, String s, String t) { return emptyRs("PKTABLE_CAT", "PKTABLE_SCHEM", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_CAT", "FKTABLE_SCHEM", "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ"); }
-    @Override public ResultSet getExportedKeys(String c, String s, String t) { return emptyRs("PKTABLE_CAT", "PKTABLE_SCHEM", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_CAT", "FKTABLE_SCHEM", "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ"); }
-    @Override public ResultSet getCrossReference(String pc, String ps, String pt, String fc, String fs, String ft) { return emptyRs("PKTABLE_CAT", "PKTABLE_NAME", "FKTABLE_NAME"); }
-    @Override public ResultSet getIndexInfo(String c, String s, String t, boolean u, boolean a) { return emptyRs("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "NON_UNIQUE", "INDEX_NAME", "ORDINAL_POSITION", "COLUMN_NAME"); }
+    @Override public ResultSet getProcedures(String c, String s, String p) { return emptyRs("PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME", "RESERVED1", "RESERVED2", "RESERVED3", "REMARKS", "PROCEDURE_TYPE", "SPECIFIC_NAME"); }
+    @Override public ResultSet getProcedureColumns(String c, String s, String p, String col) { return emptyRs("PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME", "COLUMN_NAME", "COLUMN_TYPE", "DATA_TYPE", "TYPE_NAME", "PRECISION", "LENGTH", "SCALE", "RADIX", "NULLABLE", "REMARKS", "COLUMN_DEF", "SQL_DATA_TYPE", "SQL_DATETIME_SUB", "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "IS_NULLABLE", "SPECIFIC_NAME"); }
+    @Override public ResultSet getColumnPrivileges(String c, String s, String t, String col) { return emptyRs("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME", "GRANTOR", "GRANTEE", "PRIVILEGE", "IS_GRANTABLE"); }
+    @Override public ResultSet getTablePrivileges(String c, String s, String t) { return emptyRs("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "GRANTOR", "GRANTEE", "PRIVILEGE", "IS_GRANTABLE"); }
+    @Override public ResultSet getBestRowIdentifier(String c, String s, String t, int sc, boolean n) { return emptyRs("SCOPE", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS", "PSEUDO_COLUMN"); }
+    @Override public ResultSet getVersionColumns(String c, String s, String t) { return emptyRs("SCOPE", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS", "PSEUDO_COLUMN"); }
+    @Override public ResultSet getImportedKeys(String c, String s, String t) { return emptyRs("PKTABLE_CAT", "PKTABLE_SCHEM", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_CAT", "FKTABLE_SCHEM", "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ", "UPDATE_RULE", "DELETE_RULE", "FK_NAME", "PK_NAME", "DEFERRABILITY"); }
+    @Override public ResultSet getExportedKeys(String c, String s, String t) { return emptyRs("PKTABLE_CAT", "PKTABLE_SCHEM", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_CAT", "FKTABLE_SCHEM", "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ", "UPDATE_RULE", "DELETE_RULE", "FK_NAME", "PK_NAME", "DEFERRABILITY"); }
+    @Override public ResultSet getCrossReference(String pc, String ps, String pt, String fc, String fs, String ft) { return emptyRs("PKTABLE_CAT", "PKTABLE_SCHEM", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_CAT", "FKTABLE_SCHEM", "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ", "UPDATE_RULE", "DELETE_RULE", "FK_NAME", "PK_NAME", "DEFERRABILITY"); }
+    @Override public ResultSet getIndexInfo(String c, String s, String t, boolean u, boolean a) { return emptyRs("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "NON_UNIQUE", "INDEX_QUALIFIER", "INDEX_NAME", "TYPE", "ORDINAL_POSITION", "COLUMN_NAME", "ASC_OR_DESC", "CARDINALITY", "PAGES", "FILTER_CONDITION"); }
     @Override public ResultSet getUDTs(String c, String s, String t, int[] types) { return emptyRs("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME"); }
     @Override public ResultSet getSuperTypes(String c, String s, String t) { return emptyRs("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME"); }
     @Override public ResultSet getSuperTables(String c, String s, String t) { return emptyRs("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME"); }

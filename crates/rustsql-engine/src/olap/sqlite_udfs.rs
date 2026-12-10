@@ -1,7 +1,7 @@
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray, StringBuilder,
-    cast::AsArray,
+    cast::AsArray, new_empty_array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DataFusionError, Result as DfResult, ScalarValue};
@@ -14,24 +14,42 @@ use datafusion::prelude::SessionContext;
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
 
+/// Pre-built reusable SQLite UDF / UDAF instances cached on `OlapEngine`.
+pub fn build_sqlite_udfs() -> (Vec<ScalarUDF>, Vec<AggregateUDF>) {
+    let scalars = vec![
+        ScalarUDF::from(IfNullUdf::new()),
+        ScalarUDF::from(IifUdf::new()),
+        ScalarUDF::from(TypeofUdf::new()),
+        ScalarUDF::from(StrftimeUdf::new()),
+        ScalarUDF::from(DateFuncUdf::new("date")),
+        ScalarUDF::from(DateFuncUdf::new("time")),
+        ScalarUDF::from(DateFuncUdf::new("datetime")),
+        ScalarUDF::from(UnixEpochUdf::new()),
+        ScalarUDF::from(InstrUdf::new()),
+        ScalarUDF::from(SqliteSubstrUdf::new()),
+        ScalarUDF::from(SqliteScalarExtremumUdf::new("sqlite_scalar_max", true)),
+        ScalarUDF::from(SqliteScalarExtremumUdf::new("sqlite_scalar_min", false)),
+        ScalarUDF::from(JsonExtractUdf::new()),
+        ScalarUDF::from(JsonTypeUdf::new()),
+        ScalarUDF::from(JsonArrayLengthUdf::new()),
+        ScalarUDF::from(JsonValidUdf::new()),
+    ];
+    let aggs = vec![
+        AggregateUDF::from(TotalUdaf::new()),
+        AggregateUDF::from(GroupConcatUdaf::new()),
+    ];
+    (scalars, aggs)
+}
+
 /// Register high-frequency SQLite analytical functions into a DataFusion SessionContext.
 pub fn register_sqlite_udfs(ctx: &SessionContext) {
-    ctx.register_udf(ScalarUDF::from(IfNullUdf::new()));
-    ctx.register_udf(ScalarUDF::from(IifUdf::new()));
-    ctx.register_udf(ScalarUDF::from(TypeofUdf::new()));
-    ctx.register_udf(ScalarUDF::from(StrftimeUdf::new()));
-    ctx.register_udf(ScalarUDF::from(DateFuncUdf::new("date")));
-    ctx.register_udf(ScalarUDF::from(DateFuncUdf::new("time")));
-    ctx.register_udf(ScalarUDF::from(DateFuncUdf::new("datetime")));
-    ctx.register_udf(ScalarUDF::from(UnixEpochUdf::new()));
-    ctx.register_udf(ScalarUDF::from(InstrUdf::new()));
-    ctx.register_udf(ScalarUDF::from(JsonExtractUdf::new()));
-    ctx.register_udf(ScalarUDF::from(JsonTypeUdf::new()));
-    ctx.register_udf(ScalarUDF::from(JsonArrayLengthUdf::new()));
-    ctx.register_udf(ScalarUDF::from(JsonValidUdf::new()));
-
-    ctx.register_udaf(AggregateUDF::from(TotalUdaf::new()));
-    ctx.register_udaf(AggregateUDF::from(GroupConcatUdaf::new()));
+    let (scalars, aggs) = build_sqlite_udfs();
+    for u in scalars {
+        ctx.register_udf(u);
+    }
+    for a in aggs {
+        ctx.register_udaf(a);
+    }
 }
 
 /// Set of SQLite-compatible function names supported in DataFusion OLAP mode (lowercase).
@@ -79,6 +97,9 @@ pub fn is_supported_olap_function(name: &str) -> bool {
             | "json_valid"
             | "abs"
             | "round"
+            | "sqlite_scalar_max"
+            | "sqlite_scalar_min"
+            | "sqlite_substr"
             | "greatest"
             | "least"
             | "ceil"
@@ -118,7 +139,7 @@ pub fn is_supported_olap_function(name: &str) -> bool {
 // Helpers to convert ColumnarValue args into uniform ArrayRefs
 // ---------------------------------------------------------------------------
 fn to_arrays(args: &ScalarFunctionArgs) -> DfResult<Vec<ArrayRef>> {
-    let n = args.number_rows.max(1);
+    let n = args.number_rows;
     args.args
         .iter()
         .map(|arg| arg.clone().into_array(n))
@@ -135,9 +156,32 @@ fn value_as_string(arr: &ArrayRef, row: usize) -> Option<String> {
         DataType::Utf8View => Some(arr.as_string_view().value(row).to_string()),
         DataType::Int64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(row).to_string()),
         DataType::Int32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int32Type>().value(row).to_string()),
+        DataType::UInt64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt64Type>().value(row).to_string()),
         DataType::Float64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(row).to_string()),
+        DataType::Float32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row).to_string()),
         DataType::Boolean => Some(if arr.as_boolean().value(row) { "1" } else { "0" }.to_string()),
         _ => ScalarValue::try_from_array(arr, row).ok().map(|s| s.to_string()),
+    }
+}
+
+fn value_as_i64(arr: &ArrayRef, row: usize) -> Option<i64> {
+    if arr.is_null(row) {
+        return None;
+    }
+    match arr.data_type() {
+        DataType::Int64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(row)),
+        DataType::Int32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int32Type>().value(row) as i64),
+        DataType::Int16 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int16Type>().value(row) as i64),
+        DataType::Int8 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int8Type>().value(row) as i64),
+        DataType::UInt64 => i64::try_from(arr.as_primitive::<datafusion::arrow::datatypes::UInt64Type>().value(row)).ok(),
+        DataType::UInt32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt32Type>().value(row) as i64),
+        DataType::Float64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(row) as i64),
+        DataType::Float32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row) as i64),
+        DataType::Boolean => Some(if arr.as_boolean().value(row) { 1 } else { 0 }),
+        DataType::Utf8 => arr.as_string::<i32>().value(row).trim().parse::<i64>().ok(),
+        DataType::LargeUtf8 => arr.as_string::<i64>().value(row).trim().parse::<i64>().ok(),
+        DataType::Utf8View => arr.as_string_view().value(row).trim().parse::<i64>().ok(),
+        _ => None,
     }
 }
 
@@ -150,8 +194,13 @@ fn value_as_f64(arr: &ArrayRef, row: usize) -> Option<f64> {
         DataType::Float32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row) as f64),
         DataType::Int64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(row) as f64),
         DataType::Int32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int32Type>().value(row) as f64),
+        DataType::Int16 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int16Type>().value(row) as f64),
+        DataType::Int8 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int8Type>().value(row) as f64),
         DataType::UInt64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt64Type>().value(row) as f64),
+        DataType::UInt32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt32Type>().value(row) as f64),
+        DataType::Boolean => Some(if arr.as_boolean().value(row) { 1.0 } else { 0.0 }),
         DataType::Utf8 => arr.as_string::<i32>().value(row).trim().parse::<f64>().ok(),
+        DataType::LargeUtf8 => arr.as_string::<i64>().value(row).trim().parse::<f64>().ok(),
         DataType::Utf8View => arr.as_string_view().value(row).trim().parse::<f64>().ok(),
         _ => None,
     }
@@ -165,8 +214,17 @@ fn value_is_truthy(arr: &ArrayRef, row: usize) -> bool {
         DataType::Boolean => arr.as_boolean().value(row),
         DataType::Int64 => arr.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(row) != 0,
         DataType::Int32 => arr.as_primitive::<datafusion::arrow::datatypes::Int32Type>().value(row) != 0,
+        DataType::Int16 => arr.as_primitive::<datafusion::arrow::datatypes::Int16Type>().value(row) != 0,
+        DataType::Int8 => arr.as_primitive::<datafusion::arrow::datatypes::Int8Type>().value(row) != 0,
+        DataType::UInt64 => arr.as_primitive::<datafusion::arrow::datatypes::UInt64Type>().value(row) != 0,
+        DataType::UInt32 => arr.as_primitive::<datafusion::arrow::datatypes::UInt32Type>().value(row) != 0,
+        DataType::UInt16 => arr.as_primitive::<datafusion::arrow::datatypes::UInt16Type>().value(row) != 0,
+        DataType::UInt8 => arr.as_primitive::<datafusion::arrow::datatypes::UInt8Type>().value(row) != 0,
         DataType::Float64 => arr.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(row) != 0.0,
+        DataType::Float32 => arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row) != 0.0,
         DataType::Utf8 => arr.as_string::<i32>().value(row).trim().parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
+        DataType::LargeUtf8 => arr.as_string::<i64>().value(row).trim().parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
+        DataType::Utf8View => arr.as_string_view().value(row).trim().parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
         _ => false,
     }
 }
@@ -211,8 +269,11 @@ impl ScalarUDFImpl for IfNullUdf {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
-        let arrays = to_arrays(&args)?;
         let target_dt = args.return_field.data_type();
+        if args.number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(target_dt)));
+        }
+        let arrays = to_arrays(&args)?;
         let a = datafusion::arrow::compute::cast(&arrays[0], target_dt)?;
         let b = datafusion::arrow::compute::cast(&arrays[1], target_dt)?;
         let n = a.len();
@@ -266,8 +327,11 @@ impl ScalarUDFImpl for IifUdf {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
-        let arrays = to_arrays(&args)?;
         let target_dt = args.return_field.data_type();
+        if args.number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(target_dt)));
+        }
+        let arrays = to_arrays(&args)?;
         let cond_arr = &arrays[0];
         let t = datafusion::arrow::compute::cast(&arrays[1], target_dt)?;
         let f = datafusion::arrow::compute::cast(&arrays[2], target_dt)?;
@@ -337,14 +401,39 @@ impl ScalarUDFImpl for TypeofUdf {
 // ---------------------------------------------------------------------------
 // 4. SQLite Date/Time Parsing + STRFTIME / DATE / TIME / DATETIME / UNIXEPOCH
 // ---------------------------------------------------------------------------
-fn parse_sqlite_datetime(input: &str, modifiers: &[&str]) -> Option<NaiveDateTime> {
+fn add_sqlite_months(dt: NaiveDateTime, delta_months: i64) -> Option<NaiveDateTime> {
+    let total_months = (dt.year() as i64)
+        .checked_mul(12)?
+        .checked_add(dt.month0() as i64)?
+        .checked_add(delta_months)?;
+    let new_year = i32::try_from(total_months.div_euclid(12)).ok()?;
+    let new_month = (total_months.rem_euclid(12) + 1) as u32;
+    let first = NaiveDate::from_ymd_opt(new_year, new_month, 1)?;
+    let normalized = first.checked_add_signed(chrono::Duration::days(dt.day() as i64 - 1))?;
+    Some(normalized.and_time(dt.time()))
+}
+
+fn parse_sqlite_datetime(input: &str, modifiers: &[&str]) -> DfResult<Option<NaiveDateTime>> {
     let mut dt = if input.eq_ignore_ascii_case("now") {
         chrono::Utc::now().naive_utc()
     } else if modifiers.iter().any(|m| m.eq_ignore_ascii_case("unixepoch")) {
-        let secs: f64 = input.trim().parse().ok()?;
-        let whole = secs.trunc() as i64;
-        let nanos = ((secs - secs.trunc()) * 1e9) as u32;
-        chrono::DateTime::from_timestamp(whole, nanos)?.naive_utc()
+        let Ok(secs) = input.trim().parse::<f64>() else {
+            return Ok(None);
+        };
+        if !secs.is_finite() {
+            return Ok(None);
+        }
+        let floor_s = secs.floor();
+        let mut whole = floor_s as i64;
+        let mut nanos = ((secs - floor_s) * 1e9).round() as u32;
+        if nanos >= 1_000_000_000 {
+            whole += 1;
+            nanos -= 1_000_000_000;
+        }
+        let Some(d) = chrono::DateTime::from_timestamp(whole, nanos) else {
+            return Ok(None);
+        };
+        d.naive_utc()
     } else if let Ok(d) = NaiveDateTime::parse_from_str(input.trim(), "%Y-%m-%d %H:%M:%S%.f") {
         d
     } else if let Ok(d) = NaiveDateTime::parse_from_str(input.trim(), "%Y-%m-%dT%H:%M:%S%.f") {
@@ -352,29 +441,46 @@ fn parse_sqlite_datetime(input: &str, modifiers: &[&str]) -> Option<NaiveDateTim
     } else if let Ok(d) = NaiveDateTime::parse_from_str(input.trim(), "%Y-%m-%d %H:%M") {
         d
     } else if let Ok(d) = NaiveDate::parse_from_str(input.trim(), "%Y-%m-%d") {
-        d.and_hms_opt(0, 0, 0)?
+        let Some(dt) = d.and_hms_opt(0, 0, 0) else {
+            return Ok(None);
+        };
+        dt
     } else if let Ok(r) = chrono::DateTime::parse_from_rfc3339(input.trim()) {
         r.naive_utc()
     } else if let Ok(ts) = input.trim().parse::<i64>() {
-        // Support plain unix timestamp integers when passed to date functions
-        chrono::DateTime::from_timestamp(ts, 0)?.naive_utc()
+        let Some(d) = chrono::DateTime::from_timestamp(ts, 0) else {
+            return Ok(None);
+        };
+        d.naive_utc()
     } else {
-        return None;
+        return Ok(None);
     };
 
-    // Apply common SQLite modifiers (start of day/month/year, +/-N days/hours/minutes/seconds)
     for m in modifiers {
         let lower = m.trim().to_ascii_lowercase();
         match lower.as_str() {
             "unixepoch" | "auto" => {}
             "start of day" => {
-                dt = dt.date().and_hms_opt(0, 0, 0)?;
+                let Some(next) = dt.date().and_hms_opt(0, 0, 0) else {
+                    return Ok(None);
+                };
+                dt = next;
             }
             "start of month" => {
-                dt = NaiveDate::from_ymd_opt(dt.year(), dt.month(), 1)?.and_hms_opt(0, 0, 0)?;
+                let Some(next) = NaiveDate::from_ymd_opt(dt.year(), dt.month(), 1)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                else {
+                    return Ok(None);
+                };
+                dt = next;
             }
             "start of year" => {
-                dt = NaiveDate::from_ymd_opt(dt.year(), 1, 1)?.and_hms_opt(0, 0, 0)?;
+                let Some(next) = NaiveDate::from_ymd_opt(dt.year(), 1, 1)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                else {
+                    return Ok(None);
+                };
+                dt = next;
             }
             _ => {
                 let parts: Vec<&str> = lower.split_whitespace().collect();
@@ -386,13 +492,36 @@ fn parse_sqlite_datetime(input: &str, modifiers: &[&str]) -> Option<NaiveDateTim
                         "hour" | "hours" => dt += chrono::Duration::hours(val),
                         "minute" | "minutes" => dt += chrono::Duration::minutes(val),
                         "second" | "seconds" => dt += chrono::Duration::seconds(val),
-                        _ => {}
+                        "month" | "months" => {
+                            let Some(next) = add_sqlite_months(dt, val) else {
+                                return Ok(None);
+                            };
+                            dt = next;
+                        }
+                        "year" | "years" => {
+                            let Some(m_delta) = val.checked_mul(12) else {
+                                return Ok(None);
+                            };
+                            let Some(next) = add_sqlite_months(dt, m_delta) else {
+                                return Ok(None);
+                            };
+                            dt = next;
+                        }
+                        _ => {
+                            return Err(DataFusionError::Execution(format!(
+                                "unsupported SQLite datetime modifier '{m}'"
+                            )));
+                        }
                     }
+                } else {
+                    return Err(DataFusionError::Execution(format!(
+                        "unsupported SQLite datetime modifier '{m}'"
+                    )));
                 }
             }
         }
     }
-    Some(dt)
+    Ok(Some(dt))
 }
 
 fn format_sqlite_strftime(fmt: &str, dt: NaiveDateTime) -> String {
@@ -410,9 +539,18 @@ fn format_sqlite_strftime(fmt: &str, dt: NaiveDateTime) -> String {
             Some('H') => out.push_str(&format!("{:02}", dt.hour())),
             Some('M') => out.push_str(&format!("{:02}", dt.minute())),
             Some('S') => out.push_str(&format!("{:02}", dt.second())),
+            Some('f') => out.push_str(&format!(
+                "{:02}.{:03}",
+                dt.second(),
+                dt.nanosecond() / 1_000_000
+            )),
             Some('w') => out.push_str(&format!("{}", dt.weekday().num_days_from_sunday())),
             Some('j') => out.push_str(&format!("{:03}", dt.ordinal())),
-            Some('W') => out.push_str(&format!("{:02}", dt.iso_week().week())),
+            Some('W') => {
+                // SQLite %W: Monday-based week of year 00..=53 (days before first Monday are 00)
+                let week_mon = (dt.ordinal0() + 7 - dt.weekday().num_days_from_monday()) / 7;
+                out.push_str(&format!("{week_mon:02}"));
+            }
             Some('s') => out.push_str(&format!("{}", dt.and_utc().timestamp())),
             Some('F') => out.push_str(&format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day())),
             Some('T') => out.push_str(&format!("{:02}:{:02}:{:02}", dt.hour(), dt.minute(), dt.second())),
@@ -468,12 +606,23 @@ impl ScalarUDFImpl for StrftimeUdf {
                 b.append_null();
                 continue;
             };
-            let mod_strings: Vec<String> = arrays[2..]
-                .iter()
-                .filter_map(|a| value_as_string(a, row))
-                .collect();
+            let mut mod_strings = Vec::with_capacity(arrays.len() - 2);
+            let mut any_null_mod = false;
+            for a in &arrays[2..] {
+                match value_as_string(a, row) {
+                    Some(s) => mod_strings.push(s),
+                    None => {
+                        any_null_mod = true;
+                        break;
+                    }
+                }
+            }
+            if any_null_mod {
+                b.append_null();
+                continue;
+            }
             let mods: Vec<&str> = mod_strings.iter().map(|s| s.as_str()).collect();
-            if let Some(dt) = parse_sqlite_datetime(&ts, &mods) {
+            if let Some(dt) = parse_sqlite_datetime(&ts, &mods)? {
                 b.append_value(format_sqlite_strftime(&fmt, dt));
             } else {
                 b.append_null();
@@ -528,12 +677,23 @@ impl ScalarUDFImpl for DateFuncUdf {
                 b.append_null();
                 continue;
             };
-            let mod_strings: Vec<String> = arrays[1..]
-                .iter()
-                .filter_map(|a| value_as_string(a, row))
-                .collect();
+            let mut mod_strings = Vec::with_capacity(arrays.len() - 1);
+            let mut any_null_mod = false;
+            for a in &arrays[1..] {
+                match value_as_string(a, row) {
+                    Some(s) => mod_strings.push(s),
+                    None => {
+                        any_null_mod = true;
+                        break;
+                    }
+                }
+            }
+            if any_null_mod {
+                b.append_null();
+                continue;
+            }
             let mods: Vec<&str> = mod_strings.iter().map(|s| s.as_str()).collect();
-            if let Some(dt) = parse_sqlite_datetime(&ts, &mods) {
+            if let Some(dt) = parse_sqlite_datetime(&ts, &mods)? {
                 b.append_value(format_sqlite_strftime(fmt, dt));
             } else {
                 b.append_null();
@@ -579,12 +739,23 @@ impl ScalarUDFImpl for UnixEpochUdf {
                 vals.push(None);
                 continue;
             };
-            let mod_strings: Vec<String> = arrays[1..]
-                .iter()
-                .filter_map(|a| value_as_string(a, row))
-                .collect();
+            let mut mod_strings = Vec::with_capacity(arrays.len() - 1);
+            let mut any_null_mod = false;
+            for a in &arrays[1..] {
+                match value_as_string(a, row) {
+                    Some(s) => mod_strings.push(s),
+                    None => {
+                        any_null_mod = true;
+                        break;
+                    }
+                }
+            }
+            if any_null_mod {
+                vals.push(None);
+                continue;
+            }
             let mods: Vec<&str> = mod_strings.iter().map(|s| s.as_str()).collect();
-            vals.push(parse_sqlite_datetime(&ts, &mods).map(|dt| dt.and_utc().timestamp()));
+            vals.push(parse_sqlite_datetime(&ts, &mods)?.map(|dt| dt.and_utc().timestamp()));
         }
         Ok(ColumnarValue::Array(Arc::new(Int64Array::from(vals))))
     }
@@ -636,6 +807,259 @@ impl ScalarUDFImpl for InstrUdf {
             }
         }
         Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5b. SQLite-exact scalar SUBSTR(X, Y [, Z])
+// ---------------------------------------------------------------------------
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SqliteSubstrUdf {
+    sig: Signature,
+}
+
+impl SqliteSubstrUdf {
+    fn new() -> Self {
+        Self {
+            sig: Signature::new(TypeSignature::VariadicAny, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SqliteSubstrUdf {
+    fn name(&self) -> &str {
+        "sqlite_substr"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> DfResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let arrays = to_arrays(&args)?;
+        if arrays.len() < 2 || arrays.len() > 3 {
+            return Err(DataFusionError::Execution(
+                "substr requires 2 or 3 arguments".to_string(),
+            ));
+        }
+        let n = args.number_rows;
+        let mut b = StringBuilder::with_capacity(n, n * 16);
+        for row in 0..n {
+            let (Some(s), Some(start_y)) =
+                (value_as_string(&arrays[0], row), value_as_i64(&arrays[1], row))
+            else {
+                b.append_null();
+                continue;
+            };
+            let len_z = if arrays.len() == 3 {
+                let Some(z) = value_as_i64(&arrays[2], row) else {
+                    b.append_null();
+                    continue;
+                };
+                Some(z)
+            } else {
+                None
+            };
+            let chars: Vec<char> = s.chars().collect();
+            let total = chars.len() as i64;
+            let p0 = if start_y > 0 {
+                start_y - 1
+            } else if start_y == 0 {
+                -1
+            } else {
+                total.saturating_add(start_y)
+            };
+            let (raw_start, raw_end) = match len_z {
+                None => (p0, total),
+                Some(z) if z >= 0 => (p0, p0.saturating_add(z)),
+                Some(z) => (p0.saturating_add(z), p0),
+            };
+            let lo = raw_start.clamp(0, total) as usize;
+            let hi = raw_end.clamp(0, total) as usize;
+            if lo < hi {
+                let slice: String = chars[lo..hi].iter().collect();
+                b.append_value(slice);
+            } else {
+                b.append_value("");
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(b.finish())))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5c. SQLite-exact multi-arg scalar MAX(a, b, ...) / MIN(a, b, ...)
+//     (returns NULL if ANY argument is NULL, matching SQLite rather than SQL GREATEST/LEAST)
+// ---------------------------------------------------------------------------
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SqliteScalarExtremumUdf {
+    func_name: &'static str,
+    is_max: bool,
+    sig: Signature,
+}
+
+impl SqliteScalarExtremumUdf {
+    fn new(func_name: &'static str, is_max: bool) -> Self {
+        Self {
+            func_name,
+            is_max,
+            sig: Signature::new(TypeSignature::VariadicAny, Volatility::Immutable),
+        }
+    }
+}
+
+fn is_int_dt(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Boolean
+    )
+}
+
+fn is_float_dt(dt: &DataType) -> bool {
+    matches!(dt, DataType::Float32 | DataType::Float64)
+}
+
+impl ScalarUDFImpl for SqliteScalarExtremumUdf {
+    fn name(&self) -> &str {
+        self.func_name
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        let non_null: Vec<&DataType> = arg_types
+            .iter()
+            .filter(|dt| !matches!(dt, DataType::Null))
+            .collect();
+        if non_null.is_empty() {
+            return Ok(DataType::Null);
+        }
+        if non_null.iter().all(|dt| is_int_dt(dt)) {
+            Ok(DataType::Int64)
+        } else if non_null.iter().all(|dt| is_int_dt(dt) || is_float_dt(dt)) {
+            Ok(DataType::Float64)
+        } else {
+            Ok(DataType::Utf8)
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let target_dt = args.return_field.data_type();
+        let n = args.number_rows;
+        if n == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(target_dt)));
+        }
+        let arrays = to_arrays(&args)?;
+        if arrays.is_empty() {
+            return Err(DataFusionError::Execution(format!(
+                "{} requires at least 2 arguments",
+                self.func_name
+            )));
+        }
+        match target_dt {
+            DataType::Null => Ok(ColumnarValue::Array(
+                datafusion::arrow::array::new_null_array(&DataType::Null, n),
+            )),
+            DataType::Int64 => {
+                let mut out = Vec::with_capacity(n);
+                for row in 0..n {
+                    let mut acc: Option<i64> = None;
+                    let mut saw_null = false;
+                    for a in &arrays {
+                        match value_as_i64(a, row) {
+                            None => {
+                                saw_null = true;
+                                break;
+                            }
+                            Some(v) => {
+                                acc = Some(match acc {
+                                    None => v,
+                                    Some(cur) => {
+                                        if self.is_max { cur.max(v) } else { cur.min(v) }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    out.push(if saw_null { None } else { acc });
+                }
+                Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
+            }
+            DataType::Float64 => {
+                let mut out = Vec::with_capacity(n);
+                for row in 0..n {
+                    let mut acc: Option<f64> = None;
+                    let mut saw_null = false;
+                    for a in &arrays {
+                        match value_as_f64(a, row) {
+                            None => {
+                                saw_null = true;
+                                break;
+                            }
+                            Some(v) => {
+                                acc = Some(match acc {
+                                    None => v,
+                                    Some(cur) => {
+                                        if self.is_max {
+                                            if v > cur { v } else { cur }
+                                        } else if v < cur {
+                                            v
+                                        } else {
+                                            cur
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    out.push(if saw_null { None } else { acc });
+                }
+                Ok(ColumnarValue::Array(Arc::new(Float64Array::from(out))))
+            }
+            _ => {
+                let mut b = StringBuilder::with_capacity(n, n * 16);
+                for row in 0..n {
+                    let mut acc: Option<String> = None;
+                    let mut saw_null = false;
+                    for a in &arrays {
+                        match value_as_string(a, row) {
+                            None => {
+                                saw_null = true;
+                                break;
+                            }
+                            Some(v) => {
+                                acc = Some(match acc {
+                                    None => v,
+                                    Some(cur) => {
+                                        if (self.is_max && v > cur) || (!self.is_max && v < cur) {
+                                            v
+                                        } else {
+                                            cur
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if saw_null {
+                        b.append_null();
+                    } else if let Some(s) = acc {
+                        b.append_value(s);
+                    } else {
+                        b.append_null();
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(b.finish())))
+            }
+        }
     }
 }
 
@@ -1013,9 +1437,11 @@ impl Accumulator for GroupConcatAccumulator {
         let sep_arr = values.get(1);
         for i in 0..vals.len() {
             if let Some(v) = value_as_string(vals, i) {
-                let cur_sep = sep_arr
-                    .and_then(|s| value_as_string(s, i))
-                    .unwrap_or_else(|| ",".to_string());
+                // SQLite group_concat(x): default sep is ","; group_concat(x, NULL): empty sep ""
+                let cur_sep = match sep_arr {
+                    None => ",".to_string(),
+                    Some(s) => value_as_string(s, i).unwrap_or_default(),
+                };
                 self.sep = cur_sep.clone();
                 match &mut self.buf {
                     None => self.buf = Some(v),

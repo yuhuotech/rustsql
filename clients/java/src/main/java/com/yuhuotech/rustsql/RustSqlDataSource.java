@@ -18,6 +18,7 @@ public class RustSqlDataSource implements DataSource {
     private String user;
     private String password;
     private int loginTimeoutSec = 10;
+    private boolean loginTimeoutExplicit = false;
     private SSLContext sslContext;
     private Path caPemPath;
     private PrintWriter logWriter;
@@ -56,7 +57,9 @@ public class RustSqlDataSource implements DataSource {
         Properties props = new Properties();
         if (username != null) props.setProperty("user", username);
         if (password != null) props.setProperty("password", password);
-        if (loginTimeoutSec > 0) props.setProperty("timeout_ms", String.valueOf(loginTimeoutSec * 1000));
+        if (loginTimeoutExplicit && loginTimeoutSec > 0) {
+            props.setProperty("timeout_ms", String.valueOf(loginTimeoutSec * 1000));
+        }
         if (caPemPath != null) {
             props.setProperty("ca_pem", caPemPath.toString());
             props.setProperty("tls", "require");
@@ -79,6 +82,7 @@ public class RustSqlDataSource implements DataSource {
     @Override
     public void setLoginTimeout(int seconds) {
         this.loginTimeoutSec = seconds;
+        this.loginTimeoutExplicit = true;
     }
 
     @Override
