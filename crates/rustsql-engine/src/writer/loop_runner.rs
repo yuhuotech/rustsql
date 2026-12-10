@@ -30,6 +30,8 @@ pub(super) struct WriterRuntime<'a> {
     pub(super) current_seq: u64,
     pub(super) last_schema_ver: i64,
     pub(super) active_tx: Option<(u64, Instant)>,
+    pub(super) tx_started_by_begin: bool,
+    pub(super) meta_changes: u64,
     pub(super) sink: Arc<dyn ChangeSink>,
     pub(super) stats: Arc<WriterStats>,
     pub(super) tx_owners: Arc<Mutex<HashSet<u64>>>,
@@ -58,6 +60,8 @@ impl<'a> WriterRuntime<'a> {
             timed_out_sessions: HashSet::new(),
             parked: VecDeque::new(),
             active_tx: None,
+            tx_started_by_begin: false,
+            meta_changes: 0,
             sink,
             stats,
             tx_owners,
@@ -74,6 +78,7 @@ impl<'a> WriterRuntime<'a> {
         self.savepoint_marks.clear();
         self.tx_ddl_tables.clear();
         self.active_tx = None;
+        self.tx_started_by_begin = false;
         self.tx_owners.lock().remove(&owner_sid);
         if mark_timed_out {
             self.timed_out_sessions.insert(owner_sid);
@@ -86,6 +91,7 @@ impl<'a> WriterRuntime<'a> {
             self.staged.lock().clear();
             self.savepoint_marks.clear();
             self.tx_ddl_tables.clear();
+            self.tx_started_by_begin = false;
             self.tx_owners.lock().clear();
         } else {
             let _ = self.sink.on_optimize_table(self.conn, None);
@@ -168,6 +174,7 @@ impl<'a> WriterRuntime<'a> {
                 self.stats.write_ops.fetch_add(1, Ordering::Relaxed);
                 if self.conn.is_autocommit() {
                     self.active_tx = None;
+                    self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
                     self.tx_owners.lock().remove(&owner_sid);

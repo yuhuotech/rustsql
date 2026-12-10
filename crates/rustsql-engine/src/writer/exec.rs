@@ -14,6 +14,32 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 
 impl WriterRuntime<'_> {
+    fn persist_meta_for_changes(&mut self, changes: &[RowChange], seq: u64) -> Result<()> {
+        let before = self.conn.total_changes();
+        let res = persist_committed_seq(self.conn, changes, seq);
+        self.meta_changes = self
+            .meta_changes
+            .saturating_add(self.conn.total_changes().saturating_sub(before));
+        res
+    }
+
+    fn persist_meta_for_tables(&mut self, tables: &[String], seq: u64) -> Result<()> {
+        let before = self.conn.total_changes();
+        let res = persist_committed_seq_tables(self.conn, tables, seq);
+        self.meta_changes = self
+            .meta_changes
+            .saturating_add(self.conn.total_changes().saturating_sub(before));
+        res
+    }
+
+    fn bump_all_meta_seqs(&mut self) {
+        let before = self.conn.total_changes();
+        bump_all_tables_committed_seq(self.conn, &mut self.current_seq);
+        self.meta_changes = self
+            .meta_changes
+            .saturating_add(self.conn.total_changes().saturating_sub(before));
+    }
+
     /// Execute SQL inside an already-active explicit transaction (supporting multi-statement scripts,
     /// nested SAVEPOINT/RELEASE/ROLLBACK TO, post-COMMIT continuation, and atomic `_rustsql_meta` persistence).
     pub(super) fn execute_in_explicit_tx(
@@ -26,6 +52,7 @@ impl WriterRuntime<'_> {
             let stmts = split_sql_statements(sql);
             let start = Instant::now();
             let before_changes = self.conn.total_changes();
+            let before_meta = self.meta_changes;
             for stmt_sql in stmts {
                 let res = if !self.conn.is_autocommit() {
                     self.execute_single_in_tx(stmt_sql, &QueryParams::None)
@@ -33,13 +60,19 @@ impl WriterRuntime<'_> {
                     self.execute_single_standalone(session_id, stmt_sql, &QueryParams::None)
                 };
                 if self.conn.is_autocommit() {
+                    self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
                 }
                 res?;
             }
+            let user_changes = self
+                .conn
+                .total_changes()
+                .saturating_sub(before_changes)
+                .saturating_sub(self.meta_changes.saturating_sub(before_meta));
             return Ok(QueryResult::Exec {
-                rows_affected: self.conn.total_changes().saturating_sub(before_changes),
+                rows_affected: user_changes,
                 last_insert_rowid: self.conn.last_insert_rowid(),
                 engine: rustsql_common::EngineKind::Sqlite,
                 elapsed_us: start.elapsed().as_micros() as u64,
@@ -51,7 +84,9 @@ impl WriterRuntime<'_> {
     fn execute_single_in_tx(&mut self, sql: &str, params: &QueryParams) -> Result<QueryResult> {
         let was_in_tx = !self.conn.is_autocommit();
         let may_commit = was_in_tx
-            && (is_commit_sql(sql) || is_top_level_release_sql(sql, &self.savepoint_marks));
+            && (is_commit_sql(sql)
+                || (!self.tx_started_by_begin
+                    && is_top_level_release_sql(sql, &self.savepoint_marks)));
 
         let mut candidate_seq: Option<u64> = None;
         let mut meta_sp_created = false;
@@ -60,18 +95,18 @@ impl WriterRuntime<'_> {
             let has_ddl_rebuilds = !self.tx_ddl_tables.is_empty();
             if !changes_copy.is_empty() || has_ddl_rebuilds {
                 let next_seq = self.current_seq + 1;
-                if is_commit_sql(sql) && self.conn.execute_batch("SAVEPOINT _rs_meta_seq").is_ok() {
+                if self.conn.execute_batch("SAVEPOINT _rs_meta_seq").is_ok() {
                     meta_sp_created = true;
                 }
                 let mut ok = true;
                 if !changes_copy.is_empty()
-                    && persist_committed_seq(self.conn, &changes_copy, next_seq).is_err()
+                    && self.persist_meta_for_changes(&changes_copy, next_seq).is_err()
                 {
                     ok = false;
                 }
                 if ok && has_ddl_rebuilds {
                     let ddl_list: Vec<String> = self.tx_ddl_tables.iter().cloned().collect();
-                    if persist_committed_seq_tables(self.conn, &ddl_list, next_seq).is_err() {
+                    if self.persist_meta_for_tables(&ddl_list, next_seq).is_err() {
                         ok = false;
                     }
                 }
@@ -102,6 +137,7 @@ impl WriterRuntime<'_> {
                 } else {
                     self.tx_ddl_tables.drain().collect()
                 };
+                self.tx_started_by_begin = false;
                 self.savepoint_marks.clear();
 
                 if !rolled_back && let Some(next_seq) = candidate_seq {
@@ -111,7 +147,7 @@ impl WriterRuntime<'_> {
                 if !rolled_back {
                     if !changes.is_empty() && candidate_seq.is_none() {
                         self.current_seq += 1;
-                        let _ = persist_committed_seq(self.conn, &changes, self.current_seq);
+                        let _ = self.persist_meta_for_changes(&changes, self.current_seq);
                     }
                     let _ = self.sync_schema_if_changed();
                     if !ddl_targets.is_empty() {
@@ -136,6 +172,7 @@ impl WriterRuntime<'_> {
             }
         } else {
             self.staged.lock().clear();
+            self.tx_started_by_begin = false;
             self.savepoint_marks.clear();
             self.tx_ddl_tables.clear();
         }
@@ -153,6 +190,7 @@ impl WriterRuntime<'_> {
             let stmts = split_sql_statements(sql);
             let start = Instant::now();
             let before_changes = self.conn.total_changes();
+            let before_meta = self.meta_changes;
             for stmt_sql in stmts {
                 let res = if !self.conn.is_autocommit() {
                     self.execute_single_in_tx(stmt_sql, &QueryParams::None)
@@ -161,14 +199,20 @@ impl WriterRuntime<'_> {
                 };
                 if self.conn.is_autocommit() && self.active_tx.is_some() {
                     self.active_tx = None;
+                    self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
                     self.tx_owners.lock().remove(&session_id);
                 }
                 res?;
             }
+            let user_changes = self
+                .conn
+                .total_changes()
+                .saturating_sub(before_changes)
+                .saturating_sub(self.meta_changes.saturating_sub(before_meta));
             return Ok(QueryResult::Exec {
-                rows_affected: self.conn.total_changes().saturating_sub(before_changes),
+                rows_affected: user_changes,
                 last_insert_rowid: self.conn.last_insert_rowid(),
                 engine: rustsql_common::EngineKind::Sqlite,
                 elapsed_us: start.elapsed().as_micros() as u64,
@@ -197,6 +241,7 @@ impl WriterRuntime<'_> {
 
         if !self.conn.is_autocommit() {
             self.active_tx = Some((session_id, Instant::now()));
+            self.tx_started_by_begin = first_keyword(sql) != "SAVEPOINT";
             self.tx_owners.lock().insert(session_id);
             self.tx_ddl_tables.clear();
             if res.is_ok() {
@@ -209,11 +254,11 @@ impl WriterRuntime<'_> {
             let changes = std::mem::take(&mut *self.staged.lock());
             if !changes.is_empty() {
                 self.current_seq += 1;
-                let _ = persist_committed_seq(self.conn, &changes, self.current_seq);
+                let _ = self.persist_meta_for_changes(&changes, self.current_seq);
             }
             let _ = self.sync_schema_if_changed();
             if is_vacuum_sql(sql) {
-                bump_all_tables_committed_seq(self.conn, &mut self.current_seq);
+                self.bump_all_meta_seqs();
                 self.sink.on_force_rebuild_tables(self.conn, None);
             } else if !changes.is_empty() {
                 self.sink.on_commit(self.conn, changes, self.current_seq);
@@ -222,7 +267,7 @@ impl WriterRuntime<'_> {
             let changes = std::mem::take(&mut *self.staged.lock());
             if !changes.is_empty() {
                 self.current_seq += 1;
-                let _ = persist_committed_seq(self.conn, &changes, self.current_seq);
+                let _ = self.persist_meta_for_changes(&changes, self.current_seq);
                 let _ = self.sync_schema_if_changed();
                 self.sink.on_commit(self.conn, changes, self.current_seq);
             }
@@ -251,7 +296,7 @@ impl WriterRuntime<'_> {
             let changes_copy = self.staged.lock().clone();
             let candidate_seq = if !changes_copy.is_empty() {
                 let next = self.current_seq + 1;
-                if persist_committed_seq(self.conn, &changes_copy, next).is_ok() {
+                if self.persist_meta_for_changes(&changes_copy, next).is_ok() {
                     Some(next)
                 } else {
                     None
@@ -363,7 +408,7 @@ impl WriterRuntime<'_> {
         let candidate_seq = if has_changes {
             let next = self.current_seq + 1;
             let snapshot = self.staged.lock().clone();
-            if let Err(e) = persist_committed_seq(self.conn, &snapshot, next) {
+            if let Err(e) = self.persist_meta_for_changes(&snapshot, next) {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 self.staged.lock().clear();
                 let err_msg = format!("failed to persist commit sequence: {e}");
@@ -431,7 +476,7 @@ impl WriterRuntime<'_> {
             let changes = std::mem::take(&mut *self.staged.lock());
             if !changes.is_empty() {
                 self.current_seq += 1;
-                let _ = persist_committed_seq(self.conn, &changes, self.current_seq);
+                let _ = self.persist_meta_for_changes(&changes, self.current_seq);
                 self.sink.on_commit(self.conn, changes, self.current_seq);
             }
             self.sync_schema_if_changed();

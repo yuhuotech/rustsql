@@ -43,7 +43,7 @@ impl Database {
                         "CREATE TABLE IF NOT EXISTS _rustsql_meta (
                             table_name TEXT PRIMARY KEY,
                             committed_seq INTEGER NOT NULL
-                        );",
+                        ) WITHOUT ROWID;",
                     )
                     .map_err(crate::sqlite_util::map_sqlite_err)
             })?;

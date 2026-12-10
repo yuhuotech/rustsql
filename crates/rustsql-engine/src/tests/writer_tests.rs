@@ -110,3 +110,127 @@ async fn writer_group_commit_isolation_tx_and_cdc() {
 
     writer.shutdown().await;
 }
+
+#[tokio::test]
+async fn writer_multi_statement_changes_and_nested_savepoint_release_isolation() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("main.db");
+    let cfg = SqliteConfig::default();
+    let sink = Arc::new(RecordingSink {
+        events: Mutex::new(Vec::new()),
+        schema_changes: Mutex::new(Vec::new()),
+    });
+    let writer = WriterHandle::spawn(db_path.clone(), cfg, sink).unwrap();
+
+    writer
+        .execute(
+            1,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)".into(),
+            QueryParams::None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Standalone multi-statement batch must NOT count _rustsql_meta writes or clobber last_insert_rowid
+    let res = writer
+        .execute(
+            1,
+            "INSERT INTO t VALUES (100, 'a'); INSERT INTO t VALUES (200, 'b');".into(),
+            QueryParams::None,
+        )
+        .await
+        .unwrap();
+    match res {
+        QueryResult::Exec {
+            rows_affected,
+            last_insert_rowid,
+            ..
+        } => {
+            assert_eq!(
+                rows_affected, 2,
+                "multi-statement rows_affected must exclude internal _rustsql_meta updates"
+            );
+            assert_eq!(
+                last_insert_rowid, 200,
+                "multi-statement last_insert_rowid must not be overwritten by _rustsql_meta"
+            );
+        }
+        other => panic!("expected Exec, got {other:?}"),
+    }
+
+    // 2. RELEASE SAVEPOINT inside an explicit BEGIN transaction must NOT write _rustsql_meta mid-tx
+    //    or corrupt subsequent last_insert_rowid()/changes().
+    writer.execute(2, "BEGIN".into(), QueryParams::None).await.unwrap();
+    writer
+        .execute(2, "INSERT INTO t VALUES (300, 'c')".into(), QueryParams::None)
+        .await
+        .unwrap();
+    writer
+        .execute(2, "SAVEPOINT sp1".into(), QueryParams::None)
+        .await
+        .unwrap();
+    writer
+        .execute(2, "INSERT INTO t VALUES (400, 'd')".into(), QueryParams::None)
+        .await
+        .unwrap();
+    writer
+        .execute(2, "RELEASE sp1".into(), QueryParams::None)
+        .await
+        .unwrap();
+    assert!(writer.is_session_in_tx(2));
+
+    let check = writer
+        .execute(
+            2,
+            "SELECT last_insert_rowid(), changes()".into(),
+            QueryParams::None,
+        )
+        .await
+        .unwrap();
+    match check {
+        QueryResult::Rows { rows, .. } => {
+            assert_eq!(
+                rows[0][0],
+                SqlValue::Integer(400),
+                "RELEASE SAVEPOINT inside BEGIN must not clobber last_insert_rowid()"
+            );
+            assert_eq!(
+                rows[0][1],
+                SqlValue::Integer(1),
+                "RELEASE SAVEPOINT inside BEGIN must not clobber changes()"
+            );
+        }
+        other => panic!("expected Rows, got {other:?}"),
+    }
+
+    // Verify _rustsql_meta was NOT prematurely bumped before COMMIT by rolling back!
+    writer
+        .execute(2, "ROLLBACK".into(), QueryParams::None)
+        .await
+        .unwrap();
+    assert!(!writer.is_session_in_tx(2));
+
+    // 3. Multi-statement batch inside an explicit transaction (including COMMIT) must also report exact user changes
+    writer.execute(3, "BEGIN".into(), QueryParams::None).await.unwrap();
+    let tx_batch = writer
+        .execute(
+            3,
+            "INSERT INTO t VALUES (500, 'e'); INSERT INTO t VALUES (600, 'f'); COMMIT;".into(),
+            QueryParams::None,
+        )
+        .await
+        .unwrap();
+    match tx_batch {
+        QueryResult::Exec {
+            rows_affected,
+            last_insert_rowid,
+            ..
+        } => {
+            assert_eq!(rows_affected, 2);
+            assert_eq!(last_insert_rowid, 600);
+        }
+        other => panic!("expected Exec, got {other:?}"),
+    }
+
+    writer.shutdown().await;
+}

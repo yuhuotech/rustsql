@@ -207,7 +207,7 @@ fn init_internal_meta(conn: &Connection) -> Result<()> {
             "CREATE TABLE IF NOT EXISTS _rustsql_meta (
                 table_name TEXT PRIMARY KEY,
                 committed_seq INTEGER NOT NULL
-            );",
+            ) WITHOUT ROWID;",
         )
         .map_err(map_sqlite_err)
     })?;

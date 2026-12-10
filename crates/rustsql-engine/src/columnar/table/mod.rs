@@ -163,6 +163,7 @@ impl ColumnarTable {
                         deleted_old_rowids.insert(encode_rowid(eff_old));
                     }
                     if !final_inserts.contains_key(&eff_new) {
+                        deleted_old_rowids.insert(encode_rowid(eff_new));
                         insert_order.push(eff_new);
                     }
                     final_inserts.insert(eff_new, values.clone());
@@ -298,5 +299,76 @@ impl ColumnarTable {
             );
         }
         self.snapshot.store(Arc::new(next));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite_util::TableColumnInfo;
+
+    #[test]
+    fn update_moving_to_existing_rowid_marks_target_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = TableSchemaInfo {
+            name: "t".to_string(),
+            create_sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)".to_string(),
+            rootpage: 2,
+            columns: vec![
+                TableColumnInfo {
+                    cid: 0,
+                    name: "id".to_string(),
+                    decl_type: "INTEGER".to_string(),
+                    not_null: true,
+                    pk: 1,
+                    default_value: None,
+                },
+                TableColumnInfo {
+                    cid: 1,
+                    name: "v".to_string(),
+                    decl_type: "TEXT".to_string(),
+                    not_null: false,
+                    pk: 0,
+                    default_value: None,
+                },
+            ],
+            has_rowid: true,
+            collated_columns: Vec::new(),
+        };
+        let tbl = ColumnarTable::new_empty(
+            &info,
+            1,
+            dir.path().to_path_buf(),
+            SegmentCacheBudget::new(8 * 1024 * 1024),
+            ColumnarConfig::default(),
+            true,
+        );
+        let ins1 = RowChange::Insert {
+            table: "t".into(),
+            rowid: 1,
+            values: vec![SqlValue::Integer(1), SqlValue::Text("a".into())],
+        };
+        let ins2 = RowChange::Insert {
+            table: "t".into(),
+            rowid: 2,
+            values: vec![SqlValue::Integer(2), SqlValue::Text("b".into())],
+        };
+        tbl.apply_changes(&[&ins1, &ins2], 1).unwrap();
+
+        // Update rowid 1 -> rowid 2 without an explicit prior Delete for rowid 2
+        let upd = RowChange::Update {
+            table: "t".into(),
+            old_rowid: 1,
+            new_rowid: 2,
+            old_values: None,
+            values: vec![SqlValue::Integer(2), SqlValue::Text("replaced".into())],
+        };
+        tbl.apply_changes(&[&upd], 2).unwrap();
+
+        let snap = tbl.snapshot();
+        // Delta 0 originally held rowids 1 and 2; BOTH must now be marked deleted so only Delta 1's rowid 2 is live.
+        assert!(snap.deltas[0].deleted.contains(encode_rowid(1)));
+        assert!(snap.deltas[0].deleted.contains(encode_rowid(2)));
+        assert_eq!(snap.total_live_rows(), 1);
     }
 }
