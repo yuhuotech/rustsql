@@ -1,0 +1,10 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rustsql-client"
+version = "0.1.0"
+description = "Pure-Python DB-API 2.0 native driver for RustSQL (rustsql://)"
+requires-python = ">=3.9"
+dependencies = []

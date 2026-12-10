@@ -1,0 +1,478 @@
+use crate::columnar::ColumnarStore;
+use crate::olap::OlapEngine;
+use crate::reader_pool::ReaderPool;
+use crate::router::{AdminCommand, RouteDecision, route_sql};
+use crate::sqlite_util::open_sqlite_conn;
+use crate::writer::WriterHandle;
+use parking_lot::RwLock;
+use rustsql_common::{
+    ColumnMeta, Config, DatabaseStats, EngineHint, EngineKind, QueryParams, QueryResult, Result,
+    RustSqlError, ServerStats, SqlValue,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
+
+pub struct Database {
+    pub name: String,
+    pub writer: WriterHandle,
+    pub readers: Arc<ReaderPool>,
+    pub columnar: Arc<ColumnarStore>,
+    pub olap: Arc<OlapEngine>,
+    sqlite_queries: AtomicU64,
+    olap_queries: AtomicU64,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl Database {
+    pub fn open(name: String, db_dir: PathBuf, cfg: &Config) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&db_dir)?;
+        let db_path = db_dir.join("main.db");
+        let columnar_dir = db_dir.join("columnar");
+
+        // Ensure main.db & _rustsql_meta exist and perform initial columnar sync/recovery
+        {
+            let init_conn = open_sqlite_conn(&db_path, &cfg.sqlite, false)?;
+            init_conn
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS _rustsql_meta (
+                        table_name TEXT PRIMARY KEY,
+                        committed_seq INTEGER NOT NULL
+                    );",
+                )
+                .map_err(crate::sqlite_util::map_sqlite_err)?;
+        }
+
+        let columnar = {
+            let sync_conn = open_sqlite_conn(&db_path, &cfg.sqlite, false)?;
+            ColumnarStore::open(
+                name.clone(),
+                columnar_dir,
+                cfg.columnar.clone(),
+                &sync_conn,
+            )?
+        };
+
+        let writer = WriterHandle::spawn(
+            db_path.clone(),
+            cfg.sqlite.clone(),
+            Arc::clone(&columnar) as Arc<dyn crate::writer::ChangeSink>,
+        )?;
+        let readers = ReaderPool::open(&db_path, &cfg.sqlite)?;
+
+        let mut olap_cfg = cfg.olap.clone();
+        olap_cfg.spill_dir = db_dir.join(".spill");
+        let olap = Arc::new(OlapEngine::new(olap_cfg)?);
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        if cfg.columnar.enabled {
+            let col_bg = Arc::clone(&columnar);
+            let stop_bg = Arc::clone(&stop_flag);
+            let interval_ms = cfg.columnar.flush_interval_ms.clamp(200, 10_000);
+            std::thread::Builder::new()
+                .name(format!("rustsql-col-{name}"))
+                .spawn(move || {
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(interval_ms));
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        col_bg.run_maintenance_tick();
+                    }
+                })
+                .map_err(|e| {
+                    RustSqlError::Internal(format!("failed to spawn columnar maintenance thread: {e}"))
+                })?;
+        }
+
+        info!("opened database '{name}' at {}", db_dir.display());
+        Ok(Arc::new(Self {
+            name,
+            writer,
+            readers,
+            columnar,
+            olap,
+            sqlite_queries: AtomicU64::new(0),
+            olap_queries: AtomicU64::new(0),
+            stop_flag,
+        }))
+    }
+
+    pub async fn execute(
+        &self,
+        session_id: u64,
+        sql: &str,
+        params: QueryParams,
+        hint: EngineHint,
+        active_connections: Option<u64>,
+    ) -> Result<QueryResult> {
+        let in_tx = self.writer.is_session_in_tx(session_id);
+        let decision = route_sql(
+            sql,
+            &params,
+            hint,
+            in_tx,
+            &self.columnar,
+            self.olap.min_rows_for_olap(),
+        );
+
+        match decision {
+            RouteDecision::Admin(cmd) => self.handle_admin(cmd, active_connections).await,
+            RouteDecision::Writer => {
+                self.sqlite_queries.fetch_add(1, Ordering::Relaxed);
+                self.writer.execute(session_id, sql.to_string(), params).await
+            }
+            RouteDecision::SqliteReader => {
+                self.sqlite_queries.fetch_add(1, Ordering::Relaxed);
+                self.readers.query(sql.to_string(), params).await
+            }
+            RouteDecision::Olap {
+                rewritten_sql,
+                tables,
+                forced,
+            } => {
+                match self
+                    .olap
+                    .execute_sql(&self.columnar, &rewritten_sql, &tables)
+                    .await
+                {
+                    Ok(res) => {
+                        self.olap_queries.fetch_add(1, Ordering::Relaxed);
+                        Ok(res)
+                    }
+                    Err(e) => {
+                        if forced {
+                            Err(e)
+                        } else {
+                            // Auto mode safety net: guarantee 100% SQLite compatibility by falling back.
+                            debug!("OLAP fallback to SQLite for `{sql}`: {e}");
+                            self.sqlite_queries.fetch_add(1, Ordering::Relaxed);
+                            self.readers.query(sql.to_string(), params).await
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_admin(
+        &self,
+        cmd: AdminCommand,
+        active_connections: Option<u64>,
+    ) -> Result<QueryResult> {
+        let start = Instant::now();
+        match cmd {
+            AdminCommand::ShowRustSqlStatus => {
+                let (batches, ops) = self.writer.stats_snapshot();
+                let mut rows = vec![
+                    vec![
+                        SqlValue::Text("database".into()),
+                        SqlValue::Text(self.name.clone()),
+                    ],
+                    vec![
+                        SqlValue::Text("sqlite_queries".into()),
+                        SqlValue::Integer(self.sqlite_queries.load(Ordering::Relaxed) as i64),
+                    ],
+                    vec![
+                        SqlValue::Text("olap_queries".into()),
+                        SqlValue::Integer(self.olap_queries.load(Ordering::Relaxed) as i64),
+                    ],
+                    vec![
+                        SqlValue::Text("write_batches".into()),
+                        SqlValue::Integer(batches as i64),
+                    ],
+                    vec![
+                        SqlValue::Text("write_ops".into()),
+                        SqlValue::Integer(ops as i64),
+                    ],
+                    vec![
+                        SqlValue::Text("columnar_cache_bytes".into()),
+                        SqlValue::Integer(self.columnar.cache_used_bytes() as i64),
+                    ],
+                ];
+                if let Some(conns) = active_connections {
+                    rows.insert(
+                        0,
+                        vec![
+                            SqlValue::Text("active_connections".into()),
+                            SqlValue::Integer(conns as i64),
+                        ],
+                    );
+                }
+                Ok(QueryResult::Rows {
+                    columns: vec![
+                        ColumnMeta::new("metric", "TEXT"),
+                        ColumnMeta::new("value", "TEXT"),
+                    ],
+                    rows,
+                    engine: EngineKind::Sqlite,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                })
+            }
+            AdminCommand::ShowRustSqlTables => {
+                let stats = self.columnar.table_stats();
+                let rows = stats
+                    .into_iter()
+                    .map(|t| {
+                        vec![
+                            SqlValue::Text(t.table_name),
+                            SqlValue::Integer(t.total_rows as i64),
+                            SqlValue::Integer(t.segments as i64),
+                            SqlValue::Integer(t.delta_rows as i64),
+                            SqlValue::Integer(t.deleted_rows as i64),
+                            SqlValue::Text(t.dirty_columns.join(",")),
+                            SqlValue::Integer(if t.columnar_ready { 1 } else { 0 }),
+                            SqlValue::Integer(t.committed_seq as i64),
+                            SqlValue::Integer(t.flushed_seq as i64),
+                        ]
+                    })
+                    .collect();
+                Ok(QueryResult::Rows {
+                    columns: vec![
+                        ColumnMeta::new("table_name", "TEXT"),
+                        ColumnMeta::new("total_rows", "INTEGER"),
+                        ColumnMeta::new("segments", "INTEGER"),
+                        ColumnMeta::new("delta_rows", "INTEGER"),
+                        ColumnMeta::new("deleted_rows", "INTEGER"),
+                        ColumnMeta::new("dirty_columns", "TEXT"),
+                        ColumnMeta::new("columnar_ready", "INTEGER"),
+                        ColumnMeta::new("committed_seq", "INTEGER"),
+                        ColumnMeta::new("flushed_seq", "INTEGER"),
+                    ],
+                    rows,
+                    engine: EngineKind::Sqlite,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                })
+            }
+            AdminCommand::OptimizeTable(tbl) => {
+                self.writer.optimize(tbl).await?;
+                Ok(QueryResult::Exec {
+                    rows_affected: 0,
+                    last_insert_rowid: 0,
+                    engine: EngineKind::Olap,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                })
+            }
+        }
+    }
+
+    pub fn stats(&self) -> DatabaseStats {
+        let (write_batches, write_ops) = self.writer.stats_snapshot();
+        DatabaseStats {
+            name: self.name.clone(),
+            sqlite_queries: self.sqlite_queries.load(Ordering::Relaxed),
+            olap_queries: self.olap_queries.load(Ordering::Relaxed),
+            write_batches,
+            write_ops,
+            tables: self.columnar.table_stats(),
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.writer.shutdown().await;
+    }
+}
+
+/// Manages all databases stored under `config.server.data_dir`.
+pub struct DatabaseManager {
+    cfg: Config,
+    dbs: RwLock<HashMap<String, Arc<Database>>>,
+    active_connections: AtomicU64,
+}
+
+impl DatabaseManager {
+    pub fn open(cfg: Config) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&cfg.server.data_dir)?;
+        let mgr = Arc::new(Self {
+            cfg,
+            dbs: RwLock::new(HashMap::new()),
+            active_connections: AtomicU64::new(0),
+        });
+
+        // Discover existing databases in data_dir
+        if let Ok(entries) = std::fs::read_dir(&mgr.cfg.server.data_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    if path.join("main.db").exists() {
+                        if let Err(e) = mgr.get_or_create_db(name) {
+                            warn!("failed to open database '{name}': {e}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Always ensure default database exists
+        let default_db = mgr.cfg.server.default_database.clone();
+        mgr.get_or_create_db(&default_db)?;
+
+        Ok(mgr)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn inc_connections(&self) {
+        self.active_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dec_connections(&self) {
+        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn list_databases(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.dbs.read().keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub fn get_db(&self, name: &str) -> Result<Arc<Database>> {
+        let key = sanitize_db_name(name)?;
+        self.dbs
+            .read()
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| RustSqlError::DatabaseNotFound(key))
+    }
+
+    pub fn get_or_create_db(&self, name: &str) -> Result<Arc<Database>> {
+        let key = sanitize_db_name(name)?;
+        if let Some(db) = self.dbs.read().get(&key) {
+            return Ok(Arc::clone(db));
+        }
+        let mut guard = self.dbs.write();
+        if let Some(db) = guard.get(&key) {
+            return Ok(Arc::clone(db));
+        }
+        let db_dir = self.cfg.server.data_dir.join(&key);
+        let db = Database::open(key.clone(), db_dir, &self.cfg)?;
+        guard.insert(key, Arc::clone(&db));
+        Ok(db)
+    }
+
+    pub async fn drop_database(&self, name: &str) -> Result<()> {
+        let key = sanitize_db_name(name)?;
+        let removed = self.dbs.write().remove(&key);
+        if let Some(db) = removed {
+            db.shutdown().await;
+            let db_dir = self.cfg.server.data_dir.join(&key);
+            if db_dir.exists() {
+                std::fs::remove_dir_all(db_dir)?;
+            }
+            Ok(())
+        } else {
+            Err(RustSqlError::DatabaseNotFound(key))
+        }
+    }
+
+    pub async fn execute(
+        &self,
+        db_name: &str,
+        session_id: u64,
+        sql: &str,
+        params: QueryParams,
+        hint: EngineHint,
+    ) -> Result<QueryResult> {
+        // Handle CREATE DATABASE / DROP DATABASE at manager level
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("CREATE DATABASE") {
+            let start = Instant::now();
+            let rest = trimmed[15..].trim();
+            let target = if let Some(after) = rest.to_ascii_uppercase().strip_prefix("IF NOT EXISTS") {
+                let _ = after;
+                rest[13..].trim()
+            } else {
+                rest
+            };
+            let target = target.trim_matches(['"', '`', '[', ']']);
+            self.get_or_create_db(target)?;
+            return Ok(QueryResult::Exec {
+                rows_affected: 1,
+                last_insert_rowid: 0,
+                engine: EngineKind::Sqlite,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            });
+        }
+        if upper.starts_with("DROP DATABASE") {
+            let start = Instant::now();
+            let rest = trimmed[13..].trim();
+            let (if_exists, target) = if rest.to_ascii_uppercase().starts_with("IF EXISTS") {
+                (true, rest[9..].trim())
+            } else {
+                (false, rest)
+            };
+            let target = target.trim_matches(['"', '`', '[', ']']);
+            match self.drop_database(target).await {
+                Ok(()) => {}
+                Err(RustSqlError::DatabaseNotFound(_)) if if_exists => {}
+                Err(e) => return Err(e),
+            }
+            return Ok(QueryResult::Exec {
+                rows_affected: 1,
+                last_insert_rowid: 0,
+                engine: EngineKind::Sqlite,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            });
+        }
+
+        let db = self.get_db(db_name)?;
+        let active = self.active_connections.load(Ordering::Relaxed);
+        db.execute(session_id, sql, params, hint, Some(active))
+            .await
+    }
+
+    pub async fn prepare_param_count(&self, db_name: &str, sql: &str) -> Result<u32> {
+        let db = self.get_db(db_name)?;
+        db.readers.prepare_param_count(sql.to_string()).await
+    }
+
+    pub fn session_closed(&self, session_id: u64) {
+        for db in self.dbs.read().values() {
+            db.writer.session_closed(session_id);
+        }
+    }
+
+    pub fn stats(&self) -> ServerStats {
+        let mut dbs: Vec<DatabaseStats> = self.dbs.read().values().map(|d| d.stats()).collect();
+        dbs.sort_by(|a, b| a.name.cmp(&b.name));
+        ServerStats {
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+            databases: dbs,
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let dbs: Vec<Arc<Database>> = self.dbs.read().values().cloned().collect();
+        for db in dbs {
+            db.shutdown().await;
+        }
+    }
+}
+
+pub fn sanitize_db_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(RustSqlError::Config(format!(
+            "invalid database name '{name}': only [a-zA-Z0-9_-] allowed"
+        )));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}

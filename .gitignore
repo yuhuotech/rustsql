@@ -1,0 +1,12 @@
+/target
+Cargo.lock
+*.db
+*.db-wal
+*.db-shm
+*.parquet
+.DS_Store
+clients/node/node_modules
+**/__pycache__/
+*.pyc
+clients/python/.pytest_cache
+clients/go/go.sum

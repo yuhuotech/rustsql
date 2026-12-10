@@ -1,0 +1,307 @@
+pub mod segment;
+pub mod table;
+
+use crate::columnar::segment::SegmentCacheBudget;
+use crate::columnar::table::{ColumnarTable, TableSnapshot};
+use crate::sqlite_util::{TableSchemaInfo, get_schema_version, introspect_user_tables};
+use crate::writer::{ChangeSink, RowChange, read_meta_seqs};
+use parking_lot::RwLock;
+use rusqlite::Connection;
+use rustsql_common::{ColumnarConfig, Result, TableStats};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tracing::{error, info, warn};
+
+/// Manages the in-process columnar mirror for all eligible tables in a single database.
+pub struct ColumnarStore {
+    db_name: String,
+    base_dir: PathBuf,
+    cfg: ColumnarConfig,
+    budget: Arc<SegmentCacheBudget>,
+    /// Keyed by lowercase table name (SQLite table identifiers are case-insensitive).
+    tables: RwLock<HashMap<String, Arc<ColumnarTable>>>,
+    /// Tracks known table schemas to distinguish pure ADD COLUMN from breaking DDL.
+    known_schemas: RwLock<HashMap<String, TableSchemaInfo>>,
+}
+
+impl ColumnarStore {
+    pub fn open(
+        db_name: String,
+        base_dir: PathBuf,
+        cfg: ColumnarConfig,
+        conn: &Connection,
+    ) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&base_dir)?;
+        let budget = SegmentCacheBudget::new(cfg.cache_memory_mb);
+        let store = Arc::new(Self {
+            db_name,
+            base_dir,
+            cfg,
+            budget,
+            tables: RwLock::new(HashMap::new()),
+            known_schemas: RwLock::new(HashMap::new()),
+        });
+
+        if store.cfg.enabled {
+            store.initial_sync(conn)?;
+        }
+        Ok(store)
+    }
+
+    fn initial_sync(&self, conn: &Connection) -> Result<()> {
+        let schema_ver = get_schema_version(conn)?;
+        let user_tables = introspect_user_tables(conn)?;
+        let meta_seqs = read_meta_seqs(conn)?;
+
+        let mut tables_map = self.tables.write();
+        let mut schemas_map = self.known_schemas.write();
+
+        for info in user_tables {
+            let key = info.name.to_ascii_lowercase();
+            let seq = meta_seqs.get(&info.name).copied().unwrap_or(0);
+            let tbl_dir = self.base_dir.join(&key);
+
+            let (tbl, needs_rebuild) = ColumnarTable::load_or_init(
+                &info,
+                schema_ver,
+                seq,
+                tbl_dir,
+                Arc::clone(&self.budget),
+                self.cfg.clone(),
+            );
+            let tbl = Arc::new(tbl);
+            if needs_rebuild {
+                tbl.rebuild_from_sqlite(conn, &info, schema_ver, seq)?;
+            }
+            tables_map.insert(key.clone(), tbl);
+            schemas_map.insert(key, info);
+        }
+        Ok(())
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.cfg.enabled
+    }
+
+    pub fn get_table(&self, name: &str) -> Option<Arc<ColumnarTable>> {
+        self.tables.read().get(&name.to_ascii_lowercase()).cloned()
+    }
+
+    pub fn all_tables(&self) -> Vec<(String, Arc<ColumnarTable>)> {
+        self.tables
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect()
+    }
+
+    pub fn all_snapshots(&self) -> Vec<(String, Arc<TableSnapshot>)> {
+        self.tables
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.snapshot()))
+            .collect()
+    }
+
+    pub fn table_stats(&self) -> Vec<TableStats> {
+        let mut stats: Vec<TableStats> = self
+            .tables
+            .read()
+            .values()
+            .map(|t| t.snapshot().stats(&self.db_name))
+            .collect();
+        stats.sort_by(|a, b| a.table_name.cmp(&b.table_name));
+        stats
+    }
+
+    pub fn cache_used_bytes(&self) -> usize {
+        self.budget.used_bytes()
+    }
+
+    /// Periodic background task: flush eligible delta buffers & compact fragmented segments.
+    pub fn run_maintenance_tick(&self) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let tables: Vec<Arc<ColumnarTable>> = self.tables.read().values().cloned().collect();
+        for tbl in tables {
+            if let Err(e) = tbl.flush_deltas(false) {
+                warn!("columnar flush error for '{}': {e}", tbl.table_name);
+            }
+            if let Err(e) = tbl.compact(false) {
+                warn!("columnar compact error for '{}': {e}", tbl.table_name);
+            }
+        }
+    }
+
+    /// Force flush + compact for one table or all tables (`OPTIMIZE TABLE` & graceful shutdown).
+    pub fn optimize(&self, table: Option<&str>) -> Result<()> {
+        if !self.cfg.enabled {
+            return Ok(());
+        }
+        let targets: Vec<Arc<ColumnarTable>> = if let Some(name) = table {
+            match self.get_table(name) {
+                Some(t) => vec![t],
+                None => return Ok(()),
+            }
+        } else {
+            self.tables.read().values().cloned().collect()
+        };
+
+        for tbl in targets {
+            tbl.flush_deltas(true)?;
+            tbl.compact(true)?;
+        }
+        Ok(())
+    }
+}
+
+impl ChangeSink for ColumnarStore {
+    fn on_commit(&self, _conn: &Connection, changes: Vec<RowChange>, committed_seq: u64) {
+        if !self.cfg.enabled || changes.is_empty() {
+            return;
+        }
+
+        // Group changes by lowercase table name while preserving exact sequence order per table.
+        let mut grouped: HashMap<String, Vec<&RowChange>> = HashMap::new();
+        for ch in &changes {
+            let tbl = match ch {
+                RowChange::Insert { table, .. }
+                | RowChange::Update { table, .. }
+                | RowChange::Delete { table, .. } => table,
+            };
+            grouped
+                .entry(tbl.to_ascii_lowercase())
+                .or_default()
+                .push(ch);
+        }
+
+        let tables_guard = self.tables.read();
+        for (tbl_key, tbl_changes) in grouped {
+            if let Some(col_tbl) = tables_guard.get(&tbl_key)
+                && let Err(e) = col_tbl.apply_changes(&tbl_changes, committed_seq)
+            {
+                error!("failed to apply CDC changes to columnar table '{tbl_key}': {e}");
+            }
+        }
+    }
+
+    fn on_schema_change(&self, conn: &Connection, new_schema_version: i64) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let Ok(current_tables) = introspect_user_tables(conn) else {
+            return;
+        };
+        let meta_seqs = read_meta_seqs(conn).unwrap_or_default();
+
+        let mut seen_keys = HashSet::new();
+        let mut tables_guard = self.tables.write();
+        let mut schemas_guard = self.known_schemas.write();
+
+        for info in current_tables {
+            let key = info.name.to_ascii_lowercase();
+            seen_keys.insert(key.clone());
+
+            match schemas_guard.get(&key) {
+                None => {
+                    // Newly created table
+                    let seq = meta_seqs.get(&info.name).copied().unwrap_or(0);
+                    let tbl_dir = self.base_dir.join(&key);
+                    let tbl = Arc::new(ColumnarTable::new_empty(
+                        &info,
+                        new_schema_version,
+                        tbl_dir,
+                        Arc::clone(&self.budget),
+                        self.cfg.clone(),
+                        true,
+                    ));
+                    // Handle `CREATE TABLE t AS SELECT ...` which populates rows atomically
+                    let row_count: i64 = conn
+                        .query_row(
+                            &format!(
+                                "SELECT COUNT(*) FROM \"{}\"",
+                                info.name.replace('"', "\"\"")
+                            ),
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if row_count > 0 {
+                        let _ = tbl.rebuild_from_sqlite(conn, &info, new_schema_version, seq);
+                    }
+                    info!("registered new columnar table '{}'", info.name);
+                    tables_guard.insert(key.clone(), tbl);
+                    schemas_guard.insert(key, info);
+                }
+                Some(prev) => {
+                    if is_same_columns(&prev.columns, &info.columns) {
+                        continue;
+                    }
+                    if is_pure_append_columns(&prev.columns, &info.columns) {
+                        // Zero-rewrite hot ALTER TABLE ADD COLUMN!
+                        if let Some(tbl) = tables_guard.get(&key) {
+                            tbl.apply_add_columns(&info, new_schema_version);
+                            info!("hot-synced ADD COLUMN for columnar table '{}'", info.name);
+                        }
+                        schemas_guard.insert(key, info);
+                    } else {
+                        // Breaking schema change -> rebuild cleanly from SQLite
+                        let seq = meta_seqs.get(&info.name).copied().unwrap_or(0);
+                        if let Some(tbl) = tables_guard.get(&key)
+                            && let Err(e) =
+                                tbl.rebuild_from_sqlite(conn, &info, new_schema_version, seq)
+                        {
+                            error!(
+                                "failed to rebuild columnar table '{}' after DDL: {e}",
+                                info.name
+                            );
+                        }
+                        schemas_guard.insert(key, info);
+                    }
+                }
+            }
+        }
+
+        // Remove dropped tables and clean up their columnar directories
+        let dropped: Vec<String> = tables_guard
+            .keys()
+            .filter(|k| !seen_keys.contains(*k))
+            .cloned()
+            .collect();
+        for key in dropped {
+            tables_guard.remove(&key);
+            schemas_guard.remove(&key);
+            let dir = self.base_dir.join(&key);
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            info!("dropped columnar table '{key}'");
+        }
+    }
+
+    fn on_optimize_table(&self, _conn: &Connection, table: Option<&str>) -> Result<()> {
+        self.optimize(table)
+    }
+}
+
+fn is_same_columns(
+    a: &[crate::sqlite_util::TableColumnInfo],
+    b: &[crate::sqlite_util::TableColumnInfo],
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        x.name.eq_ignore_ascii_case(&y.name)
+            && x.decl_type.eq_ignore_ascii_case(&y.decl_type)
+    })
+}
+
+fn is_pure_append_columns(
+    old: &[crate::sqlite_util::TableColumnInfo],
+    new: &[crate::sqlite_util::TableColumnInfo],
+) -> bool {
+    new.len() > old.len() && is_same_columns(old, &new[..old.len()])
+}

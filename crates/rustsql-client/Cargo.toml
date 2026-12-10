@@ -1,0 +1,14 @@
+[package]
+name = "rustsql-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustsql-common = { workspace = true }
+rustsql-proto = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+parking_lot = { workspace = true }

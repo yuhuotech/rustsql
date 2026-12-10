@@ -1,0 +1,552 @@
+use crate::message::{ColumnDef, Message, MsgType, RowChunkData};
+use bytes::{Buf, BufMut, BytesMut};
+use rustsql_common::{EngineHint, EngineKind, QueryParams, Result, RustSqlError, SqlValue};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const FRAME_MAGIC: [u8; 2] = [0x52, 0x53]; // "RS"
+pub const FRAME_HEADER_LEN: usize = 8;
+pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
+pub const PROTO_VERSION: u16 = 1;
+
+pub const FLAG_COMPRESSED: u8 = 0x01;
+pub const FLAG_ARROW_IPC: u8 = 0x02;
+pub const FLAG_MORE: u8 = 0x04;
+
+pub const CAP_ZSTD: u32 = 0x01;
+pub const CAP_ARROW_IPC: u32 = 0x02;
+
+const ZSTD_COMPRESS_THRESHOLD: usize = 2048;
+
+pub async fn write_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &Message,
+    allow_zstd: bool,
+) -> Result<()> {
+    let mut flags = 0u8;
+    let raw_payload = encode_payload(msg, &mut flags)?;
+
+    let payload = if allow_zstd && raw_payload.len() >= ZSTD_COMPRESS_THRESHOLD {
+        match zstd::bulk::compress(&raw_payload, 1) {
+            Ok(compressed) if compressed.len() < raw_payload.len() => {
+                flags |= FLAG_COMPRESSED;
+                compressed
+            }
+            _ => raw_payload,
+        }
+    } else {
+        raw_payload
+    };
+
+    if payload.len() > MAX_PAYLOAD_LEN {
+        return Err(RustSqlError::Protocol(format!(
+            "frame payload too large: {} bytes",
+            payload.len()
+        )));
+    }
+
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    header[0] = FRAME_MAGIC[0];
+    header[1] = FRAME_MAGIC[1];
+    header[2] = msg.msg_type() as u8;
+    header[3] = flags;
+    header[4..8].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+
+    writer.write_all(&header).await?;
+    if !payload.is_empty() {
+        writer.write_all(&payload).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Message>> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(RustSqlError::Io(e.to_string())),
+    }
+
+    if header[0] != FRAME_MAGIC[0] || header[1] != FRAME_MAGIC[1] {
+        return Err(RustSqlError::Protocol(format!(
+            "invalid frame magic: {:02x} {:02x}",
+            header[0], header[1]
+        )));
+    }
+
+    let msg_type = MsgType::from_u8(header[2])
+        .ok_or_else(|| RustSqlError::Protocol(format!("unknown message type: 0x{:02x}", header[2])))?;
+    let flags = header[3];
+    let payload_len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(RustSqlError::Protocol(format!(
+            "payload length {payload_len} exceeds limit {MAX_PAYLOAD_LEN}"
+        )));
+    }
+
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        reader.read_exact(&mut payload).await?;
+    }
+
+    let decoded_payload = if flags & FLAG_COMPRESSED != 0 {
+        zstd::stream::decode_all(payload.as_slice())
+            .map_err(|e| RustSqlError::Protocol(format!("zstd decompress failed: {e}")))?
+    } else {
+        payload
+    };
+
+    let msg = decode_payload(msg_type, flags, &decoded_payload)?;
+    Ok(Some(msg))
+}
+
+fn encode_payload(msg: &Message, flags: &mut u8) -> Result<Vec<u8>> {
+    let mut buf = BytesMut::new();
+    match msg {
+        Message::AuthHello {
+            proto_version,
+            username,
+            database,
+            client_caps,
+        } => {
+            buf.put_u16(*proto_version);
+            put_str(&mut buf, username);
+            put_str(&mut buf, database);
+            buf.put_u32(*client_caps);
+        }
+        Message::AuthChallenge {
+            nonce,
+            server_version,
+            server_caps,
+        } => {
+            buf.put_slice(nonce);
+            put_str(&mut buf, server_version);
+            buf.put_u32(*server_caps);
+        }
+        Message::AuthResponse { auth_mac } => {
+            buf.put_slice(auth_mac);
+        }
+        Message::AuthOk {
+            session_id,
+            database,
+        } => {
+            buf.put_u64(*session_id);
+            put_str(&mut buf, database);
+        }
+        Message::Query { hint, sql, params } => {
+            buf.put_u8(*hint as u8);
+            put_str(&mut buf, sql);
+            put_params(&mut buf, params);
+        }
+        Message::Prepare { sql } => {
+            put_str(&mut buf, sql);
+        }
+        Message::PrepareOk {
+            stmt_id,
+            param_count,
+        } => {
+            buf.put_u32(*stmt_id);
+            buf.put_u32(*param_count);
+        }
+        Message::Execute {
+            stmt_id,
+            hint,
+            params,
+        } => {
+            buf.put_u32(*stmt_id);
+            buf.put_u8(*hint as u8);
+            put_params(&mut buf, params);
+        }
+        Message::CloseStmt { stmt_id } => {
+            buf.put_u32(*stmt_id);
+        }
+        Message::ResultHeader { engine, columns } => {
+            buf.put_u8(*engine as u8);
+            buf.put_u32(columns.len() as u32);
+            for col in columns {
+                put_str(&mut buf, &col.name);
+                put_str(&mut buf, &col.decl_type);
+            }
+        }
+        Message::RowChunk { data, more } => {
+            if *more {
+                *flags |= FLAG_MORE;
+            }
+            match data {
+                RowChunkData::CompactRows(rows) => {
+                    buf.put_u32(rows.len() as u32);
+                    let col_count = rows.first().map(|r| r.len()).unwrap_or(0) as u32;
+                    buf.put_u32(col_count);
+                    for row in rows {
+                        for val in row {
+                            put_value(&mut buf, val);
+                        }
+                    }
+                }
+                RowChunkData::ArrowIpc(ipc_bytes) => {
+                    *flags |= FLAG_ARROW_IPC;
+                    buf.put_slice(ipc_bytes);
+                }
+            }
+        }
+        Message::ResultEnd {
+            engine,
+            rows_affected,
+            last_insert_rowid,
+            total_rows,
+            elapsed_us,
+        } => {
+            buf.put_u8(*engine as u8);
+            buf.put_u64(*rows_affected);
+            buf.put_i64(*last_insert_rowid);
+            buf.put_u64(*total_rows);
+            buf.put_u64(*elapsed_us);
+        }
+        Message::Error {
+            code,
+            sqlite_code,
+            message,
+        } => {
+            buf.put_u32(*code);
+            buf.put_i32(*sqlite_code);
+            put_str(&mut buf, message);
+        }
+        Message::Ping | Message::Pong => {}
+        Message::UseDb { database } => {
+            put_str(&mut buf, database);
+        }
+    }
+    Ok(buf.to_vec())
+}
+
+fn decode_payload(msg_type: MsgType, flags: u8, data: &[u8]) -> Result<Message> {
+    let mut cur = data;
+    let msg = match msg_type {
+        MsgType::AuthHello => {
+            let proto_version = get_u16(&mut cur)?;
+            let username = get_str(&mut cur)?;
+            let database = get_str(&mut cur)?;
+            let client_caps = get_u32(&mut cur)?;
+            Message::AuthHello {
+                proto_version,
+                username,
+                database,
+                client_caps,
+            }
+        }
+        MsgType::AuthChallenge => {
+            let nonce = get_bytes32(&mut cur)?;
+            let server_version = get_str(&mut cur)?;
+            let server_caps = get_u32(&mut cur)?;
+            Message::AuthChallenge {
+                nonce,
+                server_version,
+                server_caps,
+            }
+        }
+        MsgType::AuthResponse => {
+            let auth_mac = get_bytes32(&mut cur)?;
+            Message::AuthResponse { auth_mac }
+        }
+        MsgType::AuthOk => {
+            let session_id = get_u64(&mut cur)?;
+            let database = get_str(&mut cur)?;
+            Message::AuthOk {
+                session_id,
+                database,
+            }
+        }
+        MsgType::Query => {
+            let hint = EngineHint::from_u8(get_u8(&mut cur)?);
+            let sql = get_str(&mut cur)?;
+            let params = get_params(&mut cur)?;
+            Message::Query { hint, sql, params }
+        }
+        MsgType::Prepare => {
+            let sql = get_str(&mut cur)?;
+            Message::Prepare { sql }
+        }
+        MsgType::PrepareOk => {
+            let stmt_id = get_u32(&mut cur)?;
+            let param_count = get_u32(&mut cur)?;
+            Message::PrepareOk {
+                stmt_id,
+                param_count,
+            }
+        }
+        MsgType::Execute => {
+            let stmt_id = get_u32(&mut cur)?;
+            let hint = EngineHint::from_u8(get_u8(&mut cur)?);
+            let params = get_params(&mut cur)?;
+            Message::Execute {
+                stmt_id,
+                hint,
+                params,
+            }
+        }
+        MsgType::CloseStmt => {
+            let stmt_id = get_u32(&mut cur)?;
+            Message::CloseStmt { stmt_id }
+        }
+        MsgType::ResultHeader => {
+            let engine = EngineKind::from_u8(get_u8(&mut cur)?);
+            let col_count = get_u32(&mut cur)? as usize;
+            let mut columns = Vec::with_capacity(col_count);
+            for _ in 0..col_count {
+                let name = get_str(&mut cur)?;
+                let decl_type = get_str(&mut cur)?;
+                columns.push(ColumnDef { name, decl_type });
+            }
+            Message::ResultHeader { engine, columns }
+        }
+        MsgType::RowChunk => {
+            let more = flags & FLAG_MORE != 0;
+            if flags & FLAG_ARROW_IPC != 0 {
+                Message::RowChunk {
+                    data: RowChunkData::ArrowIpc(cur.to_vec()),
+                    more,
+                }
+            } else {
+                let row_count = get_u32(&mut cur)? as usize;
+                let col_count = get_u32(&mut cur)? as usize;
+                let mut rows = Vec::with_capacity(row_count);
+                for _ in 0..row_count {
+                    let mut row = Vec::with_capacity(col_count);
+                    for _ in 0..col_count {
+                        row.push(get_value(&mut cur)?);
+                    }
+                    rows.push(row);
+                }
+                Message::RowChunk {
+                    data: RowChunkData::CompactRows(rows),
+                    more,
+                }
+            }
+        }
+        MsgType::ResultEnd => {
+            let engine = EngineKind::from_u8(get_u8(&mut cur)?);
+            let rows_affected = get_u64(&mut cur)?;
+            let last_insert_rowid = get_i64(&mut cur)?;
+            let total_rows = get_u64(&mut cur)?;
+            let elapsed_us = get_u64(&mut cur)?;
+            Message::ResultEnd {
+                engine,
+                rows_affected,
+                last_insert_rowid,
+                total_rows,
+                elapsed_us,
+            }
+        }
+        MsgType::Error => {
+            let code = get_u32(&mut cur)?;
+            let sqlite_code = get_i32(&mut cur)?;
+            let message = get_str(&mut cur)?;
+            Message::Error {
+                code,
+                sqlite_code,
+                message,
+            }
+        }
+        MsgType::Ping => Message::Ping,
+        MsgType::Pong => Message::Pong,
+        MsgType::UseDb => {
+            let database = get_str(&mut cur)?;
+            Message::UseDb { database }
+        }
+    };
+    Ok(msg)
+}
+
+fn put_str(buf: &mut BytesMut, s: &str) {
+    buf.put_u32(s.len() as u32);
+    buf.put_slice(s.as_bytes());
+}
+
+fn put_bytes(buf: &mut BytesMut, b: &[u8]) {
+    buf.put_u32(b.len() as u32);
+    buf.put_slice(b);
+}
+
+fn put_value(buf: &mut BytesMut, val: &SqlValue) {
+    match val {
+        SqlValue::Null => buf.put_u8(0),
+        SqlValue::Integer(v) => {
+            buf.put_u8(1);
+            buf.put_i64(*v);
+        }
+        SqlValue::Real(v) => {
+            buf.put_u8(2);
+            buf.put_f64(*v);
+        }
+        SqlValue::Text(s) => {
+            buf.put_u8(3);
+            put_str(buf, s);
+        }
+        SqlValue::Blob(b) => {
+            buf.put_u8(4);
+            put_bytes(buf, b);
+        }
+    }
+}
+
+fn put_params(buf: &mut BytesMut, params: &QueryParams) {
+    match params {
+        QueryParams::None => buf.put_u8(0),
+        QueryParams::Positional(vals) => {
+            buf.put_u8(1);
+            buf.put_u32(vals.len() as u32);
+            for v in vals {
+                put_value(buf, v);
+            }
+        }
+        QueryParams::Named(pairs) => {
+            buf.put_u8(2);
+            buf.put_u32(pairs.len() as u32);
+            for (k, v) in pairs {
+                put_str(buf, k);
+                put_value(buf, v);
+            }
+        }
+    }
+}
+
+fn ensure_remaining(cur: &[u8], n: usize) -> Result<()> {
+    if cur.len() < n {
+        return Err(RustSqlError::Protocol(format!(
+            "unexpected EOF decoding frame: need {n} bytes, have {}",
+            cur.len()
+        )));
+    }
+    Ok(())
+}
+
+fn get_u8(cur: &mut &[u8]) -> Result<u8> {
+    ensure_remaining(cur, 1)?;
+    Ok(cur.get_u8())
+}
+
+fn get_u16(cur: &mut &[u8]) -> Result<u16> {
+    ensure_remaining(cur, 2)?;
+    Ok(cur.get_u16())
+}
+
+fn get_u32(cur: &mut &[u8]) -> Result<u32> {
+    ensure_remaining(cur, 4)?;
+    Ok(cur.get_u32())
+}
+
+fn get_i32(cur: &mut &[u8]) -> Result<i32> {
+    ensure_remaining(cur, 4)?;
+    Ok(cur.get_i32())
+}
+
+fn get_u64(cur: &mut &[u8]) -> Result<u64> {
+    ensure_remaining(cur, 8)?;
+    Ok(cur.get_u64())
+}
+
+fn get_i64(cur: &mut &[u8]) -> Result<i64> {
+    ensure_remaining(cur, 8)?;
+    Ok(cur.get_i64())
+}
+
+fn get_f64(cur: &mut &[u8]) -> Result<f64> {
+    ensure_remaining(cur, 8)?;
+    Ok(cur.get_f64())
+}
+
+fn get_bytes32(cur: &mut &[u8]) -> Result<[u8; 32]> {
+    ensure_remaining(cur, 32)?;
+    let mut out = [0u8; 32];
+    cur.copy_to_slice(&mut out);
+    Ok(out)
+}
+
+fn get_bytes(cur: &mut &[u8]) -> Result<Vec<u8>> {
+    let len = get_u32(cur)? as usize;
+    ensure_remaining(cur, len)?;
+    let mut out = vec![0u8; len];
+    cur.copy_to_slice(&mut out);
+    Ok(out)
+}
+
+fn get_str(cur: &mut &[u8]) -> Result<String> {
+    let bytes = get_bytes(cur)?;
+    String::from_utf8(bytes)
+        .map_err(|e| RustSqlError::Protocol(format!("invalid UTF-8 string in frame: {e}")))
+}
+
+fn get_value(cur: &mut &[u8]) -> Result<SqlValue> {
+    let tag = get_u8(cur)?;
+    match tag {
+        0 => Ok(SqlValue::Null),
+        1 => Ok(SqlValue::Integer(get_i64(cur)?)),
+        2 => Ok(SqlValue::Real(get_f64(cur)?)),
+        3 => Ok(SqlValue::Text(get_str(cur)?)),
+        4 => Ok(SqlValue::Blob(get_bytes(cur)?)),
+        other => Err(RustSqlError::Protocol(format!(
+            "invalid SqlValue tag: {other}"
+        ))),
+    }
+}
+
+fn get_params(cur: &mut &[u8]) -> Result<QueryParams> {
+    let mode = get_u8(cur)?;
+    match mode {
+        0 => Ok(QueryParams::None),
+        1 => {
+            let count = get_u32(cur)? as usize;
+            let mut vals = Vec::with_capacity(count);
+            for _ in 0..count {
+                vals.push(get_value(cur)?);
+            }
+            Ok(QueryParams::Positional(vals))
+        }
+        2 => {
+            let count = get_u32(cur)? as usize;
+            let mut pairs = Vec::with_capacity(count);
+            for _ in 0..count {
+                let k = get_str(cur)?;
+                let v = get_value(cur)?;
+                pairs.push((k, v));
+            }
+            Ok(QueryParams::Named(pairs))
+        }
+        other => Err(RustSqlError::Protocol(format!(
+            "invalid param mode: {other}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn roundtrip_messages_and_zstd() {
+        let mut buf = Vec::new();
+        let big_rows: Vec<Vec<SqlValue>> = (0..300)
+            .map(|i| {
+                vec![
+                    SqlValue::Integer(i),
+                    SqlValue::Real(i as f64 * 1.5),
+                    SqlValue::Text(format!("department_{}", i % 10)),
+                    SqlValue::Blob(vec![1, 2, 3, 4]),
+                    SqlValue::Null,
+                ]
+            })
+            .collect();
+
+        let original = Message::RowChunk {
+            data: RowChunkData::CompactRows(big_rows),
+            more: true,
+        };
+        write_message(&mut buf, &original, true).await.unwrap();
+        assert_ne!(buf[3] & FLAG_COMPRESSED, 0, "large payload should be zstd compressed");
+
+        let mut slice = buf.as_slice();
+        let decoded = read_message(&mut slice).await.unwrap().unwrap();
+        assert_eq!(decoded, original);
+    }
+}

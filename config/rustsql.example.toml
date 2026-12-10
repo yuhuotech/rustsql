@@ -1,0 +1,44 @@
+[server]
+data_dir = "./data"
+native_listen = "0.0.0.0:6330"
+mysql_listen = "0.0.0.0:3307"
+max_connections = 2000
+slow_query_ms = 200
+default_database = "default"
+
+[tls]
+enabled = false
+cert_path = ""
+key_path = ""
+
+[sqlite]
+read_pool_size = 16
+synchronous = "NORMAL"
+mmap_size_mb = 1024
+cache_size_kb = 65536
+group_commit_max_batch = 128
+group_commit_max_wait_us = 2000
+tx_timeout_ms = 30000
+
+[columnar]
+enabled = true
+flush_max_rows = 65536
+flush_interval_ms = 2000
+compression = "zstd"
+compact_min_segments = 8
+compact_delete_ratio = 0.20
+cache_memory_mb = 2048
+
+[olap]
+worker_threads = 0
+memory_limit_mb = 4096
+spill_dir = "./data/.spill"
+min_rows_for_olap = 5000
+
+[[users]]
+username = "root"
+# Use `rustsql hash-password <password>` to generate sha256:<hex>
+# Plaintext password is also accepted for quick local testing (prefix `plain:`)
+password_hash = "plain:root"
+role = "admin"
+databases = ["*"]

@@ -1,0 +1,12 @@
+[package]
+name = "rustsql-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustsql-common = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+zstd = { workspace = true }
+url = { workspace = true }

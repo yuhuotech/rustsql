@@ -1,0 +1,16 @@
+[package]
+name = "rustsql-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustsql-cli"
+path = "src/main.rs"
+
+[dependencies]
+rustsql-common = { workspace = true }
+rustsql-proto = { workspace = true }
+rustsql-client = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }

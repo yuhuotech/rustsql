@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rustsql-common",
+    "crates/rustsql-proto",
+    "crates/rustsql-engine",
+    "crates/rustsql-mysql",
+    "crates/rustsql-server",
+    "crates/rustsql-client",
+    "crates/rustsql-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+rustsql-common = { path = "crates/rustsql-common" }
+rustsql-proto = { path = "crates/rustsql-proto" }
+rustsql-engine = { path = "crates/rustsql-engine" }
+rustsql-mysql = { path = "crates/rustsql-mysql" }
+rustsql-client = { path = "crates/rustsql-client" }
+
+# Async & networking
+tokio = { version = "1.52", features = ["full"] }
+tokio-rustls = "0.26"
+rustls = "0.23"
+rustls-pemfile = "2.2"
+bytes = "1.10"
+futures = "0.3"
+async-trait = "0.1"
+
+# SQLite & OLAP columnar engine (100% native, zero JVM)
+rusqlite = { version = "0.43", features = [
+    "bundled",
+    "preupdate_hook",
+    "hooks",
+    "column_decltype",
+    "column_metadata",
+    "limits",
+    "functions",
+    "backup",
+] }
+datafusion = { version = "56.0", default-features = true }
+roaring = "0.12"
+arc-swap = "1.9"
+parking_lot = "0.13"
+flume = "0.12"
+
+# Crypto, compression & utilities
+sha2 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+rand = "0.9"
+zstd = "0.14"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.9"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+chrono = "0.4"
+url = "2.5"
+clap = { version = "4.5", features = ["derive"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false

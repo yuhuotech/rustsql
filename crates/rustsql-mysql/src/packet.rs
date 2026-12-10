@@ -1,0 +1,388 @@
+use bytes::{BufMut, BytesMut};
+use rustsql_common::{ColumnAffinity, ColumnMeta, Result, RustSqlError};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+// MySQL capability flags
+pub const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
+pub const CLIENT_FOUND_ROWS: u32 = 0x0000_0002;
+pub const CLIENT_LONG_FLAG: u32 = 0x0000_0004;
+pub const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
+pub const CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
+pub const CLIENT_TRANSACTIONS: u32 = 0x0000_2000;
+pub const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
+pub const CLIENT_MULTI_STATEMENTS: u32 = 0x0001_0000;
+pub const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000;
+pub const CLIENT_PS_MULTI_RESULTS: u32 = 0x0004_0000;
+pub const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
+pub const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x0020_0000;
+pub const CLIENT_DEPRECATE_EOF: u32 = 0x0100_0000;
+
+pub const SERVER_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
+    | CLIENT_FOUND_ROWS
+    | CLIENT_LONG_FLAG
+    | CLIENT_CONNECT_WITH_DB
+    | CLIENT_PROTOCOL_41
+    | CLIENT_TRANSACTIONS
+    | CLIENT_SECURE_CONNECTION
+    | CLIENT_MULTI_STATEMENTS
+    | CLIENT_MULTI_RESULTS
+    | CLIENT_PS_MULTI_RESULTS
+    | CLIENT_PLUGIN_AUTH
+    | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+    | CLIENT_DEPRECATE_EOF;
+
+pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
+pub const CHARSET_UTF8MB4: u8 = 45;
+
+// MySQL command bytes
+pub const COM_QUIT: u8 = 0x01;
+pub const COM_INIT_DB: u8 = 0x02;
+pub const COM_QUERY: u8 = 0x03;
+pub const COM_FIELD_LIST: u8 = 0x04;
+pub const COM_PING: u8 = 0x0e;
+pub const COM_STMT_PREPARE: u8 = 0x16;
+pub const COM_STMT_EXECUTE: u8 = 0x17;
+pub const COM_STMT_CLOSE: u8 = 0x19;
+pub const COM_STMT_RESET: u8 = 0x1a;
+
+// MySQL column type constants
+pub const MYSQL_TYPE_TINY: u8 = 0x01;
+pub const MYSQL_TYPE_SHORT: u8 = 0x02;
+pub const MYSQL_TYPE_LONG: u8 = 0x03;
+pub const MYSQL_TYPE_FLOAT: u8 = 0x04;
+pub const MYSQL_TYPE_DOUBLE: u8 = 0x05;
+pub const MYSQL_TYPE_NULL: u8 = 0x06;
+pub const MYSQL_TYPE_LONGLONG: u8 = 0x08;
+pub const MYSQL_TYPE_BLOB: u8 = 0xfc;
+pub const MYSQL_TYPE_VAR_STRING: u8 = 0xfd;
+pub const MYSQL_TYPE_STRING: u8 = 0xfe;
+
+pub const MAX_PACKET_LEN: usize = 0x00ff_ffff;
+
+pub struct PacketStream<S> {
+    pub inner: S,
+    pub seq: u8,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> PacketStream<S> {
+    pub fn new(inner: S) -> Self {
+        Self { inner, seq: 0 }
+    }
+
+    pub fn reset_seq(&mut self) {
+        self.seq = 0;
+    }
+
+    pub async fn read_packet(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut payload = Vec::new();
+        loop {
+            let mut hdr = [0u8; 4];
+            match self.inner.read_exact(&mut hdr).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    if payload.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(RustSqlError::Protocol("truncated mysql packet".to_string()));
+                }
+                Err(e) => return Err(RustSqlError::Io(e.to_string())),
+            }
+
+            let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+            self.seq = hdr[3].wrapping_add(1);
+
+            let start = payload.len();
+            payload.resize(start + len, 0);
+            if len > 0 {
+                self.inner.read_exact(&mut payload[start..]).await?;
+            }
+            if len < MAX_PACKET_LEN {
+                break;
+            }
+        }
+        Ok(Some(payload))
+    }
+
+    pub async fn write_packet(&mut self, data: &[u8]) -> Result<()> {
+        let mut offset = 0;
+        loop {
+            let chunk_len = (data.len() - offset).min(MAX_PACKET_LEN);
+            let mut hdr = [0u8; 4];
+            hdr[0] = (chunk_len & 0xff) as u8;
+            hdr[1] = ((chunk_len >> 8) & 0xff) as u8;
+            hdr[2] = ((chunk_len >> 16) & 0xff) as u8;
+            hdr[3] = self.seq;
+            self.seq = self.seq.wrapping_add(1);
+
+            self.inner.write_all(&hdr).await?;
+            if chunk_len > 0 {
+                self.inner
+                    .write_all(&data[offset..offset + chunk_len])
+                    .await?;
+            }
+            offset += chunk_len;
+            if chunk_len < MAX_PACKET_LEN {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn flush(&mut self) -> Result<()> {
+        self.inner.flush().await?;
+        Ok(())
+    }
+}
+
+pub fn build_handshake_v10(conn_id: u32, scramble: &[u8; 20]) -> Vec<u8> {
+    let mut buf = BytesMut::with_capacity(128);
+    buf.put_u8(10); // protocol version 10
+    buf.put_slice(b"8.0.36-rustsql-0.1.0\0");
+    buf.put_u32_le(conn_id);
+    buf.put_slice(&scramble[0..8]);
+    buf.put_u8(0); // filler
+    buf.put_u16_le((SERVER_CAPABILITIES & 0xffff) as u16);
+    buf.put_u8(CHARSET_UTF8MB4);
+    buf.put_u16_le(SERVER_STATUS_AUTOCOMMIT);
+    buf.put_u16_le(((SERVER_CAPABILITIES >> 16) & 0xffff) as u16);
+    buf.put_u8(21); // auth_plugin_data_len (20 + 1 NUL)
+    buf.put_slice(&[0u8; 10]); // reserved
+    buf.put_slice(&scramble[8..20]);
+    buf.put_u8(0); // NUL terminator for part 2
+    buf.put_slice(b"mysql_native_password\0");
+    buf.to_vec()
+}
+
+pub fn build_auth_switch_request(scramble: &[u8; 20]) -> Vec<u8> {
+    let mut buf = BytesMut::with_capacity(64);
+    buf.put_u8(0xfe);
+    buf.put_slice(b"mysql_native_password\0");
+    buf.put_slice(scramble);
+    buf.put_u8(0);
+    buf.to_vec()
+}
+
+pub fn build_ok_packet(
+    affected_rows: u64,
+    last_insert_id: u64,
+    status_flags: u16,
+    warnings: u16,
+) -> Vec<u8> {
+    let mut buf = BytesMut::with_capacity(32);
+    buf.put_u8(0x00);
+    put_lenenc_int(&mut buf, affected_rows);
+    put_lenenc_int(&mut buf, last_insert_id);
+    buf.put_u16_le(status_flags);
+    buf.put_u16_le(warnings);
+    buf.to_vec()
+}
+
+pub fn build_eof_packet(status_flags: u16, warnings: u16, deprecate_eof: bool) -> Vec<u8> {
+    let mut buf = BytesMut::with_capacity(16);
+    buf.put_u8(0xfe);
+    if deprecate_eof {
+        // OK-like EOF marker when CLIENT_DEPRECATE_EOF is negotiated
+        put_lenenc_int(&mut buf, 0);
+        put_lenenc_int(&mut buf, 0);
+        buf.put_u16_le(status_flags);
+        buf.put_u16_le(warnings);
+    } else {
+        buf.put_u16_le(warnings);
+        buf.put_u16_le(status_flags);
+    }
+    buf.to_vec()
+}
+
+pub fn build_err_packet(error_code: u16, sql_state: &[u8; 5], message: &str) -> Vec<u8> {
+    let mut buf = BytesMut::with_capacity(16 + message.len());
+    buf.put_u8(0xff);
+    buf.put_u16_le(error_code);
+    buf.put_u8(b'#');
+    buf.put_slice(sql_state);
+    buf.put_slice(message.as_bytes());
+    buf.to_vec()
+}
+
+pub fn mysql_type_for_column(col: &ColumnMeta) -> u8 {
+    match col.affinity {
+        ColumnAffinity::Integer => MYSQL_TYPE_LONGLONG,
+        ColumnAffinity::Real | ColumnAffinity::Numeric => MYSQL_TYPE_DOUBLE,
+        ColumnAffinity::Blob => {
+            if col.decl_type.is_empty() {
+                MYSQL_TYPE_VAR_STRING
+            } else {
+                MYSQL_TYPE_BLOB
+            }
+        }
+        ColumnAffinity::Text => MYSQL_TYPE_VAR_STRING,
+    }
+}
+
+pub fn build_column_def41(schema: &str, table: &str, col: &ColumnMeta) -> Vec<u8> {
+    let mut buf = BytesMut::with_capacity(64);
+    put_lenenc_str(&mut buf, b"def"); // catalog
+    put_lenenc_str(&mut buf, schema.as_bytes());
+    put_lenenc_str(&mut buf, table.as_bytes()); // table
+    put_lenenc_str(&mut buf, table.as_bytes()); // org_table
+    put_lenenc_str(&mut buf, col.name.as_bytes()); // name
+    put_lenenc_str(&mut buf, col.name.as_bytes()); // org_name
+    buf.put_u8(0x0c); // length of fixed-length fields
+    let col_type = mysql_type_for_column(col);
+    let charset: u16 = if col_type == MYSQL_TYPE_BLOB {
+        63 // binary
+    } else {
+        CHARSET_UTF8MB4 as u16
+    };
+    buf.put_u16_le(charset);
+    buf.put_u32_le(65535); // column_length
+    buf.put_u8(col_type);
+    let flags: u16 = if col_type == MYSQL_TYPE_BLOB {
+        0x0080 // BINARY_FLAG
+    } else {
+        0
+    };
+    buf.put_u16_le(flags);
+    buf.put_u8(if col_type == MYSQL_TYPE_DOUBLE { 31 } else { 0 }); // decimals
+    buf.put_u16_le(0); // filler
+    buf.to_vec()
+}
+
+pub fn put_lenenc_int(buf: &mut BytesMut, v: u64) {
+    if v < 251 {
+        buf.put_u8(v as u8);
+    } else if v < 65536 {
+        buf.put_u8(0xfc);
+        buf.put_u16_le(v as u16);
+    } else if v < 16_777_216 {
+        buf.put_u8(0xfd);
+        buf.put_u8((v & 0xff) as u8);
+        buf.put_u8(((v >> 8) & 0xff) as u8);
+        buf.put_u8(((v >> 16) & 0xff) as u8);
+    } else {
+        buf.put_u8(0xfe);
+        buf.put_u64_le(v);
+    }
+}
+
+pub fn put_lenenc_str(buf: &mut BytesMut, s: &[u8]) {
+    put_lenenc_int(buf, s.len() as u64);
+    buf.put_slice(s);
+}
+
+pub fn read_lenenc_int(data: &[u8], pos: &mut usize) -> Result<u64> {
+    if *pos >= data.len() {
+        return Err(RustSqlError::Protocol("unexpected EOF reading lenenc_int".into()));
+    }
+    let first = data[*pos];
+    *pos += 1;
+    match first {
+        0..=250 => Ok(first as u64),
+        0xfc => {
+            if *pos + 2 > data.len() {
+                return Err(RustSqlError::Protocol("truncated lenenc_int(2)".into()));
+            }
+            let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]) as u64;
+            *pos += 2;
+            Ok(v)
+        }
+        0xfd => {
+            if *pos + 3 > data.len() {
+                return Err(RustSqlError::Protocol("truncated lenenc_int(3)".into()));
+            }
+            let v = (data[*pos] as u64)
+                | ((data[*pos + 1] as u64) << 8)
+                | ((data[*pos + 2] as u64) << 16);
+            *pos += 3;
+            Ok(v)
+        }
+        0xfe => {
+            if *pos + 8 > data.len() {
+                return Err(RustSqlError::Protocol("truncated lenenc_int(8)".into()));
+            }
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&data[*pos..*pos + 8]);
+            *pos += 8;
+            Ok(u64::from_le_bytes(arr))
+        }
+        _ => Err(RustSqlError::Protocol(format!(
+            "invalid lenenc_int prefix 0x{first:02x}"
+        ))),
+    }
+}
+
+pub fn read_nul_str(data: &[u8], pos: &mut usize) -> Result<String> {
+    let start = *pos;
+    while *pos < data.len() && data[*pos] != 0 {
+        *pos += 1;
+    }
+    let s = String::from_utf8_lossy(&data[start..*pos]).into_owned();
+    if *pos < data.len() && data[*pos] == 0 {
+        *pos += 1;
+    }
+    Ok(s)
+}
+
+pub struct HandshakeResponse {
+    pub capabilities: u32,
+    pub username: String,
+    pub auth_response: Vec<u8>,
+    pub database: Option<String>,
+    pub auth_plugin: Option<String>,
+}
+
+pub fn parse_handshake_response41(data: &[u8]) -> Result<HandshakeResponse> {
+    if data.len() < 32 {
+        return Err(RustSqlError::Protocol(
+            "HandshakeResponse41 too short".to_string(),
+        ));
+    }
+    let capabilities = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let mut pos = 32; // skip max_packet_size(4), charset(1), reserved(23)
+    let username = read_nul_str(data, &mut pos)?;
+
+    let auth_response = if capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
+        let len = read_lenenc_int(data, &mut pos)? as usize;
+        if pos + len > data.len() {
+            return Err(RustSqlError::Protocol("truncated auth_response".into()));
+        }
+        let v = data[pos..pos + len].to_vec();
+        pos += len;
+        v
+    } else if capabilities & CLIENT_SECURE_CONNECTION != 0 {
+        if pos >= data.len() {
+            return Err(RustSqlError::Protocol("missing auth len".into()));
+        }
+        let len = data[pos] as usize;
+        pos += 1;
+        if pos + len > data.len() {
+            return Err(RustSqlError::Protocol("truncated secure auth".into()));
+        }
+        let v = data[pos..pos + len].to_vec();
+        pos += len;
+        v
+    } else {
+        read_nul_str(data, &mut pos)?.into_bytes()
+    };
+
+    let database = if capabilities & CLIENT_CONNECT_WITH_DB != 0 && pos < data.len() {
+        let db = read_nul_str(data, &mut pos)?;
+        if db.is_empty() { None } else { Some(db) }
+    } else {
+        None
+    };
+
+    let auth_plugin = if capabilities & CLIENT_PLUGIN_AUTH != 0 && pos < data.len() {
+        let p = read_nul_str(data, &mut pos)?;
+        if p.is_empty() { None } else { Some(p) }
+    } else {
+        None
+    };
+
+    Ok(HandshakeResponse {
+        capabilities,
+        username,
+        auth_response,
+        database,
+        auth_plugin,
+    })
+}

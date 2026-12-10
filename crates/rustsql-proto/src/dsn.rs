@@ -1,0 +1,145 @@
+use rustsql_common::{EngineHint, Result, RustSqlError};
+use url::Url;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsMode {
+    #[default]
+    Off,
+    Prefer,
+    Require,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dsn {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub database: String,
+    pub tls: TlsMode,
+    pub timeout_ms: u64,
+    pub engine_hint: EngineHint,
+}
+
+impl Dsn {
+    /// Parse `rustsql://[user[:password]@]host[:port][/database][?tls=...&timeout_ms=...&engine=...]`.
+    pub fn parse(input: &str) -> Result<Self> {
+        let url = Url::parse(input)
+            .map_err(|e| RustSqlError::Config(format!("invalid rustsql DSN: {e}")))?;
+
+        if url.scheme() != "rustsql" {
+            return Err(RustSqlError::Config(format!(
+                "unsupported DSN scheme '{}', expected 'rustsql'",
+                url.scheme()
+            )));
+        }
+
+        let host = url
+            .host_str()
+            .ok_or_else(|| RustSqlError::Config("DSN missing host".to_string()))?
+            .to_string();
+        let port = url.port().unwrap_or(6330);
+        let username = if url.username().is_empty() {
+            "root".to_string()
+        } else {
+            percent_decode_simple(url.username())
+        };
+        let password = url
+            .password()
+            .map(percent_decode_simple)
+            .unwrap_or_default();
+        let database = url
+            .path()
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+
+        let mut tls = TlsMode::Off;
+        let mut timeout_ms = 10_000u64;
+        let mut engine_hint = EngineHint::Auto;
+
+        for (k, v) in url.query_pairs() {
+            match k.as_ref() {
+                "tls" => {
+                    tls = match v.as_ref() {
+                        "require" | "true" | "1" => TlsMode::Require,
+                        "prefer" => TlsMode::Prefer,
+                        _ => TlsMode::Off,
+                    };
+                }
+                "timeout_ms" => {
+                    timeout_ms = v
+                        .parse()
+                        .map_err(|_| RustSqlError::Config(format!("invalid timeout_ms: {v}")))?;
+                }
+                "engine" => {
+                    engine_hint = match v.to_ascii_lowercase().as_str() {
+                        "olap" => EngineHint::Olap,
+                        "sqlite" => EngineHint::Sqlite,
+                        _ => EngineHint::Auto,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Self {
+            host,
+            port,
+            username,
+            password,
+            database,
+            tls,
+            timeout_ms,
+            engine_hint,
+        })
+    }
+
+    pub fn addr(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+fn percent_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex_str, 16)
+            {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_dsn_full() {
+        let dsn = Dsn::parse(
+            "rustsql://admin:s3cr%40t@172.16.1.1:6330/analytics?tls=require&timeout_ms=3000&engine=olap",
+        )
+        .unwrap();
+        assert_eq!(dsn.username, "admin");
+        assert_eq!(dsn.password, "s3cr@t");
+        assert_eq!(dsn.host, "172.16.1.1");
+        assert_eq!(dsn.port, 6330);
+        assert_eq!(dsn.database, "analytics");
+        assert_eq!(dsn.tls, TlsMode::Require);
+        assert_eq!(dsn.timeout_ms, 3000);
+        assert_eq!(dsn.engine_hint, EngineHint::Olap);
+    }
+}
