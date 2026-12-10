@@ -10,3 +10,6 @@ clients/node/node_modules
 *.pyc
 clients/python/.pytest_cache
 clients/go/go.sum
+clients/java/target
+clients/c/build
+clients/php/vendor

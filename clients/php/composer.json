@@ -1,0 +1,14 @@
+{
+  "name": "yuhuotech/rustsql-php",
+  "description": "Zero-dependency pure-PHP 8.0+ dual-mode PDO & SQLite3 drop-in client for RustSQL (rustsql://)",
+  "type": "library",
+  "license": "Apache-2.0",
+  "require": {
+    "php": ">=8.0"
+  },
+  "autoload": {
+    "psr-4": {
+      "RustSql\\": "src/"
+    }
+  }
+}

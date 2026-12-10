@@ -1,0 +1,473 @@
+<?php
+
+declare(strict_types=1);
+
+namespace RustSql;
+
+/**
+ * Dual-mode drop-in replacement for PHP's standard \PDO (SQLite + remote RustSQL):
+ * - `sqlite:/path/to/db`, `:memory:`, or local file path -> transparently delegates to native \PDO.
+ * - `rustsql://user:pass@host:6330/db` -> connects remotely to RustSQL over TCP/TLS.
+ */
+class PDO
+{
+    public const PARAM_BOOL = \PDO::PARAM_BOOL;
+    public const PARAM_NULL = \PDO::PARAM_NULL;
+    public const PARAM_INT = \PDO::PARAM_INT;
+    public const PARAM_STR = \PDO::PARAM_STR;
+    public const PARAM_LOB = \PDO::PARAM_LOB;
+
+    public const FETCH_DEFAULT = 0;
+    public const FETCH_ASSOC = \PDO::FETCH_ASSOC;
+    public const FETCH_NUM = \PDO::FETCH_NUM;
+    public const FETCH_BOTH = \PDO::FETCH_BOTH;
+    public const FETCH_OBJ = \PDO::FETCH_OBJ;
+    public const FETCH_BOUND = \PDO::FETCH_BOUND;
+    public const FETCH_COLUMN = \PDO::FETCH_COLUMN;
+    public const FETCH_CLASS = \PDO::FETCH_CLASS;
+    public const FETCH_INTO = \PDO::FETCH_INTO;
+    public const FETCH_FUNC = \PDO::FETCH_FUNC;
+    public const FETCH_GROUP = \PDO::FETCH_GROUP;
+    public const FETCH_UNIQUE = \PDO::FETCH_UNIQUE;
+    public const FETCH_KEY_PAIR = \PDO::FETCH_KEY_PAIR;
+
+    public const ATTR_AUTOCOMMIT = \PDO::ATTR_AUTOCOMMIT;
+    public const ATTR_CASE = \PDO::ATTR_CASE;
+    public const ATTR_CLIENT_VERSION = \PDO::ATTR_CLIENT_VERSION;
+    public const ATTR_CONNECTION_STATUS = \PDO::ATTR_CONNECTION_STATUS;
+    public const ATTR_DEFAULT_FETCH_MODE = \PDO::ATTR_DEFAULT_FETCH_MODE;
+    public const ATTR_DRIVER_NAME = \PDO::ATTR_DRIVER_NAME;
+    public const ATTR_ERRMODE = \PDO::ATTR_ERRMODE;
+    public const ATTR_ORACLE_NULLS = \PDO::ATTR_ORACLE_NULLS;
+    public const ATTR_PERSISTENT = \PDO::ATTR_PERSISTENT;
+    public const ATTR_SERVER_VERSION = \PDO::ATTR_SERVER_VERSION;
+    public const ATTR_STRINGIFY_FETCHES = \PDO::ATTR_STRINGIFY_FETCHES;
+    public const ATTR_TIMEOUT = \PDO::ATTR_TIMEOUT;
+
+    public const ERRMODE_SILENT = \PDO::ERRMODE_SILENT;
+    public const ERRMODE_WARNING = \PDO::ERRMODE_WARNING;
+    public const ERRMODE_EXCEPTION = \PDO::ERRMODE_EXCEPTION;
+
+    public const CASE_NATURAL = \PDO::CASE_NATURAL;
+    public const CASE_LOWER = \PDO::CASE_LOWER;
+    public const CASE_UPPER = \PDO::CASE_UPPER;
+
+    private bool $isRemote;
+    private ?\PDO $localPdo = null;
+    private ?WireClient $wire = null;
+    /** @var array<int, mixed> */
+    private array $attributes = [
+        self::ATTR_ERRMODE => self::ERRMODE_EXCEPTION,
+        self::ATTR_DEFAULT_FETCH_MODE => self::FETCH_BOTH,
+        self::ATTR_CASE => self::CASE_NATURAL,
+        self::ATTR_STRINGIFY_FETCHES => false,
+        self::ATTR_AUTOCOMMIT => true,
+    ];
+    /** @var array{0: string, 1: int|null, 2: string|null} */
+    private array $lastErrorInfo = ['00000', null, null];
+
+    /**
+     * @param array<int|string, mixed>|null $options
+     */
+    public function __construct(
+        string $dsn,
+        ?string $username = null,
+        ?string $password = null,
+        ?array $options = null
+    ) {
+        $opts = $options ?? [];
+        foreach ($opts as $k => $v) {
+            if (is_int($k)) {
+                $this->attributes[$k] = $v;
+            }
+        }
+
+        if (str_starts_with($dsn, 'rustsql://') || str_starts_with($dsn, 'rustsql:')) {
+            $this->isRemote = true;
+            $wireOpts = [];
+            if (isset($opts[self::ATTR_TIMEOUT])) {
+                $wireOpts['timeout'] = $opts[self::ATTR_TIMEOUT];
+            }
+            if (isset($opts['tls'])) {
+                $wireOpts['tls'] = $opts['tls'];
+            }
+            if (isset($opts['ca_pem'])) {
+                $wireOpts['ca_pem'] = $opts['ca_pem'];
+            }
+            $this->wire = new WireClient($dsn, $username, $password, $wireOpts);
+        } else {
+            $this->isRemote = false;
+            $localDsn = str_contains($dsn, ':') && !str_starts_with($dsn, ':memory:')
+                ? $dsn
+                : 'sqlite:' . $dsn;
+            $pdoOpts = [];
+            foreach ($opts as $k => $v) {
+                if (is_int($k)) {
+                    $pdoOpts[$k] = $v;
+                }
+            }
+            if (!isset($pdoOpts[\PDO::ATTR_ERRMODE])) {
+                $pdoOpts[\PDO::ATTR_ERRMODE] = \PDO::ERRMODE_EXCEPTION;
+            }
+            $this->localPdo = new \PDO($localDsn, $username, $password, $pdoOpts);
+        }
+    }
+
+    /**
+     * @param array<int|string, mixed>|null $options
+     */
+    public static function connect(
+        string $dsn,
+        ?string $username = null,
+        ?string $password = null,
+        ?array $options = null
+    ): self {
+        return new self($dsn, $username, $password, $options);
+    }
+
+    public function isRemote(): bool
+    {
+        return $this->isRemote;
+    }
+
+    /** @internal */
+    public function wire(): WireClient
+    {
+        if ($this->wire === null) {
+            throw new Exception('Not a remote RustSQL connection');
+        }
+        return $this->wire;
+    }
+
+    /**
+     * @param array<int, mixed> $options
+     */
+    public function prepare(string $query, array $options = []): PDOStatement|false
+    {
+        try {
+            $this->clearError();
+            if (!$this->isRemote) {
+                assert($this->localPdo !== null);
+                $stmt = $this->localPdo->prepare($query, $options);
+                return $stmt === false ? false : new PDOStatement($this, $query, $stmt, null);
+            }
+            assert($this->wire !== null);
+            $prep = $this->wire->prepare($query);
+            return new PDOStatement($this, $query, null, $prep['stmtId']);
+        } catch (\Throwable $e) {
+            return $this->handleError($e, false);
+        }
+    }
+
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false
+    {
+        try {
+            $this->clearError();
+            if (!$this->isRemote) {
+                assert($this->localPdo !== null);
+                $stmt = $fetchMode === null
+                    ? $this->localPdo->query($query)
+                    : $this->localPdo->query($query, $fetchMode, ...$fetchModeArgs);
+                return $stmt === false ? false : new PDOStatement($this, $query, $stmt, null);
+            }
+            assert($this->wire !== null);
+            $res = $this->wire->query($query, null);
+            $stmt = new PDOStatement($this, $query, null, null, $res);
+            if ($fetchMode !== null) {
+                $stmt->setFetchMode($fetchMode, ...$fetchModeArgs);
+            }
+            return $stmt;
+        } catch (\Throwable $e) {
+            return $this->handleError($e, false);
+        }
+    }
+
+    public function exec(string $statement): int|false
+    {
+        try {
+            $this->clearError();
+            if (!$this->isRemote) {
+                assert($this->localPdo !== null);
+                return $this->localPdo->exec($statement);
+            }
+            assert($this->wire !== null);
+            $res = $this->wire->query($statement, null);
+            return $res['rowsAffected'];
+        } catch (\Throwable $e) {
+            return $this->handleError($e, false);
+        }
+    }
+
+    public function beginTransaction(): bool
+    {
+        try {
+            $this->clearError();
+            if (!$this->isRemote) {
+                assert($this->localPdo !== null);
+                return $this->localPdo->beginTransaction();
+            }
+            assert($this->wire !== null);
+            if ($this->wire->inTransaction) {
+                throw new Exception('There is already an active transaction');
+            }
+            $this->wire->query('BEGIN', null, 2);
+            return true;
+        } catch (\Throwable $e) {
+            return $this->handleError($e, false);
+        }
+    }
+
+    public function commit(): bool
+    {
+        try {
+            $this->clearError();
+            if (!$this->isRemote) {
+                assert($this->localPdo !== null);
+                return $this->localPdo->commit();
+            }
+            assert($this->wire !== null);
+            if (!$this->wire->inTransaction) {
+                throw new Exception('There is no active transaction');
+            }
+            $this->wire->query('COMMIT', null, 2);
+            return true;
+        } catch (\Throwable $e) {
+            return $this->handleError($e, false);
+        }
+    }
+
+    public function rollBack(): bool
+    {
+        try {
+            $this->clearError();
+            if (!$this->isRemote) {
+                assert($this->localPdo !== null);
+                return $this->localPdo->rollBack();
+            }
+            assert($this->wire !== null);
+            if (!$this->wire->inTransaction) {
+                throw new Exception('There is no active transaction');
+            }
+            $this->wire->query('ROLLBACK', null, 2);
+            return true;
+        } catch (\Throwable $e) {
+            return $this->handleError($e, false);
+        }
+    }
+
+    public function inTransaction(): bool
+    {
+        if (!$this->isRemote) {
+            assert($this->localPdo !== null);
+            return $this->localPdo->inTransaction();
+        }
+        assert($this->wire !== null);
+        return $this->wire->inTransaction;
+    }
+
+    public function lastInsertId(?string $name = null): string|false
+    {
+        if (!$this->isRemote) {
+            assert($this->localPdo !== null);
+            return $this->localPdo->lastInsertId($name);
+        }
+        assert($this->wire !== null);
+        return (string)$this->wire->lastInsertRowid;
+    }
+
+    public function quote(string $string, int $type = self::PARAM_STR): string|false
+    {
+        if (!$this->isRemote) {
+            assert($this->localPdo !== null);
+            return $this->localPdo->quote($string, $type);
+        }
+        if ($type === self::PARAM_INT) {
+            return (string)(int)$string;
+        }
+        return "'" . str_replace("'", "''", $string) . "'";
+    }
+
+    public function errorCode(): ?string
+    {
+        if (!$this->isRemote) {
+            assert($this->localPdo !== null);
+            return $this->localPdo->errorCode();
+        }
+        return $this->lastErrorInfo[0];
+    }
+
+    /**
+     * @return array{0: string, 1: int|null, 2: string|null}
+     */
+    public function errorInfo(): array
+    {
+        if (!$this->isRemote) {
+            assert($this->localPdo !== null);
+            /** @var array{0: string, 1: int|null, 2: string|null} */
+            return $this->localPdo->errorInfo();
+        }
+        return $this->lastErrorInfo;
+    }
+
+    public function getAttribute(int $attribute): mixed
+    {
+        if (!$this->isRemote) {
+            assert($this->localPdo !== null);
+            return $this->localPdo->getAttribute($attribute);
+        }
+        return match ($attribute) {
+            self::ATTR_DRIVER_NAME => 'rustsql',
+            self::ATTR_SERVER_VERSION => '0.1.0',
+            self::ATTR_CLIENT_VERSION => 'rustsql-php/0.1.0',
+            self::ATTR_CONNECTION_STATUS => $this->wire && !$this->wire->isClosed() ? 'connected' : 'closed',
+            default => $this->attributes[$attribute] ?? null,
+        };
+    }
+
+    public function setAttribute(int $attribute, mixed $value): bool
+    {
+        $this->attributes[$attribute] = $value;
+        if (!$this->isRemote) {
+            assert($this->localPdo !== null);
+            return $this->localPdo->setAttribute($attribute, $value);
+        }
+        return true;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    public static function getAvailableDrivers(): array
+    {
+        $drivers = class_exists(\PDO::class) ? \PDO::getAvailableDrivers() : [];
+        if (!in_array('rustsql', $drivers, true)) {
+            $drivers[] = 'rustsql';
+        }
+        return $drivers;
+    }
+
+    // --- Extended RustSQL helpers ---
+
+    public function ping(): bool
+    {
+        if (!$this->isRemote) {
+            assert($this->localPdo !== null);
+            $this->localPdo->query('SELECT 1');
+            return true;
+        }
+        assert($this->wire !== null);
+        $this->wire->ping();
+        return true;
+    }
+
+    public function useDatabase(string $database): void
+    {
+        if (!$this->isRemote) {
+            throw new Exception('useDatabase() is only supported for remote rustsql:// connections');
+        }
+        assert($this->wire !== null);
+        $this->wire->useDatabase($database);
+    }
+
+    public function serialize(): string
+    {
+        if (!$this->isRemote) {
+            throw new Exception('serialize() in local PDO mode requires RustSql\\SQLite3 or a file-backed DB');
+        }
+        assert($this->wire !== null);
+        return $this->wire->dumpDatabase();
+    }
+
+    public function backup(string $destPath): int
+    {
+        if (!$this->isRemote) {
+            assert($this->localPdo !== null);
+            $escaped = str_replace("'", "''", $destPath);
+            $this->localPdo->exec("VACUUM INTO '{$escaped}'");
+            $sz = @filesize($destPath);
+            return $sz === false ? 0 : $sz;
+        }
+        assert($this->wire !== null);
+        return $this->wire->backup($destPath);
+    }
+
+    public function lastEngine(): string
+    {
+        return $this->isRemote && $this->wire !== null ? $this->wire->lastEngine : 'SQLITE';
+    }
+
+    public function lastElapsedUs(): int
+    {
+        return $this->isRemote && $this->wire !== null ? $this->wire->lastElapsedUs : 0;
+    }
+
+    public function close(): void
+    {
+        if ($this->wire !== null) {
+            $this->wire->close();
+        }
+        $this->localPdo = null;
+    }
+
+    // --- Local-only SQLite UDF hooks (delegated natively in local mode, explicit error remotely) ---
+
+    public function sqliteCreateFunction(string $functionName, callable $callback, int $numArgs = -1, int $flags = 0): bool
+    {
+        if (!$this->isRemote && $this->localPdo !== null) {
+            return $this->localPdo->sqliteCreateFunction($functionName, $callback, $numArgs, $flags);
+        }
+        throw new Exception("sqliteCreateFunction('{$functionName}') requires local SQLite; in-process PHP callbacks cannot run on a remote RustSQL server");
+    }
+
+    public function sqliteCreateAggregate(string $functionName, callable $stepFunc, callable $finalizeFunc, int $numArgs = -1): bool
+    {
+        if (!$this->isRemote && $this->localPdo !== null) {
+            return $this->localPdo->sqliteCreateAggregate($functionName, $stepFunc, $finalizeFunc, $numArgs);
+        }
+        throw new Exception("sqliteCreateAggregate('{$functionName}') requires local SQLite");
+    }
+
+    public function sqliteCreateCollation(string $name, callable $callback): bool
+    {
+        if (!$this->isRemote && $this->localPdo !== null) {
+            return $this->localPdo->sqliteCreateCollation($name, $callback);
+        }
+        throw new Exception("sqliteCreateCollation('{$name}') requires local SQLite");
+    }
+
+    /** @internal */
+    public function clearError(): void
+    {
+        $this->lastErrorInfo = ['00000', null, null];
+    }
+
+    /**
+     * @template T
+     * @param T $fallback
+     * @return T
+     * @internal
+     */
+    public function handleError(\Throwable $e, mixed $fallback): mixed
+    {
+        if ($e instanceof Exception) {
+            $this->lastErrorInfo = [$e->errorInfo[0] ?? 'HY000', $e->sqliteCode ?: $e->rustsqlCode, $e->getMessage()];
+        } elseif ($e instanceof \PDOException) {
+            $this->lastErrorInfo = [
+                (string)($e->errorInfo[0] ?? 'HY000'),
+                isset($e->errorInfo[1]) ? (int)$e->errorInfo[1] : null,
+                (string)($e->errorInfo[2] ?? $e->getMessage()),
+            ];
+        } else {
+            $this->lastErrorInfo = ['HY000', 1, $e->getMessage()];
+        }
+
+        $mode = $this->attributes[self::ATTR_ERRMODE] ?? self::ERRMODE_EXCEPTION;
+        if ($mode === self::ERRMODE_EXCEPTION) {
+            throw $e;
+        }
+        if ($mode === self::ERRMODE_WARNING) {
+            trigger_error($e->getMessage(), E_USER_WARNING);
+        }
+        return $fallback;
+    }
+}

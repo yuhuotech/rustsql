@@ -1,0 +1,386 @@
+#ifndef RUSTSQL_HPP
+#define RUSTSQL_HPP
+
+#include "rustsql.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <variant>
+#include <vector>
+
+namespace rustsql {
+
+class Error : public std::runtime_error {
+public:
+    Error(int code, const std::string &msg) : std::runtime_error(msg), code_(code) {}
+    int code() const noexcept { return code_; }
+private:
+    int code_;
+};
+
+using Value = std::variant<std::monostate, int64_t, double, std::string, std::vector<uint8_t>>;
+
+class Row {
+public:
+    Row(std::vector<std::string> cols, std::vector<Value> vals)
+        : cols_(std::move(cols)), vals_(std::move(vals)) {}
+
+    size_t size() const noexcept { return vals_.size(); }
+    const std::vector<std::string> &columns() const noexcept { return cols_; }
+    const Value &operator[](size_t idx) const { return vals_.at(idx); }
+
+    bool is_null(size_t idx) const {
+        return std::holds_alternative<std::monostate>(vals_.at(idx));
+    }
+
+    template <typename T>
+    T get(size_t idx) const {
+        const Value &v = vals_.at(idx);
+        if constexpr (std::is_same_v<T, Value>) {
+            return v;
+        } else if constexpr (std::is_same_v<T, int64_t>) {
+            if (auto *p = std::get_if<int64_t>(&v)) return *p;
+            if (auto *p = std::get_if<double>(&v)) return static_cast<int64_t>(*p);
+            throw Error(RUSTSQL_ERROR, "column is not INTEGER");
+        } else if constexpr (std::is_same_v<T, int>) {
+            return static_cast<int>(get<int64_t>(idx));
+        } else if constexpr (std::is_same_v<T, bool>) {
+            return get<int64_t>(idx) != 0;
+        } else if constexpr (std::is_same_v<T, double>) {
+            if (auto *p = std::get_if<double>(&v)) return *p;
+            if (auto *p = std::get_if<int64_t>(&v)) return static_cast<double>(*p);
+            throw Error(RUSTSQL_ERROR, "column is not REAL");
+        } else if constexpr (std::is_same_v<T, std::string>) {
+            if (auto *p = std::get_if<std::string>(&v)) return *p;
+            throw Error(RUSTSQL_ERROR, "column is not TEXT");
+        } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+            if (auto *p = std::get_if<std::vector<uint8_t>>(&v)) return *p;
+            if (auto *p = std::get_if<std::string>(&v)) return std::vector<uint8_t>(p->begin(), p->end());
+            throw Error(RUSTSQL_ERROR, "column is not BLOB");
+        } else {
+            static_assert(!std::is_same_v<T, T>, "Unsupported Row::get<T> type");
+        }
+    }
+
+    template <typename T>
+    std::optional<T> get_optional(size_t idx) const {
+        if (is_null(idx)) return std::nullopt;
+        return get<T>(idx);
+    }
+
+    size_t find_column(std::string_view name) const {
+        for (size_t i = 0; i < cols_.size(); ++i) {
+            if (cols_[i] == name) return i;
+        }
+        auto lower = [](std::string_view s) {
+            std::string out(s);
+            std::transform(out.begin(), out.end(), out.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return out;
+        };
+        std::string target = lower(name);
+        for (size_t i = 0; i < cols_.size(); ++i) {
+            if (lower(cols_[i]) == target) return i;
+        }
+        throw Error(RUSTSQL_ERROR, "column not found: " + std::string(name));
+    }
+
+    template <typename T>
+    T get(std::string_view name) const {
+        return get<T>(find_column(name));
+    }
+
+private:
+    std::vector<std::string> cols_;
+    std::vector<Value> vals_;
+};
+
+class Statement {
+public:
+    Statement(rustsql_conn *conn, rustsql_stmt *stmt) : conn_(conn), stmt_(stmt) {}
+    ~Statement() { if (stmt_) rustsql_finalize(stmt_); }
+
+    Statement(const Statement &) = delete;
+    Statement &operator=(const Statement &) = delete;
+    Statement(Statement &&o) noexcept : conn_(o.conn_), stmt_(o.stmt_) { o.stmt_ = nullptr; }
+    Statement &operator=(Statement &&o) noexcept {
+        if (this != &o) {
+            if (stmt_) rustsql_finalize(stmt_);
+            conn_ = o.conn_;
+            stmt_ = o.stmt_;
+            o.stmt_ = nullptr;
+        }
+        return *this;
+    }
+
+    Statement &set_hint(int hint) {
+        check(rustsql_stmt_set_hint(stmt_, hint));
+        return *this;
+    }
+
+    int parameter_count() const { return rustsql_bind_parameter_count(stmt_); }
+    Statement &clear_bindings() { check(rustsql_clear_bindings(stmt_)); return *this; }
+    Statement &reset() { check(rustsql_reset(stmt_)); return *this; }
+
+    Statement &bind(int idx, std::nullptr_t) { check(rustsql_bind_null(stmt_, idx)); return *this; }
+    Statement &bind(int idx, int64_t v)      { check(rustsql_bind_int64(stmt_, idx, v)); return *this; }
+    Statement &bind(int idx, int v)          { check(rustsql_bind_int64(stmt_, idx, static_cast<int64_t>(v))); return *this; }
+    Statement &bind(int idx, bool v)         { check(rustsql_bind_int64(stmt_, idx, v ? 1 : 0)); return *this; }
+    Statement &bind(int idx, double v)       { check(rustsql_bind_double(stmt_, idx, v)); return *this; }
+    Statement &bind(int idx, const char *v)  { check(rustsql_bind_text(stmt_, idx, v, -1)); return *this; }
+    Statement &bind(int idx, std::string_view v) {
+        check(rustsql_bind_text(stmt_, idx, v.data(), static_cast<int>(v.size())));
+        return *this;
+    }
+    Statement &bind(int idx, const std::vector<uint8_t> &v) {
+        check(rustsql_bind_blob(stmt_, idx, v.data(), static_cast<int>(v.size())));
+        return *this;
+    }
+    template <typename T>
+    Statement &bind(int idx, const std::optional<T> &opt) {
+        return opt.has_value() ? bind(idx, *opt) : bind(idx, nullptr);
+    }
+
+    Statement &bind(const std::string &name, std::nullptr_t) { check(rustsql_bind_named_null(stmt_, name.c_str())); return *this; }
+    Statement &bind(const std::string &name, int64_t v)      { check(rustsql_bind_named_int64(stmt_, name.c_str(), v)); return *this; }
+    Statement &bind(const std::string &name, int v)          { check(rustsql_bind_named_int64(stmt_, name.c_str(), static_cast<int64_t>(v))); return *this; }
+    Statement &bind(const std::string &name, double v)       { check(rustsql_bind_named_double(stmt_, name.c_str(), v)); return *this; }
+    Statement &bind(const std::string &name, std::string_view v) {
+        check(rustsql_bind_named_text(stmt_, name.c_str(), v.data(), static_cast<int>(v.size())));
+        return *this;
+    }
+    Statement &bind(const std::string &name, const std::vector<uint8_t> &v) {
+        check(rustsql_bind_named_blob(stmt_, name.c_str(), v.data(), static_cast<int>(v.size())));
+        return *this;
+    }
+
+    bool step() {
+        int rc = rustsql_step(stmt_);
+        if (rc == RUSTSQL_ROW) return true;
+        if (rc == RUSTSQL_DONE) return false;
+        throw Error(rc, rustsql_errmsg(conn_));
+    }
+
+    int64_t execute() {
+        (void)step();
+        return rustsql_changes(conn_);
+    }
+
+    std::vector<Row> query_all() {
+        std::vector<Row> out;
+        while (step()) {
+            int n = rustsql_column_count(stmt_);
+            std::vector<std::string> cols;
+            std::vector<Value> vals;
+            cols.reserve(static_cast<size_t>(n));
+            vals.reserve(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) {
+                const char *cname = rustsql_column_name(stmt_, i);
+                cols.emplace_back(cname ? cname : "");
+                switch (rustsql_column_type(stmt_, i)) {
+                    case RUSTSQL_INTEGER:
+                        vals.emplace_back(rustsql_column_int64(stmt_, i));
+                        break;
+                    case RUSTSQL_FLOAT:
+                        vals.emplace_back(rustsql_column_double(stmt_, i));
+                        break;
+                    case RUSTSQL_TEXT: {
+                        const char *t = rustsql_column_text(stmt_, i);
+                        int len = rustsql_column_bytes(stmt_, i);
+                        vals.emplace_back(std::string(t ? t : "", static_cast<size_t>(len)));
+                        break;
+                    }
+                    case RUSTSQL_BLOB: {
+                        const uint8_t *b = static_cast<const uint8_t *>(rustsql_column_blob(stmt_, i));
+                        int len = rustsql_column_bytes(stmt_, i);
+                        vals.emplace_back(std::vector<uint8_t>(b, b + len));
+                        break;
+                    }
+                    default:
+                        vals.emplace_back(std::monostate{});
+                        break;
+                }
+            }
+            out.emplace_back(std::move(cols), std::move(vals));
+        }
+        return out;
+    }
+
+    int column_count() const { return rustsql_column_count(stmt_); }
+    std::string column_name(int col) const { const char *s = rustsql_column_name(stmt_, col); return s ? s : ""; }
+    std::string column_decltype(int col) const { const char *s = rustsql_column_decltype(stmt_, col); return s ? s : ""; }
+
+private:
+    void check(int rc) const {
+        if (rc != RUSTSQL_OK) throw Error(rc, rustsql_errmsg(conn_));
+    }
+
+    rustsql_conn *conn_;
+    rustsql_stmt *stmt_;
+};
+
+class Connection;
+
+class Savepoint {
+public:
+    Savepoint(rustsql_conn *conn, std::string name) : conn_(conn), name_(std::move(name)), active_(true) {
+        int rc = rustsql_savepoint(conn_, name_.c_str());
+        if (rc != RUSTSQL_OK) {
+            active_ = false;
+            throw Error(rc, rustsql_errmsg(conn_));
+        }
+    }
+    ~Savepoint() {
+        if (active_) {
+            (void)rustsql_rollback_to_savepoint(conn_, name_.c_str());
+            (void)rustsql_release_savepoint(conn_, name_.c_str());
+        }
+    }
+    Savepoint(const Savepoint &) = delete;
+    Savepoint &operator=(const Savepoint &) = delete;
+
+    void commit() {
+        if (!active_) return;
+        active_ = false;
+        int rc = rustsql_release_savepoint(conn_, name_.c_str());
+        if (rc != RUSTSQL_OK) throw Error(rc, rustsql_errmsg(conn_));
+    }
+    void rollback() {
+        if (!active_) return;
+        active_ = false;
+        int rc = rustsql_rollback_to_savepoint(conn_, name_.c_str());
+        (void)rustsql_release_savepoint(conn_, name_.c_str());
+        if (rc != RUSTSQL_OK) throw Error(rc, rustsql_errmsg(conn_));
+    }
+private:
+    rustsql_conn *conn_;
+    std::string name_;
+    bool active_;
+};
+
+class Transaction {
+public:
+    Transaction(rustsql_conn *conn, bool immediate) : conn_(conn), active_(true) {
+        int rc = immediate ? rustsql_begin_immediate(conn_) : rustsql_begin(conn_);
+        if (rc != RUSTSQL_OK) {
+            active_ = false;
+            throw Error(rc, rustsql_errmsg(conn_));
+        }
+    }
+    ~Transaction() {
+        if (active_) (void)rustsql_rollback(conn_);
+    }
+    Transaction(const Transaction &) = delete;
+    Transaction &operator=(const Transaction &) = delete;
+
+    Savepoint savepoint(std::string name) { return Savepoint(conn_, std::move(name)); }
+
+    void commit() {
+        if (!active_) return;
+        active_ = false;
+        int rc = rustsql_commit(conn_);
+        if (rc != RUSTSQL_OK) throw Error(rc, rustsql_errmsg(conn_));
+    }
+    void rollback() {
+        if (!active_) return;
+        active_ = false;
+        int rc = rustsql_rollback(conn_);
+        if (rc != RUSTSQL_OK) throw Error(rc, rustsql_errmsg(conn_));
+    }
+private:
+    rustsql_conn *conn_;
+    bool active_;
+};
+
+class Connection {
+public:
+    explicit Connection(const std::string &dsn) {
+        int rc = rustsql_open(dsn.c_str(), &conn_);
+        if (rc != RUSTSQL_OK) throw Error(rc, "rustsql_open failed for " + dsn);
+    }
+
+    Connection(const std::string &dsn, const std::string &ca_pem_path, bool verify_peer = true) {
+        int rc = rustsql_open_tls(
+            dsn.c_str(),
+            ca_pem_path.empty() ? nullptr : ca_pem_path.c_str(),
+            verify_peer ? 1 : 0,
+            &conn_
+        );
+        if (rc != RUSTSQL_OK) throw Error(rc, "rustsql_open_tls failed for " + dsn);
+    }
+
+    ~Connection() { if (conn_) rustsql_close(conn_); }
+
+    Connection(const Connection &) = delete;
+    Connection &operator=(const Connection &) = delete;
+    Connection(Connection &&o) noexcept : conn_(o.conn_) { o.conn_ = nullptr; }
+    Connection &operator=(Connection &&o) noexcept {
+        if (this != &o) {
+            if (conn_) rustsql_close(conn_);
+            conn_ = o.conn_;
+            o.conn_ = nullptr;
+        }
+        return *this;
+    }
+
+    void ping() { check(rustsql_ping(conn_)); }
+    void use_database(const std::string &db) { check(rustsql_use_database(conn_, db.c_str())); }
+
+    int64_t exec(const std::string &sql) {
+        int64_t affected = 0;
+        check(rustsql_exec(conn_, sql.c_str(), &affected, nullptr));
+        return affected;
+    }
+
+    Statement prepare(const std::string &sql) {
+        rustsql_stmt *s = nullptr;
+        check(rustsql_prepare(conn_, sql.c_str(), &s));
+        return Statement(conn_, s);
+    }
+
+    std::vector<Row> query(const std::string &sql) {
+        return prepare(sql).query_all();
+    }
+
+    Transaction begin()           { return Transaction(conn_, false); }
+    Transaction begin_immediate() { return Transaction(conn_, true); }
+
+    std::vector<uint8_t> serialize() {
+        uint8_t *raw = nullptr;
+        size_t len = 0;
+        check(rustsql_serialize(conn_, &raw, &len));
+        std::vector<uint8_t> out(raw, raw + len);
+        rustsql_free(raw);
+        return out;
+    }
+
+    void backup(const std::string &dest_path) {
+        check(rustsql_backup(conn_, dest_path.c_str()));
+    }
+
+    uint64_t    session_id() const       { return rustsql_session_id(conn_); }
+    std::string database() const         { return rustsql_database(conn_); }
+    std::string last_engine() const      { return rustsql_last_engine(conn_); }
+    uint64_t    last_elapsed_us() const  { return rustsql_last_elapsed_us(conn_); }
+    int64_t     changes() const          { return rustsql_changes(conn_); }
+    int64_t     last_insert_rowid() const { return rustsql_last_insert_rowid(conn_); }
+    bool        in_transaction() const   { return rustsql_in_transaction(conn_) != 0; }
+    rustsql_conn *raw() const noexcept   { return conn_; }
+
+private:
+    void check(int rc) const {
+        if (rc != RUSTSQL_OK) throw Error(rc, rustsql_errmsg(conn_));
+    }
+
+    rustsql_conn *conn_ = nullptr;
+};
+
+} // namespace rustsql
+
+#endif // RUSTSQL_HPP

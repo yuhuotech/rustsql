@@ -48,14 +48,14 @@ SQLite 在本地开发与中小型项目中极其优雅，但一旦进入生产�
 - **双协议 + 多语言零依赖 SDK**
   - 原生二进制协议：`rustsql://user:pass@host:6330/db`（固定 8 字节帧头、HMAC-SHA256 挑战认证、Zstd 可选压缩、无损传输 SQLite 5 大存储类型）。
   - MySQL 兼容端口（默认 `:3307`）：兼容 MySQL 8 认证、`COM_QUERY` 与二进制预处理语句、`SHOW`/`DESCRIBE` 翻译与**虚拟 `information_schema` 视图**。
-  - 内置零三方依赖的多语言客户端：**Node.js**（100% 平替 `better-sqlite3` 与 `node:sqlite` + 异步客户端）、**Python**（100% 平替标准库 `sqlite3` / DB-API 2.0）、**Go**（全量 `database/sql/driver` 接口）、**Rust**（原生异步客户端 + 连接池 + RAII 事务/Savepoint + TLS + 在线备份）。
+  - 内置零三方依赖的 **7 语言** 原生客户端：**Node.js**（100% 平替 `better-sqlite3` & `node:sqlite` + 异步）、**Python**（100% 平替标准库 `sqlite3`）、**Go**（全量 `database/sql/driver`）、**Rust**（异步 SDK + 连接池 + RAII 事务/Savepoint）、**Java**（JDBC 4.3 + `DataSource`）、**PHP**（PDO & `SQLite3` 双模式平替）、**C / C++**（纯 C11 + C++17 RAII + `sqlite3` C API 双模式平替）。
 
 ---
 
 ## 系统架构
 
 ```text
-   [ Go / Python / Node / Rust 应用 ]        [ Navicat / DBeaver / DataGrip / mysql CLI ]
+[ Go / Python / Node / Rust / Java / PHP / C++ 应用 ]   [ Navicat / DBeaver / DataGrip / mysql CLI ]
                    │                                              │
      rustsql://user:pass@host:6330/db                  MySQL Wire Protocol :3307
                    └──────────────────────┬───────────────────────┘
@@ -192,6 +192,9 @@ OPTIMIZE TABLE orders;                  -- 手动触发列存立即刷盘与 Com
 | **Python** (`clients/python`) | 标准库 `sqlite3`（PEP 249 DB-API 2.0） | ✅ 本地路径走标准库 `sqlite3`，`rustsql://` 走远程 | ✅ `with conn:`、隐式事务、`in_transaction`、`isolation_level`、`autocommit` | ✅ `Cursor` 迭代、`Row` 大小写无关取值、`executemany`/`executescript`/`text_factory` | ✅ `serialize()` / `backup()` / `iterdump()` | ✅ `ssl` | **SQL 与常规 API 100% 兼容**（异常类直接复用 `sqlite3.*`，本地模式 100%，远程仅不支持进程内 Python 回调扩展） |
 | **Go** (`clients/go`) | 标准库 `database/sql` + 全部 `database/sql/driver` 可选接口 | ⚪ 通过 `sql.Open("rustsql", dsn)` 一行切换驱动（兼容 `sqlx`/`GORM`/`ent`） | ✅ `Begin` / `BeginTx`（含 `ReadOnly` & 隔离级别）+ 连接池 `ResetSession` 自动清理 | ✅ `PrepareContext`、`sql.Named`、全数值与 `driver.Valuer`、`ColumnTypes()` (`DatabaseTypeName`/`ScanType`/`Nullable`) | ✅ `conn.Raw()` → `Serialize()` / `Backup()` | ✅ `crypto/tls` + `WithTLSConfig` | **标准 `database/sql/driver` 100% 兼容**（含编译期 24 项接口断言与结构化 `*rustsql.Error`） |
 | **Rust** (`crates/rustsql-client`) | 异步原生 SDK（贴合 `rusqlite` / `sqlx` 习惯） | ⚪ 专注零 C 依赖纯 Rust 远程客户端与连接池 | ✅ RAII `Transaction` & 嵌套 `Savepoint`（未提交 Drop 自动确定性 `ROLLBACK`） | ✅ `params![]`、`Row` + `FromSqlValue`、`query_row`/`query_optional`/`query_map`/`query_scalar`/`execute_batch` | ✅ `serialize()` / `backup()` | ✅ `tokio-rustls` (`connect_with_ca_pem` / 自定义 `ClientConfig`) | **全功能原生异步客户端 100% 完备**（含 Zstd 帧压缩与连接池健康复位） |
+| **Java** (`clients/java`) | 标准 JDBC 4.3 (`java.sql.*` / `javax.sql.DataSource`，兼容 Spring / MyBatis / Hibernate / HikariCP) | ⚪ `DriverManager` SPI 自动发现，`jdbc:sqlite:...` 改 `jdbc:rustsql://...` 即可切换 | ✅ `setAutoCommit(false)`、`commit`/`rollback`、命名与匿名 `Savepoint` | ✅ `PreparedStatement` + `executeBatch` + `getGeneratedKeys()` + `ResultSetMetaData` + 实时 `DatabaseMetaData` | ✅ `conn.unwrap()` → `serialize()` / `backup()` | ✅ `javax.net.ssl` (`ca_pem` / 自定义 `SSLContext`) | **标准 JDBC 4.3 核心生态 100% 兼容**（纯 JDK 11+，零第三方 JAR 依赖） |
+| **PHP** (`clients/php`) | 标准 `PDO` / `PDOStatement` + 原生 `SQLite3` 扩展（纯 PHP 8.0+，无需编译 C 扩展） | ✅ 本地路径走内置 `\PDO` / `\SQLite3`，`rustsql://` 自动走远程 | ✅ `beginTransaction`/`commit`/`rollBack`/`inTransaction` + `PDOException` 互通 | ✅ `bindValue`/`bindParam`/`bindColumn`、全 `FETCH_*` 模式（含 `KEY_PAIR`/`CLASS`/`GROUP`/`FUNC`）与 `foreach` 迭代 | ✅ `serialize()` / `backup()` | ✅ `stream_socket_client` (`tls://` + `ca_pem`) | **SQL 与常规 PDO / SQLite3 API 100% 兼容**（本地模式 100%，远程仅不支持进程内 PHP 回调 UDF） |
+| **C / C++** (`clients/c`) | 纯 C11 SDK + 现代 C++17 RAII 头文件 + `sqlite3` C API 双模式平替 | ✅ `rustsql_sqlite3.h` 支持本地走 `libsqlite3`、`rustsql://` 走远程（可 `#define RUSTSQL_DROPIN_SQLITE3`） | ✅ `rustsql_begin`/`commit`/`rollback`/`savepoint`；C++ `Transaction` / `Savepoint` RAII 析构自动回滚 | ✅ 位置/命名参数绑定、`rustsql_step`/`column_*`；C++ `Row::get<T>(col)` 强类型提取 | ✅ `rustsql_serialize()` / `rustsql_backup()` | ✅ 可选 OpenSSL TLS（明文版内置 SHA-256/HMAC，零外部依赖） | **C11 / C++17 与 `sqlite3_*` 核心 API 100% 兼容**（`-Wall -Wextra -Werror` 零警告通过） |
 | **MySQL 8 协议** (`:3307`) | MySQL Wire Protocol v10（Navicat / DBeaver / DataGrip / `mysql 8.0`） | — | ✅ `BEGIN` / `COMMIT` / `ROLLBACK` | ✅ 文本协议 + 二进制预处理语句、`SHOW`/`DESCRIBE`、虚拟 `information_schema` | — | ✅ 服务端统一 TLS | **管理工具与只读 BI 兼容**（内核仍执行 SQLite 方言） |
 
 <details>
@@ -207,6 +210,15 @@ OPTIMIZE TABLE orders;                  -- 手动触发列存立即刷盘与 Com
   - 完整实现并经编译期断言校验全部 24 项驱动接口：`Driver`、`DriverContext`、`Connector`（`OpenConnector` + `sql.OpenDB`）、`Conn`、`Pinger`、`ConnBeginTx`、`ConnPrepareContext`、`Execer`/`ExecerContext`、`Queryer`/`QueryerContext`、`SessionResetter`、`Validator`、`NamedValueChecker`（支持全部有符号/无符号整型、`float32/64`、`bool`、`string`、`[]byte`、`time.Time`、`driver.Valuer`、`sql.Named`）、`Stmt`/`StmtExecContext`/`StmtQueryContext`、`Tx`、`Result`、`Rows`、`RowsColumnTypeDatabaseTypeName`、`RowsColumnTypeScanType`、`RowsColumnTypeNullable`；另通过 `conn.Raw()` 暴露 `Serialize()`、`Backup()`、`UseDatabase()`、`SessionID()`、`LastEngine()`、`LastElapsedUs()`。
 - **Rust (`crates/rustsql-client`)**：
   - `Client::connect` / `connect_with_ca_pem` / `connect_with_tls_config`、`ClientPool::new` / `new_with_ca_pem` / `new_with_tls_config`、`query` / `query_with_hint` / `execute` / `execute_batch`、`query_rows` / `query_row` / `query_optional` / `query_map` / `query_scalar`、`Row::get` / `Row::get_by_name`、`FromSqlValue`、`params![]`、`prepare` / `execute_prepared` / `close_prepared`、RAII `begin` / `begin_immediate` / `begin_exclusive` / `Transaction::savepoint`、`serialize` / `backup`、`use_database` / `ping` / `last_engine` / `last_elapsed_us`。
+- **Java (`clients/java` — JDBC 4.3)**：
+  - `RustSqlDriver`（通过 `META-INF/services/java.sql.Driver` SPI 自动注册，支持 `jdbc:rustsql://` 与 `rustsql://`）、`RustSqlDataSource`（`javax.sql.DataSource`，支持 `setCaPemPath` / 自定义 `SSLContext`）、`RustSqlConnection`（`createStatement`、`prepareStatement`、`setAutoCommit`、`commit`、`rollback`、`setSavepoint`/`rollback(Savepoint)`/`releaseSavepoint`、`isValid`、`setCatalog`/`getCatalog`、`unwrap` 扩展 `serialize()`/`backup(Path)`/`getLastEngine()`）、`RustSqlStatement` / `RustSqlPreparedStatement`（`executeQuery`/`executeUpdate`/`executeBatch`/`getGeneratedKeys()`/`getParameterMetaData()` 及全部 `set*` 绑定）、`RustSqlResultSet`（滚动游标、按列号/大小写无关列名取值、`LocalDate`/`LocalDateTime`/`Instant`/`BigDecimal` 转换）、`RustSqlResultSetMetaData` 与基于实时 `sqlite_master` / `PRAGMA` 的 `RustSqlDatabaseMetaData`（`getTables`/`getColumns`/`getPrimaryKeys`/`getTypeInfo`）；约束冲突自动映射为标准 `SQLIntegrityConstraintViolationException`（SQLState `23000`）。
+- **PHP (`clients/php` — 纯 PHP 8.0+ PDO & SQLite3 双模式)**：
+  - **PDO 模式 (`RustSql\PDO` / `PDOStatement`)**：本地路径/`sqlite:` 自动走内置 `\PDO`，`rustsql://` 走原生二进制客户端；完整覆盖 `prepare`/`query`/`exec`/`beginTransaction`/`commit`/`rollBack`/`inTransaction`/`lastInsertId`/`quote`/`errorCode`/`errorInfo`/`getAttribute`/`setAttribute`、`bindValue`/`bindParam`/`bindColumn`/`execute`/`fetch`/`fetchAll`/`fetchColumn`/`fetchObject`/`setFetchMode`（`ASSOC`/`NUM`/`BOTH`/`OBJ`/`COLUMN`/`KEY_PAIR`/`CLASS`/`GROUP`/`UNIQUE`/`FUNC`/`BOUND`）/`getColumnMeta`/`foreach` 迭代，异常继承自 `\PDOException`；并扩展 `ping()`/`useDatabase()`/`serialize()`/`backup()`/`lastEngine()`。
+  - **SQLite3 模式 (`RustSql\SQLite3` / `SQLite3Stmt` / `SQLite3Result`)**：完整覆盖 `open`/`close`/`exec`/`query`/`querySingle`/`prepare`/`changes`/`lastInsertRowID`/`lastErrorCode`/`lastErrorMsg`/`backup`/`serialize`/`fetchArray`/`numColumns`/`columnName`/`columnType`。仅本地进程内回调（`sqliteCreateFunction`/`createFunction`/`createAggregate`/`createCollation`/`loadExtension`）在本地模式委托原生引擎、远程模式显式抛出 `RustSql\Exception`。
+- **C / C++ (`clients/c` — C11 + C++17 RAII + `sqlite3` 双模式平替)**：
+  - **C11 核心库 (`rustsql.h` / `rustsql.c`)**：内置纯 C SHA-256 & HMAC-SHA256，明文零三方依赖、可选 OpenSSL TLS（支持 CA PEM 校验与 IP/主机名 SAN 验证）；完整支持连接/心跳/切库、预处理与位置/命名参数绑定、`rustsql_step` & `rustsql_column_*`、事务与 Savepoint、`rustsql_serialize` / `rustsql_backup`。
+  - **C `sqlite3` 双模式平替 (`rustsql_sqlite3.h` / `rustsql_sqlite3.c`)**：本地路径/`:memory:` 走 `libsqlite3`，`rustsql://` 走远程 RustSQL；定义 `#define RUSTSQL_DROPIN_SQLITE3` 可直接接管存量 C 代码中的 `sqlite3_open`/`sqlite3_exec`/`sqlite3_prepare_v2`/`sqlite3_bind_*`/`sqlite3_step`/`sqlite3_column_*`/`sqlite3_finalize`/`sqlite3_close`。
+  - **C++17 RAII 封装 (`rustsql.hpp`)**：单头文件 `rustsql::Connection`、`Statement`（流式 `.bind()` 支持 `std::optional`、`std::string_view`、`std::vector<uint8_t>`）、`Row::get<T>(name)`、RAII `Transaction` & `Savepoint`（未显式提交析构自动回滚）及在线 `serialize()` / `backup()`。
 
 </details>
 
@@ -316,6 +328,72 @@ const res = await client.query(
 );
 console.log(res.engine, res.elapsedUs, res.rows);
 await client.close();
+```
+
+### Java (`clients/java` — 零依赖 JDBC 4.3 驱动)
+
+```java
+// 原使用 jdbc:sqlite:./local.db 的 JDBC / Spring / MyBatis 代码只需改 URL（SPI 自动加载驱动）
+String url = "jdbc:rustsql://root:root@172.16.1.1:6330/default";
+try (Connection conn = DriverManager.getConnection(url);
+     PreparedStatement ps = conn.prepareStatement(
+         "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM orders WHERE year = ? GROUP BY region")) {
+    ps.setInt(1, 2026);
+    try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+            System.out.println(rs.getString("region") + " -> " + rs.getLong("cnt") + ", " + rs.getDouble("total"));
+        }
+    }
+    // 在线备份远程数据库快照到本地
+    conn.unwrap(com.yuhuotech.rustsql.RustSqlConnection.class).backup(Path.of("./snapshot.db"));
+}
+```
+
+### PHP (`clients/php` — 纯 PHP 8.0+，PDO & SQLite3 双模式平替)
+
+```php
+use RustSql\PDO;
+
+// 本地开发传 "sqlite:./local.db"（走原生 PDO），生产改 DSN 为 "rustsql://..." 即可零改业务代码
+$pdo = new PDO(getenv('DB_URL') ?: 'sqlite:./local.db');
+$stmt = $pdo->prepare('SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM orders WHERE year = :y GROUP BY region');
+$stmt->execute([':y' => 2026]);
+$rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// 同样提供 RustSql\SQLite3 双模式平替类，且本地/远程均支持在线热备
+$pdo->backup('./snapshot.db');
+```
+
+### C / C++ (`clients/c` — C11 原生库 + C++17 RAII + `sqlite3` 双模式平替)
+
+```cpp
+// 方式 A：现代 C++17 单头文件 RAII 封装（支持 TLS 与 RAII 自动回滚事务）
+#include "rustsql.hpp"
+
+rustsql::Connection conn("rustsql://root:root@172.16.1.1:6330/default");
+auto rows = conn.prepare("SELECT region, COUNT(*) AS cnt FROM orders WHERE year = ? GROUP BY region")
+                .bind(1, 2026)
+                .query_all();
+for (const auto& row : rows) {
+    std::cout << row.get<std::string>("region") << ": " << row.get<int64_t>("cnt") << "\n";
+}
+conn.backup("./snapshot.db");
+```
+
+```c
+/* 方式 B：存量 C 代码零改动平替 sqlite3（本地路径走 libsqlite3，rustsql:// 走远程） */
+#define RUSTSQL_DROPIN_SQLITE3
+#include "rustsql_sqlite3.h"
+
+sqlite3 *db = NULL;
+sqlite3_open("rustsql://root:root@172.16.1.1:6330/default", &db);
+sqlite3_stmt *stmt = NULL;
+sqlite3_prepare_v2(db, "SELECT region, COUNT(*) FROM orders GROUP BY region", -1, &stmt, NULL);
+while (sqlite3_step(stmt) == SQLITE_ROW) {
+    printf("%s -> %lld\n", sqlite3_column_text(stmt, 0), (long long)sqlite3_column_int64(stmt, 1));
+}
+sqlite3_finalize(stmt);
+sqlite3_close(db);
 ```
 
 ---
