@@ -1,8 +1,8 @@
 use crate::columnar::ColumnarStore;
 use crate::olap::OlapEngine;
-use crate::reader_pool::ReaderPool;
+use crate::reader_pool::{ReaderPool, TempDumpFile};
 use crate::router::{AdminCommand, DbAdminCommand, RouteDecision, parse_db_admin_sql, route_sql};
-use crate::sqlite_util::open_sqlite_conn;
+use crate::sqlite_util::{open_sqlite_conn, with_internal_meta_access};
 use crate::writer::WriterHandle;
 use parking_lot::{Mutex, RwLock};
 use rustsql_common::{
@@ -37,14 +37,16 @@ impl Database {
         // Ensure main.db & _rustsql_meta exist and perform initial columnar sync/recovery
         {
             let init_conn = open_sqlite_conn(&db_path, &cfg.sqlite, false)?;
-            init_conn
-                .execute_batch(
-                    "CREATE TABLE IF NOT EXISTS _rustsql_meta (
-                        table_name TEXT PRIMARY KEY,
-                        committed_seq INTEGER NOT NULL
-                    );",
-                )
-                .map_err(crate::sqlite_util::map_sqlite_err)?;
+            with_internal_meta_access(|| {
+                init_conn
+                    .execute_batch(
+                        "CREATE TABLE IF NOT EXISTS _rustsql_meta (
+                            table_name TEXT PRIMARY KEY,
+                            committed_seq INTEGER NOT NULL
+                        );",
+                    )
+                    .map_err(crate::sqlite_util::map_sqlite_err)
+            })?;
         }
 
         let columnar = {
@@ -147,11 +149,17 @@ impl Database {
             RouteDecision::Olap {
                 rewritten_sql,
                 tables,
+                expected_col_names,
                 forced,
             } => {
                 match self
                     .olap
-                    .execute_sql(&self.columnar, &rewritten_sql, &tables)
+                    .execute_sql_with_col_names(
+                        &self.columnar,
+                        &rewritten_sql,
+                        &tables,
+                        &expected_col_names,
+                    )
                     .await
                 {
                     Ok(res) => {
@@ -308,6 +316,9 @@ impl Database {
 pub struct DatabaseManager {
     cfg: Config,
     dbs: RwLock<HashMap<String, Arc<Database>>>,
+    /// Serializes async CREATE/DROP DATABASE lifecycle operations without holding `dbs.write()`
+    /// across blocking disk I/O or leaving a TOCTOU window between shutdown and directory removal.
+    lifecycle_lock: tokio::sync::Mutex<()>,
     active_connections: AtomicU64,
 }
 
@@ -317,6 +328,7 @@ impl DatabaseManager {
         let mgr = Arc::new(Self {
             cfg,
             dbs: RwLock::new(HashMap::new()),
+            lifecycle_lock: tokio::sync::Mutex::new(()),
             active_connections: AtomicU64::new(0),
         });
 
@@ -389,15 +401,45 @@ impl DatabaseManager {
         Ok(db)
     }
 
+    /// Create or open a database asynchronously off Tokio worker threads without holding
+    /// the global `dbs` lock across blocking SQLite/Parquet initialization I/O.
+    pub async fn create_database(&self, name: &str, if_not_exists: bool) -> Result<Arc<Database>> {
+        let key = sanitize_db_name(name)?;
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if let Some(existing) = self.dbs.read().get(&key).cloned() {
+            if if_not_exists {
+                return Ok(existing);
+            }
+            return Err(RustSqlError::Sqlite {
+                code: 1,
+                message: format!("database '{key}' already exists"),
+            });
+        }
+        let db_dir = self.cfg.server.data_dir.join(&key);
+        let cfg = self.cfg.clone();
+        let key_open = key.clone();
+        let db = tokio::task::spawn_blocking(move || Database::open(key_open, db_dir, &cfg))
+            .await
+            .map_err(|e| RustSqlError::Internal(format!("create_database join error: {e}")))??;
+        self.dbs.write().insert(key, Arc::clone(&db));
+        Ok(db)
+    }
+
     pub async fn drop_database(&self, name: &str) -> Result<()> {
         let key = sanitize_db_name(name)?;
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let removed = self.dbs.write().remove(&key);
         if let Some(db) = removed {
             db.shutdown().await;
             let db_dir = self.cfg.server.data_dir.join(&key);
-            if db_dir.exists() {
-                std::fs::remove_dir_all(db_dir)?;
-            }
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                if db_dir.exists() {
+                    std::fs::remove_dir_all(db_dir)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| RustSqlError::Internal(format!("drop_database join error: {e}")))??;
             Ok(())
         } else {
             Err(RustSqlError::DatabaseNotFound(key))
@@ -422,8 +464,11 @@ impl DatabaseManager {
         if let Some(cmd) = parse_db_admin_sql(sql) {
             let start = Instant::now();
             match cmd {
-                DbAdminCommand::CreateDatabase { target, .. } => {
-                    self.get_or_create_db(&target)?;
+                DbAdminCommand::CreateDatabase {
+                    target,
+                    if_not_exists,
+                } => {
+                    self.create_database(&target, if_not_exists).await?;
                 }
                 DbAdminCommand::DropDatabase { target, if_exists } => {
                     match self.drop_database(&target).await {
@@ -450,6 +495,16 @@ impl DatabaseManager {
     pub async fn prepare_param_count(&self, db_name: &str, sql: &str) -> Result<u32> {
         let db = self.get_db(db_name)?;
         db.readers.prepare_param_count(sql.to_string()).await
+    }
+
+    pub async fn prepare_stmt_info(&self, db_name: &str, sql: &str) -> Result<(u32, Vec<ColumnMeta>)> {
+        let db = self.get_db(db_name)?;
+        db.readers.prepare_stmt_info(sql.to_string()).await
+    }
+
+    pub async fn dump_database_tempfile(&self, db_name: &str) -> Result<TempDumpFile> {
+        let db = self.get_db(db_name)?;
+        db.readers.dump_sqlite_to_tempfile().await
     }
 
     pub async fn dump_database_bytes(&self, db_name: &str) -> Result<Vec<u8>> {

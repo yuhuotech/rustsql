@@ -138,7 +138,14 @@ class RustSqlStatement implements Statement {
         int[] counts = new int[batchSql.size()];
         for (int i = 0; i < batchSql.size(); i++) {
             try {
-                counts[i] = executeUpdate(batchSql.get(i));
+                String s = batchSql.get(i);
+                conn.ensureTransactionIfNeeded(s);
+                WireProtocol.QueryResponse resp = conn.wire().query(s, null, conn.wire().defaultEngineHint, queryTimeout);
+                if (resp.hasResultSet) {
+                    throw new SQLException("Batch statement cannot return a ResultSet");
+                }
+                applyResponse(resp, s);
+                counts[i] = (int) Math.max(0L, resp.rowsAffected);
             } catch (SQLException e) {
                 int[] partial = new int[i];
                 System.arraycopy(counts, 0, partial, 0, i);
@@ -209,7 +216,7 @@ class RustSqlStatement implements Statement {
     @Override public int getFetchSize() { return fetchSize; }
     @Override public int getResultSetConcurrency() { return ResultSet.CONCUR_READ_ONLY; }
     @Override public int getResultSetType() { return ResultSet.TYPE_SCROLL_INSENSITIVE; }
-    @Override public int getResultSetHoldability() { return ResultSet.HOLD_CURSORS_OVER_COMMIT; }
+    @Override public int getResultSetHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
     @Override public void setPoolable(boolean poolable) {}
     @Override public boolean isPoolable() { return false; }
     @Override public void closeOnCompletion() {}

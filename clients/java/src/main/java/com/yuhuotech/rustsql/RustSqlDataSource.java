@@ -58,7 +58,8 @@ public class RustSqlDataSource implements DataSource {
         if (username != null) props.setProperty("user", username);
         if (password != null) props.setProperty("password", password);
         if (loginTimeoutExplicit && loginTimeoutSec > 0) {
-            props.setProperty("timeout_ms", String.valueOf(loginTimeoutSec * 1000));
+            long ms = Math.min((long) loginTimeoutSec * 1000L, Integer.MAX_VALUE);
+            props.setProperty("timeout_ms", String.valueOf(ms));
         }
         if (caPemPath != null) {
             props.setProperty("ca_pem", caPemPath.toString());

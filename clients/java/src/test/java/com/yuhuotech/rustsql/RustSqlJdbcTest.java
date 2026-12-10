@@ -58,6 +58,23 @@ public final class RustSqlJdbcTest {
         check(!RustSqlDatabaseMetaData.sqlLikeMatch("abc", "[a-z]"), "sqlLikeMatch must escape regex metacharacters");
         check(RustSqlDatabaseMetaData.sqlLikeMatch("a[1]b", "a[1]%"), "sqlLikeMatch must match literal brackets");
         check(!WireProtocol.redactUrl("jdbc:rustsql://root:secret123@127.0.0.1:6330/default").contains("secret123"), "URL password must be redacted");
+        // JAVA2-03: schemeless jdbc:rustsql: URL redaction & secret-free percent-decode error
+        check(!WireProtocol.redactUrl("jdbc:rustsql:root:mysecret@127.0.0.1:6330/default").contains("mysecret"), "JAVA2-03 schemeless URL password must be redacted");
+        try {
+            WireProtocol.percentDecode("pw%ZZsecret");
+            check(false, "JAVA2-03 invalid percent encoding must throw");
+        } catch (SQLException e) {
+            check(!e.getMessage().contains("pw%ZZsecret"), "JAVA2-03 percentDecode error must not leak password");
+        }
+        // JAVA2-06: port 0 & empty ca_pem rejected
+        try {
+            WireProtocol.parseDsn("jdbc:rustsql://127.0.0.1:0/default", null);
+            check(false, "JAVA2-06 port 0 must fail");
+        } catch (SQLException ignored) {}
+        try {
+            WireProtocol.parseDsn("jdbc:rustsql://127.0.0.1:6330/default?ca_pem=", null);
+            check(false, "JAVA2-06 empty ca_pem must fail");
+        } catch (SQLException ignored) {}
 
         String dsn = System.getenv("RUSTSQL_TEST_DSN");
         if (dsn == null || dsn.isEmpty()) {
@@ -232,6 +249,65 @@ public final class RustSqlJdbcTest {
                 check(dmd.getURL().contains(":***@") && !dmd.getURL().contains(":" + liveCfg.password + "@"),
                         "DatabaseMetaData.getURL must redact password, got: " + dmd.getURL());
             }
+
+            // 7c. Round 2 JDBC regressions (JAVA2-02, JAVA2-04, JAVA2-05, JAVA2-06)
+            // JAVA2-02: lossless BigDecimal > 2^53 and high-precision decimal
+            BigDecimal bigIntBd = new BigDecimal("9007199254740993");
+            BigDecimal hiPrecBd = new BigDecimal("12345678901234567890.123456789");
+            try (PreparedStatement ps = conn.prepareStatement("SELECT ?, ?")) {
+                ps.setBigDecimal(1, bigIntBd);
+                ps.setBigDecimal(2, hiPrecBd);
+                try (ResultSet rs = ps.executeQuery()) {
+                    check(rs.next(), "expected BigDecimal row");
+                    check(rs.getBigDecimal(1).compareTo(bigIntBd) == 0, "JAVA2-02 bigIntBd precision lost");
+                    check(rs.getBigDecimal(2).compareTo(hiPrecBd) == 0, "JAVA2-02 hiPrecBd precision lost");
+                }
+                // JAVA2-04: clearParameters & parameter index bounds
+                ps.clearParameters();
+                boolean caughtOob = false;
+                try { ps.setInt(3, 1); } catch (SQLException e) { caughtOob = true; }
+                check(caughtOob, "JAVA2-04 out-of-bounds parameter index must throw");
+                // JAVA2-05: PreparedStatement SQL-taking methods must throw
+                boolean caughtPsSql = false;
+                try { ps.executeQuery("SELECT 1"); } catch (SQLException e) { caughtPsSql = true; }
+                check(caughtPsSql, "JAVA2-05 PreparedStatement.executeQuery(String) must throw");
+                // JAVA2-04: negative stream length rejected
+                boolean caughtNegLen = false;
+                try { ps.setBinaryStream(1, new ByteArrayInputStream(new byte[]{1}), -1); } catch (SQLException e) { caughtNegLen = true; }
+                check(caughtNegLen, "JAVA2-04 negative stream length must throw");
+            }
+            // JAVA2-04: DatabaseMetaData ESCAPE '\' for underscore & empty "" pattern
+            try (ResultSet rs = dmd.getTables(null, null, "java\\_orders", new String[]{"TABLE"})) {
+                check(rs.next() && "java_orders".equals(rs.getString("TABLE_NAME")), "JAVA2-04 ESCAPE '\\' must find java_orders");
+            }
+            try (ResultSet rs = dmd.getTables(null, null, "", new String[]{"TABLE"})) {
+                check(!rs.next(), "JAVA2-04 empty tableNamePattern must return 0 rows");
+            }
+            // JAVA2-05 & JAVA2-06: ResultSet boolean(0.5), int overflow, offset timestamp, RSMD bounds
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT 0.5, 3000000000, '2026-06-15T12:00:00+08:00'")) {
+                check(rs.next(), "expected row");
+                check(rs.getBoolean(1), "JAVA2-05 getBoolean(0.5) must be true");
+                boolean caughtIntOv = false;
+                try { rs.getInt(2); } catch (SQLException e) { caughtIntOv = "22003".equals(e.getSQLState()); }
+                check(caughtIntOv, "JAVA2-05 getInt overflow must throw SQLState 22003");
+                Timestamp tsUtc = rs.getTimestamp(3);
+                check(tsUtc.toInstant().equals(java.time.Instant.parse("2026-06-15T04:00:00Z")),
+                        "JAVA2-05 offset timestamp must preserve UTC instant, got " + tsUtc.toInstant());
+                boolean caughtMdOob = false;
+                try { rs.getMetaData().isNullable(99); } catch (SQLException e) { caughtMdOob = true; }
+                check(caughtMdOob, "JAVA2-06 RSMD out-of-bounds must throw");
+                boolean caughtNullType = false;
+                try { rs.getObject(1, (Class<String>) null); } catch (SQLException e) { caughtNullType = true; }
+                check(caughtNullType, "JAVA2-05 getObject(1, null) must throw SQLException");
+            }
+            // JAVA2-05: setTransactionIsolation validation & savepoint autoCommit check
+            boolean caughtBadIso = false;
+            try { conn.setTransactionIsolation(9999); } catch (SQLException e) { caughtBadIso = true; }
+            check(caughtBadIso, "JAVA2-05 invalid isolation level must throw");
+            check(conn.getHoldability() == ResultSet.CLOSE_CURSORS_AT_COMMIT &&
+                    dmd.getResultSetHoldability() == ResultSet.CLOSE_CURSORS_AT_COMMIT,
+                    "JAVA2-06 holdability must be consistent");
         }
 
         // 8. DataSource + Real CA-verified TLS test (if RUSTSQL_TEST_TLS_DSN is provided)

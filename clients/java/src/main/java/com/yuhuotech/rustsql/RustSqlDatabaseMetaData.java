@@ -7,6 +7,7 @@ import java.sql.RowIdLifetime;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
@@ -30,12 +31,6 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern, String[] types) throws SQLException {
-        String pat = (tableNamePattern == null || tableNamePattern.isEmpty()) ? "%" : tableNamePattern;
-        WireProtocol.QueryResponse resp = conn.wire().query(
-                "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' AND name != '_rustsql_meta' AND name LIKE ? ORDER BY type, name",
-                List.of(pat),
-                (byte) 2
-        );
         List<WireProtocol.ColumnDef> cols = List.of(
                 new WireProtocol.ColumnDef("TABLE_CAT", "TEXT"),
                 new WireProtocol.ColumnDef("TABLE_SCHEM", "TEXT"),
@@ -47,6 +42,15 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
                 new WireProtocol.ColumnDef("TYPE_NAME", "TEXT"),
                 new WireProtocol.ColumnDef("SELF_REFERENCING_COL_NAME", "TEXT"),
                 new WireProtocol.ColumnDef("REF_GENERATION", "TEXT")
+        );
+        if (tableNamePattern != null && tableNamePattern.isEmpty()) {
+            return new RustSqlResultSet(null, cols, List.of());
+        }
+        String pat = tableNamePattern == null ? "%" : tableNamePattern;
+        WireProtocol.QueryResponse resp = conn.wire().query(
+                "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' AND name != '_rustsql_meta' AND name LIKE ? ESCAPE '\\' ORDER BY type, name",
+                List.of(pat),
+                (byte) 2
         );
         List<Object[]> out = new ArrayList<>();
         for (Object[] r : resp.rows) {
@@ -66,13 +70,6 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getColumns(String catalog, String schemaPattern, String tableNamePattern, String columnNamePattern) throws SQLException {
-        String tblPat = (tableNamePattern == null || tableNamePattern.isEmpty()) ? "%" : tableNamePattern;
-        String colPat = (columnNamePattern == null || columnNamePattern.isEmpty()) ? "%" : columnNamePattern;
-        WireProtocol.QueryResponse tbls = conn.wire().query(
-                "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' AND name != '_rustsql_meta' AND name LIKE ? ORDER BY name",
-                List.of(tblPat),
-                (byte) 2
-        );
         List<WireProtocol.ColumnDef> cols = List.of(
                 new WireProtocol.ColumnDef("TABLE_CAT", "TEXT"),
                 new WireProtocol.ColumnDef("TABLE_SCHEM", "TEXT"),
@@ -98,6 +95,17 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
                 new WireProtocol.ColumnDef("SOURCE_DATA_TYPE", "INTEGER"),
                 new WireProtocol.ColumnDef("IS_AUTOINCREMENT", "TEXT"),
                 new WireProtocol.ColumnDef("IS_GENERATEDCOLUMN", "TEXT")
+        );
+        if ((tableNamePattern != null && tableNamePattern.isEmpty())
+                || (columnNamePattern != null && columnNamePattern.isEmpty())) {
+            return new RustSqlResultSet(null, cols, List.of());
+        }
+        String tblPat = tableNamePattern == null ? "%" : tableNamePattern;
+        String colPat = columnNamePattern == null ? "%" : columnNamePattern;
+        WireProtocol.QueryResponse tbls = conn.wire().query(
+                "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' AND name != '_rustsql_meta' AND name LIKE ? ESCAPE '\\' ORDER BY name",
+                List.of(tblPat),
+                (byte) 2
         );
         List<Object[]> out = new ArrayList<>();
         for (Object[] tr : tbls.rows) {
@@ -143,6 +151,7 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
                 out.add(new Object[]{conn.getCatalog(), null, table, String.valueOf(cr[1]), pk, "PRIMARY"});
             }
         }
+        out.sort(Comparator.comparing(r -> String.valueOf(r[3])));
         return new RustSqlResultSet(null, cols, out);
     }
 
@@ -370,8 +379,8 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
     @Override public boolean supportsNamedParameters() { return false; }
     @Override public boolean supportsMultipleOpenResults() { return false; }
     @Override public boolean supportsGetGeneratedKeys() { return true; }
-    @Override public boolean supportsResultSetHoldability(int holdability) { return holdability == ResultSet.HOLD_CURSORS_OVER_COMMIT; }
-    @Override public int getResultSetHoldability() { return ResultSet.HOLD_CURSORS_OVER_COMMIT; }
+    @Override public boolean supportsResultSetHoldability(int holdability) { return holdability == ResultSet.CLOSE_CURSORS_AT_COMMIT; }
+    @Override public int getResultSetHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
     @Override public boolean locatorsUpdateCopy() { return false; }
     @Override public boolean supportsStatementPooling() { return false; }
     @Override public RowIdLifetime getRowIdLifetime() { return RowIdLifetime.ROWID_UNSUPPORTED; }

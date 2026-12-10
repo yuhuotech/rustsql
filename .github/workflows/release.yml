@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,8 +31,11 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   build:
     name: Build (${{ matrix.target }})
@@ -70,7 +73,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }} --bin rustsql --bin rustsql-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin rustsql --bin rustsql-cli
 
       - name: Package release archive
         shell: bash
@@ -111,6 +114,8 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4

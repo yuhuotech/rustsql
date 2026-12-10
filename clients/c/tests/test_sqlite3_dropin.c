@@ -15,6 +15,14 @@ static int count_cb(void *userdata, int argc, char **argv, char **col_names) {
     return 0;
 }
 
+static int abort_cb(void *userdata, int argc, char **argv, char **col_names) {
+    (void)userdata;
+    (void)argc;
+    (void)argv;
+    (void)col_names;
+    return 1;
+}
+
 static void run_sqlite3_dropin_suite(const char *target, int expect_remote) {
     sqlite3 *db = NULL;
     CHECK(sqlite3_open(target, &db) == SQLITE_OK);
@@ -73,7 +81,68 @@ static void run_sqlite3_dropin_suite(const char *target, int expect_remote) {
         CHECK(tail != NULL && strstr(tail, "SELECT 20") != NULL);
         CHECK(sqlite3_step(s1) == SQLITE_ROW);
         CHECK(sqlite3_column_int(s1, 0) == 10);
+        /* C2-02: sqlite3_close with unfinalized stmt must return SQLITE_BUSY */
+        CHECK(sqlite3_close(db) == SQLITE_BUSY);
         CHECK(sqlite3_finalize(s1) == SQLITE_OK);
+
+        /* C2-03: prepare_v3 NULL SQL -> MISUSE; comment-only/empty SQL -> OK + NULL stmt */
+        sqlite3_stmt *empty_stmt = (sqlite3_stmt *)0x1;
+        CHECK(sqlite3_prepare_v3(db, NULL, -1, 0, &empty_stmt, NULL) == SQLITE_MISUSE);
+        CHECK(sqlite3_prepare_v3(db, "   -- only comment\n  ", -1, 0, &empty_stmt, &tail) == SQLITE_OK);
+        CHECK(empty_stmt == NULL);
+
+        /* C2-03: CREATE TRIGGER with inner semicolons + CASE...END must not be split mid-trigger */
+        const char *trig_sql =
+            "CREATE TEMP TRIGGER IF NOT EXISTS tr_r2 AFTER INSERT ON dropin_t "
+            "BEGIN SELECT CASE WHEN NEW.id > 0 THEN 1 ELSE 0 END; END; SELECT 99;";
+        sqlite3_stmt *tr = NULL;
+        const char *tr_tail = NULL;
+        CHECK(sqlite3_prepare_v2(db, trig_sql, -1, &tr, &tr_tail) == SQLITE_OK);
+        CHECK(tr != NULL);
+        CHECK(tr_tail != NULL && strstr(tr_tail, "SELECT 99") != NULL);
+        CHECK(sqlite3_step(tr) == SQLITE_DONE);
+        CHECK(sqlite3_finalize(tr) == SQLITE_OK);
+
+        /* C2-05: sqlite3_exec with callback handles multi-statement SQL and sets errmsg on SQLITE_ABORT */
+        int multi_sum = 0;
+        CHECK(sqlite3_exec(db, "SELECT 3 AS id, 'a' AS label; SELECT 4 AS id, 'b' AS label;", count_cb, &multi_sum, &err) == SQLITE_OK);
+        CHECK(multi_sum == 7);
+        err = NULL;
+        CHECK(sqlite3_exec(db, "SELECT 1 AS id, 'x' AS label", abort_cb, NULL, &err) == SQLITE_ABORT);
+        CHECK(err != NULL && strstr(err, "abort") != NULL);
+        sqlite3_free(err);
+
+        /* C2-06: bind_parameter_index/name, stmt_readonly, total_changes, sql */
+        sqlite3_stmt *named = NULL;
+        CHECK(sqlite3_prepare_v2(db, "SELECT :x + :y", -1, &named, NULL) == SQLITE_OK);
+        CHECK(sqlite3_stmt_readonly(named) == 1);
+        CHECK(sqlite3_sql(named) != NULL && strstr(sqlite3_sql(named), ":x") != NULL);
+        int ix = sqlite3_bind_parameter_index(named, ":x");
+        int iy = sqlite3_bind_parameter_index(named, ":y");
+        CHECK(ix == 1 && iy == 2);
+        CHECK(strcmp(sqlite3_bind_parameter_name(named, 1), ":x") == 0);
+        CHECK(sqlite3_bind_int(named, ix, 10) == SQLITE_OK);
+        CHECK(sqlite3_bind_int(named, iy, 32) == SQLITE_OK);
+        CHECK(sqlite3_step(named) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(named, 0) == 42);
+        CHECK(sqlite3_finalize(named) == SQLITE_OK);
+        CHECK(sqlite3_total_changes(db) >= 5);
+    }
+
+    /* C2-05: remote SQLITE_OPEN_READONLY enforcement */
+    if (expect_remote) {
+        sqlite3 *ro = NULL;
+        CHECK(sqlite3_open_v2(target, &ro, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+        char *ro_err = NULL;
+        CHECK(sqlite3_exec(ro, "SELECT 1", NULL, NULL, &ro_err) == SQLITE_OK);
+        CHECK(sqlite3_exec(ro, "INSERT INTO dropin_t VALUES (9999, 'ro', 1.0)", NULL, NULL, &ro_err) == SQLITE_READONLY);
+        CHECK(ro_err != NULL);
+        sqlite3_free(ro_err);
+        sqlite3_stmt *ro_stmt = NULL;
+        CHECK(sqlite3_prepare_v2(ro, "DELETE FROM dropin_t WHERE id = 9999", -1, &ro_stmt, NULL) == SQLITE_OK);
+        CHECK(sqlite3_step(ro_stmt) == SQLITE_READONLY);
+        CHECK(sqlite3_finalize(ro_stmt) == SQLITE_OK);
+        CHECK(sqlite3_close(ro) == SQLITE_OK);
     }
 
     /* Online serialize works in BOTH local :memory: and remote rustsql:// */

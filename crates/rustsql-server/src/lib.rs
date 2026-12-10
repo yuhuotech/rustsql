@@ -13,6 +13,24 @@ use tracing::{error, info, warn};
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// RAII guard ensuring `active_connections` is always decremented even on task panic or abort.
+struct ConnCountGuard {
+    mgr: Arc<DatabaseManager>,
+}
+
+impl ConnCountGuard {
+    fn new(mgr: Arc<DatabaseManager>) -> Self {
+        mgr.inc_connections();
+        Self { mgr }
+    }
+}
+
+impl Drop for ConnCountGuard {
+    fn drop(&mut self) {
+        self.mgr.dec_connections();
+    }
+}
+
 pub struct RunningServer {
     pub native_addr: Option<SocketAddr>,
     pub mysql_addr: Option<SocketAddr>,
@@ -88,46 +106,62 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
                                 let sid = sid_c.fetch_add(1, Ordering::Relaxed);
                                 let mgr_conn = Arc::clone(&mgr_c);
                                 let tls_conn = tls_c.clone();
-                                mgr_conn.inc_connections();
+                                let conn_guard = ConnCountGuard::new(Arc::clone(&mgr_conn));
+                                let conn_shutdown = rx.clone();
 
                                 tokio::spawn(async move {
                                     let _permit = permit;
+                                    let _conn_guard = conn_guard;
+                                    let mut conn_shutdown = conn_shutdown;
                                     let res = if let Some(acceptor) = tls_conn {
-                                        match tokio::time::timeout(
+                                        let tls_fut = tokio::time::timeout(
                                             TLS_HANDSHAKE_TIMEOUT,
                                             acceptor.accept(stream),
-                                        )
-                                        .await
-                                        {
-                                            Ok(Ok(tls_stream)) => {
-                                                native::handle_native_connection(
+                                        );
+                                        let accepted = tokio::select! {
+                                            biased;
+                                            _ = async {
+                                                if *conn_shutdown.borrow() {
+                                                    return;
+                                                }
+                                                while conn_shutdown.changed().await.is_ok() {
+                                                    if *conn_shutdown.borrow() {
+                                                        return;
+                                                    }
+                                                }
+                                            } => None,
+                                            r = tls_fut => Some(r),
+                                        };
+                                        match accepted {
+                                            None => Ok(()),
+                                            Some(Ok(Ok(tls_stream))) => {
+                                                native::handle_native_connection_with_shutdown(
                                                     tls_stream,
                                                     Arc::clone(&mgr_conn),
                                                     sid,
+                                                    conn_shutdown,
                                                 )
                                                 .await
                                             }
-                                            Ok(Err(e)) => {
-                                                Err(RustSqlError::Io(format!(
-                                                    "TLS handshake error: {e}"
-                                                )))
-                                            }
-                                            Err(_) => Err(RustSqlError::Timeout(
+                                            Some(Ok(Err(e))) => Err(RustSqlError::Io(format!(
+                                                "TLS handshake error: {e}"
+                                            ))),
+                                            Some(Err(_)) => Err(RustSqlError::Timeout(
                                                 "TLS handshake timeout".to_string(),
                                             )),
                                         }
                                     } else {
-                                        native::handle_native_connection(
+                                        native::handle_native_connection_with_shutdown(
                                             stream,
                                             Arc::clone(&mgr_conn),
                                             sid,
+                                            conn_shutdown,
                                         )
                                         .await
                                     };
                                     if let Err(e) = res {
                                         warn!(session_id = sid, %peer, "native connection closed with error: {e}");
                                     }
-                                    mgr_conn.dec_connections();
                                 });
                             }
                             Err(e) => error!("native accept error: {e}"),
@@ -178,19 +212,21 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
                                 let sid = sid_c.fetch_add(1, Ordering::Relaxed);
                                 let mgr_conn = Arc::clone(&mgr_c);
                                 let tls_conn = tls_c.clone();
-                                mgr_conn.inc_connections();
+                                let conn_guard = ConnCountGuard::new(Arc::clone(&mgr_conn));
+                                let conn_shutdown = rx.clone();
 
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    if let Err(e) = rustsql_mysql::handle_mysql_connection_with_tls(
+                                    let _conn_guard = conn_guard;
+                                    if let Err(e) = rustsql_mysql::handle_mysql_connection_with_tls_and_shutdown(
                                         stream,
                                         Arc::clone(&mgr_conn),
                                         sid,
                                         tls_conn,
+                                        conn_shutdown,
                                     ).await {
                                         warn!(session_id = sid, %peer, "mysql connection closed with error: {e}");
                                     }
-                                    mgr_conn.dec_connections();
                                 });
                             }
                             Err(e) => error!("mysql accept error: {e}"),

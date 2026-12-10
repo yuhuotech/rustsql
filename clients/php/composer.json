@@ -5,7 +5,8 @@
   "license": "Apache-2.0",
   "require": {
     "php": ">=8.0",
-    "php-64bit": "*"
+    "php-64bit": "*",
+    "ext-pdo": "*"
   },
   "autoload": {
     "psr-4": {

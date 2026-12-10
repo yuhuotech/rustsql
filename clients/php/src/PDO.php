@@ -18,6 +18,7 @@ class PDO
     public const PARAM_LOB = \PDO::PARAM_LOB;
 
     public const FETCH_DEFAULT = 0;
+    public const FETCH_LAZY = \PDO::FETCH_LAZY;
     public const FETCH_ASSOC = \PDO::FETCH_ASSOC;
     public const FETCH_NUM = \PDO::FETCH_NUM;
     public const FETCH_BOTH = \PDO::FETCH_BOTH;
@@ -27,9 +28,12 @@ class PDO
     public const FETCH_CLASS = \PDO::FETCH_CLASS;
     public const FETCH_INTO = \PDO::FETCH_INTO;
     public const FETCH_FUNC = \PDO::FETCH_FUNC;
+    public const FETCH_NAMED = \PDO::FETCH_NAMED;
+    public const FETCH_KEY_PAIR = \PDO::FETCH_KEY_PAIR;
     public const FETCH_GROUP = \PDO::FETCH_GROUP;
     public const FETCH_UNIQUE = \PDO::FETCH_UNIQUE;
-    public const FETCH_KEY_PAIR = \PDO::FETCH_KEY_PAIR;
+    public const FETCH_CLASSTYPE = \PDO::FETCH_CLASSTYPE;
+    public const FETCH_PROPS_LATE = \PDO::FETCH_PROPS_LATE;
 
     public const ATTR_AUTOCOMMIT = \PDO::ATTR_AUTOCOMMIT;
     public const ATTR_CASE = \PDO::ATTR_CASE;
@@ -82,7 +86,8 @@ class PDO
             }
         }
 
-        if (str_starts_with($dsn, 'rustsql://') || str_starts_with($dsn, 'rustsql:')) {
+        $trimmedDsn = ltrim($dsn);
+        if (stripos($trimmedDsn, 'rustsql://') === 0 || stripos($trimmedDsn, 'rustsql:') === 0) {
             $this->isRemote = true;
             $wireOpts = [];
             if (isset($opts[self::ATTR_TIMEOUT])) {
@@ -94,13 +99,21 @@ class PDO
             if (isset($opts['ca_pem'])) {
                 $wireOpts['ca_pem'] = $opts['ca_pem'];
             }
-            $this->wire = new WireClient($dsn, $username, $password, $wireOpts);
+            $this->wire = new WireClient($trimmedDsn, $username, $password, $wireOpts);
         } else {
             $this->isRemote = false;
-            $lowerDsn = strtolower($dsn);
-            $localDsn = (str_starts_with($lowerDsn, 'sqlite:') || str_starts_with($lowerDsn, 'sqlite2:'))
-                ? $dsn
-                : 'sqlite:' . $dsn;
+            $lowerDsn = strtolower($trimmedDsn);
+            if (str_starts_with($lowerDsn, 'sqlite:') || str_starts_with($lowerDsn, 'sqlite2:')) {
+                $localDsn = $trimmedDsn;
+            } elseif (
+                $trimmedDsn === ':memory:'
+                || !str_contains($trimmedDsn, ':')
+                || preg_match('/^[A-Za-z]:[\\\\\/]/', $trimmedDsn) === 1
+            ) {
+                $localDsn = 'sqlite:' . $trimmedDsn;
+            } else {
+                throw new Exception('Unsupported DSN scheme for local PDO; expected sqlite: or rustsql://');
+            }
             $pdoOpts = [];
             foreach ($opts as $k => $v) {
                 if (is_int($k)) {
@@ -135,9 +148,17 @@ class PDO
     public function wire(): WireClient
     {
         if ($this->wire === null) {
-            throw new Exception('Not a remote RustSQL connection');
+            throw new Exception('RustSQL connection is closed or not remote');
         }
         return $this->wire;
+    }
+
+    private function requireLocalPdo(): \PDO
+    {
+        if ($this->localPdo === null) {
+            throw new Exception('Local PDO connection is closed');
+        }
+        return $this->localPdo;
     }
 
     /**
@@ -148,12 +169,10 @@ class PDO
         try {
             $this->clearError();
             if (!$this->isRemote) {
-                assert($this->localPdo !== null);
-                $stmt = $this->localPdo->prepare($query, $options);
+                $stmt = $this->requireLocalPdo()->prepare($query, $options);
                 return $stmt === false ? false : new PDOStatement($this, $query, $stmt, null);
             }
-            assert($this->wire !== null);
-            $prep = $this->wire->prepare($query);
+            $prep = $this->wire()->prepare($query);
             return new PDOStatement($this, $query, null, $prep['stmtId']);
         } catch (\Throwable $e) {
             return $this->handleError($e, false);
@@ -165,14 +184,13 @@ class PDO
         try {
             $this->clearError();
             if (!$this->isRemote) {
-                assert($this->localPdo !== null);
+                $local = $this->requireLocalPdo();
                 $stmt = $fetchMode === null
-                    ? $this->localPdo->query($query)
-                    : $this->localPdo->query($query, $fetchMode, ...$fetchModeArgs);
+                    ? $local->query($query)
+                    : $local->query($query, $fetchMode, ...$fetchModeArgs);
                 return $stmt === false ? false : new PDOStatement($this, $query, $stmt, null);
             }
-            assert($this->wire !== null);
-            $res = $this->wire->query($query, null);
+            $res = $this->wire()->query($query, null);
             $stmt = new PDOStatement($this, $query, null, null, $res);
             if ($fetchMode !== null) {
                 $stmt->setFetchMode($fetchMode, ...$fetchModeArgs);
@@ -188,11 +206,9 @@ class PDO
         try {
             $this->clearError();
             if (!$this->isRemote) {
-                assert($this->localPdo !== null);
-                return $this->localPdo->exec($statement);
+                return $this->requireLocalPdo()->exec($statement);
             }
-            assert($this->wire !== null);
-            $res = $this->wire->query($statement, null);
+            $res = $this->wire()->query($statement, null);
             return $res['rowsAffected'];
         } catch (\Throwable $e) {
             return $this->handleError($e, false);
@@ -204,14 +220,13 @@ class PDO
         try {
             $this->clearError();
             if (!$this->isRemote) {
-                assert($this->localPdo !== null);
-                return $this->localPdo->beginTransaction();
+                return $this->requireLocalPdo()->beginTransaction();
             }
-            assert($this->wire !== null);
-            if ($this->wire->inTransaction) {
+            $wire = $this->wire();
+            if ($wire->inTransaction) {
                 throw new Exception('There is already an active transaction');
             }
-            $this->wire->query('BEGIN', null, 2);
+            $wire->query('BEGIN', null, 2);
             return true;
         } catch (\Throwable $e) {
             return $this->handleError($e, false);
@@ -223,14 +238,13 @@ class PDO
         try {
             $this->clearError();
             if (!$this->isRemote) {
-                assert($this->localPdo !== null);
-                return $this->localPdo->commit();
+                return $this->requireLocalPdo()->commit();
             }
-            assert($this->wire !== null);
-            if (!$this->wire->inTransaction) {
+            $wire = $this->wire();
+            if (!$wire->inTransaction) {
                 throw new Exception('There is no active transaction');
             }
-            $this->wire->query('COMMIT', null, 2);
+            $wire->query('COMMIT', null, 2);
             return true;
         } catch (\Throwable $e) {
             return $this->handleError($e, false);
@@ -242,14 +256,13 @@ class PDO
         try {
             $this->clearError();
             if (!$this->isRemote) {
-                assert($this->localPdo !== null);
-                return $this->localPdo->rollBack();
+                return $this->requireLocalPdo()->rollBack();
             }
-            assert($this->wire !== null);
-            if (!$this->wire->inTransaction) {
+            $wire = $this->wire();
+            if (!$wire->inTransaction) {
                 throw new Exception('There is no active transaction');
             }
-            $this->wire->query('ROLLBACK', null, 2);
+            $wire->query('ROLLBACK', null, 2);
             return true;
         } catch (\Throwable $e) {
             return $this->handleError($e, false);
@@ -259,31 +272,37 @@ class PDO
     public function inTransaction(): bool
     {
         if (!$this->isRemote) {
-            assert($this->localPdo !== null);
-            return $this->localPdo->inTransaction();
+            return $this->requireLocalPdo()->inTransaction();
         }
-        assert($this->wire !== null);
-        return $this->wire->inTransaction;
+        return $this->wire()->inTransaction;
     }
 
     public function lastInsertId(?string $name = null): string|false
     {
         if (!$this->isRemote) {
-            assert($this->localPdo !== null);
-            return $this->localPdo->lastInsertId($name);
+            return $this->requireLocalPdo()->lastInsertId($name);
         }
-        assert($this->wire !== null);
-        return (string)$this->wire->lastInsertRowid;
+        return (string)$this->wire()->lastInsertRowid;
     }
 
     public function quote(string $string, int $type = self::PARAM_STR): string|false
     {
         if (!$this->isRemote) {
-            assert($this->localPdo !== null);
-            return $this->localPdo->quote($string, $type);
+            return $this->requireLocalPdo()->quote($string, $type);
+        }
+        if ($type === self::PARAM_NULL) {
+            return 'NULL';
+        }
+        if ($type === self::PARAM_BOOL) {
+            return $string !== '' && $string !== '0' ? '1' : '0';
         }
         if ($type === self::PARAM_INT) {
             return (string)(int)$string;
+        }
+        // Match native pdo_sqlite C-string NUL handling so NUL bytes cannot hide SQL suffixes
+        $nul = strpos($string, "\0");
+        if ($nul !== false) {
+            $string = substr($string, 0, $nul);
         }
         return "'" . str_replace("'", "''", $string) . "'";
     }
@@ -291,8 +310,7 @@ class PDO
     public function errorCode(): ?string
     {
         if (!$this->isRemote) {
-            assert($this->localPdo !== null);
-            return $this->localPdo->errorCode();
+            return $this->requireLocalPdo()->errorCode();
         }
         return $this->lastErrorInfo[0];
     }
@@ -303,9 +321,8 @@ class PDO
     public function errorInfo(): array
     {
         if (!$this->isRemote) {
-            assert($this->localPdo !== null);
             /** @var array{0: string, 1: int|null, 2: string|null} */
-            return $this->localPdo->errorInfo();
+            return $this->requireLocalPdo()->errorInfo();
         }
         return $this->lastErrorInfo;
     }
@@ -313,8 +330,7 @@ class PDO
     public function getAttribute(int $attribute): mixed
     {
         if (!$this->isRemote) {
-            assert($this->localPdo !== null);
-            return $this->localPdo->getAttribute($attribute);
+            return $this->requireLocalPdo()->getAttribute($attribute);
         }
         return match ($attribute) {
             self::ATTR_DRIVER_NAME => 'rustsql',
@@ -329,8 +345,7 @@ class PDO
     {
         $this->attributes[$attribute] = $value;
         if (!$this->isRemote) {
-            assert($this->localPdo !== null);
-            return $this->localPdo->setAttribute($attribute, $value);
+            return $this->requireLocalPdo()->setAttribute($attribute, $value);
         }
         return true;
     }
@@ -352,12 +367,10 @@ class PDO
     public function ping(): bool
     {
         if (!$this->isRemote) {
-            assert($this->localPdo !== null);
-            $this->localPdo->query('SELECT 1');
+            $this->requireLocalPdo()->query('SELECT 1');
             return true;
         }
-        assert($this->wire !== null);
-        $this->wire->ping();
+        $this->wire()->ping();
         return true;
     }
 
@@ -366,8 +379,7 @@ class PDO
         if (!$this->isRemote) {
             throw new Exception('useDatabase() is only supported for remote rustsql:// connections');
         }
-        assert($this->wire !== null);
-        $this->wire->useDatabase($database);
+        $this->wire()->useDatabase($database);
     }
 
     public function serialize(): string
@@ -375,19 +387,18 @@ class PDO
         if (!$this->isRemote) {
             throw new Exception('serialize() in local PDO mode requires RustSql\\SQLite3 or a file-backed DB');
         }
-        assert($this->wire !== null);
-        return $this->wire->dumpDatabase();
+        return $this->wire()->dumpDatabase();
     }
 
     public function backup(string $destPath): int
     {
         if (!$this->isRemote) {
-            assert($this->localPdo !== null);
+            $local = $this->requireLocalPdo();
             $tmpPath = $destPath . '.rustsql.' . getmypid() . '.' . bin2hex(random_bytes(8)) . '.tmp';
             $escaped = str_replace("'", "''", $tmpPath);
             $moved = false;
             try {
-                $this->localPdo->exec("VACUUM INTO '{$escaped}'");
+                $local->exec("VACUUM INTO '{$escaped}'");
                 $sz = @filesize($tmpPath);
                 if ($sz === false) {
                     throw new Exception("Failed reading temporary backup file: {$tmpPath}");
@@ -403,8 +414,7 @@ class PDO
                 }
             }
         }
-        assert($this->wire !== null);
-        return $this->wire->backup($destPath);
+        return $this->wire()->backup($destPath);
     }
 
     public function lastEngine(): string

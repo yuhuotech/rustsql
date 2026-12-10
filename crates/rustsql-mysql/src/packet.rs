@@ -26,8 +26,6 @@ pub const SERVER_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
     | CLIENT_TRANSACTIONS
     | CLIENT_SECURE_CONNECTION
     | CLIENT_MULTI_STATEMENTS
-    | CLIENT_MULTI_RESULTS
-    | CLIENT_PS_MULTI_RESULTS
     | CLIENT_PLUGIN_AUTH
     | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
     | CLIENT_DEPRECATE_EOF;
@@ -44,6 +42,7 @@ pub const COM_FIELD_LIST: u8 = 0x04;
 pub const COM_PING: u8 = 0x0e;
 pub const COM_STMT_PREPARE: u8 = 0x16;
 pub const COM_STMT_EXECUTE: u8 = 0x17;
+pub const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
 pub const COM_STMT_CLOSE: u8 = 0x19;
 pub const COM_STMT_RESET: u8 = 0x1a;
 
@@ -54,7 +53,13 @@ pub const MYSQL_TYPE_LONG: u8 = 0x03;
 pub const MYSQL_TYPE_FLOAT: u8 = 0x04;
 pub const MYSQL_TYPE_DOUBLE: u8 = 0x05;
 pub const MYSQL_TYPE_NULL: u8 = 0x06;
+pub const MYSQL_TYPE_TIMESTAMP: u8 = 0x07;
 pub const MYSQL_TYPE_LONGLONG: u8 = 0x08;
+pub const MYSQL_TYPE_DATE: u8 = 0x0a;
+pub const MYSQL_TYPE_TIME: u8 = 0x0b;
+pub const MYSQL_TYPE_DATETIME: u8 = 0x0c;
+pub const MYSQL_TYPE_YEAR: u8 = 0x0d;
+pub const MYSQL_TYPE_BIT: u8 = 0x10;
 pub const MYSQL_TYPE_BLOB: u8 = 0xfc;
 pub const MYSQL_TYPE_VAR_STRING: u8 = 0xfd;
 pub const MYSQL_TYPE_STRING: u8 = 0xfe;
@@ -302,7 +307,7 @@ pub fn read_lenenc_int(data: &[u8], pos: &mut usize) -> Result<u64> {
     match first {
         0..=250 => Ok(first as u64),
         0xfc => {
-            if *pos + 2 > data.len() {
+            if data.len().saturating_sub(*pos) < 2 {
                 return Err(RustSqlError::Protocol("truncated lenenc_int(2)".into()));
             }
             let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]) as u64;
@@ -310,7 +315,7 @@ pub fn read_lenenc_int(data: &[u8], pos: &mut usize) -> Result<u64> {
             Ok(v)
         }
         0xfd => {
-            if *pos + 3 > data.len() {
+            if data.len().saturating_sub(*pos) < 3 {
                 return Err(RustSqlError::Protocol("truncated lenenc_int(3)".into()));
             }
             let v = (data[*pos] as u64)
@@ -320,7 +325,7 @@ pub fn read_lenenc_int(data: &[u8], pos: &mut usize) -> Result<u64> {
             Ok(v)
         }
         0xfe => {
-            if *pos + 8 > data.len() {
+            if data.len().saturating_sub(*pos) < 8 {
                 return Err(RustSqlError::Protocol("truncated lenenc_int(8)".into()));
             }
             let mut arr = [0u8; 8];
@@ -365,8 +370,10 @@ pub fn parse_handshake_response41(data: &[u8]) -> Result<HandshakeResponse> {
     let username = read_nul_str(data, &mut pos)?;
 
     let auth_response = if capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
-        let len = read_lenenc_int(data, &mut pos)? as usize;
-        if pos + len > data.len() {
+        let len_u64 = read_lenenc_int(data, &mut pos)?;
+        let len = usize::try_from(len_u64)
+            .map_err(|_| RustSqlError::Protocol("auth_response length overflow".into()))?;
+        if data.len().saturating_sub(pos) < len {
             return Err(RustSqlError::Protocol("truncated auth_response".into()));
         }
         let v = data[pos..pos + len].to_vec();
@@ -378,7 +385,7 @@ pub fn parse_handshake_response41(data: &[u8]) -> Result<HandshakeResponse> {
         }
         let len = data[pos] as usize;
         pos += 1;
-        if pos + len > data.len() {
+        if data.len().saturating_sub(pos) < len {
             return Err(RustSqlError::Protocol("truncated secure auth".into()));
         }
         let v = data[pos..pos + len].to_vec();

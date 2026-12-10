@@ -83,9 +83,57 @@ int main() {
             rustsql::Connection bad("rustsql://root:supersecretpw@127.0.0.1:1/default?tls=bogus");
         } catch (const rustsql::Error &e) {
             caught = true;
-            CHECK(std::string(e.what()).find("supersecretpw") == std::string::npos);
+            std::string msg(e.what());
+            CHECK(msg.find("supersecretpw") == std::string::npos);
+            CHECK(msg.find("invalid tls mode") != std::string::npos);
         }
         CHECK(caught);
+
+        // Round 2: cross-platform arithmetic bind templates (long, size_t, uint32_t, float, short)
+        long lv = 123L;
+        size_t szv = 456u;
+        uint32_t u32v = 789u;
+        float fv = 0.5f;
+        short sv = -7;
+        auto ar = conn.prepare("SELECT ?, ?, ?, ?, ?")
+                      .bind(1, lv)
+                      .bind(2, szv)
+                      .bind(3, u32v)
+                      .bind(4, fv)
+                      .bind(5, sv)
+                      .query_all();
+        CHECK(ar.size() == 1);
+        CHECK(ar[0].get<int64_t>(0) == 123);
+        CHECK(ar[0].get<int>(1) == 456);
+        CHECK(ar[0].get<int>(2) == 789);
+        CHECK(ar[0].get<bool>(3) == true); // 0.5 must be true, not truncated to 0
+        CHECK(ar[0].get<int>(4) == -7);
+
+        // Round 2: Row::get<int> overflow & Row::get<int64_t> REAL range guard + get_optional/is_null by name
+        auto ov = conn.query("SELECT 3000000000 AS big_i, 1e30 AS huge_f, 0.0 AS zero_f, NULL AS nul_col");
+        CHECK(ov[0].get<bool>("zero_f") == false);
+        CHECK(ov[0].is_null("nul_col"));
+        CHECK(!ov[0].get_optional<int>("nul_col").has_value());
+        CHECK(ov[0].get_optional<int64_t>("big_i") == 3000000000LL);
+        bool int_overflow = false;
+        try { (void)ov[0].get<int>("big_i"); } catch (const rustsql::Error &) { int_overflow = true; }
+        CHECK(int_overflow);
+        bool f64_overflow = false;
+        try { (void)ov[0].get<int64_t>("huge_f"); } catch (const rustsql::Error &) { f64_overflow = true; }
+        CHECK(f64_overflow);
+
+        // Round 2: Transaction & Savepoint & Statement move semantics
+        {
+            auto tx1 = conn.begin();
+            rustsql::Transaction tx2 = std::move(tx1);
+            auto sp1 = tx2.savepoint("mv_sp");
+            rustsql::Savepoint sp2 = std::move(sp1);
+            sp2.rollback();
+            auto st1 = conn.prepare("SELECT 42");
+            rustsql::Statement st2 = std::move(st1);
+            CHECK(st2.query_all()[0].get<int>(0) == 42);
+            tx2.commit();
+        }
 
         std::string_view empty_sv{};
         std::vector<uint8_t> empty_blob{};

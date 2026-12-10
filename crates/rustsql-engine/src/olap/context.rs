@@ -2,9 +2,10 @@ use crate::columnar::ColumnarStore;
 use crate::olap::provider::RustSqlTableProvider;
 use crate::olap::sqlite_udfs::build_sqlite_udfs;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray,
-    RecordBatch, StringArray, StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Decimal128Array, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -77,6 +78,18 @@ impl OlapEngine {
         sql: &str,
         referenced_tables: &[String],
     ) -> Result<QueryResult> {
+        self.execute_sql_with_col_names(store, sql, referenced_tables, &[])
+            .await
+    }
+
+    /// Execute an analytical SQL query while restoring original column casing from SQLite schemas.
+    pub async fn execute_sql_with_col_names(
+        &self,
+        store: &ColumnarStore,
+        sql: &str,
+        referenced_tables: &[String],
+        expected_col_names: &[Option<String>],
+    ) -> Result<QueryResult> {
         let start = Instant::now();
         let session_cfg = SessionConfig::new()
             .with_target_partitions(self.target_partitions)
@@ -85,30 +98,49 @@ impl OlapEngine {
         let ctx = SessionContext::new_with_config_rt(session_cfg, Arc::clone(&self.runtime_env));
         self.register_cached_udfs(&ctx);
 
-        // Register snapshots for all referenced tables (or all ready tables if unspecified)
-        if referenced_tables.is_empty() {
-            for (name, snap) in store.all_snapshots() {
-                if snap.columnar_ready {
+        // Acquire all table snapshots atomically under the store snapshot barrier to prevent
+        // cross-table torn reads during concurrent multi-table commits.
+        let mut orig_case_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        {
+            let _snap_guard = store.snapshot_read_guard();
+            if referenced_tables.is_empty() {
+                for (name, snap) in store.all_snapshots() {
+                    if snap.columnar_ready {
+                        for f in snap.user_schema.fields() {
+                            orig_case_map
+                                .entry(f.name().to_ascii_lowercase())
+                                .or_insert_with(|| f.name().clone());
+                        }
+                        let provider =
+                            Arc::new(RustSqlTableProvider::new(snap, self.target_partitions));
+                        let _ = ctx.register_table(name, provider);
+                    }
+                }
+            } else {
+                for tbl_name in referenced_tables {
+                    let tbl = store.get_table(tbl_name).ok_or_else(|| {
+                        RustSqlError::Olap(format!(
+                            "table '{tbl_name}' not available in columnar store"
+                        ))
+                    })?;
+                    let snap = tbl.snapshot();
+                    if !snap.columnar_ready {
+                        return Err(RustSqlError::Olap(format!(
+                            "table '{tbl_name}' columnar index is rebuilding"
+                        )));
+                    }
+                    for f in snap.user_schema.fields() {
+                        orig_case_map
+                            .entry(f.name().to_ascii_lowercase())
+                            .or_insert_with(|| f.name().clone());
+                    }
                     let provider =
                         Arc::new(RustSqlTableProvider::new(snap, self.target_partitions));
-                    let _ = ctx.register_table(name, provider);
+                    // Register under lowercase key (DataFusion normalizes SQL identifiers to lowercase)
+                    ctx.register_table(tbl_name.to_ascii_lowercase(), provider)
+                        .map_err(|e| RustSqlError::Olap(format!("register table error: {e}")))?;
                 }
-            }
-        } else {
-            for tbl_name in referenced_tables {
-                let tbl = store.get_table(tbl_name).ok_or_else(|| {
-                    RustSqlError::Olap(format!("table '{tbl_name}' not available in columnar store"))
-                })?;
-                let snap = tbl.snapshot();
-                if !snap.columnar_ready {
-                    return Err(RustSqlError::Olap(format!(
-                        "table '{tbl_name}' columnar index is rebuilding"
-                    )));
-                }
-                let provider = Arc::new(RustSqlTableProvider::new(snap, self.target_partitions));
-                // Register under lowercase key (DataFusion normalizes SQL identifiers to lowercase)
-                ctx.register_table(tbl_name.to_ascii_lowercase(), provider)
-                    .map_err(|e| RustSqlError::Olap(format!("register table error: {e}")))?;
             }
         }
 
@@ -126,7 +158,8 @@ impl OlapEngine {
         let columns: Vec<ColumnMeta> = schema
             .fields()
             .iter()
-            .map(|f| {
+            .enumerate()
+            .map(|(idx, f)| {
                 let decl = match f.data_type() {
                     DataType::Int8
                     | DataType::Int16
@@ -138,10 +171,21 @@ impl OlapEngine {
                     | DataType::UInt64
                     | DataType::Boolean => "INTEGER",
                     DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) => "REAL",
-                    DataType::Binary | DataType::LargeBinary => "BLOB",
+                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BLOB",
                     _ => "TEXT",
                 };
-                ColumnMeta::new(f.name().clone(), decl)
+                let restored_name = expected_col_names
+                    .get(idx)
+                    .and_then(|opt| opt.clone())
+                    .or_else(|| {
+                        if expected_col_names.is_empty() {
+                            orig_case_map.get(&f.name().to_ascii_lowercase()).cloned()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| f.name().clone());
+                ColumnMeta::new(restored_name, decl)
             })
             .collect();
 
@@ -174,19 +218,24 @@ impl OlapEngine {
         let ctx = SessionContext::new_with_config_rt(session_cfg, Arc::clone(&self.runtime_env));
         self.register_cached_udfs(&ctx);
 
-        for tbl_name in referenced_tables {
-            let tbl = store.get_table(tbl_name).ok_or_else(|| {
-                RustSqlError::Olap(format!("table '{tbl_name}' not available in columnar store"))
-            })?;
-            let snap = tbl.snapshot();
-            if !snap.columnar_ready {
-                return Err(RustSqlError::Olap(format!(
-                    "table '{tbl_name}' columnar index is rebuilding"
-                )));
+        {
+            let _snap_guard = store.snapshot_read_guard();
+            for tbl_name in referenced_tables {
+                let tbl = store.get_table(tbl_name).ok_or_else(|| {
+                    RustSqlError::Olap(format!(
+                        "table '{tbl_name}' not available in columnar store"
+                    ))
+                })?;
+                let snap = tbl.snapshot();
+                if !snap.columnar_ready {
+                    return Err(RustSqlError::Olap(format!(
+                        "table '{tbl_name}' columnar index is rebuilding"
+                    )));
+                }
+                let provider = Arc::new(RustSqlTableProvider::new(snap, self.target_partitions));
+                ctx.register_table(tbl_name.to_ascii_lowercase(), provider)
+                    .map_err(|e| RustSqlError::Olap(format!("register table error: {e}")))?;
             }
-            let provider = Arc::new(RustSqlTableProvider::new(snap, self.target_partitions));
-            ctx.register_table(tbl_name.to_ascii_lowercase(), provider)
-                .map_err(|e| RustSqlError::Olap(format!("register table error: {e}")))?;
         }
 
         let df = ctx
@@ -251,10 +300,21 @@ pub fn arrow_value_to_sql(col: &ArrayRef, row: usize) -> SqlValue {
             SqlValue::Integer(v as i64)
         }
         DataType::Float32 => {
-            SqlValue::Real(col.as_any().downcast_ref::<Float32Array>().unwrap().value(row) as f64)
+            let v = col.as_any().downcast_ref::<Float32Array>().unwrap().value(row) as f64;
+            if v.is_finite() {
+                SqlValue::Real(v)
+            } else {
+                // SQLite represents IEEE NaN / ±Inf results (e.g. 5.0/0.0) as NULL
+                SqlValue::Null
+            }
         }
         DataType::Float64 => {
-            SqlValue::Real(col.as_any().downcast_ref::<Float64Array>().unwrap().value(row))
+            let v = col.as_any().downcast_ref::<Float64Array>().unwrap().value(row);
+            if v.is_finite() {
+                SqlValue::Real(v)
+            } else {
+                SqlValue::Null
+            }
         }
         DataType::Decimal128(_, scale) => {
             let raw = col
@@ -296,6 +356,13 @@ pub fn arrow_value_to_sql(col: &ArrayRef, row: usize) -> SqlValue {
         DataType::LargeBinary => SqlValue::Blob(
             col.as_any()
                 .downcast_ref::<LargeBinaryArray>()
+                .unwrap()
+                .value(row)
+                .to_vec(),
+        ),
+        DataType::BinaryView => SqlValue::Blob(
+            col.as_any()
+                .downcast_ref::<BinaryViewArray>()
                 .unwrap()
                 .value(row)
                 .to_vec(),

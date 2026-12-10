@@ -3,7 +3,11 @@ use rustsql_common::{
     ColumnMeta, EngineKind, QueryParams, QueryResult, Result, RustSqlError, SqlValue, UserConfig,
 };
 use rustsql_engine::DatabaseManager;
-use rustsql_engine::sqlite_util::{execute_on_conn, introspect_user_tables, map_sqlite_err};
+use rustsql_engine::router::{SqlAccess, classify_sql_access};
+use rustsql_engine::sqlite_util::{
+    execute_on_conn, has_multiple_statements, install_strict_readonly_authorizer,
+    introspect_user_tables, map_sqlite_err, strip_leading_comments,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,6 +25,7 @@ pub async fn intercept_mysql_compat(
     user: &UserConfig,
     session_id: u64,
     raw_sql: &str,
+    params: &QueryParams,
 ) -> Result<CompatOutcome> {
     let start = Instant::now();
     let trimmed = raw_sql.trim().trim_end_matches(';').trim();
@@ -28,31 +33,63 @@ pub async fn intercept_mysql_compat(
         return Ok(CompatOutcome::Handled(ok_exec(start)));
     }
 
-    let upper = trimmed.to_ascii_uppercase();
-
-    // 1. USE <db>
-    if let Some(rest) = strip_prefix_ci(trimmed, "USE ") {
-        let db = unquote_ident(rest.trim());
-        return Ok(CompatOutcome::SwitchDb(db));
+    // Never intercept multi-statement scripts via single-statement compat shortcuts
+    if has_multiple_statements(trimmed) {
+        return Ok(CompatOutcome::PassThrough(raw_sql.to_string()));
     }
 
-    // 2. SET ... (MySQL session variables from drivers/GUIs)
-    if upper.starts_with("SET ") {
+    // Handle a standalone MySQL conditional comment `/*!40101 ... */` ONLY when the entire
+    // statement is a single comment block (never swallow trailing SQL like `/*!40101*/ INSERT ...`).
+    if is_single_conditional_comment(trimmed) {
         return Ok(CompatOutcome::Handled(ok_exec(start)));
     }
 
-    // 3. Virtual `information_schema` queries (powers Navicat / DBeaver / DataGrip tree views!)
-    //    Runs on a blocking thread and filters strictly by `user.can_access_db()`.
-    if upper.contains("INFORMATION_SCHEMA.") {
+    let clean = strip_leading_comments(trimmed).trim().trim_end_matches(';').trim();
+    if clean.is_empty() {
+        return Ok(CompatOutcome::Handled(ok_exec(start)));
+    }
+    let upper = clean.to_ascii_uppercase();
+
+    // 1. Virtual `information_schema` queries (supports both plain and parameterized SELECTs!)
+    //    Strictly gated to single read-only queries referencing `information_schema.` outside
+    //    quotes/comments, and executed on a locked-down read-only in-memory SQLite connection.
+    if references_information_schema_outside_literals(clean)
+        && classify_sql_access(clean) == SqlAccess::ReadOnly
+    {
         let mgr_c = Arc::clone(mgr);
         let user_c = user.clone();
-        let sql_owned = trimmed.to_string();
+        let sql_owned = clean.to_string();
+        let params_owned = params.clone();
         let res = tokio::task::spawn_blocking(move || {
-            query_virtual_information_schema(&mgr_c, &user_c, &sql_owned)
+            query_virtual_information_schema(&mgr_c, &user_c, &sql_owned, &params_owned)
         })
         .await
         .map_err(|e| RustSqlError::Internal(format!("information_schema task error: {e}")))??;
         return Ok(CompatOutcome::Handled(res));
+    }
+
+    // Remaining session/admin intercepts apply only to unparameterized statements
+    if !params.is_empty() {
+        return Ok(CompatOutcome::PassThrough(raw_sql.to_string()));
+    }
+
+    // 2. USE <db>
+    if let Some(rest) = strip_prefix_ci(clean, "USE ") {
+        let db = unquote_ident(rest.trim());
+        return Ok(CompatOutcome::SwitchDb(db));
+    }
+
+    // 3. SET ... (MySQL session variables from drivers/GUIs; explicitly translate `SET autocommit = 0`)
+    if upper.starts_with("SET ") {
+        let compact: String = upper.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if compact == "SETAUTOCOMMIT=0"
+            || compact == "SETSESSIONAUTOCOMMIT=0"
+            || compact == "SET@@AUTOCOMMIT=0"
+            || compact == "SET@@SESSION.AUTOCOMMIT=0"
+        {
+            return Ok(CompatOutcome::PassThrough("BEGIN".to_string()));
+        }
+        return Ok(CompatOutcome::Handled(ok_exec(start)));
     }
 
     // 4. Common MySQL driver handshake & session probe SELECTs (SELECT @@..., SELECT DATABASE(), etc.)
@@ -64,7 +101,7 @@ pub async fn intercept_mysql_compat(
             || upper.contains("CONNECTION_ID()"))
         && !upper.contains(" FROM ")
         && let Some(res) =
-            eval_mysql_probe_select(trimmed, current_db, &user.username, session_id, start)
+            eval_mysql_probe_select(clean, current_db, &user.username, session_id, start)
     {
         return Ok(CompatOutcome::Handled(res));
     }
@@ -75,27 +112,99 @@ pub async fn intercept_mysql_compat(
         if upper.starts_with("SHOW RUSTSQL") {
             return Ok(CompatOutcome::PassThrough(raw_sql.to_string()));
         }
-        return handle_show_command(mgr, current_db, user, trimmed, &upper, start).await;
+        return handle_show_command(mgr, current_db, user, clean, &upper, start).await;
     }
 
-    // 6. DESCRIBE / DESC <table>
+    // 6. DESCRIBE / DESC [db.]<table>
     if upper.starts_with("DESCRIBE ") || upper.starts_with("DESC ") {
-        let tbl = unquote_ident(trimmed.split_whitespace().nth(1).unwrap_or(""));
-        let res = show_columns_for_table(mgr, current_db, user, &tbl, false, start).await?;
+        let target = clean.split_whitespace().nth(1).unwrap_or("");
+        let (tbl, target_db) = parse_qualified_table(target, current_db);
+        let res = show_columns_for_table(mgr, &target_db, user, &tbl, false, start).await?;
         return Ok(CompatOutcome::Handled(res));
     }
 
-    // 7. Strip MySQL conditional comments /*!40101 ... */ if empty after stripping
-    if trimmed.starts_with("/*!") && trimmed.ends_with("*/") {
-        return Ok(CompatOutcome::Handled(ok_exec(start)));
-    }
-
-    // 8. Rewrite `START TRANSACTION` -> `BEGIN` for SQLite compatibility
+    // 7. Rewrite single-statement `START TRANSACTION [options]` -> `BEGIN` for SQLite compatibility
     if upper == "START TRANSACTION" || upper.starts_with("START TRANSACTION ") {
         return Ok(CompatOutcome::PassThrough("BEGIN".to_string()));
     }
 
     Ok(CompatOutcome::PassThrough(raw_sql.to_string()))
+}
+
+fn is_single_conditional_comment(s: &str) -> bool {
+    if !s.starts_with("/*!") {
+        return false;
+    }
+    match s.find("*/") {
+        Some(end_idx) => end_idx + 2 == s.len(),
+        None => false,
+    }
+}
+
+/// Lexically scan SQL outside single-quoted string literals and comments to detect
+/// genuine `information_schema.` table references (avoiding false positives on string literals).
+fn references_information_schema_outside_literals(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let lower = sql.to_ascii_lowercase();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = lower.get(i..)
+            && (rest.starts_with("information_schema.")
+                || rest.starts_with("`information_schema`.")
+                || rest.starts_with("\"information_schema\"."))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn ok_exec(start: Instant) -> QueryResult {
@@ -512,7 +621,7 @@ async fn handle_show_command(
     }))
 }
 
-async fn show_columns_for_table(
+pub(crate) async fn show_columns_for_table(
     mgr: &DatabaseManager,
     db_name: &str,
     user: &UserConfig,
@@ -666,13 +775,14 @@ async fn show_indexes_for_table(
 }
 
 /// Populate a lightweight ephemeral in-memory SQLite DB with live `information_schema` tables
-/// so arbitrary SQL queries from Navicat / DBeaver / DataGrip / SQLAlchemy execute natively.
+/// so arbitrary read-only SQL queries from Navicat / DBeaver / DataGrip / SQLAlchemy execute safely.
 fn query_virtual_information_schema(
     mgr: &DatabaseManager,
     user: &UserConfig,
     sql: &str,
+    params: &QueryParams,
 ) -> Result<QueryResult> {
-    let mem = Connection::open_in_memory().map_err(map_sqlite_err)?;
+    let mut mem = Connection::open_in_memory().map_err(map_sqlite_err)?;
     mem.execute_batch(
         "CREATE TABLE SCHEMATA (
             CATALOG_NAME TEXT, SCHEMA_NAME TEXT, DEFAULT_CHARACTER_SET_NAME TEXT,
@@ -805,9 +915,13 @@ fn query_virtual_information_schema(
         }
     }
 
+    // Lock down the ephemeral DB strictly to read-only SELECT before running any user SQL
+    // (blocks ATTACH, DETACH, writes, PRAGMA mutations, and multi-statement tricks).
+    install_strict_readonly_authorizer(&mut mem)?;
+
     // Rewrite `information_schema.` (case-insensitive, with or without backticks) -> `main.`
     let rewritten = strip_information_schema_qualifier(sql);
-    execute_on_conn(&mem, &rewritten, &QueryParams::None)
+    execute_on_conn(&mem, &rewritten, params)
 }
 
 fn strip_information_schema_qualifier(sql: &str) -> String {
@@ -843,17 +957,31 @@ fn strip_information_schema_qualifier(sql: &str) -> String {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    // Compare raw bytes first so slicing never panics on multi-byte UTF-8 boundaries (e.g. `-- 中文`)
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb) {
+        Some(&s[pb.len()..])
     } else {
         None
     }
 }
 
 fn split_ci_once<'a>(s: &'a str, pat: &str) -> Option<(&'a str, &'a str)> {
-    let up = s.to_ascii_uppercase();
-    let p_up = pat.to_ascii_uppercase();
-    up.find(&p_up).map(|idx| (&s[..idx], &s[idx + pat.len()..]))
+    let sb = s.as_bytes();
+    let pb = pat.as_bytes();
+    if pb.is_empty() || sb.len() < pb.len() {
+        return None;
+    }
+    for i in 0..=(sb.len() - pb.len()) {
+        if sb[i..i + pb.len()].eq_ignore_ascii_case(pb)
+            && s.is_char_boundary(i)
+            && s.is_char_boundary(i + pb.len())
+        {
+            return Some((&s[..i], &s[i + pb.len()..]));
+        }
+    }
+    None
 }
 
 fn unquote_ident(s: &str) -> String {

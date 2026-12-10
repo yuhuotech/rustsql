@@ -33,6 +33,10 @@ int rsqlite3_prepare_v2(rsqlite3 *db, const char *zSql, int nByte, rsqlite3_stmt
 int rsqlite3_prepare_v3(rsqlite3 *db, const char *zSql, int nByte, unsigned int prepFlags, rsqlite3_stmt **ppStmt, const char **pzTail);
 
 int rsqlite3_bind_parameter_count(rsqlite3_stmt *stmt);
+int rsqlite3_bind_parameter_index(rsqlite3_stmt *stmt, const char *zName);
+const char *rsqlite3_bind_parameter_name(rsqlite3_stmt *stmt, int idx);
+int rsqlite3_stmt_readonly(rsqlite3_stmt *stmt);
+const char *rsqlite3_sql(rsqlite3_stmt *stmt);
 int rsqlite3_clear_bindings(rsqlite3_stmt *stmt);
 int rsqlite3_bind_null(rsqlite3_stmt *stmt, int idx);
 int rsqlite3_bind_int(rsqlite3_stmt *stmt, int idx, int val);
@@ -57,6 +61,7 @@ const void          *rsqlite3_column_blob(rsqlite3_stmt *stmt, int col);
 int                  rsqlite3_column_bytes(rsqlite3_stmt *stmt, int col);
 
 int           rsqlite3_changes(rsqlite3 *db);
+int           rsqlite3_total_changes(rsqlite3 *db);
 sqlite3_int64 rsqlite3_last_insert_rowid(rsqlite3 *db);
 int           rsqlite3_errcode(rsqlite3 *db);
 int           rsqlite3_extended_errcode(rsqlite3 *db);
@@ -85,6 +90,10 @@ int rsqlite3_backup_to_file(rsqlite3 *db, const char *dest_path);
 #define sqlite3_prepare_v2          rsqlite3_prepare_v2
 #define sqlite3_prepare_v3          rsqlite3_prepare_v3
 #define sqlite3_bind_parameter_count rsqlite3_bind_parameter_count
+#define sqlite3_bind_parameter_index rsqlite3_bind_parameter_index
+#define sqlite3_bind_parameter_name  rsqlite3_bind_parameter_name
+#define sqlite3_stmt_readonly        rsqlite3_stmt_readonly
+#define sqlite3_sql                  rsqlite3_sql
 #define sqlite3_clear_bindings      rsqlite3_clear_bindings
 #define sqlite3_bind_null           rsqlite3_bind_null
 #define sqlite3_bind_int            rsqlite3_bind_int
@@ -106,6 +115,7 @@ int rsqlite3_backup_to_file(rsqlite3 *db, const char *dest_path);
 #define sqlite3_column_blob         rsqlite3_column_blob
 #define sqlite3_column_bytes        rsqlite3_column_bytes
 #define sqlite3_changes             rsqlite3_changes
+#define sqlite3_total_changes       rsqlite3_total_changes
 #define sqlite3_last_insert_rowid   rsqlite3_last_insert_rowid
 #define sqlite3_errcode             rsqlite3_errcode
 #define sqlite3_extended_errcode    rsqlite3_extended_errcode

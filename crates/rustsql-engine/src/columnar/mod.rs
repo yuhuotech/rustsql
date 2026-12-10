@@ -23,6 +23,9 @@ pub struct ColumnarStore {
     tables: RwLock<HashMap<String, Arc<ColumnarTable>>>,
     /// Tracks known table schemas to distinguish pure ADD COLUMN from breaking DDL.
     known_schemas: RwLock<HashMap<String, TableSchemaInfo>>,
+    /// Lightweight cross-table snapshot barrier preventing torn reads across multi-table commits
+    /// during concurrent OLAP JOIN snapshot acquisition.
+    snapshot_barrier: RwLock<()>,
 }
 
 impl ColumnarStore {
@@ -41,12 +44,18 @@ impl ColumnarStore {
             budget,
             tables: RwLock::new(HashMap::new()),
             known_schemas: RwLock::new(HashMap::new()),
+            snapshot_barrier: RwLock::new(()),
         });
 
         if store.cfg.enabled {
             store.initial_sync(conn)?;
         }
         Ok(store)
+    }
+
+    /// Acquire a shared barrier guard while taking point-in-time snapshots across multiple tables.
+    pub fn snapshot_read_guard(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+        self.snapshot_barrier.read()
     }
 
     fn initial_sync(&self, conn: &Connection) -> Result<()> {
@@ -59,7 +68,7 @@ impl ColumnarStore {
 
         for info in user_tables {
             let key = info.name.to_ascii_lowercase();
-            let seq = meta_seqs.get(&info.name).copied().unwrap_or(0);
+            let seq = meta_seqs.get(&key).copied().unwrap_or(0);
             let tbl_dir = self.base_dir.join(&key);
 
             let (tbl, needs_rebuild) = ColumnarTable::load_or_init(
@@ -177,6 +186,7 @@ impl ChangeSink for ColumnarStore {
                 .push(ch);
         }
 
+        let _barrier = self.snapshot_barrier.write();
         let tables_guard = self.tables.read();
         for (tbl_key, tbl_changes) in grouped {
             if let Some(col_tbl) = tables_guard.get(&tbl_key)
@@ -207,7 +217,7 @@ impl ChangeSink for ColumnarStore {
             match schemas_guard.get(&key) {
                 None => {
                     // Newly created table
-                    let seq = meta_seqs.get(&info.name).copied().unwrap_or(0);
+                    let seq = meta_seqs.get(&key).copied().unwrap_or(0);
                     let tbl_dir = self.base_dir.join(&key);
                     let tbl = Arc::new(ColumnarTable::new_empty(
                         &info,
@@ -248,7 +258,7 @@ impl ChangeSink for ColumnarStore {
                         schemas_guard.insert(key, info);
                     } else {
                         // Breaking schema change, rootpage replacement (DROP+CREATE), or ADD COLUMN DEFAULT <non-null>
-                        let seq = meta_seqs.get(&info.name).copied().unwrap_or(0);
+                        let seq = meta_seqs.get(&key).copied().unwrap_or(0);
                         if let Some(tbl) = tables_guard.get(&key)
                             && let Err(e) =
                                 tbl.rebuild_from_sqlite(conn, &info, new_schema_version, seq)
@@ -264,18 +274,24 @@ impl ChangeSink for ColumnarStore {
             }
         }
 
-        // Remove dropped tables and clean up their columnar directories
+        // Remove dropped tables and defer unlinking in-flight segments cleanly
         let dropped: Vec<String> = tables_guard
             .keys()
             .filter(|k| !seen_keys.contains(*k))
             .cloned()
             .collect();
         for key in dropped {
-            tables_guard.remove(&key);
+            if let Some(tbl) = tables_guard.remove(&key) {
+                let snap = tbl.snapshot();
+                for seg in &snap.segments {
+                    seg.mark_for_deletion();
+                }
+            }
             schemas_guard.remove(&key);
             let dir = self.base_dir.join(&key);
             if dir.exists() {
-                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::remove_file(dir.join("manifest.json"));
+                let _ = std::fs::remove_dir(&dir);
             }
             info!("dropped columnar table '{key}'");
         }
@@ -309,7 +325,7 @@ impl ChangeSink for ColumnarStore {
             {
                 continue;
             }
-            let seq = meta_seqs.get(&info.name).copied().unwrap_or(0);
+            let seq = meta_seqs.get(&key).copied().unwrap_or(0);
             let tbl = tables_guard
                 .entry(key.clone())
                 .or_insert_with(|| {
@@ -348,6 +364,7 @@ fn is_same_columns(
 fn is_same_table_schema(prev: &TableSchemaInfo, cur: &TableSchemaInfo) -> bool {
     prev.has_rowid == cur.has_rowid
         && prev.rootpage == cur.rootpage
+        && prev.collated_columns == cur.collated_columns
         && is_same_columns(&prev.columns, &cur.columns)
 }
 

@@ -1,11 +1,15 @@
 use crate::columnar::ColumnarStore;
 use crate::olap::is_supported_olap_function;
-use crate::sqlite_util::{has_multiple_statements, strip_leading_comments};
+use crate::sqlite_util::{
+    has_multiple_statements, is_introspection_pragma_name, is_read_setting_pragma_name,
+    split_sql_statements, strip_leading_comments,
+};
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CastKind, DataType as SqlDataType, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, LimitClause, ObjectName,
-    Offset, OffsetRows, OrderByKind, OrderBySort, Query, SelectItem, SetExpr, Statement,
-    TableFactor, UnaryOperator, Value, VisitMut, VisitorMut,
+    FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments, Ident,
+    JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, Offset, OffsetRows,
+    OrderByExpr, OrderByKind, OrderBySort, Query, SelectItem, SelectItemQualifiedWildcardKind,
+    SetExpr, Statement, TableFactor, UnaryOperator, Value, VisitMut, VisitorMut, WindowType,
 };
 use datafusion::sql::sqlparser::dialect::SQLiteDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -21,6 +25,7 @@ pub enum RouteDecision {
     Olap {
         rewritten_sql: String,
         tables: Vec<String>,
+        expected_col_names: Vec<Option<String>>,
         forced: bool,
     },
 }
@@ -45,6 +50,7 @@ pub enum SqlAccess {
     ReadOnly,
     Write,
     AdminDb { target: String },
+    Forbidden(String),
 }
 
 /// Parse `CREATE DATABASE [IF NOT EXISTS] <db>` / `DROP DATABASE [IF EXISTS] <db>` safely
@@ -127,12 +133,61 @@ fn set_expr_is_pure_read(body: &SetExpr) -> bool {
     }
 }
 
-/// Strictly classify whether a SQL statement is ReadOnly, Write, or AdminDb (CREATE/DROP DATABASE).
+/// Check whether a single SQL statement attempts forbidden host-filesystem / cross-DB
+/// operations (`ATTACH`, `DETACH`, or `VACUUM INTO`).
+fn check_forbidden_statement(stmt_sql: &str) -> Option<String> {
+    let clean = strip_leading_comments(stmt_sql).trim();
+    let kw = leading_keyword(clean);
+    match kw.as_str() {
+        "ATTACH" | "DETACH" => {
+            return Some("ATTACH/DETACH DATABASE is prohibited for security isolation".to_string());
+        }
+        "VACUUM" => {
+            // Allow plain `VACUUM` / `VACUUM main`, reject `VACUUM [schema] INTO <file>`
+            let tokens: Vec<String> = clean
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_ascii_uppercase())
+                .collect();
+            if tokens.iter().skip(1).any(|t| t == "INTO") {
+                return Some("VACUUM INTO is prohibited for security isolation".to_string());
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+fn pragma_ast_is_read_only(
+    name: &ObjectName,
+    value: &Option<datafusion::sql::sqlparser::ast::ValueWithSpan>,
+    is_eq: bool,
+) -> bool {
+    if is_eq {
+        return false;
+    }
+    let pragma_name = object_name_last_ident(name).to_ascii_lowercase();
+    if is_introspection_pragma_name(&pragma_name) {
+        return true;
+    }
+    if is_read_setting_pragma_name(&pragma_name) {
+        return value.is_none();
+    }
+    false
+}
+
+/// Strictly classify whether a SQL statement is ReadOnly, Write, AdminDb, or Forbidden.
 /// Fail-safe: any multi-statement script, unparsed WITH/DML, or non-whitelisted PRAGMA is classified as Write.
 pub fn classify_sql_access(sql: &str) -> SqlAccess {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return SqlAccess::ReadOnly;
+    }
+    // Check every individual statement for forbidden host-filesystem / cross-DB commands first
+    for part in split_sql_statements(trimmed) {
+        if let Some(reason) = check_forbidden_statement(part) {
+            return SqlAccess::Forbidden(reason);
+        }
     }
     if has_multiple_statements(trimmed) {
         return SqlAccess::Write;
@@ -163,6 +218,13 @@ pub fn classify_sql_access(sql: &str) -> SqlAccess {
             Statement::Query(q) if query_is_pure_read(q) => SqlAccess::ReadOnly,
             Statement::Explain { analyze, .. } if !*analyze => SqlAccess::ReadOnly,
             Statement::ExplainTable { .. } => SqlAccess::ReadOnly,
+            Statement::Pragma { name, value, is_eq } => {
+                if pragma_ast_is_read_only(name, value, *is_eq) {
+                    SqlAccess::ReadOnly
+                } else {
+                    SqlAccess::Write
+                }
+            }
             Statement::ShowTables { .. }
             | Statement::ShowColumns { .. }
             | Statement::ShowDatabases { .. }
@@ -199,8 +261,10 @@ pub fn classify_sql_access(sql: &str) -> SqlAccess {
     }
 }
 
-/// Strict whitelist for read-only SQLite PRAGMAs (rejects `=`, `wal_checkpoint`, `optimize`,
-/// `shrink_memory`, `incremental_vacuum`, etc.).
+/// Strict whitelist for read-only SQLite PRAGMAs:
+/// - Introspection pragmas (`table_info`, `index_list`, ...) allow parenthesized target arguments but never `=`.
+/// - Configuration-reading pragmas (`journal_mode`, `query_only`, `busy_timeout`, ...) reject BOTH `=` AND `(...)`
+///   or any trailing value, preventing `PRAGMA query_only(OFF)` from bypassing read-only guards.
 pub fn is_read_only_pragma(sql: &str) -> bool {
     let clean = strip_leading_comments(sql).trim().trim_end_matches(';').trim();
     let rest = match clean.get(..6) {
@@ -210,11 +274,11 @@ pub fn is_read_only_pragma(sql: &str) -> bool {
     if rest.contains('=') {
         return false;
     }
-    // Extract PRAGMA name (optionally schema-qualified like main.table_info)
-    let name_part = rest
-        .split(|c: char| c == '(' || c.is_ascii_whitespace())
-        .next()
-        .unwrap_or("");
+    let split_idx = rest
+        .find(|c: char| c == '(' || c.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    let name_part = &rest[..split_idx];
+    let trailing = rest[split_idx..].trim();
     let pragma_name = name_part
         .rsplit('.')
         .next()
@@ -222,45 +286,14 @@ pub fn is_read_only_pragma(sql: &str) -> bool {
         .trim_matches(['"', '`', '[', ']'])
         .to_ascii_lowercase();
 
-    matches!(
-        pragma_name.as_str(),
-        "table_info"
-            | "table_xinfo"
-            | "table_list"
-            | "index_list"
-            | "index_info"
-            | "index_xinfo"
-            | "foreign_key_list"
-            | "database_list"
-            | "compile_options"
-            | "collation_list"
-            | "function_list"
-            | "module_list"
-            | "pragma_list"
-            | "integrity_check"
-            | "quick_check"
-            | "foreign_key_check"
-            | "journal_mode"
-            | "synchronous"
-            | "foreign_keys"
-            | "cache_size"
-            | "page_size"
-            | "page_count"
-            | "freelist_count"
-            | "schema_version"
-            | "user_version"
-            | "application_id"
-            | "encoding"
-            | "busy_timeout"
-            | "query_only"
-            | "temp_store"
-            | "mmap_size"
-            | "wal_autocheckpoint"
-            | "max_page_count"
-            | "auto_vacuum"
-            | "data_version"
-            | "read_uncommitted"
-    )
+    if is_introspection_pragma_name(&pragma_name) {
+        return true;
+    }
+    if is_read_setting_pragma_name(&pragma_name) {
+        // Must have NO argument (`PRAGMA foo` only; reject `PRAGMA foo(bar)` and `PRAGMA foo bar`)
+        return trailing.is_empty();
+    }
+    false
 }
 
 /// Extract optional `/*+ ENGINE(OLAP) */` or `/*+ ENGINE(SQLITE) */` SQL hint.
@@ -291,8 +324,9 @@ pub fn route_sql(
 ) -> RouteDecision {
     let trimmed = sql.trim();
 
-    // 1. Check built-in RustSQL management commands first
-    if let Some(admin) = parse_admin_command(trimmed) {
+    // 1. Check built-in RustSQL management commands first (after stripping leading SQL comments)
+    let clean = strip_leading_comments(trimmed);
+    if let Some(admin) = parse_admin_command(clean) {
         return RouteDecision::Admin(admin);
     }
 
@@ -333,9 +367,10 @@ pub fn route_sql(
                 min_rows_for_olap,
                 effective_hint == EngineHint::Olap,
             ) {
-                Some((rewritten_sql, tables)) => RouteDecision::Olap {
+                Some((rewritten_sql, tables, expected_col_names)) => RouteDecision::Olap {
                     rewritten_sql,
                     tables,
+                    expected_col_names,
                     forced: effective_hint == EngineHint::Olap,
                 },
                 None => RouteDecision::SqliteReader,
@@ -343,6 +378,13 @@ pub fn route_sql(
         }
         Statement::Explain { analyze: false, .. } | Statement::ExplainTable { .. } => {
             RouteDecision::SqliteReader
+        }
+        Statement::Pragma { name, value, is_eq } => {
+            if pragma_ast_is_read_only(name, value, *is_eq) {
+                RouteDecision::SqliteReader
+            } else {
+                RouteDecision::Writer
+            }
         }
         _ => RouteDecision::Writer,
     }
@@ -398,9 +440,29 @@ fn leading_keyword(sql: &str) -> String {
         .to_ascii_uppercase()
 }
 
+fn object_name_last_ident(name: &ObjectName) -> String {
+    match name.0.last() {
+        Some(ObjectNamePart::Identifier(ident)) => ident.value.clone(),
+        Some(other) => other
+            .to_string()
+            .trim_matches(['"', '`', '[', ']'])
+            .to_string(),
+        None => String::new(),
+    }
+}
+
+fn apply_sqlite_nulls_ordering(exprs: &mut [OrderByExpr]) {
+    for o in exprs.iter_mut() {
+        if o.options.nulls_first.is_none() {
+            let is_desc = matches!(o.options.sort, Some(OrderBySort::Desc));
+            o.options.nulls_first = Some(!is_desc);
+        }
+    }
+}
+
 struct OlapRewriteVisitor<'a> {
-    cte_names: HashSet<String>,
-    quoted_aliases: HashMap<String, String>,
+    /// Scoped stack of CTE names (pushed in `pre_visit_query`, popped in `post_visit_query`).
+    cte_stack: Vec<HashSet<String>>,
     referenced_tables: Vec<String>,
     referenced_cols: HashSet<String>,
     has_wildcard: bool,
@@ -411,21 +473,30 @@ struct OlapRewriteVisitor<'a> {
     unsupported_reason: Option<String>,
     params: &'a QueryParams,
     next_pos_idx: usize,
-    named_map: HashMap<String, &'a SqlValue>,
+    exact_named_map: HashMap<String, &'a SqlValue>,
+    bare_named_map: HashMap<String, Option<&'a SqlValue>>,
 }
 
 impl<'a> OlapRewriteVisitor<'a> {
     fn new(params: &'a QueryParams) -> Self {
-        let mut named_map = HashMap::new();
+        let mut exact_named_map = HashMap::new();
+        let mut bare_named_map: HashMap<String, Option<&'a SqlValue>> = HashMap::new();
         if let QueryParams::Named(pairs) = params {
             for (k, v) in pairs {
-                let clean = k.trim_start_matches([':', '@', '$']).to_ascii_lowercase();
-                named_map.insert(clean, v);
+                if k.starts_with(':') || k.starts_with('@') || k.starts_with('$') {
+                    exact_named_map.insert(k.clone(), v);
+                } else {
+                    // Bare keys match `:k`, `@k`, or `$k` (preserving case per SQLite semantics);
+                    // track collisions via `None`.
+                    bare_named_map
+                        .entry(k.clone())
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(v));
+                }
             }
         }
         Self {
-            cte_names: HashSet::new(),
-            quoted_aliases: HashMap::new(),
+            cte_stack: Vec::new(),
             referenced_tables: Vec::new(),
             referenced_cols: HashSet::new(),
             has_wildcard: false,
@@ -436,8 +507,13 @@ impl<'a> OlapRewriteVisitor<'a> {
             unsupported_reason: None,
             params,
             next_pos_idx: 0,
-            named_map,
+            exact_named_map,
+            bare_named_map,
         }
+    }
+
+    fn is_cte_in_scope(&self, lower_name: &str) -> bool {
+        self.cte_stack.iter().any(|scope| scope.contains(lower_name))
     }
 
     fn reject(&mut self, reason: impl Into<String>) -> ControlFlow<()> {
@@ -457,7 +533,10 @@ impl<'a> OlapRewriteVisitor<'a> {
         } else if let Some(num_str) = placeholder.strip_prefix('?') {
             let idx: usize = num_str.parse::<usize>().ok()?.checked_sub(1)?;
             if let QueryParams::Positional(vals) = self.params {
-                vals.get(idx)?
+                let v = vals.get(idx)?;
+                // SQLite rule: `?N` sets the next anonymous `?` index to `N + 1` (if greater)
+                self.next_pos_idx = self.next_pos_idx.max(idx + 1);
+                v
             } else {
                 return None;
             }
@@ -465,8 +544,12 @@ impl<'a> OlapRewriteVisitor<'a> {
             || placeholder.starts_with('@')
             || placeholder.starts_with('$')
         {
-            let key = placeholder[1..].to_ascii_lowercase();
-            *self.named_map.get(&key)?
+            if let Some(exact) = self.exact_named_map.get(placeholder) {
+                exact
+            } else {
+                let bare = &placeholder[1..];
+                (*self.bare_named_map.get(bare)?)?
+            }
         } else {
             return None;
         };
@@ -479,62 +562,53 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        // Record CTE names so we don't treat them as physical tables, and normalize CTE identifiers
+        // Push a new CTE scope for this query (popped in `post_visit_query`)
+        let mut local_ctes = HashSet::new();
         if let Some(with) = &mut query.with {
             if with.recursive {
                 return self.reject("recursive CTE routed to SQLite");
             }
             for cte in &mut with.cte_tables {
                 let lower = cte.alias.name.value.to_ascii_lowercase();
-                cte.alias.name = Ident::new(lower.clone());
+                cte.alias.name = Ident::with_quote('"', lower.clone());
                 for col in &mut cte.alias.columns {
-                    col.name = Ident::new(col.name.value.to_ascii_lowercase());
+                    col.name = Ident::with_quote('"', col.name.value.to_ascii_lowercase());
                 }
-                self.cte_names.insert(lower);
+                local_ctes.insert(lower);
             }
         }
+        self.cte_stack.push(local_ctes);
 
         // Align default NULL ordering with SQLite (NULL < any non-NULL):
         // ASC -> NULLS FIRST, DESC -> NULLS LAST (preserving any explicit NULLS FIRST/LAST).
         if let Some(ref mut ob) = query.order_by
             && let OrderByKind::Expressions(ref mut exprs) = ob.kind
         {
-            for o in exprs.iter_mut() {
-                if o.options.nulls_first.is_none() {
-                    let is_desc = matches!(o.options.sort, Some(OrderBySort::Desc));
-                    o.options.nulls_first = Some(!is_desc);
-                }
-            }
+            apply_sqlite_nulls_ordering(exprs);
         }
 
-        // Rewrite SQLite `LIMIT offset, count` to DataFusion `LIMIT count OFFSET offset`
-        if matches!(query.limit_clause, Some(LimitClause::OffsetCommaLimit { .. }))
-            && let Some(LimitClause::OffsetCommaLimit { offset, limit }) = query.limit_clause.take()
-        {
-            query.limit_clause = Some(LimitClause::LimitOffset {
-                limit: Some(limit),
-                offset: Some(Offset {
-                    value: offset,
-                    rows: OffsetRows::None,
-                }),
-                limit_by: vec![],
-            });
-        }
-
-        // Inspect Select / SetOperation
-        match query.body.as_ref() {
+        // Inspect Select / SetOperation (and normalize SELECT aliases & QualifiedWildcard prefixes)
+        match query.body.as_mut() {
             SetExpr::Select(sel) => {
-                for item in &sel.projection {
+                for item in &mut sel.projection {
                     match item {
-                        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                        SelectItem::Wildcard(_) => {
                             self.has_wildcard = true;
                         }
-                        SelectItem::ExprWithAlias { alias, .. }
-                            if alias.quote_style.is_some()
-                                && alias.value.chars().any(|c| c.is_ascii_uppercase()) =>
-                        {
-                            self.quoted_aliases
-                                .insert(alias.value.to_ascii_lowercase(), alias.value.clone());
+                        SelectItem::QualifiedWildcard(kind, _) => {
+                            self.has_wildcard = true;
+                            if let SelectItemQualifiedWildcardKind::ObjectName(obj_name) = kind {
+                                for p in &mut obj_name.0 {
+                                    if let ObjectNamePart::Identifier(ident) = p {
+                                        ident.value = ident.value.to_ascii_lowercase();
+                                        ident.quote_style = Some('"');
+                                    }
+                                }
+                            }
+                        }
+                        SelectItem::ExprWithAlias { alias, .. } => {
+                            alias.value = alias.value.to_ascii_lowercase();
+                            alias.quote_style = Some('"');
                         }
                         _ => {}
                     }
@@ -548,9 +622,44 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                 if sel.having.is_some() || sel.distinct.is_some() {
                     self.has_agg_or_group = true;
                 }
-                for twj in &sel.from {
+                for twj in &mut sel.from {
                     if !twj.joins.is_empty() {
                         self.has_join = true;
+                    }
+                    for join in &mut twj.joins {
+                        let constraint = match &mut join.join_operator {
+                            JoinOperator::Join(c)
+                            | JoinOperator::Inner(c)
+                            | JoinOperator::Left(c)
+                            | JoinOperator::LeftOuter(c)
+                            | JoinOperator::Right(c)
+                            | JoinOperator::RightOuter(c)
+                            | JoinOperator::FullOuter(c)
+                            | JoinOperator::Semi(c)
+                            | JoinOperator::LeftSemi(c)
+                            | JoinOperator::RightSemi(c)
+                            | JoinOperator::Anti(c)
+                            | JoinOperator::LeftAnti(c)
+                            | JoinOperator::RightAnti(c)
+                            | JoinOperator::CrossJoin(c) => Some(c),
+                            _ => None,
+                        };
+                        if let Some(c) = constraint {
+                            match c {
+                                JoinConstraint::Natural => {
+                                    // NATURAL JOIN implicitly references all matching columns
+                                    self.has_wildcard = true;
+                                }
+                                JoinConstraint::Using(cols) => {
+                                    for col in cols.iter_mut() {
+                                        let lower = object_name_last_ident(col).to_ascii_lowercase();
+                                        self.referenced_cols.insert(lower.clone());
+                                        *col = ObjectName::from(vec![Ident::with_quote('"', lower)]);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -558,6 +667,27 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                 self.has_subquery_or_setop = true;
             }
             _ => {}
+        }
+
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.cte_stack.pop();
+
+        // Rewrite SQLite `LIMIT offset, count` -> DataFusion `LIMIT count OFFSET offset` AFTER
+        // placeholders inside `offset` and `limit` have been bound in original SQL order!
+        if matches!(query.limit_clause, Some(LimitClause::OffsetCommaLimit { .. }))
+            && let Some(LimitClause::OffsetCommaLimit { offset, limit }) = query.limit_clause.take()
+        {
+            query.limit_clause = Some(LimitClause::LimitOffset {
+                limit: Some(limit),
+                offset: Some(Offset {
+                    value: offset,
+                    rows: OffsetRows::None,
+                }),
+                limit_by: vec![],
+            });
         }
 
         ControlFlow::Continue(())
@@ -575,11 +705,7 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                     // Schema-qualified tables like `information_schema.*` or attached DBs -> SQLite
                     return self.reject("schema-qualified table routed to SQLite");
                 }
-                let tbl = name
-                    .0
-                    .last()
-                    .map(|p| p.to_string().trim_matches(['"', '`', '[', ']']).to_string())
-                    .unwrap_or_default();
+                let tbl = object_name_last_ident(name);
                 let lower = tbl.to_ascii_lowercase();
                 if lower.starts_with("sqlite_") || lower.starts_with("_rustsql_") {
                     return self.reject("system table routed to SQLite");
@@ -592,7 +718,7 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                         col.name = Ident::with_quote('"', col.name.value.to_ascii_lowercase());
                     }
                 }
-                if !self.cte_names.contains(&lower) && !self.referenced_tables.contains(&lower) {
+                if !self.is_cte_in_scope(&lower) && !self.referenced_tables.contains(&lower) {
                     self.referenced_tables.push(lower);
                 }
             }
@@ -616,14 +742,9 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                 if matches!(lower.as_str(), "rowid" | "_rowid_" | "oid") {
                     return self.reject("explicit rowid reference routed to SQLite");
                 }
-                if let Some(orig) = self.quoted_aliases.get(&lower) {
-                    ident.value = orig.clone();
+                ident.value = lower.clone();
+                if ident.quote_style.is_some() {
                     ident.quote_style = Some('"');
-                } else {
-                    ident.value = lower.clone();
-                    if ident.quote_style.is_some() {
-                        ident.quote_style = Some('"');
-                    }
                 }
                 self.referenced_cols.insert(lower);
             }
@@ -646,12 +767,7 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                 return self.reject("COLLATE expression routed to SQLite");
             }
             Expr::Function(func) => {
-                let mut fname = func
-                    .name
-                    .0
-                    .last()
-                    .map(|p| p.to_string().trim_matches(['"', '`']).to_ascii_lowercase())
-                    .unwrap_or_default();
+                let mut fname = object_name_last_ident(&func.name).to_ascii_lowercase();
 
                 if let FunctionArguments::List(ref mut arg_list) = func.args {
                     // SQLite 2+-arg scalar MAX(a, b, ...) / MIN(a, b, ...) propagates NULL
@@ -673,14 +789,36 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                         fname = target.to_string();
                     }
 
-                    // SQLite SUM(bool_expr) -> DataFusion SUM(CAST(bool_expr AS BIGINT))
-                    if fname == "sum"
+                    // SQLite round(x[, y]) returns Float64 and clamps negative precision to 0
+                    if fname == "round" {
+                        let target = "sqlite_round";
+                        func.name = ObjectName::from(vec![Ident::new(target)]);
+                        fname = target.to_string();
+                    }
+
+                    // SQLite SUM/AVG/TOTAL(bool_expr) -> DataFusion CAST(bool_expr AS BIGINT)
+                    if matches!(fname.as_str(), "sum" | "avg" | "total")
                         && arg_list.args.len() == 1
                         && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(arg_expr))) =
                             arg_list.args.first_mut()
                     {
                         rewrite_bool_to_int_for_sum(arg_expr);
                     }
+
+                    // Align NULL ordering inside aggregate ORDER BY clauses (e.g. group_concat(x ORDER BY y))
+                    for clause in &mut arg_list.clauses {
+                        if let FunctionArgumentClause::OrderBy(order_exprs) = clause {
+                            apply_sqlite_nulls_ordering(order_exprs);
+                        }
+                    }
+                }
+
+                // Align NULL ordering inside window OVER (ORDER BY ...) and WITHIN GROUP (ORDER BY ...)
+                if let Some(WindowType::WindowSpec(spec)) = &mut func.over {
+                    apply_sqlite_nulls_ordering(&mut spec.order_by);
+                }
+                if !func.within_group.is_empty() {
+                    apply_sqlite_nulls_ordering(&mut func.within_group);
                 }
 
                 if matches!(
@@ -792,6 +930,10 @@ fn is_boolean_expr(expr: &Expr) -> bool {
         | Expr::IsNotNull(_)
         | Expr::IsTrue(_)
         | Expr::IsFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::IsDistinctFrom(_, _)
+        | Expr::IsNotDistinctFrom(_, _)
         | Expr::InList { .. }
         | Expr::InSubquery { .. }
         | Expr::Between { .. }
@@ -849,9 +991,21 @@ fn sql_value_to_ast_expr(val: &SqlValue) -> Option<Expr> {
     match val {
         SqlValue::Null => Some(Expr::Value(Value::Null.into())),
         SqlValue::Integer(v) => {
-            if *v < 0 {
+            if *v == i64::MIN {
+                // Avoid literal `9223372036854775808` overflowing signed 64-bit parsing in DataFusion
+                Some(Expr::Nested(Box::new(Expr::BinaryOp {
+                    left: Box::new(Expr::UnaryOp {
+                        op: UnaryOperator::Minus,
+                        expr: Box::new(Expr::Value(
+                            Value::Number(i64::MAX.to_string(), false).into(),
+                        )),
+                    }),
+                    op: BinaryOperator::Minus,
+                    right: Box::new(Expr::Value(Value::Number("1".to_string(), false).into())),
+                })))
+            } else if *v < 0 {
                 Some(Expr::UnaryOp {
-                    op: datafusion::sql::sqlparser::ast::UnaryOperator::Minus,
+                    op: UnaryOperator::Minus,
                     expr: Box::new(Expr::Value(
                         Value::Number(v.unsigned_abs().to_string(), false).into(),
                     )),
@@ -861,23 +1015,93 @@ fn sql_value_to_ast_expr(val: &SqlValue) -> Option<Expr> {
             }
         }
         SqlValue::Real(v) => {
-            if v.is_nan() || v.is_infinite() {
+            if !v.is_finite() {
                 return None;
             }
+            let fmt_real = |x: f64| -> String {
+                let mut s = x.to_string();
+                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                    s.push_str(".0");
+                }
+                s
+            };
             if *v < 0.0 {
                 Some(Expr::UnaryOp {
-                    op: datafusion::sql::sqlparser::ast::UnaryOperator::Minus,
-                    expr: Box::new(Expr::Value(
-                        Value::Number(v.abs().to_string(), false).into(),
-                    )),
+                    op: UnaryOperator::Minus,
+                    expr: Box::new(Expr::Value(Value::Number(fmt_real(v.abs()), false).into())),
                 })
             } else {
-                Some(Expr::Value(Value::Number(v.to_string(), false).into()))
+                Some(Expr::Value(Value::Number(fmt_real(*v), false).into()))
             }
         }
         SqlValue::Text(s) => Some(Expr::Value(Value::SingleQuotedString(s.clone()).into())),
         SqlValue::Blob(_) => None,
     }
+}
+
+/// Capture original SQLite column/alias casing from the top-level SELECT projection BEFORE
+/// lowercase normalization so OLAP result column names match SQLite identically.
+fn capture_top_level_col_names(query: &Query, store: &ColumnarStore) -> Vec<Option<String>> {
+    let SetExpr::Select(sel) = query.body.as_ref() else {
+        return Vec::new();
+    };
+    if sel.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+        )
+    }) {
+        // For wildcard projections, leave empty so `olap/context.rs` restores all column names
+        // directly from `user_schema`.
+        return Vec::new();
+    }
+    let mut col_case_map: HashMap<String, String> = HashMap::new();
+    for twj in &sel.from {
+        if let TableFactor::Table { name, .. } = &twj.relation {
+            let tbl = object_name_last_ident(name).to_ascii_lowercase();
+            if let Some(t) = store.get_table(&tbl) {
+                for f in t.snapshot().user_schema.fields() {
+                    col_case_map
+                        .entry(f.name().to_ascii_lowercase())
+                        .or_insert_with(|| f.name().clone());
+                }
+            }
+        }
+        for join in &twj.joins {
+            if let TableFactor::Table { name, .. } = &join.relation {
+                let tbl = object_name_last_ident(name).to_ascii_lowercase();
+                if let Some(t) = store.get_table(&tbl) {
+                    for f in t.snapshot().user_schema.fields() {
+                        col_case_map
+                            .entry(f.name().to_ascii_lowercase())
+                            .or_insert_with(|| f.name().clone());
+                    }
+                }
+            }
+        }
+    }
+
+    sel.projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some(
+                col_case_map
+                    .get(&id.value.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| id.value.clone()),
+            ),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                parts.last().map(|id| {
+                    col_case_map
+                        .get(&id.value.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_else(|| id.value.clone())
+                })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn analyze_and_rewrite_for_olap(
@@ -886,7 +1110,8 @@ fn analyze_and_rewrite_for_olap(
     store: &ColumnarStore,
     min_rows_for_olap: u64,
     forced_olap: bool,
-) -> Option<(String, Vec<String>)> {
+) -> Option<(String, Vec<String>, Vec<Option<String>>)> {
+    let expected_col_names = capture_top_level_col_names(query, store);
     let mut visitor = OlapRewriteVisitor::new(params);
     let _ = query.visit(&mut visitor);
 
@@ -897,7 +1122,7 @@ fn analyze_and_rewrite_for_olap(
     // Queries without any physical table (e.g. `SELECT 1+1`) stay on SQLite unless forced
     if visitor.referenced_tables.is_empty() {
         return if forced_olap {
-            Some((query.to_string(), vec![]))
+            Some((query.to_string(), vec![], expected_col_names))
         } else {
             None
         };
@@ -911,8 +1136,8 @@ fn analyze_and_rewrite_for_olap(
         if !snap.columnar_ready {
             return None;
         }
-        // If query uses `SELECT *` or references any column that has dynamic weak-type contamination,
-        // safely route back to SQLite so results are 100% identical to native SQLite.
+        // If query uses `SELECT *` or references any column that has dynamic weak-type contamination
+        // or non-BINARY COLLATE, safely route back to SQLite so results are 100% identical.
         if !snap.dirty_columns.is_empty() {
             if visitor.has_wildcard || visitor.referenced_cols.is_empty() {
                 return None;
@@ -946,7 +1171,7 @@ fn analyze_and_rewrite_for_olap(
         }
     }
 
-    Some((query.to_string(), visitor.referenced_tables))
+    Some((query.to_string(), visitor.referenced_tables, expected_col_names))
 }
 
 fn is_simple_point_lookup(query: &Query) -> bool {

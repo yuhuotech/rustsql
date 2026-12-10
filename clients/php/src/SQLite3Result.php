@@ -117,6 +117,7 @@ class SQLite3Result
         if ($this->local !== null) {
             return $this->local->finalize();
         }
+        $this->columns = [];
         $this->rows = [];
         $this->rowTypes = [];
         $this->cursor = 0;

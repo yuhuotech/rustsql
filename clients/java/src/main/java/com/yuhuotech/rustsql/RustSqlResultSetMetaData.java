@@ -30,11 +30,11 @@ final class RustSqlResultSetMetaData implements ResultSetMetaData {
         return columns.size();
     }
 
-    @Override public boolean isAutoIncrement(int column) { return false; }
-    @Override public boolean isCaseSensitive(int column) { return true; }
-    @Override public boolean isSearchable(int column) { return true; }
-    @Override public boolean isCurrency(int column) { return false; }
-    @Override public int isNullable(int column) { return columnNullable; }
+    @Override public boolean isAutoIncrement(int column) throws SQLException { col(column); return false; }
+    @Override public boolean isCaseSensitive(int column) throws SQLException { col(column); return true; }
+    @Override public boolean isSearchable(int column) throws SQLException { col(column); return true; }
+    @Override public boolean isCurrency(int column) throws SQLException { col(column); return false; }
+    @Override public int isNullable(int column) throws SQLException { col(column); return columnNullable; }
 
     @Override
     public boolean isSigned(int column) throws SQLException {
@@ -42,7 +42,7 @@ final class RustSqlResultSetMetaData implements ResultSetMetaData {
         return t == Types.BIGINT || t == Types.INTEGER || t == Types.DOUBLE || t == Types.REAL || t == Types.NUMERIC;
     }
 
-    @Override public int getColumnDisplaySize(int column) { return 64; }
+    @Override public int getColumnDisplaySize(int column) throws SQLException { col(column); return 64; }
 
     @Override
     public String getColumnLabel(int column) throws SQLException {
@@ -54,11 +54,11 @@ final class RustSqlResultSetMetaData implements ResultSetMetaData {
         return col(column).name;
     }
 
-    @Override public String getSchemaName(int column) { return ""; }
-    @Override public int getPrecision(int column) { return 0; }
-    @Override public int getScale(int column) { return 0; }
-    @Override public String getTableName(int column) { return ""; }
-    @Override public String getCatalogName(int column) { return ""; }
+    @Override public String getSchemaName(int column) throws SQLException { col(column); return ""; }
+    @Override public int getPrecision(int column) throws SQLException { col(column); return 0; }
+    @Override public int getScale(int column) throws SQLException { col(column); return 0; }
+    @Override public String getTableName(int column) throws SQLException { col(column); return ""; }
+    @Override public String getCatalogName(int column) throws SQLException { col(column); return ""; }
 
     @Override
     public int getColumnType(int column) throws SQLException {
@@ -92,9 +92,9 @@ final class RustSqlResultSetMetaData implements ResultSetMetaData {
         return "TEXT";
     }
 
-    @Override public boolean isReadOnly(int column) { return false; }
-    @Override public boolean isWritable(int column) { return true; }
-    @Override public boolean isDefinitelyWritable(int column) { return false; }
+    @Override public boolean isReadOnly(int column) throws SQLException { col(column); return false; }
+    @Override public boolean isWritable(int column) throws SQLException { col(column); return true; }
+    @Override public boolean isDefinitelyWritable(int column) throws SQLException { col(column); return false; }
 
     @Override
     public String getColumnClassName(int column) throws SQLException {

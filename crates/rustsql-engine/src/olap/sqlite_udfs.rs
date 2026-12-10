@@ -27,6 +27,7 @@ pub fn build_sqlite_udfs() -> (Vec<ScalarUDF>, Vec<AggregateUDF>) {
         ScalarUDF::from(UnixEpochUdf::new()),
         ScalarUDF::from(InstrUdf::new()),
         ScalarUDF::from(SqliteSubstrUdf::new()),
+        ScalarUDF::from(SqliteRoundUdf::new()),
         ScalarUDF::from(SqliteScalarExtremumUdf::new("sqlite_scalar_max", true)),
         ScalarUDF::from(SqliteScalarExtremumUdf::new("sqlite_scalar_min", false)),
         ScalarUDF::from(JsonExtractUdf::new()),
@@ -97,6 +98,7 @@ pub fn is_supported_olap_function(name: &str) -> bool {
             | "json_valid"
             | "abs"
             | "round"
+            | "sqlite_round"
             | "sqlite_scalar_max"
             | "sqlite_scalar_min"
             | "sqlite_substr"
@@ -105,14 +107,10 @@ pub fn is_supported_olap_function(name: &str) -> bool {
             | "ceil"
             | "ceiling"
             | "floor"
-            | "sqrt"
             | "pow"
             | "power"
             | "mod"
             | "sign"
-            | "ln"
-            | "log"
-            | "log10"
             | "exp"
             | "length"
             | "char_length"
@@ -130,7 +128,6 @@ pub fn is_supported_olap_function(name: &str) -> bool {
             | "left"
             | "right"
             | "reverse"
-            | "hex"
             | "md5"
     )
 }
@@ -229,6 +226,51 @@ fn value_is_truthy(arr: &ArrayRef, row: usize) -> bool {
     }
 }
 
+fn is_binary_dt(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
+}
+
+fn is_string_dt(dt: &DataType) -> bool {
+    matches!(dt, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+}
+
+/// Coerce two SQLite branch types (for `IFNULL` / `IIF`) strictly; incompatible pairs such as
+/// `Int64` vs `Utf8` return `Err` so Auto mode falls back to SQLite instead of silently casting to NULL.
+fn strict_branch_return_type(a: &DataType, b: &DataType) -> DfResult<DataType> {
+    if *a == DataType::Null {
+        Ok(b.clone())
+    } else if *b == DataType::Null || a == b {
+        Ok(a.clone())
+    } else if is_int_dt(a) && is_int_dt(b) {
+        Ok(DataType::Int64)
+    } else if (is_int_dt(a) || is_float_dt(a)) && (is_int_dt(b) || is_float_dt(b)) {
+        Ok(DataType::Float64)
+    } else if is_string_dt(a) && is_string_dt(b) {
+        Ok(DataType::Utf8)
+    } else if is_binary_dt(a) && is_binary_dt(b) {
+        Ok(DataType::Binary)
+    } else {
+        Err(DataFusionError::Plan(format!(
+            "mixed SQLite branch types ({a:?} vs {b:?}) routed to SQLite"
+        )))
+    }
+}
+
+fn strict_cast(arr: &ArrayRef, target_dt: &DataType) -> DfResult<ArrayRef> {
+    if arr.data_type() == target_dt {
+        return Ok(Arc::clone(arr));
+    }
+    let opts = datafusion::arrow::compute::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    datafusion::arrow::compute::cast_with_options(arr, target_dt, &opts)
+        .map_err(|e| DataFusionError::Execution(format!("strict cast error: {e}")))
+}
+
 // ---------------------------------------------------------------------------
 // 1. IFNULL(a, b)
 // ---------------------------------------------------------------------------
@@ -255,18 +297,7 @@ impl ScalarUDFImpl for IfNullUdf {
     fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
         let a = arg_types.first().cloned().unwrap_or(DataType::Null);
         let b = arg_types.get(1).cloned().unwrap_or(DataType::Null);
-        if a == DataType::Null {
-            Ok(b)
-        } else if b == DataType::Null || a == b {
-            Ok(a)
-        } else if matches!(
-            (&a, &b),
-            (DataType::Int64, DataType::Float64) | (DataType::Float64, DataType::Int64)
-        ) {
-            Ok(DataType::Float64)
-        } else {
-            Ok(a)
-        }
+        strict_branch_return_type(&a, &b)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         let target_dt = args.return_field.data_type();
@@ -274,8 +305,8 @@ impl ScalarUDFImpl for IfNullUdf {
             return Ok(ColumnarValue::Array(new_empty_array(target_dt)));
         }
         let arrays = to_arrays(&args)?;
-        let a = datafusion::arrow::compute::cast(&arrays[0], target_dt)?;
-        let b = datafusion::arrow::compute::cast(&arrays[1], target_dt)?;
+        let a = strict_cast(&arrays[0], target_dt)?;
+        let b = strict_cast(&arrays[1], target_dt)?;
         let n = a.len();
         let mut mask = Vec::with_capacity(n);
         for i in 0..n {
@@ -313,18 +344,7 @@ impl ScalarUDFImpl for IifUdf {
     fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
         let t = arg_types.get(1).cloned().unwrap_or(DataType::Null);
         let f = arg_types.get(2).cloned().unwrap_or(DataType::Null);
-        if t == DataType::Null {
-            Ok(f)
-        } else if f == DataType::Null || t == f {
-            Ok(t)
-        } else if matches!(
-            (&t, &f),
-            (DataType::Int64, DataType::Float64) | (DataType::Float64, DataType::Int64)
-        ) {
-            Ok(DataType::Float64)
-        } else {
-            Ok(t)
-        }
+        strict_branch_return_type(&t, &f)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         let target_dt = args.return_field.data_type();
@@ -333,8 +353,8 @@ impl ScalarUDFImpl for IifUdf {
         }
         let arrays = to_arrays(&args)?;
         let cond_arr = &arrays[0];
-        let t = datafusion::arrow::compute::cast(&arrays[1], target_dt)?;
-        let f = datafusion::arrow::compute::cast(&arrays[2], target_dt)?;
+        let t = strict_cast(&arrays[1], target_dt)?;
+        let f = strict_cast(&arrays[2], target_dt)?;
         let n = cond_arr.len();
         let mask = BooleanArray::from_iter((0..n).map(|i| Some(value_is_truthy(cond_arr, i))));
         let out = datafusion::arrow::compute::kernels::zip::zip(&mask, &t, &f)?;
@@ -414,44 +434,57 @@ fn add_sqlite_months(dt: NaiveDateTime, delta_months: i64) -> Option<NaiveDateTi
 }
 
 fn parse_sqlite_datetime(input: &str, modifiers: &[&str]) -> DfResult<Option<NaiveDateTime>> {
-    let mut dt = if input.eq_ignore_ascii_case("now") {
+    let trimmed = input.trim();
+    let has_unixepoch = modifiers.iter().any(|m| m.eq_ignore_ascii_case("unixepoch"));
+    let has_auto = modifiers.iter().any(|m| m.eq_ignore_ascii_case("auto"));
+
+    let mut dt = if trimmed.eq_ignore_ascii_case("now") {
         chrono::Utc::now().naive_utc()
-    } else if modifiers.iter().any(|m| m.eq_ignore_ascii_case("unixepoch")) {
-        let Ok(secs) = input.trim().parse::<f64>() else {
+    } else if has_unixepoch {
+        let Ok(secs) = trimmed.parse::<f64>() else {
             return Ok(None);
         };
         if !secs.is_finite() {
             return Ok(None);
         }
         let floor_s = secs.floor();
+        if floor_s < (i64::MIN as f64) || floor_s >= (i64::MAX as f64) {
+            return Ok(None);
+        }
         let mut whole = floor_s as i64;
         let mut nanos = ((secs - floor_s) * 1e9).round() as u32;
         if nanos >= 1_000_000_000 {
-            whole += 1;
+            whole = whole.saturating_add(1);
             nanos -= 1_000_000_000;
         }
         let Some(d) = chrono::DateTime::from_timestamp(whole, nanos) else {
             return Ok(None);
         };
         d.naive_utc()
-    } else if let Ok(d) = NaiveDateTime::parse_from_str(input.trim(), "%Y-%m-%d %H:%M:%S%.f") {
+    } else if let Ok(d) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f") {
         d
-    } else if let Ok(d) = NaiveDateTime::parse_from_str(input.trim(), "%Y-%m-%dT%H:%M:%S%.f") {
+    } else if let Ok(d) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f") {
         d
-    } else if let Ok(d) = NaiveDateTime::parse_from_str(input.trim(), "%Y-%m-%d %H:%M") {
+    } else if let Ok(d) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M") {
         d
-    } else if let Ok(d) = NaiveDate::parse_from_str(input.trim(), "%Y-%m-%d") {
+    } else if let Ok(d) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M") {
+        d
+    } else if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         let Some(dt) = d.and_hms_opt(0, 0, 0) else {
             return Ok(None);
         };
         dt
-    } else if let Ok(r) = chrono::DateTime::parse_from_rfc3339(input.trim()) {
+    } else if let Ok(r) = chrono::DateTime::parse_from_rfc3339(trimmed) {
         r.naive_utc()
-    } else if let Ok(ts) = input.trim().parse::<i64>() {
-        let Some(d) = chrono::DateTime::from_timestamp(ts, 0) else {
-            return Ok(None);
-        };
-        d.naive_utc()
+    } else if trimmed.parse::<f64>().is_ok() {
+        let _ = has_auto;
+        return Err(DataFusionError::Execution(
+            "numeric datetime without 'unixepoch' routed to SQLite".to_string(),
+        ));
+    } else if trimmed.contains(':') && trimmed.len() <= 16 {
+        return Err(DataFusionError::Execution(
+            "time-only SQLite datetime string routed to SQLite".to_string(),
+        ));
     } else {
         return Ok(None);
     };
@@ -488,10 +521,42 @@ fn parse_sqlite_datetime(input: &str, modifiers: &[&str]) -> DfResult<Option<Nai
                     && let Ok(val) = parts[0].parse::<i64>()
                 {
                     match parts[1] {
-                        "day" | "days" => dt += chrono::Duration::days(val),
-                        "hour" | "hours" => dt += chrono::Duration::hours(val),
-                        "minute" | "minutes" => dt += chrono::Duration::minutes(val),
-                        "second" | "seconds" => dt += chrono::Duration::seconds(val),
+                        "day" | "days" => {
+                            let Some(delta) = chrono::TimeDelta::try_days(val) else {
+                                return Ok(None);
+                            };
+                            let Some(next) = dt.checked_add_signed(delta) else {
+                                return Ok(None);
+                            };
+                            dt = next;
+                        }
+                        "hour" | "hours" => {
+                            let Some(delta) = chrono::TimeDelta::try_hours(val) else {
+                                return Ok(None);
+                            };
+                            let Some(next) = dt.checked_add_signed(delta) else {
+                                return Ok(None);
+                            };
+                            dt = next;
+                        }
+                        "minute" | "minutes" => {
+                            let Some(delta) = chrono::TimeDelta::try_minutes(val) else {
+                                return Ok(None);
+                            };
+                            let Some(next) = dt.checked_add_signed(delta) else {
+                                return Ok(None);
+                            };
+                            dt = next;
+                        }
+                        "second" | "seconds" => {
+                            let Some(delta) = chrono::TimeDelta::try_seconds(val) else {
+                                return Ok(None);
+                            };
+                            let Some(next) = dt.checked_add_signed(delta) else {
+                                return Ok(None);
+                            };
+                            dt = next;
+                        }
                         "month" | "months" => {
                             let Some(next) = add_sqlite_months(dt, val) else {
                                 return Ok(None);
@@ -524,7 +589,7 @@ fn parse_sqlite_datetime(input: &str, modifiers: &[&str]) -> DfResult<Option<Nai
     Ok(Some(dt))
 }
 
-fn format_sqlite_strftime(fmt: &str, dt: NaiveDateTime) -> String {
+fn format_sqlite_strftime(fmt: &str, dt: NaiveDateTime) -> DfResult<String> {
     let mut out = String::with_capacity(fmt.len() + 8);
     let mut chars = fmt.chars().peekable();
     while let Some(c) = chars.next() {
@@ -556,13 +621,14 @@ fn format_sqlite_strftime(fmt: &str, dt: NaiveDateTime) -> String {
             Some('T') => out.push_str(&format!("{:02}:{:02}:{:02}", dt.hour(), dt.minute(), dt.second())),
             Some('%') => out.push('%'),
             Some(other) => {
-                out.push('%');
-                out.push(other);
+                return Err(DataFusionError::Execution(format!(
+                    "unsupported SQLite strftime specifier '%{other}'"
+                )));
             }
             None => out.push('%'),
         }
     }
-    out
+    Ok(out)
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -623,7 +689,7 @@ impl ScalarUDFImpl for StrftimeUdf {
             }
             let mods: Vec<&str> = mod_strings.iter().map(|s| s.as_str()).collect();
             if let Some(dt) = parse_sqlite_datetime(&ts, &mods)? {
-                b.append_value(format_sqlite_strftime(&fmt, dt));
+                b.append_value(format_sqlite_strftime(&fmt, dt)?);
             } else {
                 b.append_null();
             }
@@ -658,18 +724,19 @@ impl ScalarUDFImpl for DateFuncUdf {
         Ok(DataType::Utf8)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
-        let arrays = to_arrays(&args)?;
-        if arrays.is_empty() {
-            return Err(DataFusionError::Execution(format!(
-                "{} requires at least 1 argument",
-                self.func_name
-            )));
-        }
         let fmt = match self.func_name {
             "date" => "%Y-%m-%d",
             "time" => "%H:%M:%S",
             _ => "%Y-%m-%d %H:%M:%S",
         };
+        let arrays = to_arrays(&args)?;
+        if arrays.is_empty() {
+            // SQLite supports zero-argument date()/time()/datetime() == ('now')
+            let now = chrono::Utc::now().naive_utc();
+            return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+                format_sqlite_strftime(fmt, now)?,
+            ))));
+        }
         let n = arrays[0].len();
         let mut b = StringBuilder::with_capacity(n, n * 19);
         for row in 0..n {
@@ -694,7 +761,7 @@ impl ScalarUDFImpl for DateFuncUdf {
             }
             let mods: Vec<&str> = mod_strings.iter().map(|s| s.as_str()).collect();
             if let Some(dt) = parse_sqlite_datetime(&ts, &mods)? {
-                b.append_value(format_sqlite_strftime(fmt, dt));
+                b.append_value(format_sqlite_strftime(fmt, dt)?);
             } else {
                 b.append_null();
             }
@@ -789,6 +856,11 @@ impl ScalarUDFImpl for InstrUdf {
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         let arrays = to_arrays(&args)?;
+        if is_binary_dt(arrays[0].data_type()) || is_binary_dt(arrays[1].data_type()) {
+            return Err(DataFusionError::Execution(
+                "instr on BLOB routed to SQLite".to_string(),
+            ));
+        }
         let n = arrays[0].len();
         let mut out = Vec::with_capacity(n);
         for row in 0..n {
@@ -843,6 +915,11 @@ impl ScalarUDFImpl for SqliteSubstrUdf {
                 "substr requires 2 or 3 arguments".to_string(),
             ));
         }
+        if is_binary_dt(arrays[0].data_type()) {
+            return Err(DataFusionError::Execution(
+                "substr on BLOB routed to SQLite".to_string(),
+            ));
+        }
         let n = args.number_rows;
         let mut b = StringBuilder::with_capacity(n, n * 16);
         for row in 0..n {
@@ -885,6 +962,81 @@ impl ScalarUDFImpl for SqliteSubstrUdf {
             }
         }
         Ok(ColumnarValue::Array(Arc::new(b.finish())))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5b-2. SQLite-exact ROUND(X [, Y]) (returns Float64; negative Y clamps to 0)
+// ---------------------------------------------------------------------------
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SqliteRoundUdf {
+    sig: Signature,
+}
+
+impl SqliteRoundUdf {
+    fn new() -> Self {
+        Self {
+            sig: Signature::new(TypeSignature::VariadicAny, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SqliteRoundUdf {
+    fn name(&self) -> &str {
+        "sqlite_round"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> DfResult<DataType> {
+        Ok(DataType::Float64)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let arrays = to_arrays(&args)?;
+        if arrays.is_empty() || arrays.len() > 2 {
+            return Err(DataFusionError::Execution(
+                "round requires 1 or 2 arguments".to_string(),
+            ));
+        }
+        let n = args.number_rows;
+        let mut out = Vec::with_capacity(n);
+        for row in 0..n {
+            let Some(val) = value_as_f64(&arrays[0], row) else {
+                out.push(None);
+                continue;
+            };
+            if !val.is_finite() {
+                out.push(None);
+                continue;
+            }
+            let digits = if arrays.len() == 2 {
+                let Some(d) = value_as_i64(&arrays[1], row) else {
+                    out.push(None);
+                    continue;
+                };
+                // SQLite clamps negative precision to 0 and caps huge precision at 30
+                d.clamp(0, 30) as i32
+            } else {
+                0
+            };
+            let rounded = if digits == 0 {
+                val.round()
+            } else {
+                let factor = 10f64.powi(digits);
+                let scaled = val * factor;
+                if scaled.is_finite() {
+                    scaled.round() / factor
+                } else {
+                    val
+                }
+            };
+            out.push(if rounded.is_finite() {
+                Some(if rounded == 0.0 { 0.0 } else { rounded })
+            } else {
+                None
+            });
+        }
+        Ok(ColumnarValue::Array(Arc::new(Float64Array::from(out))))
     }
 }
 
@@ -1066,25 +1218,42 @@ impl ScalarUDFImpl for SqliteScalarExtremumUdf {
 // ---------------------------------------------------------------------------
 // 6. SQLite JSON1 functions: json_extract / json_type / json_array_length / json_valid
 // ---------------------------------------------------------------------------
-fn navigate_json_path<'a>(root: &'a JsonValue, path: &str) -> Option<&'a JsonValue> {
+fn navigate_json_path<'a>(root: &'a JsonValue, path: &str) -> DfResult<Option<&'a JsonValue>> {
     let mut cur = root;
     let p = path.trim();
     if p == "$" {
-        return Some(cur);
+        return Ok(Some(cur));
     }
-    let rest = p.strip_prefix('$')?;
+    let Some(rest) = p.strip_prefix('$') else {
+        return Err(DataFusionError::Execution(format!(
+            "bad JSON path: '{path}'"
+        )));
+    };
     let bytes = rest.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'.' => {
                 i += 1;
+                if i < bytes.len() && bytes[i] == b'"' {
+                    return Err(DataFusionError::Execution(
+                        "quoted JSON path key routed to SQLite".to_string(),
+                    ));
+                }
                 let start = i;
                 while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
                     i += 1;
                 }
+                if i == start {
+                    return Err(DataFusionError::Execution(format!(
+                        "bad JSON path: '{path}'"
+                    )));
+                }
                 let key = &rest[start..i];
-                cur = cur.as_object()?.get(key)?;
+                let Some(next) = cur.as_object().and_then(|o| o.get(key)) else {
+                    return Ok(None);
+                };
+                cur = next;
             }
             b'[' => {
                 i += 1;
@@ -1093,17 +1262,35 @@ fn navigate_json_path<'a>(root: &'a JsonValue, path: &str) -> Option<&'a JsonVal
                     i += 1;
                 }
                 if i >= bytes.len() {
-                    return None;
+                    return Err(DataFusionError::Execution(format!(
+                        "bad JSON path: '{path}'"
+                    )));
                 }
                 let idx_str = &rest[start..i];
                 i += 1; // skip ']'
-                let idx: usize = idx_str.parse().ok()?;
-                cur = cur.as_array()?.get(idx)?;
+                if idx_str.starts_with('#') {
+                    return Err(DataFusionError::Execution(
+                        "relative JSON array path ($[#...]) routed to SQLite".to_string(),
+                    ));
+                }
+                let Ok(idx) = idx_str.parse::<usize>() else {
+                    return Err(DataFusionError::Execution(format!(
+                        "bad JSON path index: '{idx_str}'"
+                    )));
+                };
+                let Some(next) = cur.as_array().and_then(|a| a.get(idx)) else {
+                    return Ok(None);
+                };
+                cur = next;
             }
-            _ => return None,
+            _ => {
+                return Err(DataFusionError::Execution(format!(
+                    "bad JSON path: '{path}'"
+                )));
+            }
         }
     }
-    Some(cur)
+    Ok(Some(cur))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -1140,11 +1327,9 @@ impl ScalarUDFImpl for JsonExtractUdf {
                 b.append_null();
                 continue;
             };
-            let Ok(parsed) = serde_json::from_str::<JsonValue>(&raw) else {
-                b.append_null();
-                continue;
-            };
-            match navigate_json_path(&parsed, &path) {
+            let parsed = serde_json::from_str::<JsonValue>(&raw)
+                .map_err(|_| DataFusionError::Execution("malformed JSON".to_string()))?;
+            match navigate_json_path(&parsed, &path)? {
                 Some(JsonValue::Null) | None => b.append_null(),
                 Some(JsonValue::String(s)) => b.append_value(s),
                 Some(JsonValue::Bool(v)) => b.append_value(if *v { "1" } else { "0" }),
@@ -1180,6 +1365,11 @@ impl ScalarUDFImpl for JsonTypeUdf {
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         let arrays = to_arrays(&args)?;
+        if arrays.is_empty() || arrays.len() > 2 {
+            return Err(DataFusionError::Execution(
+                "json_type requires 1 or 2 arguments".to_string(),
+            ));
+        }
         let n = arrays[0].len();
         let mut b = StringBuilder::with_capacity(n, n * 8);
         for row in 0..n {
@@ -1187,16 +1377,14 @@ impl ScalarUDFImpl for JsonTypeUdf {
                 b.append_null();
                 continue;
             };
-            let Ok(parsed) = serde_json::from_str::<JsonValue>(&raw) else {
-                b.append_null();
-                continue;
-            };
+            let parsed = serde_json::from_str::<JsonValue>(&raw)
+                .map_err(|_| DataFusionError::Execution("malformed JSON".to_string()))?;
             let target = if arrays.len() >= 2 {
                 let Some(path) = value_as_string(&arrays[1], row) else {
                     b.append_null();
                     continue;
                 };
-                navigate_json_path(&parsed, &path)
+                navigate_json_path(&parsed, &path)?
             } else {
                 Some(&parsed)
             };
@@ -1246,6 +1434,11 @@ impl ScalarUDFImpl for JsonArrayLengthUdf {
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         let arrays = to_arrays(&args)?;
+        if arrays.is_empty() || arrays.len() > 2 {
+            return Err(DataFusionError::Execution(
+                "json_array_length requires 1 or 2 arguments".to_string(),
+            ));
+        }
         let n = arrays[0].len();
         let mut out = Vec::with_capacity(n);
         for row in 0..n {
@@ -1253,13 +1446,11 @@ impl ScalarUDFImpl for JsonArrayLengthUdf {
                 out.push(None);
                 continue;
             };
-            let Ok(parsed) = serde_json::from_str::<JsonValue>(&raw) else {
-                out.push(None);
-                continue;
-            };
+            let parsed = serde_json::from_str::<JsonValue>(&raw)
+                .map_err(|_| DataFusionError::Execution("malformed JSON".to_string()))?;
             let target = if arrays.len() >= 2 {
                 match value_as_string(&arrays[1], row) {
-                    Some(p) => navigate_json_path(&parsed, &p),
+                    Some(p) => navigate_json_path(&parsed, &p)?,
                     None => None,
                 }
             } else {
@@ -1433,6 +1624,11 @@ struct GroupConcatAccumulator {
 
 impl Accumulator for GroupConcatAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> DfResult<()> {
+        if values.is_empty() || values.len() > 2 {
+            return Err(DataFusionError::Execution(
+                "group_concat requires 1 or 2 arguments".to_string(),
+            ));
+        }
         let vals = &values[0];
         let sep_arr = values.get(1);
         for i in 0..vals.len() {

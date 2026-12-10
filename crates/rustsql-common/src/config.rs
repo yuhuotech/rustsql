@@ -48,14 +48,15 @@ impl Config {
                     .to_string(),
             ));
         }
-        if self.server.max_connections == 0 {
+        if self.server.max_connections == 0 || self.server.max_connections > u32::MAX as usize {
             return Err(RustSqlError::Config(
-                "server.max_connections must be >= 1".to_string(),
+                "server.max_connections must be in 1..=4294967295".to_string(),
             ));
         }
-        let default_db = self.server.default_database.trim();
+        let default_db = self.server.default_database.as_str();
         if default_db.is_empty()
             || default_db.len() > 64
+            || default_db != default_db.trim()
             || !default_db
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -89,6 +90,16 @@ impl Config {
                 "columnar.flush_max_rows must be >= 1".to_string(),
             ));
         }
+        if self.columnar.flush_interval_ms == 0 {
+            return Err(RustSqlError::Config(
+                "columnar.flush_interval_ms must be >= 1".to_string(),
+            ));
+        }
+        if self.columnar.compact_min_segments == 0 {
+            return Err(RustSqlError::Config(
+                "columnar.compact_min_segments must be >= 1".to_string(),
+            ));
+        }
         if !(0.0..=1.0).contains(&self.columnar.compact_delete_ratio)
             || self.columnar.compact_delete_ratio <= 0.0
         {
@@ -109,6 +120,27 @@ impl Config {
             return Err(RustSqlError::Config(
                 "tls.cert_path and tls.key_path are required when tls.enabled = true".to_string(),
             ));
+        }
+        if self.users.is_empty() {
+            return Err(RustSqlError::Config(
+                "at least one [[users]] entry is required".to_string(),
+            ));
+        }
+        let mut seen_users = std::collections::HashSet::with_capacity(self.users.len());
+        for u in &self.users {
+            if u.username.trim().is_empty() || u.username != u.username.trim() {
+                return Err(RustSqlError::Config(format!(
+                    "invalid username '{}': must be non-empty without surrounding whitespace",
+                    u.username
+                )));
+            }
+            if !seen_users.insert(u.username.as_str()) {
+                return Err(RustSqlError::Config(format!(
+                    "duplicate user '{}' in configuration",
+                    u.username
+                )));
+            }
+            crate::auth::validate_password_hash(&u.password_hash)?;
         }
         Ok(())
     }
@@ -133,8 +165,9 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             data_dir: PathBuf::from("./data"),
-            native_listen: "0.0.0.0:6330".to_string(),
-            mysql_listen: "0.0.0.0:3307".to_string(),
+            // Safe loopback defaults when starting without an explicit config file
+            native_listen: "127.0.0.1:6330".to_string(),
+            mysql_listen: "127.0.0.1:3307".to_string(),
             max_connections: 2000,
             slow_query_ms: 200,
             default_database: "default".to_string(),
@@ -250,6 +283,10 @@ pub struct UserConfig {
 
 impl UserConfig {
     pub fn can_access_db(&self, db: &str) -> bool {
-        self.databases.iter().any(|d| d == "*" || d == db)
+        let target = db.trim();
+        self.databases.iter().any(|d| {
+            let dt = d.trim();
+            dt == "*" || dt.eq_ignore_ascii_case(target)
+        })
     }
 }

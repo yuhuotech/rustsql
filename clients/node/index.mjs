@@ -59,6 +59,21 @@ function packBytes(b) {
   return Buffer.concat([len, b]);
 }
 
+function isPlainObject(v) {
+  if (v === null || typeof v !== "object") return false;
+  if (Buffer.isBuffer(v) || ArrayBuffer.isView(v) || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function safeDecodeURIComponent(s, label) {
+  try {
+    return decodeURIComponent(s);
+  } catch (err) {
+    throw new RustSqlError(`Invalid percent-encoding in DSN ${label}: ${err.message}`);
+  }
+}
+
 function packValue(v) {
   if (v === null || v === undefined) {
     return Buffer.from([0]);
@@ -70,6 +85,9 @@ function packValue(v) {
     return b;
   }
   if (typeof v === "bigint") {
+    if (v < -(1n << 63n) || v > (1n << 63n) - 1n) {
+      throw new RangeError(`BigInt value out of signed 64-bit range: ${v}`);
+    }
     const b = Buffer.allocUnsafe(9);
     b[0] = 1;
     b.writeBigInt64BE(v, 1);
@@ -90,21 +108,28 @@ function packValue(v) {
   if (typeof v === "string") {
     return Buffer.concat([Buffer.from([3]), packStr(v)]);
   }
-  if (Buffer.isBuffer(v) || v instanceof Uint8Array) {
-    return Buffer.concat([Buffer.from([4]), packBytes(Buffer.from(v))]);
+  if (Buffer.isBuffer(v)) {
+    return Buffer.concat([Buffer.from([4]), packBytes(v)]);
+  }
+  if (ArrayBuffer.isView(v)) {
+    return Buffer.concat([Buffer.from([4]), packBytes(Buffer.from(v.buffer, v.byteOffset, v.byteLength))]);
   }
   throw new RustSqlError(`Unsupported parameter type: ${typeof v}`);
 }
 
 function packParams(params) {
-  if (!params || (Array.isArray(params) && params.length === 0)) {
+  if (params === null || params === undefined) {
     return Buffer.from([0]);
   }
   if (Array.isArray(params)) {
+    if (params.length === 0) return Buffer.from([0]);
     const hdr = Buffer.allocUnsafe(5);
     hdr[0] = 1;
     hdr.writeUInt32BE(params.length, 1);
     return Buffer.concat([hdr, ...params.map(packValue)]);
+  }
+  if (!isPlainObject(params)) {
+    throw new RustSqlError(`Parameters must be an Array or plain Object, got ${Object.prototype.toString.call(params)}`);
   }
   const entries = Object.entries(params);
   if (entries.length === 0) return Buffer.from([0]);
@@ -164,21 +189,30 @@ function readValue(buf, pos) {
   throw new RustSqlError(`Unknown SqlValue tag: ${tag}`);
 }
 
-function decodeError(payload) {
+function decodeError(payload, reader = null) {
   if (payload.length < 8) {
-    return new RustSqlError("Truncated server error payload");
+    const err = new RustSqlError("Truncated server error payload");
+    if (reader) reader._failAll(err);
+    return err;
   }
   const code = payload.readUInt32BE(0);
   const sqliteCode = payload.readInt32BE(4);
-  const [msg] = readStr(payload, 8);
-  return new RustSqlError(msg, code, sqliteCode);
+  try {
+    const [msg] = readStr(payload, 8);
+    return new RustSqlError(msg, code, sqliteCode);
+  } catch (err) {
+    if (reader) reader._failAll(err);
+    return err;
+  }
 }
 
 function hintByte(hint, fallback) {
-  if (hint === "olap") return 1;
-  if (hint === "sqlite") return 2;
-  if (hint === "auto") return 0;
-  return fallback;
+  if (hint === undefined || hint === null) return fallback;
+  const norm = String(hint).toLowerCase();
+  if (norm === "olap") return 1;
+  if (norm === "sqlite") return 2;
+  if (norm === "auto") return 0;
+  throw new RustSqlError(`Invalid engine hint: ${hint}`);
 }
 
 function stripIpv6Brackets(host) {
@@ -188,6 +222,8 @@ function stripIpv6Brackets(host) {
   return host;
 }
 
+const MAX_IDLE_BUFFER_BYTES = 1024 * 1024;
+
 class FrameReader {
   constructor(socket) {
     this.socket = socket;
@@ -196,6 +232,7 @@ class FrameReader {
     this.totalBytes = 0;
     this.waiters = [];
     this.closedErr = null;
+    this.paused = false;
 
     socket.on("data", (chunk) => {
       if (this.closedErr) return;
@@ -203,6 +240,10 @@ class FrameReader {
         this.chunks.push(chunk);
         this.totalBytes += chunk.length;
         this._drain();
+        if (this.waiters.length === 0 && this.totalBytes >= MAX_IDLE_BUFFER_BYTES && !this.paused) {
+          this.paused = true;
+          this.socket.pause();
+        }
       }
     });
     socket.on("error", (err) => {
@@ -222,6 +263,10 @@ class FrameReader {
       }
       this.waiters.push({ resolve, reject });
       this._drain();
+      if (this.paused && this.totalBytes < MAX_IDLE_BUFFER_BYTES && !this.socket.destroyed) {
+        this.paused = false;
+        this.socket.resume();
+      }
     });
   }
 
@@ -357,16 +402,27 @@ export class RustSqlClient {
   }
 
   static async connect(dsn) {
-    const u = new URL(dsn);
+    let u;
+    try {
+      u = new URL(dsn);
+    } catch (err) {
+      throw new RustSqlError(`Invalid RustSQL DSN: ${err.message}`);
+    }
     if (u.protocol !== "rustsql:") {
       throw new RustSqlError(`Unsupported DSN scheme: ${u.protocol}`);
     }
-    const host = stripIpv6Brackets(u.hostname || "127.0.0.1");
-    const port = Number(u.port || 6330);
-    const username = decodeURIComponent(u.username || "root");
-    const password = decodeURIComponent(u.password || "");
+    if (!u.hostname) {
+      throw new RustSqlError("Missing host in RustSQL DSN");
+    }
+    const host = stripIpv6Brackets(u.hostname);
+    const port = u.port === "" ? 6330 : Number(u.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new RustSqlError(`Invalid port in RustSQL DSN: ${u.port}`);
+    }
+    const username = u.username ? safeDecodeURIComponent(u.username, "username") : "root";
+    const password = u.password ? safeDecodeURIComponent(u.password, "password") : "";
     const rawDb = u.pathname.replace(/^\/+/, "").split("/")[0];
-    const database = rawDb ? decodeURIComponent(rawDb) : "default";
+    const database = rawDb ? safeDecodeURIComponent(rawDb, "database") : "default";
 
     const engParam = (u.searchParams.get("engine") || "auto").toLowerCase();
     if (!["", "auto", "olap", "sqlite"].includes(engParam)) {
@@ -376,71 +432,90 @@ export class RustSqlClient {
 
     let timeoutMs = 10000;
     if (u.searchParams.has("timeout_ms")) {
-      const parsed = Number(u.searchParams.get("timeout_ms"));
+      const rawTimeout = u.searchParams.get("timeout_ms");
+      const parsed = rawTimeout === "" ? NaN : Number(rawTimeout);
       if (!Number.isInteger(parsed) || parsed <= 0) {
-        throw new RustSqlError(`Invalid timeout_ms: ${u.searchParams.get("timeout_ms")}`);
+        throw new RustSqlError(`Invalid timeout_ms: ${rawTimeout}`);
       }
       timeoutMs = parsed;
     }
 
     const tlsMode = (u.searchParams.get("tls") || "off").toLowerCase();
     let useTls = false;
+    let preferTls = false;
     let insecure = false;
     if (["", "off", "false", "0"].includes(tlsMode)) {
       useTls = false;
-    } else if (["require", "on", "true", "1", "prefer"].includes(tlsMode)) {
+    } else if (["require", "on", "true", "1"].includes(tlsMode)) {
       useTls = true;
+    } else if (tlsMode === "prefer") {
+      useTls = true;
+      preferTls = true;
     } else if (tlsMode === "insecure") {
       useTls = true;
       insecure = true;
     } else {
       throw new RustSqlError(`Invalid tls mode: ${tlsMode}`);
     }
-    const caPemPath = u.searchParams.get("ca_pem");
-    const ca = caPemPath ? fs.readFileSync(caPemPath) : undefined;
+    let ca;
+    if (u.searchParams.has("ca_pem")) {
+      const caPemPath = u.searchParams.get("ca_pem");
+      if (!caPemPath) {
+        throw new RustSqlError("ca_pem cannot be empty");
+      }
+      ca = fs.readFileSync(caPemPath);
+    }
 
-    const socket = await new Promise((resolve, reject) => {
-      let settled = false;
-      const onErr = (err) => {
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
-      };
-      const s = useTls
-        ? tls.connect(
-            {
-              host,
-              port,
-              servername: net.isIP(host) ? undefined : host,
-              rejectUnauthorized: !insecure,
-              minVersion: "TLSv1.2",
-              ca,
-            },
-            () => {
-              if (!settled) {
-                settled = true;
-                s.removeListener("error", onErr);
-                s.setTimeout(0);
-                resolve(s);
-              }
-            }
-          )
-        : net.createConnection({ host, port }, () => {
-            if (!settled) {
-              settled = true;
-              s.removeListener("error", onErr);
-              s.setTimeout(0);
-              resolve(s);
-            }
-          });
-      s.setTimeout(timeoutMs, () => {
-        const err = new RustSqlError(`Connect timeout after ${timeoutMs}ms`);
-        s.destroy(err);
-        onErr(err);
+    const dial = (withTls) =>
+      new Promise((resolve, reject) => {
+        let settled = false;
+        const onErr = (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        };
+        const onTimeout = () => {
+          const err = new RustSqlError(`Connect timeout after ${timeoutMs}ms`);
+          s.destroy(err);
+          onErr(err);
+        };
+        const onReady = () => {
+          if (!settled) {
+            settled = true;
+            s.removeListener("error", onErr);
+            s.removeListener("timeout", onTimeout);
+            s.setTimeout(0);
+            resolve(s);
+          }
+        };
+        const s = withTls
+          ? tls.connect(
+              {
+                host,
+                port,
+                servername: net.isIP(host) ? undefined : host,
+                rejectUnauthorized: !insecure,
+                minVersion: "TLSv1.2",
+                ca,
+              },
+              onReady
+            )
+          : net.createConnection({ host, port }, onReady);
+        s.setTimeout(timeoutMs, onTimeout);
+        s.once("error", onErr);
       });
-      s.once("error", onErr);
-    });
+
+    let socket;
+    try {
+      socket = await dial(useTls);
+    } catch (err) {
+      if (preferTls) {
+        socket = await dial(false);
+      } else {
+        throw err;
+      }
+    }
     socket.setNoDelay(true);
     const reader = new FrameReader(socket);
 
@@ -486,7 +561,7 @@ export class RustSqlClient {
 
         // 2. AuthChallenge
         const chall = await reader.readFrame();
-        if (chall.msgType === MSG_ERROR) throw decodeError(chall.payload);
+        if (chall.msgType === MSG_ERROR) throw decodeError(chall.payload, reader);
         if (chall.msgType !== MSG_AUTH_CHALLENGE || chall.payload.length < 32) {
           throw new RustSqlError(`Expected AuthChallenge, got 0x${chall.msgType.toString(16)}`);
         }
@@ -499,7 +574,7 @@ export class RustSqlClient {
 
         // 4. AuthOk
         const ok = await reader.readFrame();
-        if (ok.msgType === MSG_ERROR) throw decodeError(ok.payload);
+        if (ok.msgType === MSG_ERROR) throw decodeError(ok.payload, reader);
         if (ok.msgType !== MSG_AUTH_OK || ok.payload.length < 8) {
           throw new RustSqlError(`Expected AuthOk, got 0x${ok.msgType.toString(16)}`);
         }
@@ -513,8 +588,26 @@ export class RustSqlClient {
     }
   }
 
+  _withTimeout(promise) {
+    if (!this._timeoutMs || this._timeoutMs <= 0) return promise;
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new RustSqlError(`Operation timed out after ${this._timeoutMs}ms`, 1008, 5);
+          this._reader._failAll(err);
+          reject(err);
+        }, this._timeoutMs);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
   _serialized(fn) {
-    const run = this._queue.then(fn, fn);
+    const run = this._queue.then(
+      () => this._withTimeout(fn()),
+      () => this._withTimeout(fn())
+    );
     this._queue = run.catch(() => {});
     return run;
   }
@@ -545,7 +638,7 @@ export class RustSqlClient {
     return this._serialized(async () => {
       await this._writeFrame(MSG_PING, 0, Buffer.alloc(0));
       const f = await this._reader.readFrame();
-      if (f.msgType === MSG_ERROR) throw decodeError(f.payload);
+      if (f.msgType === MSG_ERROR) throw decodeError(f.payload, this._reader);
       if (f.msgType !== MSG_PONG) {
         const err = new RustSqlError(`Unexpected ping reply 0x${f.msgType.toString(16)}`);
         this._reader._failAll(err);
@@ -558,14 +651,19 @@ export class RustSqlClient {
     return this._serialized(async () => {
       await this._writeFrame(MSG_USE_DB, 0, packStr(database));
       const f = await this._reader.readFrame();
-      if (f.msgType === MSG_ERROR) throw decodeError(f.payload);
+      if (f.msgType === MSG_ERROR) throw decodeError(f.payload, this._reader);
       if (f.msgType !== MSG_AUTH_OK || f.payload.length < 8) {
         const err = new RustSqlError(`Unexpected UseDb reply 0x${f.msgType.toString(16)}`);
         this._reader._failAll(err);
         throw err;
       }
-      const [dbName] = readStr(f.payload, 8);
-      this.database = dbName;
+      try {
+        const [dbName] = readStr(f.payload, 8);
+        this.database = dbName;
+      } catch (err) {
+        this._reader._failAll(err);
+        throw err;
+      }
     });
   }
 
@@ -589,7 +687,7 @@ export class RustSqlClient {
     return this._serialized(async () => {
       await this._writeFrame(MSG_PREPARE, 0, packStr(sql));
       const f = await this._reader.readFrame();
-      if (f.msgType === MSG_ERROR) throw decodeError(f.payload);
+      if (f.msgType === MSG_ERROR) throw decodeError(f.payload, this._reader);
       if (f.msgType !== MSG_PREPARE_OK || f.payload.length < 8) {
         const err = new RustSqlError(`Expected PrepareOk, got 0x${f.msgType.toString(16)}`);
         this._reader._failAll(err);
@@ -605,7 +703,7 @@ export class RustSqlClient {
       const chunks = [];
       while (true) {
         const f = await this._reader.readFrame();
-        if (f.msgType === MSG_ERROR) throw decodeError(f.payload);
+        if (f.msgType === MSG_ERROR) throw decodeError(f.payload, this._reader);
         if (f.msgType !== MSG_DUMP_CHUNK) {
           const err = new RustSqlError(`Unexpected dump message 0x${f.msgType.toString(16)}`);
           this._reader._failAll(err);
@@ -620,6 +718,7 @@ export class RustSqlClient {
 
   async _readResult() {
     let columns = [];
+    let seenHeader = false;
     const rows = [];
     while (true) {
       const { msgType, payload } = await this._reader.readFrame();
@@ -644,11 +743,17 @@ export class RustSqlClient {
             [declType, pos] = readStr(payload, pos);
             columns.push({ name, declType });
           }
+          seenHeader = true;
         } catch (err) {
           this._reader._failAll(err);
           throw err;
         }
       } else if (msgType === MSG_ROW_CHUNK) {
+        if (!seenHeader) {
+          const err = new RustSqlError("Received RowChunk before ResultHeader");
+          this._reader._failAll(err);
+          throw err;
+        }
         if (payload.length < 8) {
           const err = new RustSqlError("Malformed RowChunk");
           this._reader._failAll(err);
@@ -657,8 +762,8 @@ export class RustSqlClient {
         const rowCount = payload.readUInt32BE(0);
         const colCount = payload.readUInt32BE(4);
         const rem = payload.length - 8;
-        if (rowCount > 0 && (colCount === 0 || rowCount * colCount > rem)) {
-          const err = new RustSqlError(`Invalid RowChunk dims: ${rowCount}x${colCount}`);
+        if (rowCount > 0 && (colCount === 0 || colCount !== columns.length || rowCount * colCount > rem)) {
+          const err = new RustSqlError(`Invalid RowChunk dims: ${rowCount}x${colCount} (expected cols=${columns.length})`);
           this._reader._failAll(err);
           throw err;
         }
@@ -687,7 +792,7 @@ export class RustSqlClient {
         const elapsedUs = Number(payload.readBigUInt64BE(25));
         return { columns, rows, rowsAffected, lastInsertRowid, engine, elapsedUs };
       } else if (msgType === MSG_ERROR) {
-        throw decodeError(payload);
+        throw decodeError(payload, this._reader);
       } else {
         const err = new RustSqlError(`Unexpected message type 0x${msgType.toString(16)}`);
         this._reader._failAll(err);

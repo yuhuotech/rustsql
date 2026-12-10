@@ -1,5 +1,6 @@
 #include "rustsql.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,11 +89,98 @@ int main(void) {
     CHECK(strcmp(rustsql_last_engine(conn), "OLAP") == 0);
     CHECK(rustsql_finalize(olap) == RUSTSQL_OK);
 
-    /* Regression: unknown tls / invalid timeout_ms must fail-fast */
+    /* Regression: unknown tls / invalid timeout_ms / Round 2 DSN & errbuf checks */
     {
         rustsql_conn *bad = NULL;
-        CHECK(rustsql_open("rustsql://127.0.0.1:6330/default?tls=bogus", &bad) != RUSTSQL_OK);
+        char errbuf[256] = {0};
+        CHECK(rustsql_open_ex("rustsql://127.0.0.1:6330/default?tls=bogus", &bad, errbuf, sizeof(errbuf)) != RUSTSQL_OK);
+        CHECK(strlen(errbuf) > 0);
         CHECK(rustsql_open("rustsql://127.0.0.1:6330/default?timeout_ms=0", &bad) != RUSTSQL_OK);
+        CHECK(rustsql_open("rustsql://127.0.0.1:0/default", &bad) != RUSTSQL_OK);
+        CHECK(rustsql_open("rustsql://127.0.0.1:65536/default", &bad) != RUSTSQL_OK);
+        CHECK(rustsql_open("rustsql://127.0.0.1:6330/bad%00db", &bad) != RUSTSQL_OK);
+        CHECK(rustsql_open("rustsql://127.0.0.1:6330/default?ca_pem=", &bad) != RUSTSQL_OK);
+    }
+
+    /* Round 2 regressions: C2-02 active stmt detach, C2-04 auto-reset/UB/BLOB, C2-05 tx/changes/DSN, C2-06 params/float format */
+    {
+        /* #fragment stripping and explicit tls=off precedence over ca_pem= */
+        char dsn_frag[512];
+        const char *sep = strchr(dsn, '?') ? "&" : "?";
+        snprintf(dsn_frag, sizeof(dsn_frag), "%s%stls=off&ca_pem=/nonexistent.pem#ignored_frag", dsn, sep);
+        if (!strstr(dsn, "tls=require") && !strstr(dsn, "tls=insecure") && !strstr(dsn, "tls=on")) {
+            rustsql_conn *c2 = NULL;
+            CHECK(rustsql_open(dsn_frag, &c2) == RUSTSQL_OK);
+            /* C2-02: close connection while statement is still live, then step & finalize without UAF */
+            rustsql_stmt *dangling = NULL;
+            CHECK(rustsql_prepare(c2, "SELECT 1", &dangling) == RUSTSQL_OK);
+            CHECK(rustsql_active_stmt_count(c2) == 1);
+            CHECK(rustsql_close(c2) == RUSTSQL_OK);
+            CHECK(rustsql_step(dangling) == RUSTSQL_MISUSE);
+            CHECK(rustsql_finalize(dangling) == RUSTSQL_OK);
+        }
+
+        /* C2-04: step() after DONE auto-resets and re-executes */
+        rustsql_stmt *reexec = NULL;
+        CHECK(rustsql_prepare(conn, "SELECT 77", &reexec) == RUSTSQL_OK);
+        CHECK(rustsql_step(reexec) == RUSTSQL_ROW);
+        CHECK(rustsql_column_int64(reexec, 0) == 77);
+        CHECK(rustsql_step(reexec) == RUSTSQL_DONE);
+        CHECK(rustsql_step(reexec) == RUSTSQL_ROW);
+        CHECK(rustsql_column_int64(reexec, 0) == 77);
+        CHECK(rustsql_step(reexec) == RUSTSQL_DONE);
+        CHECK(rustsql_finalize(reexec) == RUSTSQL_OK);
+
+        /* C2-04 & C2-06: float->int64 UB guard, BLOB numeric coercion, SQLite %.15g float text format */
+        rustsql_stmt *conv = NULL;
+        CHECK(rustsql_prepare(conn, "SELECT 1e30, -1e30, CAST('42' AS BLOB), 0.1 + 0.2, 2.0", &conv) == RUSTSQL_OK);
+        CHECK(rustsql_step(conv) == RUSTSQL_ROW);
+        CHECK(rustsql_column_int64(conv, 0) == INT64_MAX);
+        CHECK(rustsql_column_int64(conv, 1) == INT64_MIN);
+        CHECK(rustsql_column_int64(conv, 2) == 42);
+        CHECK(rustsql_column_double(conv, 2) == 42.0);
+        CHECK(strcmp(rustsql_column_text(conv, 3), "0.3") == 0);
+        CHECK(strcmp(rustsql_column_text(conv, 4), "2.0") == 0);
+        CHECK(rustsql_finalize(conv) == RUSTSQL_OK);
+
+        /* C2-05: lexical tx state (SAVEPOINT, ROLLBACK TRANSACTION TO, RELEASE, multi-statement) */
+        CHECK(rustsql_in_transaction(conn) == 0);
+        CHECK(rustsql_exec(conn, "SAVEPOINT sp_top", NULL, NULL) == RUSTSQL_OK);
+        CHECK(rustsql_in_transaction(conn) == 1);
+        CHECK(rustsql_exec(conn, "ROLLBACK TRANSACTION TO SAVEPOINT sp_top", NULL, NULL) == RUSTSQL_OK);
+        CHECK(rustsql_in_transaction(conn) == 1);
+        CHECK(rustsql_exec(conn, "RELEASE sp_top", NULL, NULL) == RUSTSQL_OK);
+        CHECK(rustsql_in_transaction(conn) == 0);
+        CHECK(rustsql_exec(conn, "/* comment */ BEGIN; SELECT 1; COMMIT;", NULL, NULL) == RUSTSQL_OK);
+        CHECK(rustsql_in_transaction(conn) == 0);
+
+        /* C2-05: rustsql_exec on SELECT returns 0 affected rows without wiping rustsql_changes(conn) */
+        int64_t aff = -1;
+        CHECK(rustsql_exec(conn, "INSERT INTO c_metrics (id, svc, val, raw) VALUES (2000, 't', 1.0, NULL)", &aff, NULL) == RUSTSQL_OK);
+        CHECK(aff == 1);
+        CHECK(rustsql_exec(conn, "SELECT 1", &aff, NULL) == RUSTSQL_OK);
+        CHECK(aff == 0);
+        CHECK(rustsql_changes(conn) == 1);
+        CHECK(rustsql_total_changes(conn) >= 41);
+        CHECK(rustsql_exec(conn, "DELETE FROM c_metrics WHERE id = 2000", NULL, NULL) == RUSTSQL_OK);
+
+        /* C2-06: parameter metadata + clear_bindings restoring pos_count + readonly check */
+        rustsql_stmt *pm = NULL;
+        CHECK(rustsql_prepare(conn, "SELECT :alpha, :beta", &pm) == RUSTSQL_OK);
+        CHECK(rustsql_stmt_readonly(pm) == 1);
+        CHECK(rustsql_bind_parameter_index(pm, ":alpha") == 1);
+        CHECK(rustsql_bind_parameter_index(pm, ":beta") == 2);
+        CHECK(strcmp(rustsql_bind_parameter_name(pm, 1), ":alpha") == 0);
+        CHECK(strcmp(rustsql_bind_parameter_name(pm, 2), ":beta") == 0);
+        CHECK(rustsql_bind_int64(pm, 5, 999) == RUSTSQL_OK);
+        CHECK(rustsql_clear_bindings(pm) == RUSTSQL_OK);
+        CHECK(rustsql_bind_int64(pm, 1, 11) == RUSTSQL_OK);
+        CHECK(rustsql_bind_int64(pm, 2, 22) == RUSTSQL_OK);
+        CHECK(rustsql_step(pm) == RUSTSQL_ROW);
+        CHECK(rustsql_column_int64(pm, 0) == 11 && rustsql_column_int64(pm, 1) == 22);
+        CHECK(rustsql_finalize(pm) == RUSTSQL_OK);
+        CHECK(rustsql_is_readonly_sql("WITH c AS (SELECT 1) SELECT * FROM c") == 1);
+        CHECK(rustsql_is_readonly_sql("WITH c AS (SELECT 1) INSERT INTO c_metrics(id) SELECT * FROM c") == 0);
     }
 
     /* Regression: quoted savepoint name must not inject SQL, bind_blob(NULL, >0) must return MISUSE,

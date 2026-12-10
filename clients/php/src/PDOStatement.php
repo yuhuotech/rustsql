@@ -70,12 +70,25 @@ class PDOStatement implements \IteratorAggregate
         }
     }
 
+    private static function unsetNamedVariants(array &$arr, string|int $param): void
+    {
+        unset($arr[$param]);
+        if (is_string($param)) {
+            $bare = str_starts_with($param, ':') ? substr($param, 1) : $param;
+            unset($arr[$bare], $arr[':' . $bare]);
+        }
+    }
+
     public function bindValue(string|int $param, mixed $value, int $type = PDO::PARAM_STR): bool
     {
         if ($this->localStmt !== null) {
+            if ($value instanceof Blob) {
+                return $this->localStmt->bindValue($param, $value->data, \PDO::PARAM_LOB);
+            }
             return $this->localStmt->bindValue($param, $value, $type);
         }
-        unset($this->boundParams[$param]);
+        self::unsetNamedVariants($this->boundParams, $param);
+        self::unsetNamedVariants($this->boundValues, $param);
         $this->boundValues[$param] = self::coerceParam($value, $type);
         return true;
     }
@@ -88,9 +101,14 @@ class PDOStatement implements \IteratorAggregate
         mixed $driverOptions = null
     ): bool {
         if ($this->localStmt !== null) {
+            if ($var instanceof Blob) {
+                $raw = $var->data;
+                return $this->localStmt->bindValue($param, $raw, \PDO::PARAM_LOB);
+            }
             return $this->localStmt->bindParam($param, $var, $type, $maxLength, $driverOptions);
         }
-        unset($this->boundValues[$param]);
+        self::unsetNamedVariants($this->boundValues, $param);
+        self::unsetNamedVariants($this->boundParams, $param);
         $this->boundParams[$param] = ['ref' => &$var, 'type' => $type];
         return true;
     }
@@ -127,43 +145,20 @@ class PDOStatement implements \IteratorAggregate
                 return $this->localStmt->execute();
             }
 
-            $finalParams = $params;
-            if ($finalParams === null) {
+            // Clear stale result set before re-executing so failures never leave previous rows
+            $this->columns = [];
+            $this->rows = [];
+            $this->cursor = 0;
+            $this->rowCount = 0;
+
+            if ($params !== null) {
+                $finalParams = WireClient::normalizeParams($params);
+            } else {
                 $merged = $this->boundValues;
                 foreach ($this->boundParams as $k => $entry) {
                     $merged[$k] = self::coerceParam($entry['ref'], $entry['type']);
                 }
-                if ($merged !== []) {
-                    // Normalize positional PDO indices preserving sparse gaps as NULL
-                    $hasStringKeys = false;
-                    $hasIntKeys = false;
-                    foreach (array_keys($merged) as $k) {
-                        if (is_string($k)) {
-                            $hasStringKeys = true;
-                        } else {
-                            $hasIntKeys = true;
-                        }
-                    }
-                    if ($hasStringKeys && $hasIntKeys) {
-                        throw new Exception('Cannot mix positional and named parameters');
-                    }
-                    if (!$hasStringKeys) {
-                        $keys = array_keys($merged);
-                        $minKey = min($keys);
-                        $maxKey = max($keys);
-                        if ($minKey < 0) {
-                            throw new Exception("Invalid positional parameter index: {$minKey}");
-                        }
-                        $start = $minKey === 0 ? 0 : 1;
-                        $dense = [];
-                        for ($i = $start; $i <= $maxKey; $i++) {
-                            $dense[] = array_key_exists($i, $merged) ? $merged[$i] : null;
-                        }
-                        $finalParams = $dense;
-                    } else {
-                        $finalParams = $merged;
-                    }
-                }
+                $finalParams = WireClient::normalizeParams($merged);
             }
 
             $wire = $this->pdo->wire();
@@ -227,30 +222,67 @@ class PDOStatement implements \IteratorAggregate
 
         $out = [];
         $tailColumns = array_slice($this->columns, 1);
+        $baseStyle = $effectiveMode & 0xFFFF;
         while ($this->cursor < count($this->rows)) {
             $raw = $this->rows[$this->cursor++];
-            if ($effectiveMode === PDO::FETCH_KEY_PAIR) {
-                $out[$raw[0]] = $raw[1] ?? null;
+            $this->applyBoundColumns($raw);
+            if ($baseStyle === PDO::FETCH_KEY_PAIR) {
+                $key = self::normalizeArrayKey($raw[0] ?? null);
+                $val = $raw[1] ?? null;
+                if ($val !== null && !is_string($val) && (bool)$this->pdo->getAttribute(PDO::ATTR_STRINGIFY_FETCHES)) {
+                    $val = (string)$val;
+                }
+                $out[$key] = $val;
             } elseif (($effectiveMode & PDO::FETCH_UNIQUE) === PDO::FETCH_UNIQUE) {
                 // Must check FETCH_UNIQUE (0x30000) before FETCH_GROUP (0x10000) since 0x30000 & 0x10000 !== 0
-                $key = $raw[0] ?? null;
-                $baseMode = $effectiveMode & ~PDO::FETCH_UNIQUE;
+                $key = self::normalizeArrayKey($raw[0] ?? null);
+                $subMode = $effectiveMode & ~PDO::FETCH_UNIQUE;
+                $subStyle = $subMode & 0xFFFF;
                 $rest = array_slice($raw, 1);
-                $out[$key] = $baseMode === PDO::FETCH_COLUMN
-                    ? ($rest[0] ?? null)
-                    : $this->formatRow($rest, $baseMode ?: PDO::FETCH_BOTH, $effectiveArgs, $tailColumns);
+                if ($subStyle === PDO::FETCH_COLUMN) {
+                    $colIdx = isset($effectiveArgs[0]) ? (int)$effectiveArgs[0] : 0;
+                    $val = $rest[$colIdx] ?? null;
+                    if ($val !== null && !is_string($val) && (bool)$this->pdo->getAttribute(PDO::ATTR_STRINGIFY_FETCHES)) {
+                        $val = (string)$val;
+                    }
+                    $out[$key] = $val;
+                } else {
+                    $out[$key] = $this->formatRow($rest, $subMode ?: PDO::FETCH_BOTH, $effectiveArgs, $tailColumns);
+                }
             } elseif (($effectiveMode & PDO::FETCH_GROUP) === PDO::FETCH_GROUP) {
-                $key = $raw[0] ?? null;
-                $baseMode = $effectiveMode & ~PDO::FETCH_GROUP;
+                $key = self::normalizeArrayKey($raw[0] ?? null);
+                $subMode = $effectiveMode & ~PDO::FETCH_GROUP;
+                $subStyle = $subMode & 0xFFFF;
                 $rest = array_slice($raw, 1);
-                $out[$key][] = $baseMode === PDO::FETCH_COLUMN
-                    ? ($rest[0] ?? null)
-                    : $this->formatRow($rest, $baseMode ?: PDO::FETCH_BOTH, $effectiveArgs, $tailColumns);
+                if ($subStyle === PDO::FETCH_COLUMN) {
+                    $colIdx = isset($effectiveArgs[0]) ? (int)$effectiveArgs[0] : 0;
+                    $val = $rest[$colIdx] ?? null;
+                    if ($val !== null && !is_string($val) && (bool)$this->pdo->getAttribute(PDO::ATTR_STRINGIFY_FETCHES)) {
+                        $val = (string)$val;
+                    }
+                    $out[$key][] = $val;
+                } else {
+                    $out[$key][] = $this->formatRow($rest, $subMode ?: PDO::FETCH_BOTH, $effectiveArgs, $tailColumns);
+                }
             } else {
                 $out[] = $this->formatRow($raw, $effectiveMode, $effectiveArgs);
             }
         }
         return $out;
+    }
+
+    private static function normalizeArrayKey(mixed $key): int|string
+    {
+        if ($key === null) {
+            return '';
+        }
+        if (is_int($key) || is_string($key)) {
+            return $key;
+        }
+        if (is_bool($key)) {
+            return $key ? 1 : 0;
+        }
+        return (string)$key;
     }
 
     public function fetchColumn(int $column = 0): mixed
@@ -284,7 +316,15 @@ class PDOStatement implements \IteratorAggregate
             return false;
         }
         $raw = $this->rows[$this->cursor++];
-        return $this->buildObject($raw, $class ?? 'stdClass', $constructorArgs);
+        $this->applyBoundColumns($raw);
+        if ((bool)$this->pdo->getAttribute(PDO::ATTR_STRINGIFY_FETCHES)) {
+            foreach ($raw as $i => $v) {
+                if ($v !== null && !is_string($v)) {
+                    $raw[$i] = (string)$v;
+                }
+            }
+        }
+        return $this->buildObject($raw, $class ?? 'stdClass', $constructorArgs, null, false);
     }
 
     public function rowCount(): int
@@ -448,58 +488,78 @@ class PDOStatement implements \IteratorAggregate
             }
         }
 
-        if ($mode === PDO::FETCH_NUM) {
+        $baseStyle = $mode & 0xFFFF;
+        if ($baseStyle === 0) {
+            $baseStyle = PDO::FETCH_BOTH;
+        }
+
+        if ($baseStyle === PDO::FETCH_NUM) {
             return $raw;
         }
-        if ($mode === PDO::FETCH_COLUMN) {
+        if ($baseStyle === PDO::FETCH_COLUMN) {
             $colIdx = isset($args[0]) ? (int)$args[0] : 0;
             return $raw[$colIdx] ?? null;
         }
-        if ($mode === PDO::FETCH_FUNC && isset($args[0]) && is_callable($args[0])) {
+        if ($baseStyle === PDO::FETCH_FUNC && isset($args[0]) && is_callable($args[0])) {
             return ($args[0])(...$raw);
         }
-        if ($mode === PDO::FETCH_OBJ) {
-            return $this->buildObject($raw, 'stdClass', [], $cols);
+        if ($baseStyle === PDO::FETCH_OBJ || $baseStyle === PDO::FETCH_LAZY) {
+            return $this->buildObject($raw, 'stdClass', [], $cols, false);
         }
-        if ($mode === PDO::FETCH_CLASS) {
-            $cls = isset($args[0]) ? (string)$args[0] : 'stdClass';
-            $ctorArgs = isset($args[1]) && is_array($args[1]) ? $args[1] : [];
-            return $this->buildObject($raw, $cls, $ctorArgs, $cols);
+        if ($baseStyle === PDO::FETCH_CLASS) {
+            $propsLate = ($mode & PDO::FETCH_PROPS_LATE) !== 0;
+            if (($mode & PDO::FETCH_CLASSTYPE) !== 0) {
+                $cls = isset($raw[0]) && is_string($raw[0]) && $raw[0] !== '' ? $raw[0] : 'stdClass';
+                $raw = array_slice($raw, 1);
+                $cols = array_slice($cols, 1);
+                $ctorArgs = isset($args[0]) && is_array($args[0]) ? $args[0] : [];
+            } else {
+                $cls = isset($args[0]) && is_string($args[0]) ? $args[0] : 'stdClass';
+                $ctorArgs = isset($args[1]) && is_array($args[1]) ? $args[1] : [];
+            }
+            return $this->buildObject($raw, $cls, $ctorArgs, $cols, $propsLate);
         }
-        if ($mode === PDO::FETCH_INTO && isset($args[0]) && is_object($args[0])) {
+        if ($baseStyle === PDO::FETCH_INTO && isset($args[0]) && is_object($args[0])) {
             $obj = $args[0];
+            $ref = new \ReflectionObject($obj);
             foreach ($cols as $i => $col) {
-                $name = $col['name'];
-                $obj->{$name} = $raw[$i] ?? null;
+                $name = $this->applyCase($col['name'], $caseMode);
+                $this->assignObjectProperty($obj, $ref, $name, $raw[$i] ?? null);
             }
             return $obj;
         }
-        if ($mode === PDO::FETCH_BOUND) {
+        if ($baseStyle === PDO::FETCH_BOUND) {
             return true;
+        }
+        if ($baseStyle === PDO::FETCH_NAMED) {
+            $named = [];
+            foreach ($cols as $i => $col) {
+                $name = $this->applyCase($col['name'], $caseMode);
+                $val = $raw[$i] ?? null;
+                if (array_key_exists($name, $named)) {
+                    if (!is_array($named[$name])) {
+                        $named[$name] = [$named[$name]];
+                    }
+                    $named[$name][] = $val;
+                } else {
+                    $named[$name] = $val;
+                }
+            }
+            return $named;
         }
 
         $assoc = [];
         foreach ($cols as $i => $col) {
-            $name = $col['name'];
-            if ($caseMode === PDO::CASE_LOWER) {
-                $name = strtolower($name);
-            } elseif ($caseMode === PDO::CASE_UPPER) {
-                $name = strtoupper($name);
-            }
+            $name = $this->applyCase($col['name'], $caseMode);
             $assoc[$name] = $raw[$i] ?? null;
         }
-        if ($mode === PDO::FETCH_ASSOC) {
+        if ($baseStyle === PDO::FETCH_ASSOC) {
             return $assoc;
         }
         // Default: FETCH_BOTH
         $both = [];
         foreach ($cols as $i => $col) {
-            $name = $col['name'];
-            if ($caseMode === PDO::CASE_LOWER) {
-                $name = strtolower($name);
-            } elseif ($caseMode === PDO::CASE_UPPER) {
-                $name = strtoupper($name);
-            }
+            $name = $this->applyCase($col['name'], $caseMode);
             $val = $raw[$i] ?? null;
             $both[$name] = $val;
             $both[$i] = $val;
@@ -507,23 +567,70 @@ class PDOStatement implements \IteratorAggregate
         return $both;
     }
 
+    private function applyCase(string $name, int $caseMode): string
+    {
+        if ($caseMode === PDO::CASE_LOWER) {
+            return strtolower($name);
+        }
+        if ($caseMode === PDO::CASE_UPPER) {
+            return strtoupper($name);
+        }
+        return $name;
+    }
+
+    private function assignObjectProperty(object $obj, ?\ReflectionClass $ref, string $name, mixed $val): void
+    {
+        if ($ref !== null && $ref->hasProperty($name)) {
+            $prop = $ref->getProperty($name);
+            if (!$prop->isPublic()) {
+                $prop->setAccessible(true);
+            }
+            $prop->setValue($obj, $val);
+            return;
+        }
+        $obj->{$name} = $val;
+    }
+
     /**
      * @param array<int, mixed> $raw
      * @param array<int, mixed> $ctorArgs
      * @param array<int, array{name: string, declType: string}>|null $colsOverride
      */
-    private function buildObject(array $raw, string $class, array $ctorArgs, ?array $colsOverride = null): object
-    {
+    private function buildObject(
+        array $raw,
+        string $class,
+        array $ctorArgs,
+        ?array $colsOverride = null,
+        bool $propsLate = false
+    ): object {
         $cols = $colsOverride ?? $this->columns;
+        $caseMode = (int)$this->pdo->getAttribute(PDO::ATTR_CASE);
         if ($class === 'stdClass') {
             $obj = new \stdClass();
-        } else {
-            $ref = new \ReflectionClass($class);
-            $obj = $ref->newInstanceArgs($ctorArgs);
+            foreach ($cols as $i => $col) {
+                $name = $this->applyCase($col['name'], $caseMode);
+                $obj->{$name} = $raw[$i] ?? null;
+            }
+            return $obj;
         }
+        $ref = new \ReflectionClass($class);
+        $ctor = $ref->getConstructor();
+        if ($propsLate) {
+            $obj = $ctor !== null ? $ref->newInstanceArgs($ctorArgs) : $ref->newInstanceWithoutConstructor();
+            foreach ($cols as $i => $col) {
+                $name = $this->applyCase($col['name'], $caseMode);
+                $this->assignObjectProperty($obj, $ref, $name, $raw[$i] ?? null);
+            }
+            return $obj;
+        }
+        // Standard PDO FETCH_CLASS semantics: populate properties BEFORE running __construct()
+        $obj = $ref->newInstanceWithoutConstructor();
         foreach ($cols as $i => $col) {
-            $name = $col['name'];
-            $obj->{$name} = $raw[$i] ?? null;
+            $name = $this->applyCase($col['name'], $caseMode);
+            $this->assignObjectProperty($obj, $ref, $name, $raw[$i] ?? null);
+        }
+        if ($ctor !== null) {
+            $ctor->invokeArgs($obj, $ctorArgs);
         }
         return $obj;
     }

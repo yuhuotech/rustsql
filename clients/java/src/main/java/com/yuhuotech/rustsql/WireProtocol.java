@@ -18,6 +18,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
@@ -173,14 +174,14 @@ final class WireProtocol implements AutoCloseable {
             normalized = "rustsql://" + normalized.substring("jdbc:rustsql:".length());
         }
         if (!normalized.startsWith("rustsql://")) {
-            throw new SQLException("Unsupported RustSQL URL scheme: " + rawUrl, "08001");
+            throw new SQLException("Unsupported RustSQL URL scheme: " + redactUrl(rawUrl), "08001");
         }
 
         URI uri;
         try {
             uri = URI.create(normalized);
         } catch (IllegalArgumentException e) {
-            throw new SQLException("Invalid RustSQL URL: " + e.getMessage(), "08001", e);
+            throw new SQLException("Invalid RustSQL URL syntax: " + redactUrl(rawUrl), "08001");
         }
 
         String host = uri.getHost();
@@ -190,7 +191,11 @@ final class WireProtocol implements AutoCloseable {
         if (host.startsWith("[") && host.endsWith("]") && host.length() >= 2) {
             host = host.substring(1, host.length() - 1);
         }
-        int port = uri.getPort() > 0 ? uri.getPort() : 6330;
+        int rawPort = uri.getPort();
+        if (rawPort == 0 || rawPort > 65535) {
+            throw new SQLException("Invalid port in RustSQL URL: " + rawPort, "08001");
+        }
+        int port = rawPort > 0 ? rawPort : 6330;
 
         String user = "root";
         String password = "";
@@ -224,7 +229,13 @@ final class WireProtocol implements AutoCloseable {
         }
         String eng = query.getOrDefault("engine", "auto").toLowerCase(Locale.ROOT);
         String tlsMode = query.getOrDefault("tls", "off").toLowerCase(Locale.ROOT);
-        String caPem = query.get("ca_pem");
+        String caPem = null;
+        if (query.containsKey("ca_pem")) {
+            caPem = query.get("ca_pem");
+            if (caPem == null || caPem.isEmpty()) {
+                throw new SQLException("ca_pem cannot be empty", "08001");
+            }
+        }
 
         if (info != null) {
             if (info.getProperty("user") != null && !info.getProperty("user").isEmpty()) {
@@ -238,6 +249,9 @@ final class WireProtocol implements AutoCloseable {
             }
             if (info.getProperty("ca_pem") != null) {
                 caPem = info.getProperty("ca_pem");
+                if (caPem.isEmpty()) {
+                    throw new SQLException("ca_pem cannot be empty", "08001");
+                }
             }
             if (info.getProperty("engine") != null) {
                 eng = info.getProperty("engine").toLowerCase(Locale.ROOT);
@@ -290,8 +304,9 @@ final class WireProtocol implements AutoCloseable {
             case "on":
             case "true":
             case "1":
-            case "prefer":
                 return "require";
+            case "prefer":
+                return "prefer";
             case "insecure":
                 return "insecure";
             default:
@@ -301,9 +316,15 @@ final class WireProtocol implements AutoCloseable {
 
     static String redactUrl(String rawUrl) {
         if (rawUrl == null) return "";
+        int authStart;
         int schemeIdx = rawUrl.indexOf("://");
-        if (schemeIdx < 0) return rawUrl;
-        int authStart = schemeIdx + 3;
+        if (schemeIdx >= 0) {
+            authStart = schemeIdx + 3;
+        } else if (rawUrl.startsWith("jdbc:rustsql:")) {
+            authStart = "jdbc:rustsql:".length();
+        } else {
+            return rawUrl;
+        }
         int slashIdx = rawUrl.indexOf('/', authStart);
         int qIdx = rawUrl.indexOf('?', authStart);
         int authorityEnd = rawUrl.length();
@@ -320,6 +341,7 @@ final class WireProtocol implements AutoCloseable {
         Socket sock = null;
         try {
             boolean useTls = customSslContext != null || !"off".equals(cfg.tlsMode);
+            boolean preferFallback = customSslContext == null && "prefer".equals(cfg.tlsMode);
 
             Socket rawSock = new Socket();
             rawSock.connect(new InetSocketAddress(cfg.host, cfg.port), cfg.timeoutMs);
@@ -328,22 +350,34 @@ final class WireProtocol implements AutoCloseable {
             sock = rawSock;
 
             if (useTls) {
-                SSLContext sslCtx = customSslContext;
-                if (sslCtx == null) {
-                    if ("insecure".equals(cfg.tlsMode)) {
-                        sslCtx = buildInsecureSslContext();
-                    } else if (cfg.caPemPath != null && !cfg.caPemPath.isEmpty()) {
-                        sslCtx = buildSslContextFromCaPem(Path.of(cfg.caPemPath));
-                    } else {
-                        sslCtx = SSLContext.getDefault();
+                try {
+                    SSLContext sslCtx = customSslContext;
+                    if (sslCtx == null) {
+                        if ("insecure".equals(cfg.tlsMode)) {
+                            sslCtx = buildInsecureSslContext();
+                        } else if (cfg.caPemPath != null && !cfg.caPemPath.isEmpty()) {
+                            sslCtx = buildSslContextFromCaPem(Path.of(cfg.caPemPath));
+                        } else {
+                            sslCtx = SSLContext.getDefault();
+                        }
                     }
+                    SSLSocketFactory factory = sslCtx.getSocketFactory();
+                    SSLSocket tlsSock = (SSLSocket) factory.createSocket(rawSock, cfg.host, cfg.port, true);
+                    tlsSock.setSoTimeout(cfg.timeoutMs);
+                    configureTlsSocket(tlsSock, !"insecure".equals(cfg.tlsMode));
+                    tlsSock.startHandshake();
+                    sock = tlsSock;
+                } catch (Exception tlsErr) {
+                    if (!preferFallback) {
+                        throw tlsErr;
+                    }
+                    closeQuietly(sock);
+                    Socket plainSock = new Socket();
+                    plainSock.connect(new InetSocketAddress(cfg.host, cfg.port), cfg.timeoutMs);
+                    plainSock.setTcpNoDelay(true);
+                    plainSock.setSoTimeout(cfg.timeoutMs);
+                    sock = plainSock;
                 }
-                SSLSocketFactory factory = sslCtx.getSocketFactory();
-                SSLSocket tlsSock = (SSLSocket) factory.createSocket(rawSock, cfg.host, cfg.port, true);
-                tlsSock.setSoTimeout(cfg.timeoutMs);
-                configureTlsSocket(tlsSock, !"insecure".equals(cfg.tlsMode));
-                tlsSock.startHandshake();
-                sock = tlsSock;
             }
 
             return new WireProtocol(sock, cfg);
@@ -379,6 +413,9 @@ final class WireProtocol implements AutoCloseable {
         ks.load(null, null);
         try (InputStream is = new FileInputStream(caPemPath.toFile())) {
             Collection<? extends Certificate> certs = cf.generateCertificates(is);
+            if (certs == null || certs.isEmpty()) {
+                throw new SQLException("No valid X.509 certificates found in CA PEM file", "08001");
+            }
             int idx = 0;
             for (Certificate cert : certs) {
                 ks.setCertificateEntry("ca-" + (idx++), cert);
@@ -673,17 +710,21 @@ final class WireProtocol implements AutoCloseable {
                         columns.add(new ColumnDef(name, decl));
                     }
                 } else if (f.msgType == MSG_ROW_CHUNK) {
+                    if (columns == null) {
+                        close();
+                        throw new SQLException("Received RowChunk before ResultHeader");
+                    }
                     if (bb.remaining() < 8) {
                         close();
                         throw new SQLException("Truncated RowChunk frame");
                     }
                     int rowCount = bb.getInt();
                     int colCount = bb.getInt();
-                    if (rowCount < 0 || colCount < 0) {
+                    if (rowCount < 0 || colCount < 0 || (rowCount > 0 && colCount == 0)) {
                         close();
                         throw new SQLException("Invalid RowChunk dimensions: " + rowCount + "x" + colCount);
                     }
-                    if (columns != null && colCount != columns.size()) {
+                    if (rowCount > 0 && colCount != columns.size()) {
                         close();
                         throw new SQLException("RowChunk column count mismatch: " + colCount + " != " + columns.size());
                     }
@@ -846,6 +887,9 @@ final class WireProtocol implements AutoCloseable {
         } else if (v instanceof Float || v instanceof Double) {
             out.write(2);
             writeI64(out, Double.doubleToRawLongBits(((Number) v).doubleValue()));
+        } else if (v instanceof BigDecimal) {
+            Object lossless = convertBigDecimalLossless((BigDecimal) v);
+            writeValue(out, lossless);
         } else if (v instanceof Number) {
             out.write(2);
             writeI64(out, Double.doubleToRawLongBits(((Number) v).doubleValue()));
@@ -933,6 +977,26 @@ final class WireProtocol implements AutoCloseable {
         return new SQLException(msg, "HY000", sqliteCode != 0 ? sqliteCode : code);
     }
 
+    private static final BigDecimal BD_LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
+    private static final BigDecimal BD_LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
+
+    /**
+     * Losslessly map BigDecimal to Long (exact integer in int64 range), Double (exact IEEE-754 finite),
+     * or plain decimal String when binary floating point would truncate or overflow.
+     */
+    static Object convertBigDecimalLossless(BigDecimal x) {
+        if (x == null) return null;
+        BigDecimal stripped = x.stripTrailingZeros();
+        if (stripped.scale() <= 0 && stripped.compareTo(BD_LONG_MIN) >= 0 && stripped.compareTo(BD_LONG_MAX) <= 0) {
+            return stripped.longValueExact();
+        }
+        double d = x.doubleValue();
+        if (Double.isFinite(d) && new BigDecimal(d).compareTo(x) == 0) {
+            return d;
+        }
+        return x.toPlainString();
+    }
+
     static String percentDecode(String s) throws SQLException {
         if (s == null || s.indexOf('%') < 0) {
             return s == null ? "" : s;
@@ -942,12 +1006,12 @@ final class WireProtocol implements AutoCloseable {
         for (int i = 0; i < raw.length; i++) {
             if (raw[i] == '%') {
                 if (i + 2 >= raw.length) {
-                    throw new SQLException("Invalid percent-encoding in URL: " + s, "08001");
+                    throw new SQLException("Invalid percent-encoding in URL component", "08001");
                 }
                 int hi = Character.digit((char) (raw[i + 1] & 0xFF), 16);
                 int lo = Character.digit((char) (raw[i + 2] & 0xFF), 16);
                 if (hi < 0 || lo < 0) {
-                    throw new SQLException("Invalid percent-encoding in URL: " + s, "08001");
+                    throw new SQLException("Invalid percent-encoding in URL component", "08001");
                 }
                 out.write((hi << 4) | lo);
                 i += 2;

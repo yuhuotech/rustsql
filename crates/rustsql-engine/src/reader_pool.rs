@@ -1,12 +1,34 @@
 use crate::sqlite_util::{execute_on_conn, open_sqlite_conn};
 use flume::{Receiver, Sender};
 use rusqlite::Connection;
-use rustsql_common::{QueryParams, QueryResult, Result, RustSqlError, SqliteConfig};
-use std::path::Path;
+use rustsql_common::{ColumnMeta, QueryParams, QueryResult, Result, RustSqlError, SqliteConfig};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-static DUMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_CONCURRENT_DUMPS: usize = 2;
+
+/// RAII handle to a consistent SQLite binary snapshot stored in a private `0600` temp file.
+/// Dropping this handle automatically deletes the snapshot (and any SQLite sidecar files)
+/// and releases the dump concurrency permit.
+pub struct TempDumpFile {
+    file: tempfile::NamedTempFile,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl TempDumpFile {
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+}
+
+impl Drop for TempDumpFile {
+    fn drop(&mut self) {
+        let p = self.file.path();
+        let _ = std::fs::remove_file(format!("{}-wal", p.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", p.display()));
+    }
+}
 
 /// RAII guard that guarantees a checked-out SQLite connection is always returned to `ReaderPool`,
 /// even if a blocking task panics.
@@ -40,6 +62,8 @@ impl Drop for PooledConn {
 pub struct ReaderPool {
     tx: Sender<Connection>,
     rx: Receiver<Connection>,
+    dump_tmp_dir: PathBuf,
+    dump_sem: Arc<Semaphore>,
 }
 
 impl ReaderPool {
@@ -51,7 +75,17 @@ impl ReaderPool {
             tx.send(conn)
                 .map_err(|_| RustSqlError::Internal("reader pool init failed".to_string()))?;
         }
-        Ok(Arc::new(Self { tx, rx }))
+        let dump_tmp_dir = db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".tmp");
+        ensure_private_dir(&dump_tmp_dir)?;
+        Ok(Arc::new(Self {
+            tx,
+            rx,
+            dump_tmp_dir,
+            dump_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DUMPS)),
+        }))
     }
 
     pub async fn query(self: &Arc<Self>, sql: String, params: QueryParams) -> Result<QueryResult> {
@@ -68,6 +102,51 @@ impl ReaderPool {
     }
 
     pub async fn prepare_param_count(self: &Arc<Self>, sql: String) -> Result<u32> {
+        let (param_count, _) = self.prepare_stmt_info(sql).await?;
+        Ok(param_count)
+    }
+
+    /// Inspect prepared statement parameter count and result column metadata on a read-only SQLite connection.
+    /// Mutating single-statement `PRAGMA`s are validated on an isolated ephemeral `:memory:` connection
+    /// so they neither fail the reader authorizer nor mutate pooled connections during `PREPARE`.
+    pub async fn prepare_stmt_info(
+        self: &Arc<Self>,
+        sql: String,
+    ) -> Result<(u32, Vec<ColumnMeta>)> {
+        let trimmed = crate::sqlite_util::strip_leading_comments(&sql).trim();
+        let is_write_pragma = !crate::sqlite_util::has_multiple_statements(&sql)
+            && trimmed
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("PRAGMA"))
+            && !matches!(
+                crate::router::classify_sql_access(&sql),
+                crate::router::SqlAccess::ReadOnly
+            );
+        if is_write_pragma {
+            return tokio::task::spawn_blocking(move || {
+                let mut mem = rusqlite::Connection::open_in_memory()
+                    .map_err(crate::sqlite_util::map_sqlite_err)?;
+                crate::sqlite_util::harden_sqlite_conn(&mut mem, false)?;
+                let stmt = mem
+                    .prepare(&sql)
+                    .map_err(crate::sqlite_util::map_sqlite_err)?;
+                let param_count = stmt.parameter_count() as u32;
+                let cols = stmt
+                    .columns()
+                    .map(|c| {
+                        ColumnMeta::new(
+                            c.name().to_string(),
+                            c.decl_type().unwrap_or("").to_string(),
+                        )
+                    })
+                    .collect();
+                Ok((param_count, cols))
+            })
+            .await
+            .map_err(|e| RustSqlError::Internal(format!("prepare task join error: {e}")))?;
+        }
+
         let conn = self
             .rx
             .recv_async()
@@ -76,46 +155,89 @@ impl ReaderPool {
         let guard = PooledConn::new(conn, self.tx.clone());
 
         tokio::task::spawn_blocking(move || {
-            guard
+            let stmt = guard
                 .as_ref()
                 .prepare(&sql)
-                .map(|stmt| stmt.parameter_count() as u32)
-                .map_err(crate::sqlite_util::map_sqlite_err)
+                .map_err(crate::sqlite_util::map_sqlite_err)?;
+            let param_count = stmt.parameter_count() as u32;
+            let cols = stmt
+                .columns()
+                .map(|c| {
+                    ColumnMeta::new(
+                        c.name().to_string(),
+                        c.decl_type().unwrap_or("").to_string(),
+                    )
+                })
+                .collect();
+            Ok((param_count, cols))
         })
         .await
         .map_err(|e| RustSqlError::Internal(format!("prepare task join error: {e}")))?
     }
 
-    /// Create a consistent SQLite binary database snapshot using the SQLite Online Backup API.
-    pub async fn dump_sqlite_bytes(self: &Arc<Self>) -> Result<Vec<u8>> {
+    /// Create a consistent SQLite binary database snapshot in a private `0600` temp file under
+    /// `<db_dir>/.tmp` (bounded concurrency) for low-memory streaming over `DumpDb`.
+    pub async fn dump_sqlite_to_tempfile(self: &Arc<Self>) -> Result<TempDumpFile> {
+        let permit = self
+            .dump_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| RustSqlError::Internal("dump semaphore closed".to_string()))?;
         let conn = self
             .rx
             .recv_async()
             .await
             .map_err(|_| RustSqlError::Internal("reader pool closed".to_string()))?;
         let guard = PooledConn::new(conn, self.tx.clone());
+        let tmp_dir = self.dump_tmp_dir.clone();
 
-        tokio::task::spawn_blocking(move || dump_conn_to_bytes(guard.as_ref()))
+        let file = tokio::task::spawn_blocking(move || dump_conn_to_tempfile(guard.as_ref(), &tmp_dir))
             .await
-            .map_err(|e| RustSqlError::Internal(format!("dump task join error: {e}")))?
+            .map_err(|e| RustSqlError::Internal(format!("dump task join error: {e}")))??;
+        Ok(TempDumpFile {
+            file,
+            _permit: permit,
+        })
+    }
+
+    /// Create a consistent SQLite binary database snapshot in memory (retained for internal callers/tests).
+    pub async fn dump_sqlite_bytes(self: &Arc<Self>) -> Result<Vec<u8>> {
+        let tmp = self.dump_sqlite_to_tempfile().await?;
+        let path = tmp.path().to_path_buf();
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
+            .await
+            .map_err(|e| RustSqlError::Internal(format!("dump read task error: {e}")))??;
+        drop(tmp);
+        Ok(bytes)
     }
 }
 
-fn dump_conn_to_bytes(conn: &Connection) -> Result<Vec<u8>> {
-    let seq = DUMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = std::env::temp_dir().join(format!(
-        "rustsql_dump_{}_{}.db",
-        std::process::id(),
-        seq
-    ));
-    let dump_res = backup_to_temp_file(conn, &tmp_path);
-    let _ = std::fs::remove_file(&tmp_path);
-    let _ = std::fs::remove_file(format!("{}-wal", tmp_path.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", tmp_path.display()));
-    dump_res
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
-fn backup_to_temp_file(conn: &Connection, tmp_path: &Path) -> Result<Vec<u8>> {
+fn dump_conn_to_tempfile(conn: &Connection, tmp_dir: &Path) -> Result<tempfile::NamedTempFile> {
+    ensure_private_dir(tmp_dir)?;
+    let tmp = tempfile::Builder::new()
+        .prefix("rustsql_dump_")
+        .suffix(".db")
+        .tempfile_in(tmp_dir)?;
+    let tmp_path = tmp.path().to_path_buf();
+    let res = backup_to_temp_file(conn, &tmp_path);
+    let _ = std::fs::remove_file(format!("{}-wal", tmp_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", tmp_path.display()));
+    res?;
+    Ok(tmp)
+}
+
+fn backup_to_temp_file(conn: &Connection, tmp_path: &Path) -> Result<()> {
     let mut dst = Connection::open(tmp_path).map_err(crate::sqlite_util::map_sqlite_err)?;
     {
         let backup = rusqlite::backup::Backup::new(conn, &mut dst)
@@ -130,6 +252,5 @@ fn backup_to_temp_file(conn: &Connection, tmp_path: &Path) -> Result<Vec<u8>> {
         .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
         .map_err(crate::sqlite_util::map_sqlite_err)?;
     drop(dst);
-    let bytes = std::fs::read(tmp_path)?;
-    Ok(bytes)
+    Ok(())
 }

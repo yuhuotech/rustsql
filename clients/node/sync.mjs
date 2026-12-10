@@ -94,6 +94,16 @@ function packBytes(b) {
   len.writeUInt32BE(b.length, 0);
   return Buffer.concat([len, b]);
 }
+function isPlainObject(v) {
+  if (v === null || typeof v !== "object") return false;
+  if (Buffer.isBuffer(v) || ArrayBuffer.isView(v) || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+function safeDecodeURIComponent(s, label) {
+  try { return decodeURIComponent(s); }
+  catch (err) { throw new Error("Invalid percent-encoding in DSN " + label + ": " + err.message); }
+}
 function packValue(v) {
   if (v === null || v === undefined) return Buffer.from([0]);
   if (typeof v === "boolean") {
@@ -103,6 +113,9 @@ function packValue(v) {
     return b;
   }
   if (typeof v === "bigint") {
+    if (v < -(1n << 63n) || v > (1n << 63n) - 1n) {
+      throw new RangeError("BigInt value out of signed 64-bit range: " + v);
+    }
     const b = Buffer.allocUnsafe(9);
     b[0] = 1;
     b.writeBigInt64BE(v, 1);
@@ -121,18 +134,23 @@ function packValue(v) {
     return b;
   }
   if (typeof v === "string") return Buffer.concat([Buffer.from([3]), packStr(v)]);
-  if (Buffer.isBuffer(v) || v instanceof Uint8Array) {
-    return Buffer.concat([Buffer.from([4]), packBytes(Buffer.from(v))]);
+  if (Buffer.isBuffer(v)) return Buffer.concat([Buffer.from([4]), packBytes(v)]);
+  if (ArrayBuffer.isView(v)) {
+    return Buffer.concat([Buffer.from([4]), packBytes(Buffer.from(v.buffer, v.byteOffset, v.byteLength))]);
   }
   throw new TypeError("Unsupported SQLite parameter type: " + typeof v);
 }
 function packParams(params) {
-  if (!params || (Array.isArray(params) && params.length === 0)) return Buffer.from([0]);
+  if (params === null || params === undefined) return Buffer.from([0]);
   if (Array.isArray(params)) {
+    if (params.length === 0) return Buffer.from([0]);
     const hdr = Buffer.allocUnsafe(5);
     hdr[0] = 1;
     hdr.writeUInt32BE(params.length, 1);
     return Buffer.concat([hdr, ...params.map(packValue)]);
+  }
+  if (!isPlainObject(params)) {
+    throw new TypeError("Parameters must be an Array or plain Object");
   }
   const entries = Object.entries(params);
   if (entries.length === 0) return Buffer.from([0]);
@@ -174,16 +192,27 @@ function readValue(buf, pos, safeIntegers) {
   }
   throw new Error("Unknown SqlValue tag: " + tag);
 }
-function decodeError(payload) {
-  if (payload.length < 8) return new Error("Truncated server error");
+function decodeError(payload, rdr) {
+  if (payload.length < 8) {
+    const e = new Error("Truncated server error");
+    if (rdr) rdr._failAll(e);
+    return e;
+  }
   const code = payload.readUInt32BE(0);
   const sqliteCode = payload.readInt32BE(4);
-  const [msg] = readStr(payload, 8);
-  const err = new Error(msg);
-  err.code = code;
-  err.sqliteCode = sqliteCode;
-  return err;
+  try {
+    const [msg] = readStr(payload, 8);
+    const err = new Error(msg);
+    err.code = code;
+    err.sqliteCode = sqliteCode;
+    return err;
+  } catch (e) {
+    if (rdr) rdr._failAll(e);
+    return e;
+  }
 }
+
+const MAX_IDLE_BUFFER_BYTES = 1024 * 1024;
 
 class FrameReader {
   constructor(sock) {
@@ -193,12 +222,17 @@ class FrameReader {
     this.totalBytes = 0;
     this.waiters = [];
     this.closedErr = null;
+    this.paused = false;
     sock.on("data", (chunk) => {
       if (this.closedErr) return;
       if (chunk.length > 0) {
         this.chunks.push(chunk);
         this.totalBytes += chunk.length;
         this._drain();
+        if (this.waiters.length === 0 && this.totalBytes >= MAX_IDLE_BUFFER_BYTES && !this.paused) {
+          this.paused = true;
+          this.socket.pause();
+        }
       }
     });
     sock.on("error", (e) => { this._failAll(e); });
@@ -212,6 +246,10 @@ class FrameReader {
       if (this.closedErr && this.totalBytes === 0) { reject(this.closedErr); return; }
       this.waiters.push({ resolve, reject });
       this._drain();
+      if (this.paused && this.totalBytes < MAX_IDLE_BUFFER_BYTES && !this.socket.destroyed) {
+        this.paused = false;
+        this.socket.resume();
+      }
     });
   }
   _peekBytes(n) {
@@ -289,6 +327,46 @@ const signal = new Int32Array(signalBuf);
 let socket = null;
 let reader = null;
 let defaultHint = 0;
+let opTimeoutMs = 10000;
+
+function markWorkerDead(reason) {
+  if (Atomics.compareExchange(signal, 1, 0, 1) === 0) {
+    try {
+      port.postMessage({ ok: false, dead: true, message: String(reason || "RustSQL worker exited") });
+    } catch (_) {}
+    Atomics.store(signal, 0, 2);
+    Atomics.notify(signal, 0, 1);
+  }
+}
+
+process.on("uncaughtException", (err) => {
+  markWorkerDead(err && err.message ? err.message : String(err));
+  process.exit(1);
+});
+process.on("unhandledRejection", (reason) => {
+  markWorkerDead(reason && reason.message ? reason.message : String(reason));
+  process.exit(1);
+});
+process.on("exit", (code) => {
+  markWorkerDead("RustSQL worker exited (code=" + code + ")");
+});
+
+function withOpTimeout(promise) {
+  if (!opTimeoutMs || opTimeoutMs <= 0) return promise;
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error("RustSQL operation timed out after " + opTimeoutMs + "ms");
+        err.code = 1008;
+        err.sqliteCode = 5;
+        if (reader) reader._failAll(err);
+        reject(err);
+      }, opTimeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 function writeFrame(msgType, flags, payload) {
   return new Promise((resolve, reject) => {
@@ -306,6 +384,7 @@ function writeFrame(msgType, flags, payload) {
 
 async function readResult(safeIntegers) {
   let columns = [];
+  let seenHeader = false;
   const rows = [];
   while (true) {
     const { msgType, payload } = await reader.readFrame();
@@ -326,14 +405,20 @@ async function readResult(safeIntegers) {
           [declType, pos] = readStr(payload, pos);
           columns.push({ name, declType });
         }
+        seenHeader = true;
       } catch (e) { reader._failAll(e); throw e; }
     } else if (msgType === MSG_ROW_CHUNK) {
+      if (!seenHeader) {
+        const e = new Error("Received RowChunk before ResultHeader");
+        reader._failAll(e);
+        throw e;
+      }
       if (payload.length < 8) { const e = new Error("Malformed RowChunk"); reader._failAll(e); throw e; }
       const rowCount = payload.readUInt32BE(0);
       const colCount = payload.readUInt32BE(4);
       const rem = payload.length - 8;
-      if (rowCount > 0 && (colCount === 0 || rowCount * colCount > rem)) {
-        const e = new Error("Invalid RowChunk dims: " + rowCount + "x" + colCount);
+      if (rowCount > 0 && (colCount === 0 || colCount !== columns.length || rowCount * colCount > rem)) {
+        const e = new Error("Invalid RowChunk dims: " + rowCount + "x" + colCount + " (expected cols=" + columns.length + ")");
         reader._failAll(e);
         throw e;
       }
@@ -360,7 +445,7 @@ async function readResult(safeIntegers) {
         elapsedUs,
       };
     } else if (msgType === MSG_ERROR) {
-      throw decodeError(payload);
+      throw decodeError(payload, reader);
     } else {
       const e = new Error("Unexpected message type 0x" + msgType.toString(16));
       reader._failAll(e);
@@ -371,14 +456,19 @@ async function readResult(safeIntegers) {
 
 async function handleRequest(req) {
   if (req.op === "connect") {
-    const u = new URL(req.dsn);
+    let u;
+    try { u = new URL(req.dsn); } catch (e) { throw new Error("Invalid RustSQL DSN: " + e.message); }
     if (u.protocol !== "rustsql:") throw new Error("Unsupported scheme: " + u.protocol);
-    const host = stripIpv6Brackets(u.hostname || "127.0.0.1");
-    const portNum = Number(u.port || 6330);
-    const username = decodeURIComponent(u.username || "root");
-    const password = decodeURIComponent(u.password || "");
+    if (!u.hostname) throw new Error("Missing host in RustSQL DSN");
+    const host = stripIpv6Brackets(u.hostname);
+    const portNum = u.port === "" ? 6330 : Number(u.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error("Invalid port in RustSQL DSN: " + u.port);
+    }
+    const username = u.username ? safeDecodeURIComponent(u.username, "username") : "root";
+    const password = u.password ? safeDecodeURIComponent(u.password, "password") : "";
     const rawDb = u.pathname.replace(/^\\/+/, "").split("/")[0];
-    const database = rawDb ? decodeURIComponent(rawDb) : "default";
+    const database = rawDb ? safeDecodeURIComponent(rawDb, "database") : "default";
     const eng = (u.searchParams.get("engine") || "auto").toLowerCase();
     if (!["", "auto", "olap", "sqlite"].includes(eng)) {
       throw new Error("Invalid engine hint: " + eng);
@@ -387,68 +477,95 @@ async function handleRequest(req) {
 
     let effectiveTimeout = req.timeout > 0 ? req.timeout : 10000;
     if (u.searchParams.has("timeout_ms")) {
-      const parsed = Number(u.searchParams.get("timeout_ms"));
+      const rawMs = u.searchParams.get("timeout_ms");
+      const parsed = rawMs === "" ? NaN : Number(rawMs);
       if (!Number.isInteger(parsed) || parsed <= 0) {
-        throw new Error("Invalid timeout_ms: " + u.searchParams.get("timeout_ms"));
+        throw new Error("Invalid timeout_ms: " + rawMs);
       }
       effectiveTimeout = parsed;
     }
+    opTimeoutMs = effectiveTimeout;
 
     const tlsMode = (u.searchParams.get("tls") || "off").toLowerCase();
     let useTls = false;
+    let preferTls = false;
     let insecure = false;
     if (["", "off", "false", "0"].includes(tlsMode)) {
       useTls = false;
-    } else if (["require", "on", "true", "1", "prefer"].includes(tlsMode)) {
+    } else if (["require", "on", "true", "1"].includes(tlsMode)) {
       useTls = true;
+    } else if (tlsMode === "prefer") {
+      useTls = true;
+      preferTls = true;
     } else if (tlsMode === "insecure") {
       useTls = true;
       insecure = true;
     } else {
       throw new Error("Invalid tls mode: " + tlsMode);
     }
-    const caPemPath = u.searchParams.get("ca_pem");
-    const ca = caPemPath ? fs.readFileSync(caPemPath) : undefined;
+    let ca;
+    if (u.searchParams.has("ca_pem")) {
+      const caPemPath = u.searchParams.get("ca_pem");
+      if (!caPemPath) throw new Error("ca_pem cannot be empty");
+      ca = fs.readFileSync(caPemPath);
+    }
 
-    socket = await new Promise((resolve, reject) => {
-      let settled = false;
-      const onErr = (err) => { if (!settled) { settled = true; reject(err); } };
-      const s = useTls
-        ? tls.connect(
-            {
-              host,
-              port: portNum,
-              servername: net.isIP(host) ? undefined : host,
-              rejectUnauthorized: !insecure,
-              minVersion: "TLSv1.2",
-              ca,
-            },
-            () => {
-              if (!settled) { settled = true; s.removeListener("error", onErr); s.setTimeout(0); resolve(s); }
-            }
-          )
-        : net.createConnection({ host, port: portNum }, () => {
-            if (!settled) { settled = true; s.removeListener("error", onErr); s.setTimeout(0); resolve(s); }
-          });
-      s.setTimeout(effectiveTimeout, () => {
-        const err = new Error("RustSQL connect timeout");
-        s.destroy(err);
-        onErr(err);
+    const dial = (withTls) =>
+      new Promise((resolve, reject) => {
+        let settled = false;
+        const onErr = (err) => { if (!settled) { settled = true; reject(err); } };
+        const onTimeout = () => {
+          const err = new Error("RustSQL connect timeout");
+          err.code = 1008; err.sqliteCode = 5;
+          s.destroy(err);
+          onErr(err);
+        };
+        const onReady = () => {
+          if (!settled) {
+            settled = true;
+            s.removeListener("error", onErr);
+            s.removeListener("timeout", onTimeout);
+            s.setTimeout(0);
+            resolve(s);
+          }
+        };
+        const s = withTls
+          ? tls.connect(
+              {
+                host,
+                port: portNum,
+                servername: net.isIP(host) ? undefined : host,
+                rejectUnauthorized: !insecure,
+                minVersion: "TLSv1.2",
+                ca,
+              },
+              onReady
+            )
+          : net.createConnection({ host, port: portNum }, onReady);
+        s.setTimeout(effectiveTimeout, onTimeout);
+        s.once("error", onErr);
       });
-      s.once("error", onErr);
-    });
+
+    try {
+      socket = await dial(useTls);
+    } catch (err) {
+      if (preferTls) {
+        socket = await dial(false);
+      } else {
+        throw err;
+      }
+    }
     socket.setNoDelay(true);
     reader = new FrameReader(socket);
 
     try {
-      let timer;
-      const hs = (async () => {
+      return await withOpTimeout((async () => {
         const ver = Buffer.allocUnsafe(2); ver.writeUInt16BE(PROTO_VERSION, 0);
         const caps = Buffer.allocUnsafe(4); caps.writeUInt32BE(0, 0);
         await writeFrame(MSG_AUTH_HELLO, 0, Buffer.concat([ver, packStr(username), packStr(database), caps]));
 
         const chall = await reader.readFrame();
-        if (chall.msgType === MSG_ERROR) throw decodeError(chall.payload);
+        if (chall.msgType === MSG_ERROR) throw decodeError(chall.payload, reader);
         if (chall.msgType !== MSG_AUTH_CHALLENGE || chall.payload.length < 32) {
           throw new Error("Expected AuthChallenge, got 0x" + chall.msgType.toString(16));
         }
@@ -459,84 +576,153 @@ async function handleRequest(req) {
         await writeFrame(MSG_AUTH_RESPONSE, 0, mac);
 
         const ok = await reader.readFrame();
-        if (ok.msgType === MSG_ERROR) throw decodeError(ok.payload);
+        if (ok.msgType === MSG_ERROR) throw decodeError(ok.payload, reader);
         if (ok.msgType !== MSG_AUTH_OK || ok.payload.length < 8) {
           throw new Error("Expected AuthOk, got 0x" + ok.msgType.toString(16));
         }
         const sessionId = ok.payload.readBigUInt64BE(0);
         const [dbName] = readStr(ok.payload, 8);
         return { sessionId, database: dbName, timeoutMs: effectiveTimeout };
-      })();
-      return await Promise.race([
-        hs,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            const err = new Error("RustSQL authentication handshake timeout");
-            reader._failAll(err);
-            reject(err);
-          }, effectiveTimeout);
-        }),
-      ]).finally(() => clearTimeout(timer));
+      })());
     } catch (err) {
       if (socket) { socket.destroy(); socket = null; }
       throw err;
     }
   }
   if (req.op === "query") {
-    const hint = req.hint !== undefined ? req.hint : defaultHint;
-    const payload = Buffer.concat([Buffer.from([hint]), packStr(req.sql), packParams(req.params)]);
-    await writeFrame(MSG_QUERY, 0, payload);
-    return readResult(Boolean(req.safeIntegers));
+    return withOpTimeout((async () => {
+      const hint = req.hint !== undefined ? req.hint : defaultHint;
+      const payload = Buffer.concat([Buffer.from([hint]), packStr(req.sql), packParams(req.params)]);
+      await writeFrame(MSG_QUERY, 0, payload);
+      return readResult(Boolean(req.safeIntegers));
+    })());
+  }
+  if (req.op === "prepare_check") {
+    return withOpTimeout((async () => {
+      await writeFrame(MSG_PREPARE, 0, packStr(req.sql));
+      const f = await reader.readFrame();
+      if (f.msgType === MSG_ERROR) throw decodeError(f.payload, reader);
+      if (f.msgType !== MSG_PREPARE_OK || f.payload.length < 8) {
+        const e = new Error("Unexpected prepare reply"); reader._failAll(e); throw e;
+      }
+      const stmtId = f.payload.readUInt32BE(0);
+      const paramCount = f.payload.readUInt32BE(4);
+      const closeBuf = Buffer.allocUnsafe(4);
+      closeBuf.writeUInt32BE(stmtId, 0);
+      await writeFrame(MSG_CLOSE_STMT, 0, closeBuf);
+      return { paramCount };
+    })());
   }
   if (req.op === "prepare") {
-    await writeFrame(MSG_PREPARE, 0, packStr(req.sql));
-    const f = await reader.readFrame();
-    if (f.msgType === MSG_ERROR) throw decodeError(f.payload);
-    if (f.msgType !== MSG_PREPARE_OK || f.payload.length < 8) {
-      const e = new Error("Unexpected prepare reply"); reader._failAll(e); throw e;
-    }
-    return { stmtId: f.payload.readUInt32BE(0), paramCount: f.payload.readUInt32BE(4) };
+    return withOpTimeout((async () => {
+      await writeFrame(MSG_PREPARE, 0, packStr(req.sql));
+      const f = await reader.readFrame();
+      if (f.msgType === MSG_ERROR) throw decodeError(f.payload, reader);
+      if (f.msgType !== MSG_PREPARE_OK || f.payload.length < 8) {
+        const e = new Error("Unexpected prepare reply"); reader._failAll(e); throw e;
+      }
+      return { stmtId: f.payload.readUInt32BE(0), paramCount: f.payload.readUInt32BE(4) };
+    })());
   }
   if (req.op === "execute") {
-    const hint = req.hint !== undefined ? req.hint : defaultHint;
-    const hdr = Buffer.allocUnsafe(5);
-    hdr.writeUInt32BE(req.stmtId, 0);
-    hdr[4] = hint;
-    await writeFrame(MSG_EXECUTE, 0, Buffer.concat([hdr, packParams(req.params)]));
-    return readResult(Boolean(req.safeIntegers));
+    return withOpTimeout((async () => {
+      const hint = req.hint !== undefined ? req.hint : defaultHint;
+      const hdr = Buffer.allocUnsafe(5);
+      hdr.writeUInt32BE(req.stmtId, 0);
+      hdr[4] = hint;
+      await writeFrame(MSG_EXECUTE, 0, Buffer.concat([hdr, packParams(req.params)]));
+      return readResult(Boolean(req.safeIntegers));
+    })());
   }
   if (req.op === "close_stmt") {
-    const p = Buffer.allocUnsafe(4);
-    p.writeUInt32BE(req.stmtId, 0);
-    await writeFrame(MSG_CLOSE_STMT, 0, p);
-    return { ok: true };
+    return withOpTimeout((async () => {
+      const p = Buffer.allocUnsafe(4);
+      p.writeUInt32BE(req.stmtId, 0);
+      await writeFrame(MSG_CLOSE_STMT, 0, p);
+      return { ok: true };
+    })());
   }
   if (req.op === "dump") {
-    await writeFrame(MSG_DUMP_DB, 0, Buffer.alloc(0));
-    const chunks = [];
-    while (true) {
+    return withOpTimeout((async () => {
+      await writeFrame(MSG_DUMP_DB, 0, Buffer.alloc(0));
+      const chunks = [];
+      while (true) {
+        const f = await reader.readFrame();
+        if (f.msgType === MSG_ERROR) throw decodeError(f.payload, reader);
+        if (f.msgType !== MSG_DUMP_CHUNK) {
+          const e = new Error("Unexpected dump msg 0x" + f.msgType.toString(16));
+          reader._failAll(e);
+          throw e;
+        }
+        chunks.push(f.payload);
+        if ((f.flags & FLAG_MORE) === 0) break;
+      }
+      return Buffer.concat(chunks);
+    })());
+  }
+  if (req.op === "backup_file") {
+    return withOpTimeout((async () => {
+      await writeFrame(MSG_DUMP_DB, 0, Buffer.alloc(0));
+      let fd = -1;
+      let totalBytes = 0;
+      let streamActive = true;
+      try {
+        while (true) {
+          const f = await reader.readFrame();
+          if (f.msgType === MSG_ERROR) {
+            streamActive = false;
+            throw decodeError(f.payload, reader);
+          }
+          if (f.msgType !== MSG_DUMP_CHUNK) {
+            const e = new Error("Unexpected dump msg 0x" + f.msgType.toString(16));
+            reader._failAll(e);
+            throw e;
+          }
+          if ((f.flags & FLAG_MORE) === 0) {
+            streamActive = false;
+          }
+          if (fd === -1) {
+            fd = fs.openSync(req.tmpPath, "wx", 0o600);
+          }
+          if (f.payload.length > 0) {
+            let written = 0;
+            while (written < f.payload.length) {
+              written += fs.writeSync(fd, f.payload, written, f.payload.length - written);
+            }
+            totalBytes += f.payload.length;
+          }
+          if (!streamActive) break;
+        }
+        if (fd === -1) {
+          fd = fs.openSync(req.tmpPath, "wx", 0o600);
+        }
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fd = -1;
+        fs.renameSync(req.tmpPath, req.destPath);
+        return { totalBytes };
+      } catch (err) {
+        if (fd !== -1) { try { fs.closeSync(fd); } catch (_) {} }
+        try { fs.unlinkSync(req.tmpPath); } catch (_) {}
+        if (streamActive && reader) {
+          reader._failAll(err);
+        }
+        throw err;
+      }
+    })());
+  }
+  if (req.op === "ping") {
+    return withOpTimeout((async () => {
+      await writeFrame(MSG_PING, 0, Buffer.alloc(0));
       const f = await reader.readFrame();
-      if (f.msgType === MSG_ERROR) throw decodeError(f.payload);
-      if (f.msgType !== MSG_DUMP_CHUNK) {
-        const e = new Error("Unexpected dump msg 0x" + f.msgType.toString(16));
+      if (f.msgType === MSG_ERROR) throw decodeError(f.payload, reader);
+      if (f.msgType !== MSG_PONG) {
+        const e = new Error("Unexpected ping reply 0x" + f.msgType.toString(16));
         reader._failAll(e);
         throw e;
       }
-      chunks.push(f.payload);
-      if ((f.flags & FLAG_MORE) === 0) break;
-    }
-    return Buffer.concat(chunks);
-  }
-  if (req.op === "ping") {
-    await writeFrame(MSG_PING, 0, Buffer.alloc(0));
-    const f = await reader.readFrame();
-    if (f.msgType === MSG_ERROR) throw decodeError(f.payload);
-    if (f.msgType !== MSG_PONG) {
-      const e = new Error("Unexpected ping reply 0x" + f.msgType.toString(16));
-      reader._failAll(e);
-      throw e;
-    }
-    return { ok: true };
+      return { ok: true };
+    })());
   }
   if (req.op === "close") {
     if (socket) { socket.end(); socket.destroy(); socket = null; }
@@ -557,8 +743,10 @@ port.on("message", async (req) => {
       sqliteCode: err && err.sqliteCode ? err.sqliteCode : 0,
     });
   } finally {
-    Atomics.store(signal, 0, 1);
-    Atomics.notify(signal, 0, 1);
+    if (Atomics.load(signal, 1) === 0) {
+      Atomics.store(signal, 0, 1);
+      Atomics.notify(signal, 0, 1);
+    }
   }
 });
 `;
@@ -566,8 +754,163 @@ port.on("message", async (req) => {
 // ---------------------------------------------------------------------------
 // SQL / parameter inspection helpers
 // ---------------------------------------------------------------------------
+const INTROSPECTION_PRAGMAS = new Set([
+  "table_info",
+  "table_xinfo",
+  "table_list",
+  "index_list",
+  "index_info",
+  "index_xinfo",
+  "foreign_key_list",
+  "foreign_key_check",
+  "database_list",
+  "collation_list",
+  "function_list",
+  "module_list",
+  "pragma_list",
+  "compile_options",
+  "integrity_check",
+  "quick_check",
+]);
+
+function leadingSqlTokens(sql, maxTokens = 4) {
+  const n = sql.length;
+  const out = [];
+  for (let i = 0; i < n && out.length < maxTokens; ) {
+    const ch = sql[i];
+    if (/\s/.test(ch)) {
+      i++;
+    } else if (ch === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i + 2);
+      i = nl === -1 ? n : nl + 1;
+    } else if (ch === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end === -1 ? n : end + 2;
+    } else if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(sql[j])) j++;
+      out.push(sql.slice(i, j).toUpperCase());
+      i = j;
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
 function leadingKeyword(sql) {
-  let s = sql.trimStart();
+  const toks = leadingSqlTokens(sql, 1);
+  return toks.length > 0 ? toks[0] : "";
+}
+
+function sqlHasTopLevelWriteKeyword(sql) {
+  let depth = 0;
+  const n = sql.length;
+  for (let i = 0; i < n; ) {
+    const ch = sql[i];
+    if (ch === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i + 2);
+      i = nl === -1 ? n : nl + 1;
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end === -1 ? n : end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const q = ch;
+      i++;
+      while (i < n) {
+        if (sql[i] === q) {
+          if (sql[i + 1] === q) { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      const end = sql.indexOf("]", i + 1);
+      i = end === -1 ? n : end + 1;
+      continue;
+    }
+    if (ch === "(") { depth++; i++; continue; }
+    if (ch === ")") { depth = Math.max(0, depth - 1); i++; continue; }
+    if (depth === 0 && /[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(sql[j])) j++;
+      const tok = sql.slice(i, j).toUpperCase();
+      if (
+        tok === "INSERT" ||
+        tok === "UPDATE" ||
+        tok === "DELETE" ||
+        tok === "REPLACE" ||
+        tok === "CREATE" ||
+        tok === "DROP" ||
+        tok === "ALTER" ||
+        tok === "ATTACH" ||
+        tok === "DETACH" ||
+        tok === "VACUUM"
+      ) {
+        return true;
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
+function sqlHasKeywordOutsideQuotes(sql, targetUpper) {
+  const n = sql.length;
+  for (let i = 0; i < n; ) {
+    const ch = sql[i];
+    if (ch === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i + 2);
+      i = nl === -1 ? n : nl + 1;
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end === -1 ? n : end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const q = ch;
+      i++;
+      while (i < n) {
+        if (sql[i] === q) {
+          if (sql[i + 1] === q) { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      const end = sql.indexOf("]", i + 1);
+      i = end === -1 ? n : end + 1;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(sql[j])) j++;
+      if (sql.slice(i, j).toUpperCase() === targetUpper) return true;
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
+function isReadonlyPragmaStmt(stmt) {
+  // Strip leading comments + PRAGMA keyword, reject `=`, and only allow `(` for known introspection pragmas
+  let s = stmt.trimStart();
   while (true) {
     if (s.startsWith("--")) {
       const nl = s.indexOf("\n");
@@ -579,59 +922,115 @@ function leadingKeyword(sql) {
       break;
     }
   }
-  const m = /^[A-Za-z_]+/.exec(s);
-  return m ? m[0].toUpperCase() : "";
+  const rest = s.replace(/^PRAGMA\b/i, "").trim().replace(/;+$/, "").trim();
+  if (!rest || rest.includes("=")) return false;
+  // Optional schema prefix e.g. main.table_info(...)
+  const parenIdx = rest.indexOf("(");
+  const namePart = (parenIdx === -1 ? rest : rest.slice(0, parenIdx)).trim();
+  const dotIdx = namePart.lastIndexOf(".");
+  const rawName = (dotIdx === -1 ? namePart : namePart.slice(dotIdx + 1)).trim().replace(/^["`\[\]]+|["`\[\]]+$/g, "");
+  const lower = rawName.toLowerCase();
+  if (!lower) return false;
+  if (parenIdx !== -1) {
+    return INTROSPECTION_PRAGMAS.has(lower);
+  }
+  return true;
 }
 
-function isReaderSql(sql) {
-  const kw = leadingKeyword(sql);
-  if (kw === "SELECT" || kw === "WITH" || kw === "VALUES" || kw === "EXPLAIN" || kw === "SHOW") {
+function isSingleStmtReadonly(stmt) {
+  const kw = leadingKeyword(stmt);
+  if (kw === "SELECT" || kw === "VALUES" || kw === "EXPLAIN" || kw === "SHOW") {
     return true;
   }
-  if (kw === "PRAGMA") {
-    return !sql.includes("=");
-  }
-  return /\bRETURNING\b/i.test(sql);
-}
-
-function isReadonlySql(sql) {
-  const kw = leadingKeyword(sql);
-  if (kw === "SELECT" || kw === "WITH" || kw === "VALUES" || kw === "EXPLAIN" || kw === "SHOW") {
-    return true;
+  if (kw === "WITH") {
+    return !sqlHasTopLevelWriteKeyword(stmt);
   }
   if (kw === "PRAGMA") {
-    return !sql.includes("=");
+    return isReadonlyPragmaStmt(stmt);
   }
   return false;
 }
 
+function isReaderSql(sql) {
+  const stmts = splitSqlStatements(sql);
+  if (stmts.length === 0) return false;
+  const first = stmts[0];
+  const kw = leadingKeyword(first);
+  if (kw === "SELECT" || kw === "WITH" || kw === "VALUES" || kw === "EXPLAIN" || kw === "SHOW") {
+    return true;
+  }
+  if (kw === "PRAGMA") {
+    return isReadonlyPragmaStmt(first);
+  }
+  return sqlHasKeywordOutsideQuotes(first, "RETURNING");
+}
+
+function isReadonlySql(sql) {
+  const stmts = splitSqlStatements(sql);
+  if (stmts.length === 0) return true;
+  return stmts.every(isSingleStmtReadonly);
+}
+
 function isPlainObject(v) {
   if (v === null || typeof v !== "object") return false;
-  if (Buffer.isBuffer(v) || v instanceof Uint8Array || Array.isArray(v)) return false;
+  if (Buffer.isBuffer(v) || ArrayBuffer.isView(v) || Array.isArray(v)) return false;
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
+}
+
+function defineProp(obj, key, value) {
+  Object.defineProperty(obj, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
 }
 
 function splitSqlStatements(sql) {
   const out = [];
   let start = 0;
-  let inSq = false, inDq = false, inBt = false, inLine = false, inBlock = false;
-  for (let i = 0; i < sql.length; i++) {
+  let inSq = false, inDq = false, inBt = false, inBr = false, inLine = false, inBlock = false;
+  let sawCreate = false, sawTrigger = false, triggerDepth = 0, caseDepth = 0;
+  const n = sql.length;
+  for (let i = 0; i < n; i++) {
     const ch = sql[i];
     if (inLine) { if (ch === "\n") inLine = false; continue; }
     if (inBlock) { if (ch === "*" && sql[i + 1] === "/") { inBlock = false; i++; } continue; }
     if (inSq) { if (ch === "'" && sql[i + 1] === "'") { i++; } else if (ch === "'") { inSq = false; } continue; }
     if (inDq) { if (ch === '"' && sql[i + 1] === '"') { i++; } else if (ch === '"') { inDq = false; } continue; }
     if (inBt) { if (ch === "`" && sql[i + 1] === "`") { i++; } else if (ch === "`") { inBt = false; } continue; }
+    if (inBr) { if (ch === "]") inBr = false; continue; }
     if (ch === "-" && sql[i + 1] === "-") { inLine = true; i++; continue; }
     if (ch === "/" && sql[i + 1] === "*") { inBlock = true; i++; continue; }
     if (ch === "'") { inSq = true; continue; }
     if (ch === '"') { inDq = true; continue; }
     if (ch === "`") { inBt = true; continue; }
-    if (ch === ";") {
+    if (ch === "[") { inBr = true; continue; }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(sql[j])) j++;
+      const w = sql.slice(i, j).toUpperCase();
+      if (triggerDepth === 0) {
+        if (!sawCreate && w === "CREATE") sawCreate = true;
+        else if (sawCreate && !sawTrigger && w === "TRIGGER") sawTrigger = true;
+        else if (sawTrigger && w === "BEGIN") triggerDepth = 1;
+      } else if (w === "CASE") {
+        caseDepth++;
+      } else if (w === "END") {
+        if (caseDepth > 0) caseDepth--;
+        else { triggerDepth = 0; sawCreate = false; sawTrigger = false; }
+      }
+      i = j - 1;
+      continue;
+    }
+    if (ch === ";" && triggerDepth === 0) {
       const part = sql.slice(start, i).trim();
       if (part) out.push(part);
       start = i + 1;
+      sawCreate = false;
+      sawTrigger = false;
+      caseDepth = 0;
     }
   }
   const tail = sql.slice(start).trim();
@@ -640,28 +1039,33 @@ function splitSqlStatements(sql) {
 }
 
 function extractNamedPlaceholders(sql) {
-  const names = new Set();
-  let inSq = false, inDq = false, inLine = false, inBlock = false;
+  const full = new Set();
+  const bare = new Set();
+  let inSq = false, inDq = false, inBt = false, inBr = false, inLine = false, inBlock = false;
   for (let i = 0; i < sql.length; i++) {
     const ch = sql[i];
     if (inLine) { if (ch === "\n") inLine = false; continue; }
     if (inBlock) { if (ch === "*" && sql[i + 1] === "/") { inBlock = false; i++; } continue; }
     if (inSq) { if (ch === "'" && sql[i + 1] === "'") { i++; } else if (ch === "'") { inSq = false; } continue; }
     if (inDq) { if (ch === '"' && sql[i + 1] === '"') { i++; } else if (ch === '"') { inDq = false; } continue; }
+    if (inBt) { if (ch === "`" && sql[i + 1] === "`") { i++; } else if (ch === "`") { inBt = false; } continue; }
+    if (inBr) { if (ch === "]") inBr = false; continue; }
     if (ch === "-" && sql[i + 1] === "-") { inLine = true; i++; continue; }
     if (ch === "/" && sql[i + 1] === "*") { inBlock = true; i++; continue; }
     if (ch === "'") { inSq = true; continue; }
     if (ch === '"') { inDq = true; continue; }
+    if (ch === "`") { inBt = true; continue; }
+    if (ch === "[") { inBr = true; continue; }
     if ((ch === ":" || ch === "@" || ch === "$") && i + 1 < sql.length && /[A-Za-z_]/.test(sql[i + 1])) {
       let j = i + 1;
       while (j < sql.length && /[A-Za-z0-9_]/.test(sql[j])) j++;
-      const full = sql.slice(i, j);
-      names.add(full);
-      names.add(full.slice(1));
+      const f = sql.slice(i, j);
+      full.add(f);
+      bare.add(f.slice(1));
       i = j - 1;
     }
   }
-  return names;
+  return { full, bare };
 }
 
 function normalizeBindArgs(args, sql, allowBareNamed, allowUnknownNamed) {
@@ -678,8 +1082,8 @@ function normalizeBindArgs(args, sql, allowBareNamed, allowUnknownNamed) {
         if (!hasPrefix && !allowBareNamed) {
           throw new SqliteError(`Bare named parameter '${k}' is disabled`, "SQLITE_RANGE", 25);
         }
-        const bare = hasPrefix ? k.slice(1) : k;
-        if (!allowed.has(k) && !allowed.has(bare)) {
+        const matched = hasPrefix ? allowed.full.has(k) : allowed.bare.has(k);
+        if (!matched) {
           if (allowUnknownNamed) continue;
           throw new SqliteError(`Unknown named parameter '${k}'`, "SQLITE_RANGE", 25);
         }
@@ -696,58 +1100,121 @@ function expandSqlForDebug(sql, params) {
   if (!params) return sql;
   const fmt = (v) => {
     if (v === null || v === undefined) return "NULL";
+    if (typeof v === "boolean") return v ? "1" : "0";
     if (typeof v === "number" || typeof v === "bigint") return String(v);
     if (typeof v === "string") return `'${v.replace(/'/g, "''")}'`;
-    if (Buffer.isBuffer(v) || v instanceof Uint8Array) {
-      return `X'${Buffer.from(v).toString("hex").toUpperCase()}'`;
+    if (Buffer.isBuffer(v)) return `X'${v.toString("hex").toUpperCase()}'`;
+    if (ArrayBuffer.isView(v)) {
+      return `X'${Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("hex").toUpperCase()}'`;
     }
     return String(v);
   };
-  if (Array.isArray(params)) {
-    let idx = 0;
-    return sql.replace(/\?/g, () => (idx < params.length ? fmt(params[idx++]) : "?"));
+  const isArr = Array.isArray(params);
+  let posIdx = 0;
+  let out = "";
+  let inSq = false, inDq = false, inBt = false, inBr = false, inLine = false, inBlock = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (inLine) { out += ch; if (ch === "\n") inLine = false; continue; }
+    if (inBlock) {
+      out += ch;
+      if (ch === "*" && sql[i + 1] === "/") { out += sql[++i]; inBlock = false; }
+      continue;
+    }
+    if (inSq) {
+      out += ch;
+      if (ch === "'" && sql[i + 1] === "'") { out += sql[++i]; }
+      else if (ch === "'") { inSq = false; }
+      continue;
+    }
+    if (inDq) {
+      out += ch;
+      if (ch === '"' && sql[i + 1] === '"') { out += sql[++i]; }
+      else if (ch === '"') { inDq = false; }
+      continue;
+    }
+    if (inBt) {
+      out += ch;
+      if (ch === "`" && sql[i + 1] === "`") { out += sql[++i]; }
+      else if (ch === "`") { inBt = false; }
+      continue;
+    }
+    if (inBr) { out += ch; if (ch === "]") inBr = false; continue; }
+    if (ch === "-" && sql[i + 1] === "-") { out += "--"; inLine = true; i++; continue; }
+    if (ch === "/" && sql[i + 1] === "*") { out += "/*"; inBlock = true; i++; continue; }
+    if (ch === "'") { inSq = true; out += ch; continue; }
+    if (ch === '"') { inDq = true; out += ch; continue; }
+    if (ch === "`") { inBt = true; out += ch; continue; }
+    if (ch === "[") { inBr = true; out += ch; continue; }
+    if (isArr && ch === "?") {
+      let j = i + 1;
+      while (j < sql.length && sql[j] >= "0" && sql[j] <= "9") j++;
+      if (j > i + 1) {
+        const idx = Number(sql.slice(i + 1, j)) - 1;
+        out += idx >= 0 && idx < params.length ? fmt(params[idx]) : sql.slice(i, j);
+        posIdx = Math.max(posIdx, idx + 1);
+        i = j - 1;
+      } else {
+        out += posIdx < params.length ? fmt(params[posIdx++]) : "?";
+      }
+      continue;
+    }
+    if (!isArr && (ch === ":" || ch === "@" || ch === "$") && i + 1 < sql.length && /[A-Za-z_]/.test(sql[i + 1])) {
+      let j = i + 1;
+      while (j < sql.length && /[A-Za-z0-9_]/.test(sql[j])) j++;
+      const full = sql.slice(i, j);
+      const bare = full.slice(1);
+      if (Object.prototype.hasOwnProperty.call(params, full)) {
+        out += fmt(params[full]);
+      } else if (Object.prototype.hasOwnProperty.call(params, bare)) {
+        out += fmt(params[bare]);
+      } else {
+        out += full;
+      }
+      i = j - 1;
+      continue;
+    }
+    out += ch;
   }
-  return sql.replace(/[:@$]([A-Za-z_][A-Za-z0-9_]*)/g, (full, bare) => {
-    if (full in params) return fmt(params[full]);
-    if (bare in params) return fmt(params[bare]);
-    return full;
-  });
+  return out;
 }
 
 function replacePlaceholdersWithNull(sql) {
   let out = "";
-  let inSingle = false;
-  let inDouble = false;
+  let inSingle = false, inDouble = false, inBacktick = false, inBracket = false, inLine = false, inBlock = false;
   for (let i = 0; i < sql.length; i++) {
     const ch = sql[i];
+    if (inLine) { out += ch; if (ch === "\n") inLine = false; continue; }
+    if (inBlock) {
+      out += ch;
+      if (ch === "*" && sql[i + 1] === "/") { out += sql[++i]; inBlock = false; }
+      continue;
+    }
     if (inSingle) {
       out += ch;
-      if (ch === "'" && sql[i + 1] === "'") {
-        out += sql[++i];
-      } else if (ch === "'") {
-        inSingle = false;
-      }
+      if (ch === "'" && sql[i + 1] === "'") { out += sql[++i]; }
+      else if (ch === "'") { inSingle = false; }
       continue;
     }
     if (inDouble) {
       out += ch;
-      if (ch === '"' && sql[i + 1] === '"') {
-        out += sql[++i];
-      } else if (ch === '"') {
-        inDouble = false;
-      }
+      if (ch === '"' && sql[i + 1] === '"') { out += sql[++i]; }
+      else if (ch === '"') { inDouble = false; }
       continue;
     }
-    if (ch === "'") {
-      inSingle = true;
+    if (inBacktick) {
       out += ch;
+      if (ch === "`" && sql[i + 1] === "`") { out += sql[++i]; }
+      else if (ch === "`") { inBacktick = false; }
       continue;
     }
-    if (ch === '"') {
-      inDouble = true;
-      out += ch;
-      continue;
-    }
+    if (inBracket) { out += ch; if (ch === "]") inBracket = false; continue; }
+    if (ch === "-" && sql[i + 1] === "-") { out += "--"; inLine = true; i++; continue; }
+    if (ch === "/" && sql[i + 1] === "*") { out += "/*"; inBlock = true; i++; continue; }
+    if (ch === "'") { inSingle = true; out += ch; continue; }
+    if (ch === '"') { inDouble = true; out += ch; continue; }
+    if (ch === "`") { inBacktick = true; out += ch; continue; }
+    if (ch === "[") { inBracket = true; out += ch; continue; }
     if (ch === "?") {
       while (i + 1 < sql.length && sql[i + 1] >= "0" && sql[i + 1] <= "9") i++;
       out += "NULL";
@@ -776,6 +1243,15 @@ function normalizeCell(v) {
   return v;
 }
 
+function normalizeLocalBindVal(v) {
+  if (v === undefined) return null;
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (ArrayBuffer.isView(v) && !(v instanceof Uint8Array)) {
+    return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  }
+  return v;
+}
+
 function formatRows(columns, rows, mode, fallbackTable) {
   if (mode === "raw") {
     return rows.map((r) => r.map(normalizeCell));
@@ -789,8 +1265,8 @@ function formatRows(columns, rows, mode, fallbackTable) {
       const nested = {};
       for (let c = 0; c < colNames.length; c++) {
         const tbl = (columns[c] && columns[c].table) || fallbackTable || "$";
-        if (!nested[tbl]) nested[tbl] = {};
-        nested[tbl][colNames[c]] = normalizeCell(r[c]);
+        if (!Object.prototype.hasOwnProperty.call(nested, tbl)) defineProp(nested, tbl, {});
+        defineProp(nested[tbl], colNames[c], normalizeCell(r[c]));
       }
       out[i] = nested;
     }
@@ -801,7 +1277,7 @@ function formatRows(columns, rows, mode, fallbackTable) {
     const r = rows[i];
     const obj = {};
     for (let c = 0; c < colNames.length; c++) {
-      obj[colNames[c]] = normalizeCell(r[c]);
+      defineProp(obj, colNames[c], normalizeCell(r[c]));
     }
     out[i] = obj;
   }
@@ -823,6 +1299,7 @@ export class Statement {
     this._allowUnknownNamed = db._allowUnknownNamed;
     this._boundArgs = null;
     this._columnsCache = null;
+    this._localCols = null;
     this._lastParams = null;
     this.busy = false;
     this.reader = isReaderSql(sql);
@@ -831,6 +1308,9 @@ export class Statement {
     this.lastElapsedUs = 0;
 
     if (this._localStmt) {
+      if (typeof this._localStmt.setReturnArrays === "function") {
+        this._localStmt.setReturnArrays(true);
+      }
       if (this._safeIntegers && typeof this._localStmt.setReadBigInts === "function") {
         this._localStmt.setReadBigInts(true);
       }
@@ -847,7 +1327,20 @@ export class Statement {
     if (this._localStmt && "expandedSQL" in this._localStmt) {
       return this._localStmt.expandedSQL;
     }
-    return expandSqlForDebug(this.source, this._lastParams || this._boundArgs);
+    let effParams = this._lastParams;
+    if (!effParams && this._boundArgs !== null) {
+      try {
+        effParams = normalizeBindArgs(
+          this._boundArgs,
+          this.source,
+          this._allowBareNamed,
+          this._allowUnknownNamed
+        );
+      } catch (_) {
+        effParams = this._boundArgs;
+      }
+    }
+    return expandSqlForDebug(this.source, effParams);
   }
 
   pluck(toggleState = true) {
@@ -902,6 +1395,9 @@ export class Statement {
   }
 
   bind(...args) {
+    if (this.busy) {
+      throw new TypeError("Cannot bind parameters while iterating");
+    }
     if (this._boundArgs !== null) {
       throw new TypeError("The bind() method can only be invoked once per statement object");
     }
@@ -919,17 +1415,14 @@ export class Statement {
     return callArgs;
   }
 
-  _execRemote(callArgs) {
+  _execRemote(callArgs, rawPositional = false) {
     if (this.database.readonly && !this.readonly) {
       throw new SqliteError("attempt to write a readonly database", "SQLITE_READONLY", 8);
     }
-    const rawArgs = this._resolveArgs(callArgs);
-    const params = normalizeBindArgs(
-      rawArgs,
-      this.source,
-      this._allowBareNamed,
-      this._allowUnknownNamed
-    );
+    const rawArgs = rawPositional ? callArgs : this._resolveArgs(callArgs);
+    const params = rawPositional
+      ? (rawArgs.length === 0 ? null : rawArgs.map((v) => (v === undefined ? null : v)))
+      : normalizeBindArgs(rawArgs, this.source, this._allowBareNamed, this._allowUnknownNamed);
     this._lastParams = params;
     if (this.database._verbose) {
       this.database._verbose(this.source);
@@ -943,40 +1436,56 @@ export class Statement {
     this._columnsCache = res.columns;
     this.lastEngine = res.engine;
     this.lastElapsedUs = res.elapsedUs;
+    this.database._updateTxDepthAfterExec(this.source);
     return res;
   }
 
-  _prepareLocalArgs(callArgs) {
-    const rawArgs = this._resolveArgs(callArgs);
+  _prepareLocalArgs(callArgs, rawPositional = false) {
+    const rawArgs = rawPositional ? callArgs : this._resolveArgs(callArgs);
     if (this.database._verbose) {
       this.database._verbose(this.source);
     }
     if (rawArgs.length === 0) return [];
+    if (rawPositional) {
+      return rawArgs.map(normalizeLocalBindVal);
+    }
     if (rawArgs.length === 1 && Array.isArray(rawArgs[0])) {
-      return rawArgs[0].map((v) => (v === undefined ? null : v));
+      return rawArgs[0].map(normalizeLocalBindVal);
     }
     if (rawArgs.length === 1 && isPlainObject(rawArgs[0])) {
-      return [rawArgs[0]];
+      const cleaned = {};
+      for (const [k, v] of Object.entries(rawArgs[0])) {
+        cleaned[k] = normalizeLocalBindVal(v);
+      }
+      return [cleaned];
     }
-    return rawArgs.map((v) => (v === undefined ? null : v));
+    return rawArgs.map(normalizeLocalBindVal);
   }
 
   _formatLocalRow(row) {
     if (row === undefined) return undefined;
-    if (this._mode === "object") return Object.assign({}, row);
-    const vals = Object.values(row);
-    if (this._mode === "pluck") return vals[0];
-    if (this._mode === "raw") return vals;
-    // expand
-    const cols = this.columns();
-    const nested = {};
-    const keys = Object.keys(row);
-    for (let i = 0; i < keys.length; i++) {
-      const tbl = (cols[i] && cols[i].table) || inferPrimaryTable(this.source);
-      if (!nested[tbl]) nested[tbl] = {};
-      nested[tbl][keys[i]] = row[keys[i]];
+    // Local statements always execute with returnArrays: true so duplicate JOIN column names are preserved
+    if (this._mode === "raw") return row.map(normalizeCell);
+    if (this._mode === "pluck") return normalizeCell(row[0]);
+    const cols = this._localCols || (this._localCols = this.columns());
+    if (this._mode === "expand") {
+      const nested = {};
+      const fallback = inferPrimaryTable(this.source);
+      for (let i = 0; i < row.length; i++) {
+        const col = cols[i];
+        const tbl = (col && col.table) || fallback || "$";
+        const name = (col && col.name) || String(i);
+        if (!Object.prototype.hasOwnProperty.call(nested, tbl)) defineProp(nested, tbl, {});
+        defineProp(nested[tbl], name, normalizeCell(row[i]));
+      }
+      return nested;
     }
-    return nested;
+    const obj = {};
+    for (let i = 0; i < row.length; i++) {
+      const name = (cols[i] && cols[i].name) || String(i);
+      defineProp(obj, name, normalizeCell(row[i]));
+    }
+    return obj;
   }
 
   all(...args) {
@@ -1020,6 +1529,9 @@ export class Statement {
   }
 
   *iterate(...args) {
+    if (this.busy) {
+      throw new TypeError("This statement is busy executing a query");
+    }
     this.busy = true;
     try {
       if (this.database.isRemote) {
@@ -1029,6 +1541,55 @@ export class Statement {
         }
       } else {
         for (const r of this._localStmt.iterate(...this._prepareLocalArgs(args))) {
+          yield this._formatLocalRow(r);
+        }
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  _allTagged(values) {
+    if (this.database.isRemote) {
+      const res = this._execRemote(values, true);
+      return formatRows(res.columns, res.rows, this._mode, inferPrimaryTable(this.source));
+    }
+    const rows = this._localStmt.all(...this._prepareLocalArgs(values, true));
+    return rows.map((r) => this._formatLocalRow(r));
+  }
+
+  _getTagged(values) {
+    if (this.database.isRemote) {
+      const res = this._execRemote(values, true);
+      if (res.rows.length === 0) return undefined;
+      return formatRows(res.columns, [res.rows[0]], this._mode, inferPrimaryTable(this.source))[0];
+    }
+    const row = this._localStmt.get(...this._prepareLocalArgs(values, true));
+    return this._formatLocalRow(row);
+  }
+
+  _runTagged(values) {
+    if (this.database.isRemote) {
+      const res = this._execRemote(values, true);
+      return { changes: res.changes, lastInsertRowid: res.lastInsertRowid };
+    }
+    const res = this._localStmt.run(...this._prepareLocalArgs(values, true));
+    if (this._safeIntegers) {
+      return { changes: BigInt(res.changes ?? 0), lastInsertRowid: BigInt(res.lastInsertRowid ?? 0) };
+    }
+    return { changes: Number(res.changes ?? 0), lastInsertRowid: Number(res.lastInsertRowid ?? 0) };
+  }
+
+  *_iterateTagged(values) {
+    if (this.busy) {
+      throw new TypeError("This statement is busy executing a query");
+    }
+    this.busy = true;
+    try {
+      if (this.database.isRemote) {
+        for (const r of this._allTagged(values)) yield r;
+      } else {
+        for (const r of this._localStmt.iterate(...this._prepareLocalArgs(values, true))) {
           yield this._formatLocalRow(r);
         }
       }
@@ -1129,10 +1690,10 @@ class SQLTagStore {
     return stmt;
   }
 
-  all = (strings, ...values) => this._getStmt(buildTaggedQuery(strings, values)).all(...values);
-  get = (strings, ...values) => this._getStmt(buildTaggedQuery(strings, values)).get(...values);
-  run = (strings, ...values) => this._getStmt(buildTaggedQuery(strings, values)).run(...values);
-  iterate = (strings, ...values) => this._getStmt(buildTaggedQuery(strings, values)).iterate(...values);
+  all = (strings, ...values) => this._getStmt(buildTaggedQuery(strings, values))._allTagged(values);
+  get = (strings, ...values) => this._getStmt(buildTaggedQuery(strings, values))._getTagged(values);
+  run = (strings, ...values) => this._getStmt(buildTaggedQuery(strings, values))._runTagged(values);
+  iterate = (strings, ...values) => this._getStmt(buildTaggedQuery(strings, values))._iterateTagged(values);
 }
 
 // ---------------------------------------------------------------------------
@@ -1164,7 +1725,7 @@ class BaseDatabase {
     this.name = String(location || ":memory:");
     this.readonly = Boolean(options.readonly || options.readOnly);
     this.memory = this.name === ":memory:" || this.name === "";
-    this.isRemote = this.name.startsWith("rustsql://");
+    this.isRemote = this.name.toLowerCase().startsWith("rustsql://");
     this._options = Object.assign({}, options);
     this._verbose = typeof options.verbose === "function" ? options.verbose : null;
     this._timeout = options.timeout !== undefined ? Number(options.timeout) : 5000;
@@ -1175,6 +1736,8 @@ class BaseDatabase {
     this._defensive = options.defensive !== false;
     this._allowExtension = Boolean(options.allowExtension);
     this._txDepth = 0;
+    this._explicitTx = false;
+    this._savepointDepth = 0;
     this._isOpen = false;
     this._worker = null;
     this._port = null;
@@ -1192,7 +1755,9 @@ class BaseDatabase {
     }
     if (this.isRemote) {
       const { port1, port2 } = new MessageChannel();
-      const signalBuf = new SharedArrayBuffer(4);
+      // signal[0]: per-RPC state (0=pending, 1=ready, 2=worker dead)
+      // signal[1]: persistent worker-dead flag (0=alive, 1=dead)
+      const signalBuf = new SharedArrayBuffer(8);
       const signal = new Int32Array(signalBuf);
       this._port = port1;
       this._signal = signal;
@@ -1207,6 +1772,7 @@ class BaseDatabase {
       this._worker.on("error", (err) => {
         if (this._signal !== signal) return;
         this._workerError = err;
+        Atomics.store(signal, 1, 1);
         Atomics.store(signal, 0, 2);
         Atomics.notify(signal, 0, 1);
       });
@@ -1215,6 +1781,7 @@ class BaseDatabase {
         if (!this._workerError) {
           this._workerError = new Error(`RustSQL worker exited unexpectedly (code=${code})`);
         }
+        Atomics.store(signal, 1, 1);
         Atomics.store(signal, 0, 2);
         Atomics.notify(signal, 0, 1);
       });
@@ -1229,12 +1796,10 @@ class BaseDatabase {
           this._timeout = info.timeoutMs;
         }
       } catch (err) {
-        this._isOpen = false;
-        this._port.close();
-        this._worker.terminate();
+        this._abortWorker();
         throw err;
       }
-      if (this._options.enableForeignKeyConstraints === false) {
+      if (this._options.enableForeignKeyConstraints === false && !this.readonly) {
         this.exec("PRAGMA foreign_keys = OFF");
       }
     } else {
@@ -1249,9 +1814,8 @@ class BaseDatabase {
         allowExtension: this._allowExtension,
         timeout: this._timeout,
         readBigInts: this._defaultSafeIntegers,
-        // Always fetch object rows from node:sqlite and apply Statement._mode uniformly so
-        // .raw(false), .expand(true), and .pluck(true) work even when returnArrays:true is set.
-        returnArrays: false,
+        // Always fetch positional arrays from node:sqlite so duplicate JOIN column names are preserved
+        returnArrays: true,
         allowBareNamedParameters: this._allowBareNamed,
         allowUnknownNamedParameters: this._allowUnknownNamed,
         defensive: this._defensive,
@@ -1307,23 +1871,36 @@ class BaseDatabase {
 
   _rpc(req) {
     this._ensureOpen();
-    Atomics.store(this._signal, 0, 0);
+    if (!this._signal || !this._port || Atomics.load(this._signal, 1) !== 0) {
+      const msgText = this._workerError ? this._workerError.message : "RustSQL worker terminated";
+      this._abortWorker();
+      throw new SqliteError(msgText, "SQLITE_IOERR", 10);
+    }
+    // Atomically reset signal[0] from 1 -> 0 without ever clobbering death state (2)
+    const prev = Atomics.compareExchange(this._signal, 0, 1, 0);
+    if (prev === 2 || Atomics.load(this._signal, 1) !== 0) {
+      const msgText = this._workerError ? this._workerError.message : "RustSQL worker terminated";
+      this._abortWorker();
+      throw new SqliteError(msgText, "SQLITE_IOERR", 10);
+    }
     this._port.postMessage(req);
     let waitMs;
     if (req.op === "close") {
       waitMs = 2000;
     } else if (req.op === "connect") {
-      waitMs = Math.max((req.timeout || this._timeout || 5000) + 5000, 15000);
+      waitMs = Math.max((req.timeout || this._timeout || 5000) + 2000, 3000);
     } else {
-      waitMs = Math.max((this._timeout || 5000) * 6, 30000);
+      waitMs = Math.max((this._timeout || 5000) + 1000, 1500);
     }
     const waitStatus = Atomics.wait(this._signal, 0, 0, waitMs);
     if (waitStatus === "timed-out") {
       this._abortWorker();
       throw new SqliteError("RustSQL worker timed out waiting for response", "SQLITE_BUSY", 5);
     }
-    if (Atomics.load(this._signal, 0) === 2) {
-      const msgText = this._workerError ? this._workerError.message : "RustSQL worker terminated";
+    if (Atomics.load(this._signal, 0) === 2 || Atomics.load(this._signal, 1) !== 0) {
+      const deadMsg = receiveMessageOnPort(this._port);
+      const workerMsg = deadMsg && deadMsg.message && deadMsg.message.message;
+      const msgText = workerMsg || (this._workerError ? this._workerError.message : "RustSQL worker terminated");
       this._abortWorker();
       throw new SqliteError(msgText, "SQLITE_IOERR", 10);
     }
@@ -1367,30 +1944,58 @@ class BaseDatabase {
     }
     this._signal = null;
     this._txDepth = 0;
+    this._explicitTx = false;
+    this._savepointDepth = 0;
   }
 
   prepare(sql) {
     this._ensureOpen();
+    const s = String(sql);
     if (this.isRemote) {
-      return new Statement(this, String(sql), null);
+      const stmts = splitSqlStatements(s);
+      if (stmts.length === 0) {
+        throw new SqliteError("The supplied SQL string contains no statements", "SQLITE_RANGE", 25);
+      }
+      if (stmts.length > 1) {
+        throw new SqliteError("The supplied SQL string contains more than one statement", "SQLITE_RANGE", 25);
+      }
+      // Compile & validate syntax on server (and immediately release server stmt slot)
+      this._rpc({ op: "prepare_check", sql: s });
+      return new Statement(this, s, null);
     }
-    return new Statement(this, String(sql), this._local.prepare(String(sql)));
+    return new Statement(this, s, this._local.prepare(s));
   }
 
   _updateTxDepthAfterExec(sql) {
     for (const part of splitSqlStatements(sql)) {
-      const kw = leadingKeyword(part);
+      const toks = leadingSqlTokens(part, 3);
+      if (toks.length === 0) continue;
+      const kw = toks[0];
       if (kw === "BEGIN") {
+        this._explicitTx = true;
         this._txDepth = Math.max(1, this._txDepth + 1);
+      } else if (kw === "SAVEPOINT") {
+        this._savepointDepth++;
+        this._txDepth = Math.max(1, this._txDepth + 1);
+      } else if (kw === "RELEASE") {
+        if (this._savepointDepth > 0) this._savepointDepth--;
+        if (!this._explicitTx && this._savepointDepth === 0) {
+          this._txDepth = 0;
+        } else if (this._txDepth > 1) {
+          this._txDepth--;
+        }
       } else if (kw === "COMMIT" || kw === "END") {
         this._txDepth = 0;
+        this._explicitTx = false;
+        this._savepointDepth = 0;
       } else if (kw === "ROLLBACK") {
-        const tokens = part.trim().toUpperCase().split(/\s+/);
         // Ignore `ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>` so outer transaction depth stays intact!
-        if (tokens[1] === "TO" || (tokens[1] === "TRANSACTION" && tokens[2] === "TO")) {
+        if (toks[1] === "TO" || (toks[1] === "TRANSACTION" && toks[2] === "TO")) {
           continue;
         }
         this._txDepth = 0;
+        this._explicitTx = false;
+        this._savepointDepth = 0;
       }
     }
   }
@@ -1414,8 +2019,12 @@ class BaseDatabase {
 
   pragma(source, options = {}) {
     this._ensureOpen();
-    const sql = `PRAGMA ${source}`;
-    const stmt = this.prepare(sql);
+    const raw = String(source).trim();
+    if (!raw || splitSqlStatements(`PRAGMA ${raw}`).length !== 1) {
+      throw new SqliteError("pragma() expects a single PRAGMA statement", "SQLITE_RANGE", 25);
+    }
+    const sql = `PRAGMA ${raw}`;
+    const stmt = this.prepare(sql).raw(false).safeIntegers(false);
     if (options && options.simple) {
       return stmt.pluck(true).get();
     }
@@ -1498,13 +2107,32 @@ class BaseDatabase {
       const raw = this._rpc({ op: "dump" });
       return Buffer.from(raw);
     }
-    const tmp = path.join(os.tmpdir(), `rustsql_ser_${process.pid}_${Date.now()}_${Math.random().toString(16).slice(2)}.db`);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rustsql-ser-"));
     try {
+      try { fs.chmodSync(tmpDir, 0o700); } catch (_) {}
+      const tmp = path.join(tmpDir, "snapshot.db");
       const escaped = tmp.replace(/'/g, "''");
-      this._local.exec(`VACUUM INTO '${escaped}'`);
+      if (this.inTransaction) {
+        if (this.memory) {
+          throw new SqliteError(
+            "Cannot serialize in-memory SQLite database while a transaction is active",
+            "SQLITE_MISUSE",
+            21
+          );
+        }
+        const sqlite = loadNodeSqlite();
+        const ro = new sqlite.DatabaseSync(this.name, { readOnly: true });
+        try {
+          ro.exec(`VACUUM INTO '${escaped}'`);
+        } finally {
+          ro.close();
+        }
+      } else {
+        this._local.exec(`VACUUM INTO '${escaped}'`);
+      }
       return fs.readFileSync(tmp);
     } finally {
-      try { fs.unlinkSync(tmp); } catch (_) {}
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
     }
   }
 
@@ -1518,20 +2146,13 @@ class BaseDatabase {
       const totalPages = await sqlite.backup(this._local, destinationFile, options);
       return { totalPages: Number(totalPages ?? 0), remainingPages: 0 };
     }
-    const buf = this.serialize(options);
     const dir = path.dirname(destinationFile);
     if (dir && dir !== ".") {
       fs.mkdirSync(dir, { recursive: true });
     }
     const tmp = `${destinationFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
-    try {
-      fs.writeFileSync(tmp, buf);
-      fs.renameSync(tmp, destinationFile);
-    } catch (err) {
-      try { fs.unlinkSync(tmp); } catch (_) {}
-      throw err;
-    }
-    const totalPages = Math.max(1, Math.ceil(buf.length / 4096));
+    const { totalBytes } = this._rpc({ op: "backup_file", tmpPath: tmp, destPath: destinationFile });
+    const totalPages = Math.max(1, Math.ceil(totalBytes / 4096));
     if (typeof options.progress === "function") {
       options.progress({ totalPages, remainingPages: 0 });
     }
@@ -1665,20 +2286,19 @@ class BaseDatabase {
     if (!this._isOpen) return this;
     if (this.isRemote) {
       try {
-        this._rpc({ op: "close" });
+        if (this._port && this._signal && Atomics.load(this._signal, 1) === 0) {
+          this._rpc({ op: "close" });
+        }
       } catch (_) {}
-      this._isOpen = false;
-      this._port.close();
-      this._worker.terminate();
-      this._port = null;
-      this._worker = null;
-      this._signal = null;
+      this._abortWorker();
     } else {
       this._isOpen = false;
       this._local.close();
       this._local = null;
     }
     this._txDepth = 0;
+    this._explicitTx = false;
+    this._savepointDepth = 0;
     return this;
   }
 

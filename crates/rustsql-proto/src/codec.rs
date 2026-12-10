@@ -6,6 +6,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const FRAME_MAGIC: [u8; 2] = [0x52, 0x53]; // "RS"
 pub const FRAME_HEADER_LEN: usize = 8;
 pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
+/// Tight frame ceiling for pre-authentication handshake messages (AuthHello / AuthResponse).
+pub const MAX_HANDSHAKE_PAYLOAD_LEN: usize = 64 * 1024;
 pub const PROTO_VERSION: u16 = 1;
 
 pub const FLAG_COMPRESSED: u8 = 0x01;
@@ -16,6 +18,7 @@ pub const CAP_ZSTD: u32 = 0x01;
 pub const CAP_ARROW_IPC: u32 = 0x02;
 
 const ZSTD_COMPRESS_THRESHOLD: usize = 2048;
+const ZSTD_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 
 pub async fn write_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -25,13 +28,40 @@ pub async fn write_message<W: AsyncWrite + Unpin>(
     let mut flags = 0u8;
     let raw_payload = encode_payload(msg, &mut flags)?;
 
+    // Validate uncompressed payload size BEFORE compressing so peers never receive
+    // a frame whose decompressed size exceeds MAX_PAYLOAD_LEN.
+    if raw_payload.len() > MAX_PAYLOAD_LEN {
+        return Err(RustSqlError::Protocol(format!(
+            "frame payload too large: {} bytes (limit {MAX_PAYLOAD_LEN})",
+            raw_payload.len()
+        )));
+    }
+
     let payload = if allow_zstd && raw_payload.len() >= ZSTD_COMPRESS_THRESHOLD {
-        match zstd::bulk::compress(&raw_payload, 1) {
-            Ok(compressed) if compressed.len() < raw_payload.len() => {
-                flags |= FLAG_COMPRESSED;
-                compressed
+        if raw_payload.len() >= ZSTD_OFFLOAD_THRESHOLD {
+            let raw_len = raw_payload.len();
+            let input = raw_payload;
+            let (orig, res) = tokio::task::spawn_blocking(move || {
+                let c = zstd::bulk::compress(&input, 1);
+                (input, c)
+            })
+            .await
+            .map_err(|e| RustSqlError::Internal(format!("zstd compress task error: {e}")))?;
+            match res {
+                Ok(compressed) if compressed.len() < raw_len => {
+                    flags |= FLAG_COMPRESSED;
+                    compressed
+                }
+                _ => orig,
             }
-            _ => raw_payload,
+        } else {
+            match zstd::bulk::compress(&raw_payload, 1) {
+                Ok(compressed) if compressed.len() < raw_payload.len() => {
+                    flags |= FLAG_COMPRESSED;
+                    compressed
+                }
+                _ => raw_payload,
+            }
         }
     } else {
         raw_payload
@@ -60,6 +90,16 @@ pub async fn write_message<W: AsyncWrite + Unpin>(
 }
 
 pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Message>> {
+    read_message_limited(reader, MAX_PAYLOAD_LEN, true).await
+}
+
+/// Read a single frame with explicit upper bound on payload size and compression allowance
+/// (used during pre-auth handshake and post-auth capability enforcement).
+pub async fn read_message_limited<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_payload_len: usize,
+    allow_compressed: bool,
+) -> Result<Option<Message>> {
     let mut header = [0u8; FRAME_HEADER_LEN];
     match reader.read_exact(&mut header).await {
         Ok(_) => {}
@@ -79,10 +119,16 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
     let flags = header[3];
     let payload_len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
 
-    if payload_len > MAX_PAYLOAD_LEN {
+    if payload_len > max_payload_len {
         return Err(RustSqlError::Protocol(format!(
-            "payload length {payload_len} exceeds limit {MAX_PAYLOAD_LEN}"
+            "payload length {payload_len} exceeds limit {max_payload_len}"
         )));
+    }
+
+    if (flags & FLAG_COMPRESSED) != 0 && !allow_compressed {
+        return Err(RustSqlError::Protocol(
+            "compressed frame received when compression is not allowed".to_string(),
+        ));
     }
 
     let mut payload = vec![0u8; payload_len];
@@ -91,7 +137,13 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
     }
 
     let decoded_payload = if flags & FLAG_COMPRESSED != 0 {
-        decompress_zstd_bounded(&payload, MAX_PAYLOAD_LEN)?
+        if payload.len() >= ZSTD_OFFLOAD_THRESHOLD {
+            tokio::task::spawn_blocking(move || decompress_zstd_bounded(&payload, max_payload_len))
+                .await
+                .map_err(|e| RustSqlError::Internal(format!("zstd decompress task error: {e}")))??
+        } else {
+            decompress_zstd_bounded(&payload, max_payload_len)?
+        }
     } else {
         payload
     };
@@ -321,6 +373,11 @@ fn decode_payload(msg_type: MsgType, flags: u8, data: &[u8]) -> Result<Message> 
             } else {
                 let row_count = get_u32(&mut cur)? as usize;
                 let col_count = get_u32(&mut cur)? as usize;
+                if row_count > 0 && col_count == 0 {
+                    return Err(RustSqlError::Protocol(format!(
+                        "RowChunk invalid dimensions: {row_count} rows with 0 columns"
+                    )));
+                }
                 // Each cell takes at least 1 byte (type tag)
                 let min_bytes = row_count.checked_mul(col_count).ok_or_else(|| {
                     RustSqlError::Protocol("RowChunk dimensions overflow".to_string())
@@ -622,7 +679,22 @@ mod tests {
         let mut slice = qframe.as_slice();
         assert!(read_message(&mut slice).await.is_err());
 
-        // 3. Zstd decompression limit enforcement
+        // 3. Forged 16-byte RowChunk with row_count = u32::MAX, col_count = 0 (OOM DoS guard)
+        let mut rframe = vec![0x52, 0x53, MsgType::RowChunk as u8, 0, 0, 0, 0, 8];
+        rframe.extend_from_slice(&u32::MAX.to_be_bytes());
+        rframe.extend_from_slice(&0u32.to_be_bytes());
+        let mut slice = rframe.as_slice();
+        assert!(read_message(&mut slice).await.is_err());
+
+        // 4. Handshake frame reader rejects compressed & oversized frames
+        let mut zframe = vec![0x52, 0x53, MsgType::Ping as u8, FLAG_COMPRESSED, 0, 0, 0, 0];
+        let mut slice = zframe.as_slice();
+        assert!(read_message_limited(&mut slice, MAX_HANDSHAKE_PAYLOAD_LEN, false).await.is_err());
+        zframe[3] = 0;
+        let mut slice = zframe.as_slice();
+        assert!(read_message_limited(&mut slice, MAX_HANDSHAKE_PAYLOAD_LEN, false).await.is_ok());
+
+        // 5. Zstd decompression limit enforcement
         let raw = vec![b'A'; 64 * 1024];
         let compressed = zstd::bulk::compress(&raw, 1).unwrap();
         assert!(decompress_zstd_bounded(&compressed, 1024).is_err());

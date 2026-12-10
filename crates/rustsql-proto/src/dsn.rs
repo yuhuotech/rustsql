@@ -18,12 +18,13 @@ pub struct Dsn {
     pub password: String,
     pub database: String,
     pub tls: TlsMode,
+    pub ca_pem: Option<String>,
     pub timeout_ms: u64,
     pub engine_hint: EngineHint,
 }
 
 impl Dsn {
-    /// Parse `rustsql://[user[:password]@]host[:port][/database][?tls=...&timeout_ms=...&engine=...]`.
+    /// Parse `rustsql://[user[:password]@]host[:port][/database][?tls=...&ca_pem=...&timeout_ms=...&engine=...]`.
     pub fn parse(input: &str) -> Result<Self> {
         let url = Url::parse(input)
             .map_err(|e| RustSqlError::Config(format!("invalid rustsql DSN: {e}")))?;
@@ -37,9 +38,18 @@ impl Dsn {
 
         let host = url
             .host_str()
+            .filter(|h| !h.is_empty())
             .ok_or_else(|| RustSqlError::Config("DSN missing host".to_string()))?
             .to_string();
-        let port = url.port().unwrap_or(6330);
+        let port = match url.port() {
+            Some(0) => {
+                return Err(RustSqlError::Config(
+                    "invalid port 0 in DSN: must be in 1..=65535".to_string(),
+                ));
+            }
+            Some(p) => p,
+            None => 6330,
+        };
         let username = if url.username().is_empty() {
             "root".to_string()
         } else {
@@ -59,6 +69,7 @@ impl Dsn {
             .unwrap_or_else(|| "default".to_string());
 
         let mut tls = TlsMode::Off;
+        let mut ca_pem: Option<String> = None;
         let mut timeout_ms = 10_000u64;
         let mut engine_hint = EngineHint::Auto;
 
@@ -76,6 +87,14 @@ impl Dsn {
                             )));
                         }
                     };
+                }
+                "ca_pem" => {
+                    if v.is_empty() {
+                        return Err(RustSqlError::Config(
+                            "ca_pem parameter must not be empty".to_string(),
+                        ));
+                    }
+                    ca_pem = Some(v.into_owned());
                 }
                 "timeout_ms" => {
                     timeout_ms = v
@@ -108,6 +127,7 @@ impl Dsn {
             password,
             database,
             tls,
+            ca_pem,
             timeout_ms,
             engine_hint,
         })
@@ -115,6 +135,11 @@ impl Dsn {
 
     pub fn addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    /// Host name suitable for TLS SNI / IP SAN verification (strips IPv6 brackets `[...]`).
+    pub fn tls_server_name(&self) -> &str {
+        self.host.trim_matches(['[', ']'])
     }
 }
 
@@ -161,5 +186,11 @@ mod tests {
         assert_eq!(insecure.tls, TlsMode::Insecure);
         assert_eq!(insecure.database, "my_db");
         assert!(Dsn::parse("rustsql://127.0.0.1/default?tls=bogus").is_err());
+        assert!(Dsn::parse("rustsql://127.0.0.1:0/default").is_err());
+
+        let v6 = Dsn::parse("rustsql://[::1]:6330/default?tls=1&ca_pem=/tmp/ca.pem").unwrap();
+        assert_eq!(v6.addr(), "[::1]:6330");
+        assert_eq!(v6.tls_server_name(), "::1");
+        assert_eq!(v6.ca_pem.as_deref(), Some("/tmp/ca.pem"));
     }
 }

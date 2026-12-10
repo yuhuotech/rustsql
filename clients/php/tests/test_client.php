@@ -99,9 +99,55 @@ function runPdoSuite(string $dsn, bool $expectRemote): void
         } finally {
             @unlink($bk);
         }
+
+        // Round 2 PHP regressions (PHP2-02..PHP2-06)
+        check($pdo->quote('ignored', PDO::PARAM_NULL) === 'NULL', 'PHP2-03 quote PARAM_NULL');
+        check($pdo->quote("abc\0def") === "'abc'", 'PHP2-03 quote NUL truncation');
+
+        // PHP2-02: FETCH_CLASS populates private property before constructor
+        $cls = new class {
+            private string $region = '';
+            public string $seenInCtor = '';
+            public function __construct()
+            {
+                $this->seenInCtor = $this->region;
+            }
+        };
+        $clsName = get_class($cls);
+        $cs = $pdo->query("SELECT 'APAC' AS region");
+        $obj = $cs->fetchAll(PDO::FETCH_CLASS, $clsName)[0];
+        check($obj->seenInCtor === 'APAC', 'PHP2-02 FETCH_CLASS must populate private props before __construct');
+
+        // PHP2-02: execute($params) sparse positional gap -> NULL, mixed keys rejected
+        $spStmt = $pdo->prepare('SELECT ?, ?, ?');
+        $spStmt->execute([1 => 'a', 3 => 'c']);
+        $spRow = $spStmt->fetch(PDO::FETCH_NUM);
+        check($spRow === ['a', null, 'c'], 'PHP2-02 sparse positional params in execute()');
+        $caughtMixed = false;
+        try {
+            $spStmt->execute([0 => 'a', ':b' => 'b']);
+        } catch (\Throwable) {
+            $caughtMixed = true;
+        }
+        check($caughtMixed, 'PHP2-02 mixed positional & named params must fail');
+
+        // PHP2-04: named bindValue ':x' vs 'x' dedup
+        $ns = $pdo->prepare('SELECT :x');
+        $ns->bindValue(':x', 1, PDO::PARAM_INT);
+        $ns->bindValue('x', 2, PDO::PARAM_INT);
+        $ns->execute();
+        check((int)$ns->fetchColumn() === 2, 'PHP2-04 named key dedup');
     }
 
     $pdo->close();
+    // PHP2-03: operating on closed connection throws Exception even with zend.assertions=-1
+    $caughtClosed = false;
+    try {
+        $pdo->inTransaction();
+    } catch (\Throwable) {
+        $caughtClosed = true;
+    }
+    check($caughtClosed, 'PHP2-03 closed PDO must throw Exception without relying on assert()');
 }
 
 function runSqlite3Suite(string $target, bool $expectRemote): void

@@ -253,6 +253,38 @@ assert.equal(typeof constants, "object");
 
 // 1. Local SQLite mode
 await runExhaustiveSuite(":memory:", false);
+
+// Local-mode Round 2 regressions (NODE2-02, NODE2-05, NODE2-06)
+{
+  const arrDb = new Database(":memory:", { returnArrays: true });
+  arrDb.exec("CREATE TABLE arr_t (id INTEGER, v TEXT); INSERT INTO arr_t VALUES (1, 'ok');");
+  assert.deepEqual(arrDb.prepare("SELECT id, v FROM arr_t").raw(false).get(), { id: 1, v: "ok" });
+  assert.deepEqual(arrDb.prepare("SELECT id, v FROM arr_t").expand(true).get(), { arr_t: { id: 1, v: "ok" } });
+  // NODE2-02: local JOIN with duplicate column names must preserve both columns in raw() and expand()
+  arrDb.exec("CREATE TABLE arr_t2 (id INTEGER, v TEXT); INSERT INTO arr_t2 VALUES (1, 'right');");
+  assert.deepEqual(
+    arrDb.prepare("SELECT arr_t.id, arr_t.v, arr_t2.id, arr_t2.v FROM arr_t JOIN arr_t2 ON arr_t.id = arr_t2.id").raw(true).get(),
+    [1, "ok", 1, "right"]
+  );
+  assert.deepEqual(
+    arrDb.prepare("SELECT arr_t.id, arr_t.v, arr_t2.id, arr_t2.v FROM arr_t JOIN arr_t2 ON arr_t.id = arr_t2.id").expand(true).get(),
+    { arr_t: { id: 1, v: "ok" }, arr_t2: { id: 1, v: "right" } }
+  );
+  // NODE2-05: local BLOB returns Buffer, boolean & DataView bind uniformly
+  const dv = new DataView(new Uint8Array([0xca, 0xfe]).buffer);
+  const locTyped = arrDb.prepare("SELECT ? AS b, ? AS d").raw(false).get(true, dv);
+  assert.equal(locTyped.b, 1);
+  assert.ok(Buffer.isBuffer(locTyped.d) && locTyped.d.equals(Buffer.from([0xca, 0xfe])));
+  // NODE2-06: __proto__ column name creates own data property without mutating prototype
+  const protoRow = arrDb.prepare('SELECT 42 AS "__proto__"').raw(false).get();
+  assert.equal(Object.prototype.hasOwnProperty.call(protoRow, "__proto__"), true);
+  assert.equal(protoRow["__proto__"], 42);
+  // NODE2-05: pragma() works cleanly even with returnArrays: true and safeIntegers: true
+  arrDb.defaultSafeIntegers(true);
+  assert.equal(typeof arrDb.pragma("foreign_keys", { simple: true }), "number");
+  arrDb.close();
+}
+
 console.log("Exhaustive Node.js suite (local SQLite) PASSED!");
 
 if (!dsn) {
@@ -315,10 +347,38 @@ outerTx();
 assert.equal(regDb.inTransaction, false);
 regDb.close();
 
-const arrDb = new Database(":memory:", { returnArrays: true });
-arrDb.exec("CREATE TABLE arr_t (id INTEGER, v TEXT); INSERT INTO arr_t VALUES (1, 'ok');");
-assert.deepEqual(arrDb.prepare("SELECT id, v FROM arr_t").raw(false).get(), { id: 1, v: "ok" });
-assert.deepEqual(arrDb.prepare("SELECT id, v FROM arr_t").expand(true).get(), { arr_t: { id: 1, v: "ok" } });
-arrDb.close();
+// 5. Round 2 remote regressions (NODE2-03..NODE2-07)
+if (dsn) {
+  await assert.rejects(() => RustSqlClient.connect("rustsql:///default"));
+  await assert.rejects(() => RustSqlClient.connect("rustsql://127.0.0.1:0/default"));
+  await assert.rejects(() => RustSqlClient.connect("rustsql://127.0.0.1:6330/default?ca_pem="));
+  const c2 = await RustSqlClient.connect(dsn);
+  await assert.rejects(() => c2.query("SELECT ?", new Date()), /plain Object|Array/);
+  await c2.close();
+
+  // NODE2-03: readonly + enableForeignKeyConstraints: false must open cleanly, reject writes/multi-stmt/CTE writes
+  const roDb = new Database(dsn, { readonly: true, enableForeignKeyConstraints: false });
+  assert.equal(roDb.prepare("SELECT 1").pluck().get(), 1);
+  assert.throws(() => roDb.prepare("SELECT 1; SELECT 2"), SqliteError);
+  assert.throws(() => roDb.pragma("foreign_keys; DROP TABLE full_orders"), SqliteError);
+  assert.throws(() => roDb.exec("WITH x AS (SELECT 1) INSERT INTO full_orders (id) VALUES (7777)"), SqliteError);
+  assert.throws(() => roDb.exec("PRAGMA query_only(OFF)"), SqliteError);
+  roDb.close();
+
+  // NODE2-06: named prefix separation, Statement busy guard, tx depth via Statement
+  const r2Db = new Database(dsn);
+  assert.throws(() => r2Db.prepare("SELECT :a").get({ "@a": 1 }), SqliteError);
+  const busyStmt = r2Db.prepare("SELECT id FROM full_orders WHERE id <= 2 ORDER BY id");
+  const it = busyStmt.iterate();
+  it.next();
+  assert.throws(() => busyStmt.bind(1), TypeError);
+  assert.throws(() => busyStmt.iterate().next(), TypeError);
+  it.return();
+  r2Db.prepare("BEGIN").run();
+  assert.equal(r2Db.inTransaction, true);
+  r2Db.prepare("ROLLBACK").run();
+  assert.equal(r2Db.inTransaction, false);
+  r2Db.close();
+}
 
 console.log(`Async RustSqlClient PASSED! OLAP=${JSON.stringify(res.rows)} (${res.elapsedUs} us)`);

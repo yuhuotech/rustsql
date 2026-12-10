@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const ROWID_COL_NAME: &str = "__rustsql_rowid__";
 
@@ -60,16 +60,31 @@ impl SegmentCacheBudget {
     }
 
     pub fn try_reserve(&self, bytes: usize) -> bool {
-        if self.max_bytes == 0 {
+        if self.max_bytes == 0 || bytes > self.max_bytes {
             return false;
         }
-        let prev = self.used_bytes.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= self.max_bytes {
-            true
-        } else {
-            self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
-            false
+        let mut cur = self.used_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.max_bytes {
+                return false;
+            }
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
+    }
+
+    pub fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.used_bytes.load(Ordering::Acquire))
     }
 
     pub fn release(&self, bytes: usize) {
@@ -100,10 +115,42 @@ impl Drop for CachedBatch {
     }
 }
 
+/// Reference-counted segment file lifetime guard.
+/// When a segment is superseded by compaction, rebuild, or `DROP TABLE`, callers mark it
+/// for deletion rather than unlinking immediately; the file is deleted only once the last
+/// in-flight `TableSnapshot` reader drops its `Arc<SegmentFileGuard>`, eliminating ENOENT races.
+#[derive(Debug)]
+struct SegmentFileGuard {
+    path: PathBuf,
+    delete_on_drop: AtomicBool,
+}
+
+impl SegmentFileGuard {
+    fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            delete_on_drop: AtomicBool::new(false),
+        })
+    }
+
+    fn mark_for_deletion(&self) {
+        self.delete_on_drop.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for SegmentFileGuard {
+    fn drop(&mut self) {
+        if self.delete_on_drop.load(Ordering::Acquire) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SegmentEntry {
     pub meta: SegmentManifestEntry,
     pub path: PathBuf,
+    file_guard: Arc<SegmentFileGuard>,
     /// Deleted/overwritten encoded rowids inside this immutable Parquet segment.
     pub deleted: Arc<RoaringTreemap>,
     /// Exact set of encoded rowids contained in this segment (populated eagerly on write/compact,
@@ -139,14 +186,21 @@ impl SegmentEntry {
         if let Some(r) = initial_rowids {
             let _ = rowids.set(r);
         }
+        let file_guard = SegmentFileGuard::new(path.clone());
         Self {
             meta,
             path,
+            file_guard,
             deleted,
             rowids,
             cached_batch: RwLock::new(cached),
             budget,
         }
+    }
+
+    /// Schedule the backing Parquet file to be unlinked once all in-flight readers drop this segment.
+    pub fn mark_for_deletion(&self) {
+        self.file_guard.mark_for_deletion();
     }
 
     pub fn with_deleted(&self, new_deleted: Arc<RoaringTreemap>) -> Self {
@@ -158,6 +212,7 @@ impl SegmentEntry {
         Self {
             meta: self.meta.clone(),
             path: self.path.clone(),
+            file_guard: Arc::clone(&self.file_guard),
             deleted: new_deleted,
             rowids,
             cached_batch: RwLock::new(cached),
@@ -246,14 +301,21 @@ impl SegmentEntry {
         let file = File::open(&self.path).map_err(|e| {
             RustSqlError::Io(format!("failed to open segment {}: {e}", self.path.display()))
         })?;
+        let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(usize::MAX);
         let builder = ParquetRecordBatchReaderBuilder::try_new(file)
             .map_err(|e| RustSqlError::Olap(format!("parquet open error: {e}")))?;
 
         let file_schema = builder.schema().clone();
         let has_deletes = !self.deleted.is_empty();
 
-        // If the segment fits inside the RAM cache budget, load full batch into RAM cache for zero-IO scans.
-        let try_cache = self.meta.row_count <= 1_048_576 && self.budget.max_bytes > 0;
+        // Only decode the full segment into RAM cache when remaining cache budget can plausibly
+        // hold the uncompressed batch; otherwise fall through to column-pruned streaming reads
+        // so wide tables don't blow RAM or waste disk I/O once the cache is full.
+        let remaining_budget = self.budget.remaining_bytes();
+        let estimated_uncompressed = file_len.saturating_mul(4);
+        let try_cache = self.meta.row_count <= 1_048_576
+            && remaining_budget > 0
+            && estimated_uncompressed <= remaining_budget;
         if try_cache {
             let reader = builder
                 .with_batch_size(65536)
@@ -518,11 +580,13 @@ pub fn write_parquet_segment(
         writer
             .write(batch)
             .map_err(|e| RustSqlError::Olap(format!("parquet write error: {e}")))?;
-        writer
-            .close()
+        let file = writer
+            .into_inner()
             .map_err(|e| RustSqlError::Olap(format!("parquet close error: {e}")))?;
+        file.sync_all()?;
     }
     std::fs::rename(&tmp_path, &final_path)?;
+    sync_dir_best_effort(dir);
 
     // Compute min/max rowid and numeric column stats
     let (min_rowid, max_rowid) = compute_rowid_bounds(batch)?;
@@ -536,6 +600,12 @@ pub fn write_parquet_segment(
         max_rowid,
         col_stats,
     })
+}
+
+pub(crate) fn sync_dir_best_effort(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
 }
 
 fn compute_rowid_bounds(batch: &RecordBatch) -> Result<(i64, i64)> {

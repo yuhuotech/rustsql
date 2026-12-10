@@ -1,23 +1,28 @@
 use rand::RngCore;
-use rustsql_common::auth::verify_native_auth;
+use rustsql_common::auth::{verify_native_auth, verify_native_auth_dummy};
 use rustsql_common::{
     EngineHint, QueryParams, QueryResult, Result, RustSqlError, SqlValue, UserConfig,
 };
 use rustsql_engine::DatabaseManager;
+use rustsql_engine::manager::sanitize_db_name;
 use rustsql_engine::router::{SqlAccess, classify_sql_access};
 use rustsql_proto::{
-    CAP_ZSTD, ColumnDef, Message, PROTO_VERSION, RowChunkData, read_message, write_message,
+    CAP_ZSTD, ColumnDef, MAX_HANDSHAKE_PAYLOAD_LEN, MAX_PAYLOAD_LEN, Message, PROTO_VERSION,
+    RowChunkData, read_message_limited, write_message,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 const ROW_CHUNK_SIZE: usize = 4096;
 const ROW_CHUNK_MAX_BYTES: usize = 8 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PREPARED_STMTS: usize = 1024;
+const MAX_PREPARED_SQL_LEN: usize = 1024 * 1024;
+const MAX_PREPARED_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 struct SessionGuard {
     mgr: Arc<DatabaseManager>,
@@ -32,18 +37,31 @@ impl Drop for SessionGuard {
 
 /// Handle a single `rustsql://` native binary protocol connection.
 pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    mgr: Arc<DatabaseManager>,
+    session_id: u64,
+) -> Result<()> {
+    let (_tx, rx) = watch::channel(false);
+    handle_native_connection_with_shutdown(stream, mgr, session_id, rx).await
+}
+
+/// Handle a `rustsql://` native binary protocol connection with cooperative shutdown notification.
+pub async fn handle_native_connection_with_shutdown<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     mgr: Arc<DatabaseManager>,
     session_id: u64,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let _guard = SessionGuard {
         mgr: Arc::clone(&mgr),
         session_id,
     };
 
-    // 1-4. Complete authentication handshake within HANDSHAKE_TIMEOUT
-    let auth_outcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let Some(hello) = read_message(&mut stream).await? else {
+    // 1-4. Complete authentication handshake within HANDSHAKE_TIMEOUT (strict frame cap, no Zstd)
+    let auth_fut = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let Some(hello) =
+            read_message_limited(&mut stream, MAX_HANDSHAKE_PAYLOAD_LEN, false).await?
+        else {
             return Ok::<_, RustSqlError>(None);
         };
         let (proto_version, username, req_db, client_caps) = match hello {
@@ -93,7 +111,9 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await?;
 
-        let Some(auth_resp) = read_message(&mut stream).await? else {
+        let Some(auth_resp) =
+            read_message_limited(&mut stream, MAX_HANDSHAKE_PAYLOAD_LEN, false).await?
+        else {
             return Ok(None);
         };
         let client_mac = match auth_resp {
@@ -111,7 +131,18 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
         let user: UserConfig = match mgr.config().find_user(&username) {
             Some(u) if verify_native_auth(&u.password_hash, &nonce, &client_mac) => u.clone(),
-            _ => {
+            Some(_) => {
+                send_error(
+                    &mut stream,
+                    &RustSqlError::Auth(format!("authentication failed for user '{username}'")),
+                    false,
+                )
+                .await?;
+                return Ok(None);
+            }
+            None => {
+                // Execute constant-work dummy verification to reduce username enumeration timing side-channels.
+                verify_native_auth_dummy(&nonce, &client_mac);
                 send_error(
                     &mut stream,
                     &RustSqlError::Auth(format!("authentication failed for user '{username}'")),
@@ -122,10 +153,17 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
             }
         };
 
-        let current_db = if req_db.is_empty() {
+        let raw_db = if req_db.is_empty() {
             mgr.config().server.default_database.clone()
         } else {
             req_db
+        };
+        let current_db = match sanitize_db_name(&raw_db) {
+            Ok(db) => db,
+            Err(e) => {
+                send_error(&mut stream, &e, false).await?;
+                return Ok(None);
+            }
         };
 
         if !user.can_access_db(&current_db) {
@@ -156,76 +194,103 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
         .await?;
 
         Ok(Some((user, current_db, allow_zstd)))
-    })
-    .await
-    .map_err(|_| RustSqlError::Timeout("native authentication handshake timed out".to_string()))??;
+    });
+
+    let auth_outcome = tokio::select! {
+        biased;
+        _ = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+        res = auth_fut => {
+            res.map_err(|_| RustSqlError::Timeout("native authentication handshake timed out".to_string()))??
+        }
+    };
 
     let Some((user, mut current_db, allow_zstd)) = auth_outcome else {
         return Ok(());
     };
 
     let mut prepared: HashMap<u32, String> = HashMap::new();
+    let mut prepared_total_bytes = 0usize;
     let mut next_stmt_id = 1u32;
     let slow_us = mgr.config().server.slow_query_ms * 1000;
 
-    // 5. Command loop
-    while let Some(msg) = read_message(&mut stream).await? {
+    // 5. Command loop (cooperatively exits when server initiates graceful shutdown)
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let msg = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = read_message_limited(&mut stream, MAX_PAYLOAD_LEN, allow_zstd) => {
+                match res? {
+                    Some(m) => m,
+                    None => break,
+                }
+            }
+        };
+
         match msg {
             Message::Ping => {
                 write_message(&mut stream, &Message::Pong, false).await?;
             }
-            Message::DumpDb => match mgr.dump_database_bytes(&current_db).await {
-                Ok(bytes) => {
-                    const CHUNK_SIZE: usize = 1024 * 1024;
-                    if bytes.is_empty() {
-                        write_message(
-                            &mut stream,
-                            &Message::DumpChunk {
-                                data: Vec::new(),
-                                more: false,
-                            },
-                            allow_zstd,
-                        )
-                        .await?;
-                    } else {
-                        let chunks: Vec<&[u8]> = bytes.chunks(CHUNK_SIZE).collect();
-                        let last_idx = chunks.len() - 1;
-                        for (i, ch) in chunks.into_iter().enumerate() {
-                            write_message(
-                                &mut stream,
-                                &Message::DumpChunk {
-                                    data: ch.to_vec(),
-                                    more: i < last_idx,
-                                },
-                                allow_zstd,
-                            )
-                            .await?;
+            Message::DumpDb => match mgr.dump_database_tempfile(&current_db).await {
+                Ok(tmp) => {
+                    let mut file = match tokio::fs::File::open(tmp.path()).await {
+                        Ok(f) => f,
+                        Err(e) => {
+                            send_error(&mut stream, &RustSqlError::from(e), allow_zstd).await?;
+                            continue;
                         }
-                    }
+                    };
+                    stream_dump_file(&mut stream, &mut file, allow_zstd).await?;
                 }
                 Err(e) => send_error(&mut stream, &e, allow_zstd).await?,
             },
             Message::UseDb { database } => {
-                if !user.can_access_db(&database) {
+                let target_db = match sanitize_db_name(&database) {
+                    Ok(db) => db,
+                    Err(e) => {
+                        send_error(&mut stream, &e, allow_zstd).await?;
+                        continue;
+                    }
+                };
+                if !user.can_access_db(&target_db) {
                     send_error(
                         &mut stream,
-                        &RustSqlError::Permission(format!("access denied to '{database}'")),
+                        &RustSqlError::Permission(format!("access denied to '{target_db}'")),
                         allow_zstd,
                     )
                     .await?;
                     continue;
                 }
-                match mgr.get_db(&database) {
+                if current_db != target_db && mgr.is_session_in_tx(&current_db, session_id) {
+                    send_error(
+                        &mut stream,
+                        &RustSqlError::Protocol(format!(
+                            "cannot switch database from '{current_db}' to '{target_db}' while a transaction is active; COMMIT or ROLLBACK first"
+                        )),
+                        allow_zstd,
+                    )
+                    .await?;
+                    continue;
+                }
+                match mgr.get_db(&target_db) {
                     Ok(_) => {
-                        if current_db != database {
+                        if current_db != target_db {
                             prepared.clear();
+                            prepared_total_bytes = 0;
                         }
-                        current_db = database.clone();
+                        current_db = target_db.clone();
                         write_message(
                             &mut stream,
                             &Message::AuthOk {
                                 session_id,
-                                database,
+                                database: target_db,
                             },
                             false,
                         )
@@ -246,10 +311,40 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     .await?;
                     continue;
                 }
+                if sql.len() > MAX_PREPARED_SQL_LEN {
+                    send_error(
+                        &mut stream,
+                        &RustSqlError::Protocol(format!(
+                            "prepared SQL exceeds max length ({MAX_PREPARED_SQL_LEN} bytes)"
+                        )),
+                        allow_zstd,
+                    )
+                    .await?;
+                    continue;
+                }
+                if prepared_total_bytes.saturating_add(sql.len()) > MAX_PREPARED_TOTAL_BYTES {
+                    send_error(
+                        &mut stream,
+                        &RustSqlError::Protocol(format!(
+                            "total prepared SQL memory exceeds limit ({MAX_PREPARED_TOTAL_BYTES} bytes)"
+                        )),
+                        allow_zstd,
+                    )
+                    .await?;
+                    continue;
+                }
+                if let SqlAccess::Forbidden(reason) = classify_sql_access(&sql) {
+                    send_error(&mut stream, &RustSqlError::Permission(reason), allow_zstd).await?;
+                    continue;
+                }
                 match mgr.prepare_param_count(&current_db, &sql).await {
                     Ok(param_count) => {
-                        let stmt_id = next_stmt_id;
-                        next_stmt_id = next_stmt_id.wrapping_add(1).max(1);
+                        let mut stmt_id = next_stmt_id;
+                        while prepared.contains_key(&stmt_id) {
+                            stmt_id = stmt_id.wrapping_add(1).max(1);
+                        }
+                        next_stmt_id = stmt_id.wrapping_add(1).max(1);
+                        prepared_total_bytes = prepared_total_bytes.saturating_add(sql.len());
                         prepared.insert(stmt_id, sql);
                         write_message(
                             &mut stream,
@@ -265,7 +360,9 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             Message::CloseStmt { stmt_id } => {
-                prepared.remove(&stmt_id);
+                if let Some(removed) = prepared.remove(&stmt_id) {
+                    prepared_total_bytes = prepared_total_bytes.saturating_sub(removed.len());
+                }
             }
             Message::Execute {
                 stmt_id,
@@ -343,6 +440,9 @@ async fn run_and_send<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<()> {
     match classify_sql_access(sql) {
         SqlAccess::ReadOnly => {}
+        SqlAccess::Forbidden(reason) => {
+            return send_error(stream, &RustSqlError::Permission(reason), allow_zstd).await;
+        }
         SqlAccess::Write => {
             if !user.role.can_write() {
                 return send_error(
@@ -495,6 +595,70 @@ async fn send_error<S: AsyncRead + AsyncWrite + Unpin>(
         allow_zstd,
     )
     .await
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn read_chunk_full(file: &mut tokio::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..]).await?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+async fn stream_dump_file<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    file: &mut tokio::fs::File,
+    allow_zstd: bool,
+) -> Result<()> {
+    const CHUNK_SIZE: usize = 1024 * 1024;
+    let mut cur_buf = vec![0u8; CHUNK_SIZE];
+    let mut next_buf = vec![0u8; CHUNK_SIZE];
+    let mut cur_len = read_chunk_full(file, &mut cur_buf).await?;
+    if cur_len == 0 {
+        return write_message(
+            stream,
+            &Message::DumpChunk {
+                data: Vec::new(),
+                more: false,
+            },
+            allow_zstd,
+        )
+        .await;
+    }
+    loop {
+        let next_len = read_chunk_full(file, &mut next_buf).await?;
+        let more = next_len > 0;
+        write_message(
+            stream,
+            &Message::DumpChunk {
+                data: cur_buf[..cur_len].to_vec(),
+                more,
+            },
+            allow_zstd,
+        )
+        .await?;
+        if !more {
+            break;
+        }
+        std::mem::swap(&mut cur_buf, &mut next_buf);
+        cur_len = next_len;
+    }
+    Ok(())
 }
 
 fn estimate_row_wire_bytes(row: &[SqlValue]) -> usize {

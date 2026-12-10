@@ -27,6 +27,7 @@ class SQLite3
     public const OPEN_CREATE = 4;
 
     private bool $isRemote = false;
+    private bool $readOnly = false;
     private ?\SQLite3 $local = null;
     private ?WireClient $wire = null;
     private bool $enableExceptions = true;
@@ -46,15 +47,22 @@ class SQLite3
         int $flags = self::OPEN_READWRITE | self::OPEN_CREATE,
         string $encryptionKey = ''
     ): void {
-        $this->close();
-        if (str_starts_with($filename, 'rustsql://') || str_starts_with($filename, 'rustsql:')) {
+        $trimmed = ltrim($filename);
+        $ro = ($flags & self::OPEN_READONLY) !== 0 && ($flags & self::OPEN_READWRITE) === 0;
+        if (stripos($trimmed, 'rustsql://') === 0 || stripos($trimmed, 'rustsql:') === 0) {
+            $newWire = new WireClient($trimmed);
+            $this->close();
             $this->isRemote = true;
-            $this->wire = new WireClient($filename);
+            $this->readOnly = $ro;
+            $this->wire = $newWire;
             $this->local = null;
         } else {
+            $newLocal = new \SQLite3($filename, $flags, $encryptionKey);
+            $newLocal->enableExceptions($this->enableExceptions);
+            $this->close();
             $this->isRemote = false;
-            $this->local = new \SQLite3($filename, $flags, $encryptionKey);
-            $this->local->enableExceptions($this->enableExceptions);
+            $this->readOnly = $ro;
+            $this->local = $newLocal;
             $this->wire = null;
         }
     }
@@ -65,12 +73,34 @@ class SQLite3
     }
 
     /** @internal */
+    public function isReadOnly(): bool
+    {
+        return $this->readOnly;
+    }
+
+    /** @internal */
     public function wire(): WireClient
     {
         if ($this->wire === null) {
-            throw new Exception('Not a remote RustSQL connection');
+            throw new Exception('SQLite3 remote connection is closed or not remote');
         }
         return $this->wire;
+    }
+
+    private function requireLocal(): \SQLite3
+    {
+        if ($this->local === null) {
+            throw new Exception('SQLite3 local connection is closed');
+        }
+        return $this->local;
+    }
+
+    /** @internal */
+    public function checkRemoteWriteAllowed(string $sql): void
+    {
+        if ($this->readOnly && !WireClient::isReadOnlySql($sql)) {
+            throw new Exception('attempt to write a readonly database', 1001, 8);
+        }
     }
 
     public function close(): bool
@@ -102,11 +132,10 @@ class SQLite3
         try {
             $this->clearError();
             if (!$this->isRemote) {
-                assert($this->local !== null);
-                return $this->local->exec($query);
+                return $this->requireLocal()->exec($query);
             }
-            assert($this->wire !== null);
-            $this->wire->query($query, null);
+            $this->checkRemoteWriteAllowed($query);
+            $this->wire()->query($query, null);
             return true;
         } catch (\Throwable $e) {
             return $this->handleError($e, false);
@@ -118,12 +147,11 @@ class SQLite3
         try {
             $this->clearError();
             if (!$this->isRemote) {
-                assert($this->local !== null);
-                $res = $this->local->query($query);
+                $res = $this->requireLocal()->query($query);
                 return $res === false ? false : new SQLite3Result($res, null);
             }
-            assert($this->wire !== null);
-            $res = $this->wire->query($query, null);
+            $this->checkRemoteWriteAllowed($query);
+            $res = $this->wire()->query($query, null);
             return new SQLite3Result(null, $res);
         } catch (\Throwable $e) {
             return $this->handleError($e, false);
@@ -135,8 +163,7 @@ class SQLite3
         try {
             $this->clearError();
             if (!$this->isRemote) {
-                assert($this->local !== null);
-                return $this->local->querySingle($query, $entireRow);
+                return $this->requireLocal()->querySingle($query, $entireRow);
             }
             $res = $this->query($query);
             if ($res === false) {
@@ -158,12 +185,10 @@ class SQLite3
         try {
             $this->clearError();
             if (!$this->isRemote) {
-                assert($this->local !== null);
-                $st = $this->local->prepare($query);
+                $st = $this->requireLocal()->prepare($query);
                 return $st === false ? false : new SQLite3Stmt($this, $query, $st, null, 0);
             }
-            assert($this->wire !== null);
-            $prep = $this->wire->prepare($query);
+            $prep = $this->wire()->prepare($query);
             return new SQLite3Stmt($this, $query, null, $prep['stmtId'], $prep['paramCount']);
         } catch (\Throwable $e) {
             return $this->handleError($e, false);
@@ -173,8 +198,7 @@ class SQLite3
     public function changes(): int
     {
         if (!$this->isRemote) {
-            assert($this->local !== null);
-            return $this->local->changes();
+            return $this->requireLocal()->changes();
         }
         return $this->wire !== null ? $this->wire->lastChanges : 0;
     }
@@ -182,8 +206,7 @@ class SQLite3
     public function lastInsertRowID(): int
     {
         if (!$this->isRemote) {
-            assert($this->local !== null);
-            return $this->local->lastInsertRowID();
+            return $this->requireLocal()->lastInsertRowID();
         }
         return $this->wire !== null ? $this->wire->lastInsertRowid : 0;
     }
@@ -191,8 +214,7 @@ class SQLite3
     public function lastErrorCode(): int
     {
         if (!$this->isRemote) {
-            assert($this->local !== null);
-            return $this->local->lastErrorCode();
+            return $this->requireLocal()->lastErrorCode();
         }
         return $this->lastErrorCode;
     }
@@ -200,8 +222,7 @@ class SQLite3
     public function lastErrorMsg(): string
     {
         if (!$this->isRemote) {
-            assert($this->local !== null);
-            return $this->local->lastErrorMsg();
+            return $this->requireLocal()->lastErrorMsg();
         }
         return $this->lastErrorMsg;
     }
@@ -209,14 +230,17 @@ class SQLite3
     public function busyTimeout(int $milliseconds): bool
     {
         if (!$this->isRemote) {
-            assert($this->local !== null);
-            return $this->local->busyTimeout($milliseconds);
+            return $this->requireLocal()->busyTimeout($milliseconds);
         }
         return true;
     }
 
     public static function escapeString(string $string): string
     {
+        $nul = strpos($string, "\0");
+        if ($nul !== false) {
+            $string = substr($string, 0, $nul);
+        }
         return str_replace("'", "''", $string);
     }
 
@@ -236,24 +260,38 @@ class SQLite3
         if (!$this->isRemote) {
             throw new Exception('serialize() on local SQLite3 requires backup() to file');
         }
-        assert($this->wire !== null);
-        return $this->wire->dumpDatabase();
+        return $this->wire()->dumpDatabase();
     }
 
     public function backup(SQLite3|\SQLite3|string $destination, string $sourceDatabase = 'main', string $destinationDatabase = 'main'): bool
     {
         if (is_string($destination)) {
             if ($this->isRemote) {
-                assert($this->wire !== null);
-                $this->wire->backup($destination);
+                $this->wire()->backup($destination);
                 return true;
             }
-            $dst = new \SQLite3($destination);
+            $local = $this->requireLocal();
+            $tmp = $destination . '.rustsql.' . getmypid() . '.' . bin2hex(random_bytes(8)) . '.tmp';
+            $moved = false;
             try {
-                assert($this->local !== null);
-                return $this->local->backup($dst, $sourceDatabase, $destinationDatabase);
+                $dst = new \SQLite3($tmp);
+                try {
+                    $ok = $local->backup($dst, $sourceDatabase, $destinationDatabase);
+                } finally {
+                    $dst->close();
+                }
+                if (!$ok) {
+                    return false;
+                }
+                if (!@rename($tmp, $destination)) {
+                    throw new Exception("Failed moving local backup file into place: {$destination}");
+                }
+                $moved = true;
+                return true;
             } finally {
-                $dst->close();
+                if (!$moved) {
+                    @unlink($tmp);
+                }
             }
         }
 
@@ -262,17 +300,17 @@ class SQLite3
             throw new Exception('backup() destination must be a local SQLite3 connection or file path');
         }
         if (!$this->isRemote) {
-            assert($this->local !== null);
-            return $this->local->backup($targetLocal, $sourceDatabase, $destinationDatabase);
+            return $this->requireLocal()->backup($targetLocal, $sourceDatabase, $destinationDatabase);
         }
 
-        assert($this->wire !== null);
+        $wire = $this->wire();
         $tmp = tempnam(sys_get_temp_dir(), 'rustsql_php_bk_');
         if ($tmp === false) {
             throw new Exception('Failed creating temporary backup file');
         }
+        @chmod($tmp, 0600);
         try {
-            $this->wire->backup($tmp);
+            $wire->backup($tmp);
             $src = new \SQLite3($tmp, self::OPEN_READONLY);
             try {
                 return $src->backup($targetLocal, 'main', $destinationDatabase);

@@ -74,7 +74,11 @@ pub fn compute_pk_rowid(values: &[SqlValue], pk_indices: &[usize]) -> i64 {
         match v {
             SqlValue::Null => {}
             SqlValue::Integer(x) => feed(&mut h, &x.to_le_bytes()),
-            SqlValue::Real(x) => feed(&mut h, &x.to_bits().to_le_bytes()),
+            SqlValue::Real(x) => {
+                // Normalize -0.0 to +0.0 to match SQLite primary key equality semantics
+                let norm = if *x == 0.0 { 0.0f64 } else { *x };
+                feed(&mut h, &norm.to_bits().to_le_bytes());
+            }
             SqlValue::Text(s) => {
                 feed(&mut h, &(s.len() as u32).to_le_bytes());
                 feed(&mut h, s.as_bytes());
@@ -235,6 +239,10 @@ impl ColumnarTable {
     ) -> Self {
         let (user_schema, olap_schema, storage_schema, column_affinities) =
             build_arrow_schemas(info);
+        let mut dirty_columns = HashSet::new();
+        for c in &info.collated_columns {
+            dirty_columns.insert(c.clone());
+        }
         let snap = TableSnapshot {
             table_name: info.name.clone(),
             has_rowid: info.has_rowid,
@@ -245,7 +253,7 @@ impl ColumnarTable {
             olap_schema,
             storage_schema,
             column_affinities,
-            dirty_columns: HashSet::new(),
+            dirty_columns,
             segments: Vec::new(),
             deltas: Vec::new(),
             next_seg_id: 1,
@@ -295,16 +303,36 @@ impl ColumnarTable {
             for entry in manifest.segments {
                 max_id = max_id.max(entry.seg_id.saturating_add(1));
                 let seg_path = dir.join(&entry.file_name);
-                if !seg_path.exists() {
+                // Verify segment file exists, is non-empty, and has a valid Parquet footer
+                // so a power-loss zero-byte file triggers a clean rebuild instead of runtime failures.
+                let valid_parquet = std::fs::File::open(&seg_path)
+                    .ok()
+                    .and_then(|f| {
+                        let len = f.metadata().ok()?.len();
+                        if len == 0 {
+                            return None;
+                        }
+                        datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(f).ok()
+                    })
+                    .is_some();
+                if !valid_parquet {
                     all_ok = false;
                     break;
                 }
-                let deleted = manifest
-                    .segment_deletes_hex
-                    .get(&entry.seg_id)
-                    .and_then(|hex| rustsql_common::auth::hex_decode(hex).ok())
-                    .and_then(|bytes| RoaringTreemap::deserialize_from(bytes.as_slice()).ok())
-                    .unwrap_or_default();
+                let deleted = match manifest.segment_deletes_hex.get(&entry.seg_id) {
+                    Some(hex) => {
+                        let Ok(bytes) = rustsql_common::auth::hex_decode(hex) else {
+                            all_ok = false;
+                            break;
+                        };
+                        let Ok(map) = RoaringTreemap::deserialize_from(bytes.as_slice()) else {
+                            all_ok = false;
+                            break;
+                        };
+                        map
+                    }
+                    None => RoaringTreemap::new(),
+                };
 
                 segments.push(Arc::new(SegmentEntry::new(
                     entry,
@@ -318,6 +346,10 @@ impl ColumnarTable {
             if all_ok {
                 let (user_schema, olap_schema, storage_schema, column_affinities) =
                     build_arrow_schemas(info);
+                let mut dirty_columns: HashSet<String> = manifest.dirty_columns.into_iter().collect();
+                for c in &info.collated_columns {
+                    dirty_columns.insert(c.clone());
+                }
                 let snap = TableSnapshot {
                     table_name: info.name.clone(),
                     has_rowid: info.has_rowid,
@@ -328,7 +360,7 @@ impl ColumnarTable {
                     olap_schema,
                     storage_schema,
                     column_affinities,
-                    dirty_columns: manifest.dirty_columns.into_iter().collect(),
+                    dirty_columns,
                     segments,
                     deltas: Vec::new(),
                     next_seg_id: max_id,
@@ -417,6 +449,9 @@ impl ColumnarTable {
                         compute_pk_rowid(values, &old.pk_col_indices)
                     };
                     if !final_inserts.contains_key(&eff_id) {
+                        // Defensively mark any pre-existing row with the same rowid as deleted
+                        // (guards INSERT OR REPLACE paths that overwrite without emitting Delete).
+                        deleted_old_rowids.insert(encode_rowid(eff_id));
                         insert_order.push(eff_id);
                     }
                     final_inserts.insert(eff_id, values.clone());
@@ -554,6 +589,10 @@ impl ColumnarTable {
         let (user_schema, olap_schema, storage_schema, column_affinities) =
             build_arrow_schemas(new_info);
 
+        let mut dirty_columns = old.dirty_columns.clone();
+        for c in &new_info.collated_columns {
+            dirty_columns.insert(c.clone());
+        }
         let next = TableSnapshot {
             table_name: old.table_name.clone(),
             has_rowid: new_info.has_rowid,
@@ -564,7 +603,7 @@ impl ColumnarTable {
             olap_schema,
             storage_schema,
             column_affinities,
-            dirty_columns: old.dirty_columns.clone(),
+            dirty_columns,
             segments: old.segments.clone(),
             deltas: old.deltas.clone(),
             next_seg_id: self.next_seg_id.load(Ordering::Acquire),
@@ -592,18 +631,26 @@ impl ColumnarTable {
     ) -> Result<()> {
         let _compact_guard = self.compact_lock.lock();
         let _guard = self.mutate_lock.lock();
+        let prev_snap = self.snapshot.load_full();
+        let prev_paths: HashSet<PathBuf> = prev_snap
+            .segments
+            .iter()
+            .map(|s| s.path.clone())
+            .collect();
         let (user_schema, olap_schema, storage_schema, column_affinities) =
             build_arrow_schemas(info);
 
         std::fs::create_dir_all(&self.dir)?;
 
-        // Collect all existing parquet files in dir to delete only AFTER new snapshot is live
-        let mut stale_files: Vec<PathBuf> = Vec::new();
+        // Collect orphan parquet files (not referenced by any live snapshot) to delete after swap
+        let mut orphan_files: Vec<PathBuf> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("parquet") {
-                    stale_files.push(p);
+                if p.extension().and_then(|s| s.to_str()) == Some("parquet")
+                    && !prev_paths.contains(&p)
+                {
+                    orphan_files.push(p);
                 }
             }
         }
@@ -630,7 +677,7 @@ impl ColumnarTable {
         let mut rows_iter = stmt.query([]).map_err(map_sqlite_err)?;
         let num_user_cols = info.columns.len();
 
-        let mut dirty_columns = HashSet::new();
+        let mut dirty_columns: HashSet<String> = info.collated_columns.iter().cloned().collect();
         let mut segments = Vec::new();
         let chunk_size = (self.cfg.flush_max_rows * 8).max(524_288);
         let mut buf: Vec<(i64, Vec<SqlValue>)> = Vec::with_capacity(chunk_size.min(524_288));
@@ -724,7 +771,13 @@ impl ColumnarTable {
         );
         self.snapshot.store(Arc::new(snap));
 
-        for p in stale_files {
+        // Defer unlinking previously live segments until all in-flight cold readers drop prev_snap
+        for seg in &prev_snap.segments {
+            if !new_paths.contains(&seg.path) {
+                seg.mark_for_deletion();
+            }
+        }
+        for p in orphan_files {
             if !new_paths.contains(&p) {
                 let _ = std::fs::remove_file(&p);
             }
@@ -774,6 +827,7 @@ impl ColumnarTable {
         }
 
         let mut new_segments = old.segments.clone();
+        let mut newly_written_path: Option<PathBuf> = None;
 
         if !live_batches.is_empty() {
             let combined = if live_batches.len() == 1 {
@@ -793,6 +847,7 @@ impl ColumnarTable {
                     &self.cfg.compression,
                 )?;
                 let seg_path = self.dir.join(&meta.file_name);
+                newly_written_path = Some(seg_path.clone());
                 new_segments.push(Arc::new(SegmentEntry::new(
                     meta,
                     seg_path,
@@ -823,7 +878,12 @@ impl ColumnarTable {
             columnar_ready: true,
             last_flush: Instant::now(),
         };
-        persist_manifest(&self.dir, &next)?;
+        if let Err(e) = persist_manifest(&self.dir, &next) {
+            if let Some(p) = newly_written_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
         self.snapshot.store(Arc::new(next));
         Ok(true)
     }
@@ -854,7 +914,6 @@ impl ColumnarTable {
             .iter()
             .map(|s| (s.meta.seg_id, Arc::clone(&s.deleted)))
             .collect();
-        let old_paths: Vec<PathBuf> = old.segments.iter().map(|s| s.path.clone()).collect();
 
         // Phase 1 (off mutate_lock): read live rows & write compacted Parquet segments
         let mut all_live = Vec::new();
@@ -958,15 +1017,19 @@ impl ColumnarTable {
                 columnar_ready: true,
                 last_flush: cur.last_flush,
             };
-            persist_manifest(&self.dir, &next)?;
+            if let Err(e) = persist_manifest(&self.dir, &next) {
+                for p in written_paths {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(e);
+            }
             self.snapshot.store(Arc::new(next));
         }
 
-        // Phase 3 (off mutate_lock): remove superseded segment files
-        for p in old_paths {
-            if let Err(e) = std::fs::remove_file(&p) {
-                warn!("failed to remove compacted segment {}: {e}", p.display());
-            }
+        // Phase 3 (off mutate_lock): defer unlinking superseded segments until all in-flight
+        // cold readers holding `old` drop their `Arc<SegmentEntry>`.
+        for seg in &old.segments {
+            seg.mark_for_deletion();
         }
         Ok(true)
     }
@@ -1000,8 +1063,14 @@ fn persist_manifest(dir: &Path, snap: &TableSnapshot) -> Result<()> {
     let final_path = dir.join("manifest.json");
     let json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| RustSqlError::Internal(format!("manifest json error: {e}")))?;
-    std::fs::write(&tmp_path, json)?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp_path, &final_path)?;
+    crate::columnar::segment::sync_dir_best_effort(dir);
     Ok(())
 }
 
@@ -1041,13 +1110,34 @@ fn build_storage_batch(
                 }
                 cols.push(Arc::new(b.finish()));
             }
-            ColumnAffinity::Real | ColumnAffinity::Numeric => {
+            ColumnAffinity::Real => {
                 let mut b = Float64Builder::with_capacity(n);
                 for (_, vals) in rows {
                     match vals.get(col_idx).unwrap_or(&SqlValue::Null) {
                         SqlValue::Null => b.append_null(),
                         SqlValue::Real(v) => b.append_value(*v),
                         SqlValue::Integer(v) => b.append_value(*v as f64),
+                        _ => {
+                            dirty_columns.insert(field_name.to_ascii_lowercase());
+                            b.append_null();
+                        }
+                    }
+                }
+                cols.push(Arc::new(b.finish()));
+            }
+            ColumnAffinity::Numeric => {
+                // SQLite NUMERIC affinity preserves exact 64-bit INTEGER storage class and
+                // precision (>2^53) rather than forcing Float64; mark dirty when integers appear
+                // so queries referencing this column fall back to SQLite with exact semantics.
+                let mut b = Float64Builder::with_capacity(n);
+                for (_, vals) in rows {
+                    match vals.get(col_idx).unwrap_or(&SqlValue::Null) {
+                        SqlValue::Null => b.append_null(),
+                        SqlValue::Real(v) => b.append_value(*v),
+                        SqlValue::Integer(v) => {
+                            dirty_columns.insert(field_name.to_ascii_lowercase());
+                            b.append_value(*v as f64);
+                        }
                         _ => {
                             dirty_columns.insert(field_name.to_ascii_lowercase());
                             b.append_null();

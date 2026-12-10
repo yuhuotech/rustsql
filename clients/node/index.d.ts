@@ -1,4 +1,5 @@
 export type SqlValue = null | number | bigint | string | Buffer;
+export type SqlParam = SqlValue | undefined | boolean | Uint8Array | ArrayBufferView;
 export type EngineKind = "SQLITE" | "OLAP";
 export type EngineHint = "auto" | "olap" | "sqlite";
 
@@ -19,6 +20,7 @@ export interface QueryResult {
 export class RustSqlError extends Error {
   readonly code: number;
   readonly sqliteCode: number;
+  constructor(message: string, code?: number, sqliteCode?: number);
 }
 
 export class SqliteError extends Error {
@@ -30,7 +32,7 @@ export class SqliteError extends Error {
 export class PreparedStatement {
   readonly stmtId: number;
   readonly paramCount: number;
-  execute(params?: SqlValue[] | Record<string, SqlValue>, engine?: EngineHint): Promise<QueryResult>;
+  execute(params?: SqlParam[] | Record<string, SqlParam>, engine?: EngineHint): Promise<QueryResult>;
   close(): Promise<void>;
 }
 
@@ -39,8 +41,8 @@ export class RustSqlClient {
   readonly database: string;
   static connect(dsn: string): Promise<RustSqlClient>;
   ping(): Promise<void>;
-  query(sql: string, params?: SqlValue[] | Record<string, SqlValue>, engine?: EngineHint): Promise<QueryResult>;
-  exec(sql: string, params?: SqlValue[] | Record<string, SqlValue>): Promise<QueryResult>;
+  query(sql: string, params?: SqlParam[] | Record<string, SqlParam>, engine?: EngineHint): Promise<QueryResult>;
+  exec(sql: string, params?: SqlParam[] | Record<string, SqlParam>): Promise<QueryResult>;
   prepare(sql: string): Promise<PreparedStatement>;
   useDatabase(database: string): Promise<void>;
   serialize(): Promise<Buffer>;
@@ -164,6 +166,8 @@ interface BaseDatabaseMethods {
   readonly isOpen: boolean;
   readonly inTransaction: boolean;
   readonly isTransaction: boolean;
+  readonly sessionId?: bigint;
+  readonly database?: string;
   readonly limits: SQLiteLimits;
 
   location(dbName?: string): string | null;
@@ -216,6 +220,8 @@ export class DatabaseSync implements BaseDatabaseMethods {
   readonly isOpen: boolean;
   readonly inTransaction: boolean;
   readonly isTransaction: boolean;
+  readonly sessionId?: bigint;
+  readonly database?: string;
   readonly limits: SQLiteLimits;
 
   constructor(location?: string, options?: DatabaseOptions);

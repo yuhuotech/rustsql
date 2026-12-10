@@ -1,10 +1,103 @@
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
 use rusqlite::types::{ToSqlOutput, Value as RusqliteValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, ToSql};
 use rustsql_common::{
     ColumnMeta, EngineKind, QueryParams, QueryResult, Result, RustSqlError, SqlValue, SqliteConfig,
 };
+use std::cell::Cell;
 use std::path::Path;
 use std::time::Instant;
+
+thread_local! {
+    /// Internal guard allowing engine-owned maintenance code to create/update `_rustsql_meta`.
+    static ALLOW_INTERNAL_META: Cell<bool> = const { Cell::new(false) };
+    /// Internal guard set only while executing a validated plain `VACUUM` (never `VACUUM INTO`).
+    static ALLOW_INTERNAL_VACUUM: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run a closure with temporary permission to modify internal `_rustsql_*` metadata tables.
+pub fn with_internal_meta_access<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ALLOW_INTERNAL_META.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ALLOW_INTERNAL_META.with(|c| {
+        let old = c.get();
+        c.set(true);
+        old
+    });
+    let _reset = Reset(prev);
+    f()
+}
+
+fn with_internal_vacuum_access<T>(conn: &Connection, f: impl FnOnce() -> T) -> T {
+    struct VacuumGuard<'a> {
+        conn: &'a Connection,
+        prev_flag: bool,
+    }
+    impl Drop for VacuumGuard<'_> {
+        fn drop(&mut self) {
+            ALLOW_INTERNAL_VACUUM.with(|c| c.set(self.prev_flag));
+            let _ = self.conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+        }
+    }
+    let prev_flag = ALLOW_INTERNAL_VACUUM.with(|c| {
+        let old = c.get();
+        c.set(true);
+        old
+    });
+    let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1);
+    let _guard = VacuumGuard { conn, prev_flag };
+    f()
+}
+
+/// Returns true iff `sql` is a plain `VACUUM` or `VACUUM main` (no `INTO` target).
+fn is_plain_vacuum_statement(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut tokens: Vec<String> = Vec::new();
+    while i < n {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b';' {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let s = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(sql[s..i].to_ascii_uppercase());
+            if tokens.len() > 2 {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    matches!(tokens.len(), 1 if tokens[0] == "VACUUM")
+        || matches!(tokens.len(), 2 if tokens[0] == "VACUUM" && tokens[1] == "MAIN")
+}
 
 pub fn map_sqlite_err(err: rusqlite::Error) -> RustSqlError {
     match &err {
@@ -49,9 +142,142 @@ pub fn open_sqlite_conn(path: &Path, cfg: &SqliteConfig, read_only: bool) -> Res
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
-    let conn = Connection::open_with_flags(path, flags).map_err(map_sqlite_err)?;
+    let mut conn = Connection::open_with_flags(path, flags).map_err(map_sqlite_err)?;
     apply_pragmas(&conn, cfg, read_only)?;
+    harden_sqlite_conn(&mut conn, read_only)?;
     Ok(conn)
+}
+
+/// Harden any engine SQLite connection against cross-DB `ATTACH`/`DETACH`, `VACUUM INTO`,
+/// user tampering with internal `_rustsql_*` metadata tables, and reader-pool PRAGMA mutations.
+pub fn harden_sqlite_conn(conn: &mut Connection, read_only: bool) -> Result<()> {
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
+        .map_err(map_sqlite_err)?;
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        match ctx.action {
+            AuthAction::Attach { filename } => {
+                if !read_only && ALLOW_INTERNAL_VACUUM.with(|c| c.get()) && filename.is_empty() {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            AuthAction::Detach { database_name } => {
+                if !read_only
+                    && ALLOW_INTERNAL_VACUUM.with(|c| c.get())
+                    && database_name.eq_ignore_ascii_case("vacuum_db")
+                {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            AuthAction::Insert { table_name }
+            | AuthAction::Delete { table_name }
+            | AuthAction::CreateTable { table_name }
+            | AuthAction::DropTable { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::AlterTable { table_name, .. }
+                if table_name.to_ascii_lowercase().starts_with("_rustsql_") =>
+            {
+                if ALLOW_INTERNAL_META.with(|c| c.get())
+                    || (!read_only && ALLOW_INTERNAL_VACUUM.with(|c| c.get()))
+                {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } if read_only => {
+                let lower = pragma_name.to_ascii_lowercase();
+                if pragma_value.is_some() {
+                    if is_introspection_pragma_name(&lower) {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                } else if is_introspection_pragma_name(&lower)
+                    || is_read_setting_pragma_name(&lower)
+                {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            _ => Authorization::Allow,
+        }
+    }))
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+/// Lock down an ephemeral in-memory SQLite connection (such as MySQL virtual `information_schema`)
+/// so arbitrary client queries can strictly only perform read-only `SELECT` operations.
+pub fn install_strict_readonly_authorizer(conn: &mut Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(map_sqlite_err)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
+        .map_err(map_sqlite_err)?;
+    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Select
+        | AuthAction::Read { .. }
+        | AuthAction::Function { .. }
+        | AuthAction::Recursive => Authorization::Allow,
+        _ => Authorization::Deny,
+    }))
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+pub fn is_introspection_pragma_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "table_info"
+            | "table_xinfo"
+            | "table_list"
+            | "index_list"
+            | "index_info"
+            | "index_xinfo"
+            | "foreign_key_list"
+            | "database_list"
+            | "compile_options"
+            | "collation_list"
+            | "function_list"
+            | "module_list"
+            | "pragma_list"
+            | "integrity_check"
+            | "quick_check"
+            | "foreign_key_check"
+    )
+}
+
+pub fn is_read_setting_pragma_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "journal_mode"
+            | "synchronous"
+            | "foreign_keys"
+            | "cache_size"
+            | "page_size"
+            | "page_count"
+            | "freelist_count"
+            | "schema_version"
+            | "user_version"
+            | "application_id"
+            | "encoding"
+            | "busy_timeout"
+            | "query_only"
+            | "temp_store"
+            | "mmap_size"
+            | "wal_autocheckpoint"
+            | "max_page_count"
+            | "auto_vacuum"
+            | "data_version"
+            | "read_uncommitted"
+    )
 }
 
 pub fn apply_pragmas(conn: &Connection, cfg: &SqliteConfig, read_only: bool) -> Result<()> {
@@ -103,7 +329,27 @@ pub fn execute_on_conn(
     // Multi-statement batch without params (e.g. migration script or semicolon-separated DDL)
     if params.is_empty() && has_multiple_statements(trimmed) {
         let before = conn.total_changes();
-        conn.execute_batch(trimmed).map_err(map_sqlite_err)?;
+        for piece in split_sql_statements(trimmed) {
+            if is_plain_vacuum_statement(piece) {
+                with_internal_vacuum_access(conn, || conn.execute_batch(piece))
+                    .map_err(map_sqlite_err)?;
+            } else {
+                conn.execute_batch(piece).map_err(map_sqlite_err)?;
+            }
+        }
+        let rows_affected = conn.total_changes().saturating_sub(before);
+        return Ok(QueryResult::Exec {
+            rows_affected,
+            last_insert_rowid: conn.last_insert_rowid(),
+            engine: EngineKind::Sqlite,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        });
+    }
+
+    if params.is_empty() && is_plain_vacuum_statement(trimmed) {
+        let before = conn.total_changes();
+        with_internal_vacuum_access(conn, || conn.execute_batch(trimmed))
+            .map_err(map_sqlite_err)?;
         let rows_affected = conn.total_changes().saturating_sub(before);
         return Ok(QueryResult::Exec {
             rows_affected,
@@ -174,9 +420,11 @@ fn query_rows_with_params(
             }
         }
         QueryParams::Named(pairs) => {
+            // Only bind named parameters that are actually referenced in the prepared SQL
+            // (matches native SQLite / Python sqlite3 dict-binding semantics).
             let normalized: Vec<(String, SqlParamRef<'_>)> = pairs
                 .iter()
-                .map(|(k, v)| (resolve_named_param_key(stmt, k), SqlParamRef(v)))
+                .filter_map(|(k, v)| resolve_named_param_key(stmt, k).map(|rk| (rk, SqlParamRef(v))))
                 .collect();
             let named_refs: Vec<(&str, &dyn ToSql)> = normalized
                 .iter()
@@ -202,7 +450,7 @@ fn exec_with_params(stmt: &mut rusqlite::Statement<'_>, params: &QueryParams) ->
         QueryParams::Named(pairs) => {
             let normalized: Vec<(String, SqlParamRef<'_>)> = pairs
                 .iter()
-                .map(|(k, v)| (resolve_named_param_key(stmt, k), SqlParamRef(v)))
+                .filter_map(|(k, v)| resolve_named_param_key(stmt, k).map(|rk| (rk, SqlParamRef(v))))
                 .collect();
             let named_refs: Vec<(&str, &dyn ToSql)> = normalized
                 .iter()
@@ -213,18 +461,23 @@ fn exec_with_params(stmt: &mut rusqlite::Statement<'_>, params: &QueryParams) ->
     }
 }
 
-/// Resolve a named parameter key against the prepared statement so bare keys match `:k`, `@k`, or `$k`.
-fn resolve_named_param_key(stmt: &rusqlite::Statement<'_>, key: &str) -> String {
+/// Resolve a named parameter key against the prepared statement so bare keys match `:k`, `@k`, or `$k`,
+/// returning `None` for unreferenced extra keys (matching native SQLite / Python sqlite3 behavior).
+fn resolve_named_param_key(stmt: &rusqlite::Statement<'_>, key: &str) -> Option<String> {
     if key.starts_with(':') || key.starts_with('@') || key.starts_with('$') {
-        return key.to_string();
+        return if matches!(stmt.parameter_index(key), Ok(Some(_))) {
+            Some(key.to_string())
+        } else {
+            None
+        };
     }
     for prefix in [':', '@', '$'] {
         let candidate = format!("{prefix}{key}");
         if matches!(stmt.parameter_index(&candidate), Ok(Some(_))) {
-            return candidate;
+            return Some(candidate);
         }
     }
-    format!(":{key}")
+    None
 }
 
 fn extract_row(row: &rusqlite::Row<'_>, col_count: usize) -> Result<Vec<SqlValue>> {
@@ -250,8 +503,8 @@ pub fn strip_leading_comments(mut sql: &str) -> &str {
     }
 }
 
-/// Split SQL text into individual non-empty statements outside quotes (`'`, `"`, `` ` ``, `[...]`)
-/// and SQL comments (`--`, `/* ... */`).
+/// Split SQL text into individual non-empty statements outside quotes (`'`, `"`, `` ` ``, `[...]`),
+/// SQL comments (`--`, `/* ... */`), and SQLite `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... END` bodies.
 pub fn split_sql_statements(sql: &str) -> Vec<&str> {
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
@@ -263,6 +516,12 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
     let mut in_bracket = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+
+    // Trigger block tracking: CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... (CASE ... END)* ... END;
+    let mut stmt_words: Vec<String> = Vec::new();
+    let mut is_trigger_stmt = false;
+    let mut in_trigger_body = false;
+    let mut case_depth = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -353,12 +612,53 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
-        if b == b';' {
+
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let w_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = sql[w_start..i].to_ascii_uppercase();
+            if stmt_words.len() < 4 {
+                stmt_words.push(word.clone());
+                if !is_trigger_stmt {
+                    is_trigger_stmt = matches!(
+                        stmt_words.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice(),
+                        ["CREATE", "TRIGGER", ..]
+                            | ["CREATE", "TEMP", "TRIGGER", ..]
+                            | ["CREATE", "TEMPORARY", "TRIGGER", ..]
+                    );
+                }
+            }
+            if is_trigger_stmt {
+                if !in_trigger_body && word == "BEGIN" {
+                    in_trigger_body = true;
+                    case_depth = 0;
+                } else if in_trigger_body {
+                    if word == "CASE" {
+                        case_depth += 1;
+                    } else if word == "END" {
+                        if case_depth > 0 {
+                            case_depth -= 1;
+                        } else {
+                            in_trigger_body = false;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if b == b';' && !in_trigger_body {
             let part = strip_leading_comments(&sql[start..i]).trim();
             if !part.is_empty() {
                 out.push(part);
             }
             start = i + 1;
+            stmt_words.clear();
+            is_trigger_stmt = false;
+            in_trigger_body = false;
+            case_depth = 0;
         }
         i += 1;
     }
@@ -405,6 +705,9 @@ pub struct TableSchemaInfo {
     pub has_rowid: bool,
     pub rootpage: i64,
     pub columns: Vec<TableColumnInfo>,
+    /// Lowercase column names declared with non-BINARY SQLite `COLLATE` (e.g. `NOCASE`, `RTRIM`),
+    /// which must stay marked dirty so OLAP routes queries referencing them back to SQLite.
+    pub collated_columns: Vec<String>,
     pub create_sql: String,
 }
 
@@ -427,8 +730,64 @@ impl TableSchemaInfo {
             s.push_str(&c.pk.to_string());
             s.push(';');
         }
+        if !self.collated_columns.is_empty() {
+            s.push_str("collate=");
+            s.push_str(&self.collated_columns.join(","));
+            s.push(';');
+        }
         s
     }
+}
+
+fn is_virtual_table_ddl(create_sql: &str) -> bool {
+    let clean = strip_leading_comments(create_sql);
+    let mut iter = clean.split_whitespace();
+    matches!(
+        (iter.next(), iter.next(), iter.next()),
+        (Some(a), Some(b), Some(c))
+            if a.eq_ignore_ascii_case("CREATE")
+                && b.eq_ignore_ascii_case("VIRTUAL")
+                && c.eq_ignore_ascii_case("TABLE")
+    )
+}
+
+/// Inspect a `CREATE TABLE` statement to find columns declaring non-BINARY `COLLATE` (e.g. `NOCASE`, `RTRIM`).
+fn detect_non_binary_collated_columns(create_sql: &str, columns: &[TableColumnInfo]) -> Vec<String> {
+    if !create_sql.to_ascii_uppercase().contains("COLLATE") {
+        return Vec::new();
+    }
+    let dialect = datafusion::sql::sqlparser::dialect::SQLiteDialect {};
+    if let Ok(stmts) = datafusion::sql::sqlparser::parser::Parser::parse_sql(&dialect, create_sql)
+        && let Some(datafusion::sql::sqlparser::ast::Statement::CreateTable(ct)) = stmts.first()
+    {
+        let mut out = Vec::new();
+        for col in &ct.columns {
+            let has_non_binary = col.options.iter().any(|opt| {
+                if let datafusion::sql::sqlparser::ast::ColumnOption::Collation(coll) = &opt.option {
+                    let name = coll
+                        .0
+                        .last()
+                        .map(|p| p.to_string().trim_matches(['"', '`', '[', ']']).to_string())
+                        .unwrap_or_default();
+                    !name.eq_ignore_ascii_case("BINARY")
+                } else {
+                    false
+                }
+            });
+            if has_non_binary {
+                out.push(col.name.value.to_ascii_lowercase());
+            }
+        }
+        out.sort();
+        out.dedup();
+        return out;
+    }
+    // Conservative fallback if CREATE TABLE failed to parse but mentions COLLATE:
+    // mark all TEXT columns collated so OLAP falls back safely to SQLite.
+    columns
+        .iter()
+        .map(|c| c.name.to_ascii_lowercase())
+        .collect()
 }
 
 pub fn introspect_user_tables(conn: &Connection) -> Result<Vec<TableSchemaInfo>> {
@@ -455,48 +814,67 @@ pub fn introspect_user_tables(conn: &Connection) -> Result<Vec<TableSchemaInfo>>
     let mut tables = Vec::new();
     for item in rows {
         let (name, create_sql, rootpage) = item.map_err(map_sqlite_err)?;
-        // Skip virtual tables
-        if create_sql
-            .trim_start()
-            .to_ascii_uppercase()
-            .starts_with("CREATE VIRTUAL TABLE")
-        {
+        // Skip virtual tables (even with extra spaces or leading SQL comments)
+        if is_virtual_table_ddl(&create_sql) {
+            continue;
+        }
+        let (columns, has_generated) = introspect_table_columns_xinfo(conn, &name)?;
+        // Exclude tables with VIRTUAL/STORED generated columns from columnar mirroring so
+        // preupdate_hook column indices and SELECT * remain 100% faithful via SQLite.
+        if has_generated {
             continue;
         }
         let has_rowid = table_has_rowid(conn, &name);
-        let columns = introspect_table_columns(conn, &name)?;
+        let collated_columns = detect_non_binary_collated_columns(&create_sql, &columns);
         tables.push(TableSchemaInfo {
             name,
             has_rowid,
             rootpage,
             columns,
+            collated_columns,
             create_sql,
         });
     }
     Ok(tables)
 }
 
-pub fn introspect_table_columns(conn: &Connection, table: &str) -> Result<Vec<TableColumnInfo>> {
+fn introspect_table_columns_xinfo(
+    conn: &Connection,
+    table: &str,
+) -> Result<(Vec<TableColumnInfo>, bool)> {
     let escaped = table.replace('"', "\"\"");
     let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info(\"{escaped}\")"))
+        .prepare(&format!("PRAGMA table_xinfo(\"{escaped}\")"))
         .map_err(map_sqlite_err)?;
     let rows = stmt
         .query_map([], |row| {
-            Ok(TableColumnInfo {
-                cid: row.get(0)?,
-                name: row.get(1)?,
-                decl_type: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                not_null: row.get::<_, i32>(3)? != 0,
-                default_value: row.get(4)?,
-                pk: row.get(5)?,
-            })
+            Ok((
+                TableColumnInfo {
+                    cid: row.get(0)?,
+                    name: row.get(1)?,
+                    decl_type: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    not_null: row.get::<_, i32>(3)? != 0,
+                    default_value: row.get(4)?,
+                    pk: row.get(5)?,
+                },
+                row.get::<_, i32>(6)?, // hidden: 0=normal, 1=hidden, 2=virtual generated, 3=stored generated
+            ))
         })
         .map_err(map_sqlite_err)?;
 
     let mut cols = Vec::new();
+    let mut has_generated = false;
     for r in rows {
-        cols.push(r.map_err(map_sqlite_err)?);
+        let (col, hidden) = r.map_err(map_sqlite_err)?;
+        if hidden == 2 || hidden == 3 {
+            has_generated = true;
+        } else if hidden == 0 {
+            cols.push(col);
+        }
     }
-    Ok(cols)
+    Ok((cols, has_generated))
+}
+
+pub fn introspect_table_columns(conn: &Connection, table: &str) -> Result<Vec<TableColumnInfo>> {
+    Ok(introspect_table_columns_xinfo(conn, table)?.0)
 }

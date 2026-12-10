@@ -127,10 +127,14 @@ func OpenConnector(dsn string) (*Connector, error) {
 	}, nil
 }
 
-// WithTLSConfig returns a shallow copy of the Connector using a custom *tls.Config.
+// WithTLSConfig returns a shallow copy of the Connector using a cloned custom *tls.Config.
 func (c *Connector) WithTLSConfig(tlsCfg *tls.Config) *Connector {
 	cp := *c
-	cp.tlsConfig = tlsCfg
+	if tlsCfg != nil {
+		cp.tlsConfig = tlsCfg.Clone()
+	} else {
+		cp.tlsConfig = nil
+	}
 	return &cp
 }
 
@@ -169,6 +173,11 @@ func parseDSN(raw string) (*dsnConfig, error) {
 	port := u.Port()
 	if port == "" {
 		port = "6330"
+	} else {
+		pv, perr := strconv.Atoi(port)
+		if perr != nil || pv < 1 || pv > 65535 {
+			return nil, fmt.Errorf("rustsql: invalid port %q", port)
+		}
 	}
 	user := "root"
 	password := ""
@@ -180,9 +189,13 @@ func parseDSN(raw string) (*dsnConfig, error) {
 			password = p
 		}
 	}
-	db := strings.TrimPrefix(u.Path, "/")
-	if idx := strings.IndexByte(db, '/'); idx >= 0 {
-		db = db[:idx]
+	escapedPath := strings.TrimPrefix(u.EscapedPath(), "/")
+	if idx := strings.IndexByte(escapedPath, '/'); idx >= 0 {
+		escapedPath = escapedPath[:idx]
+	}
+	db, uerr := url.PathUnescape(escapedPath)
+	if uerr != nil {
+		return nil, fmt.Errorf("rustsql: invalid database path: %w", uerr)
 	}
 	if db == "" {
 		db = "default"
@@ -212,8 +225,10 @@ func parseDSN(raw string) (*dsnConfig, error) {
 	switch tlsMode {
 	case "", "off", "false", "0":
 		tlsMode = "off"
-	case "require", "on", "true", "1", "prefer":
+	case "require", "on", "true", "1":
 		tlsMode = "require"
+	case "prefer":
+		tlsMode = "prefer"
 	case "insecure":
 		tlsMode = "insecure"
 	default:
@@ -238,18 +253,22 @@ func parseDSN(raw string) (*dsnConfig, error) {
 // Callers using database/sql can access extended methods (Serialize, Backup,
 // UseDatabase, LastEngine) via sql.Conn.Raw().
 type Conn struct {
-	raw           net.Conn
-	br            *bufio.Reader
-	bw            *bufio.Writer
-	sessionID     uint64
-	initialDB     string
-	database      string
-	engineHint    byte
-	inTx          bool
-	closed        bool
-	bad           bool
-	lastEngine    byte
-	lastElapsedUs uint64
+	raw            net.Conn
+	br             *bufio.Reader
+	bw             *bufio.Writer
+	sessionID      uint64
+	initialDB      string
+	database       string
+	engineHint     byte
+	defaultTimeout time.Duration
+	inTx           bool
+	explicitTx     bool
+	savepointDepth int
+	readOnlyTx     bool
+	closed         bool
+	bad            bool
+	lastEngine     byte
+	lastElapsedUs  uint64
 }
 
 // Connect establishes an authenticated connection using `rustsql://...`.
@@ -275,9 +294,14 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 	var nc net.Conn
 	var err error
 
-	if customTLS != nil || cfg.tlsMode == "require" || cfg.tlsMode == "insecure" {
-		tlsCfg := customTLS
-		if tlsCfg == nil {
+	if customTLS != nil || cfg.tlsMode == "require" || cfg.tlsMode == "insecure" || cfg.tlsMode == "prefer" {
+		var tlsCfg *tls.Config
+		if customTLS != nil {
+			tlsCfg = customTLS.Clone()
+			if tlsCfg.ServerName == "" {
+				tlsCfg.ServerName = cfg.host
+			}
+		} else {
 			tlsCfg = &tls.Config{
 				ServerName:         cfg.host,
 				InsecureSkipVerify: cfg.tlsMode == "insecure",
@@ -297,6 +321,9 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 		}
 		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
 		nc, err = tlsDialer.DialContext(ctx, "tcp", cfg.addr)
+		if err != nil && cfg.tlsMode == "prefer" && customTLS == nil {
+			nc, err = dialer.DialContext(ctx, "tcp", cfg.addr)
+		}
 	} else {
 		nc, err = dialer.DialContext(ctx, "tcp", cfg.addr)
 	}
@@ -307,10 +334,11 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 		_ = tc.SetNoDelay(true)
 	}
 	c := &Conn{
-		raw:        nc,
-		br:         bufio.NewReaderSize(nc, 64*1024),
-		bw:         bufio.NewWriterSize(nc, 64*1024),
-		engineHint: cfg.engineHint,
+		raw:            nc,
+		br:             bufio.NewReaderSize(nc, 64*1024),
+		bw:             bufio.NewWriterSize(nc, 64*1024),
+		engineHint:     cfg.engineHint,
+		defaultTimeout: cfg.timeout,
 	}
 
 	err = c.withContext(ctx, func() error {
@@ -330,7 +358,7 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 			return err
 		}
 		if mt == msgError {
-			return decodeError(payload)
+			return c.decodeError(payload)
 		}
 		if mt != msgAuthChall || len(payload) < 32 {
 			return fmt.Errorf("rustsql: unexpected handshake response 0x%02x", mt)
@@ -351,7 +379,7 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 			return err
 		}
 		if mt == msgError {
-			return decodeError(payload)
+			return c.decodeError(payload)
 		}
 		if mt != msgAuthOk || len(payload) < 8 {
 			return fmt.Errorf("rustsql: auth failed (msg 0x%02x)", mt)
@@ -408,12 +436,16 @@ func (c *Conn) ResetSession(ctx context.Context) error {
 		return driver.ErrBadConn
 	}
 	if c.inTx {
+		c.readOnlyTx = false
 		if _, err := c.execInternal(ctx, "ROLLBACK", nil); err != nil {
 			c.bad = true
 			return driver.ErrBadConn
 		}
 		c.inTx = false
+		c.explicitTx = false
+		c.savepointDepth = 0
 	}
+	c.readOnlyTx = false
 	if c.initialDB != "" && c.database != c.initialDB {
 		if err := c.UseDatabase(ctx, c.initialDB); err != nil {
 			c.bad = true
@@ -437,7 +469,7 @@ func (c *Conn) Ping(ctx context.Context) error {
 			return driver.ErrBadConn
 		}
 		if mt == msgError {
-			return decodeError(payload)
+			return c.decodeError(payload)
 		}
 		if mt != msgPong {
 			c.bad = true
@@ -462,7 +494,7 @@ func (c *Conn) UseDatabase(ctx context.Context, database string) error {
 			return err
 		}
 		if mt == msgError {
-			return decodeError(payload)
+			return c.decodeError(payload)
 		}
 		if mt != msgAuthOk || len(payload) < 8 {
 			c.bad = true
@@ -495,7 +527,7 @@ func (c *Conn) Serialize(ctx context.Context) ([]byte, error) {
 				return err
 			}
 			if mt == msgError {
-				return decodeError(payload)
+				return c.decodeError(payload)
 			}
 			if mt != msgDumpChunk {
 				c.bad = true
@@ -540,7 +572,7 @@ func (c *Conn) Backup(ctx context.Context, destPath string) error {
 				return err
 			}
 			if mt == msgError {
-				return decodeError(payload)
+				return c.decodeError(payload)
 			}
 			if mt != msgDumpChunk {
 				c.bad = true
@@ -605,6 +637,8 @@ func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		return nil, err
 	}
 	c.inTx = true
+	c.explicitTx = true
+	c.readOnlyTx = opts.ReadOnly
 	return &tx{conn: c}, nil
 }
 
@@ -628,15 +662,19 @@ func (c *Conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 			return err
 		}
 		if mt == msgError {
-			return decodeError(resp)
+			return c.decodeError(resp)
 		}
 		if mt != msgPrepareOk || len(resp) < 8 {
 			c.bad = true
 			return fmt.Errorf("rustsql: unexpected prepare reply 0x%02x", mt)
 		}
 		stmtID := binary.BigEndian.Uint32(resp[0:4])
-		paramCount := int(binary.BigEndian.Uint32(resp[4:8]))
-		st = &stmt{conn: c, id: stmtID, numInput: paramCount}
+		paramCountU := binary.BigEndian.Uint32(resp[4:8])
+		if uint64(paramCountU) > uint64(math.MaxInt) {
+			c.bad = true
+			return fmt.Errorf("rustsql: parameter count %d overflows int", paramCountU)
+		}
+		st = &stmt{conn: c, id: stmtID, numInput: int(paramCountU), query: query}
 		return nil
 	})
 	if err != nil {
@@ -675,6 +713,11 @@ func checkNamedValue(nv *driver.NamedValue) error {
 		return nil
 	}
 	if valuer, ok := nv.Value.(driver.Valuer); ok {
+		// Guard against typed-nil pointers implementing driver.Valuer (which would panic on deref).
+		if rv := reflect.ValueOf(nv.Value); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			nv.Value = nil
+			return nil
+		}
 		v, err := valuer.Value()
 		if err != nil {
 			return err
@@ -763,6 +806,9 @@ func (c *Conn) sendQuery(ctx context.Context, query string, args []driver.NamedV
 	if c.closed || c.bad {
 		return nil, driver.ErrBadConn
 	}
+	if c.readOnlyTx && !isReadOnlyTxSQL(query) {
+		return nil, errors.New("rustsql: cannot execute write statement inside read-only transaction")
+	}
 	var payload []byte
 	payload = append(payload, c.engineHint)
 	payload = appendStr(payload, query)
@@ -788,11 +834,13 @@ func (c *Conn) sendQuery(ctx context.Context, query string, args []driver.NamedV
 	}
 	c.lastEngine = res.engine
 	c.lastElapsedUs = res.elapsedUs
+	c.updateTxState(query)
 	return res, nil
 }
 
 func (c *Conn) readResult() (*rawResult, error) {
 	res := &rawResult{}
+	seenHeader := false
 	for {
 		mt, _, payload, err := c.readFrame()
 		if err != nil {
@@ -830,7 +878,12 @@ func (c *Conn) readResult() (*rawResult, error) {
 				res.columns[i] = name
 				res.declTypes[i] = decl
 			}
+			seenHeader = true
 		case msgRowChunk:
+			if !seenHeader {
+				c.bad = true
+				return nil, errors.New("rustsql: received RowChunk before ResultHeader")
+			}
 			if len(payload) < 8 {
 				c.bad = true
 				return nil, errors.New("rustsql: malformed RowChunk")
@@ -838,9 +891,9 @@ func (c *Conn) readResult() (*rawResult, error) {
 			rowCountU := uint64(binary.BigEndian.Uint32(payload[0:4]))
 			colCountU := uint64(binary.BigEndian.Uint32(payload[4:8]))
 			remaining := uint64(len(payload) - 8)
-			if rowCountU > 0 && (colCountU == 0 || rowCountU > remaining/colCountU) {
+			if rowCountU > 0 && (colCountU == 0 || colCountU != uint64(len(res.columns)) || rowCountU > remaining/colCountU) {
 				c.bad = true
-				return nil, fmt.Errorf("rustsql: invalid RowChunk dims %dx%d", rowCountU, colCountU)
+				return nil, fmt.Errorf("rustsql: invalid RowChunk dims %dx%d (expected cols=%d)", rowCountU, colCountU, len(res.columns))
 			}
 			rowCount := int(rowCountU)
 			colCount := int(colCountU)
@@ -869,7 +922,7 @@ func (c *Conn) readResult() (*rawResult, error) {
 			res.elapsedUs = binary.BigEndian.Uint64(payload[25:33])
 			return res, nil
 		case msgError:
-			return nil, decodeError(payload)
+			return nil, c.decodeError(payload)
 		default:
 			c.bad = true
 			return nil, fmt.Errorf("rustsql: unexpected result message 0x%02x", mt)
@@ -879,12 +932,18 @@ func (c *Conn) readResult() (*rawResult, error) {
 
 func (c *Conn) withContext(ctx context.Context, fn func() error) error {
 	if ctx == nil {
-		return fn()
+		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if dl, ok := ctx.Deadline(); ok {
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && c.defaultTimeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, c.defaultTimeout)
+		defer cancel()
+	}
+	dl, hasDeadline := ctx.Deadline()
+	if hasDeadline {
 		_ = c.raw.SetDeadline(dl)
 	}
 	var done, stopped chan struct{}
@@ -910,9 +969,21 @@ func (c *Conn) withContext(ctx context.Context, fn func() error) error {
 	// Always clear any deadline set by either ctx.Deadline or the cancel goroutine
 	_ = c.raw.SetDeadline(time.Time{})
 
-	if err != nil && ctx.Err() != nil {
-		c.bad = true
-		return ctx.Err()
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			c.bad = true
+			_ = c.raw.Close()
+			return cerr
+		}
+		// Resolve netpoll vs context.timerCtx race where the socket deadline fires right before ctx.Err() updates
+		if hasDeadline {
+			var ne net.Error
+			if errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+				c.bad = true
+				_ = c.raw.Close()
+				return context.DeadlineExceeded
+			}
+		}
 	}
 	return err
 }
@@ -926,9 +997,12 @@ func (t *tx) Commit() error {
 	if t.done {
 		return sql.ErrTxDone
 	}
+	t.conn.readOnlyTx = false
 	_, err := t.conn.execInternal(context.Background(), "COMMIT", nil)
 	t.done = true
 	t.conn.inTx = false
+	t.conn.explicitTx = false
+	t.conn.savepointDepth = 0
 	if err != nil {
 		t.conn.bad = true
 	}
@@ -939,9 +1013,12 @@ func (t *tx) Rollback() error {
 	if t.done {
 		return sql.ErrTxDone
 	}
+	t.conn.readOnlyTx = false
 	_, err := t.conn.execInternal(context.Background(), "ROLLBACK", nil)
 	t.done = true
 	t.conn.inTx = false
+	t.conn.explicitTx = false
+	t.conn.savepointDepth = 0
 	if err != nil {
 		t.conn.bad = true
 	}
@@ -952,6 +1029,7 @@ type stmt struct {
 	conn     *Conn
 	id       uint32
 	numInput int
+	query    string
 	closed   bool
 }
 
@@ -1008,6 +1086,9 @@ func (s *stmt) execute(ctx context.Context, args []driver.NamedValue) (*rawResul
 	if s.conn.closed || s.conn.bad {
 		return nil, driver.ErrBadConn
 	}
+	if s.conn.readOnlyTx && !isReadOnlyTxSQL(s.query) {
+		return nil, errors.New("rustsql: cannot execute write statement inside read-only transaction")
+	}
 	var payload []byte
 	payload = binary.BigEndian.AppendUint32(payload, s.id)
 	payload = append(payload, s.conn.engineHint)
@@ -1033,6 +1114,7 @@ func (s *stmt) execute(ctx context.Context, args []driver.NamedValue) (*rawResul
 	}
 	s.conn.lastEngine = res.engine
 	s.conn.lastElapsedUs = res.elapsedUs
+	s.conn.updateTxState(s.query)
 	return res, nil
 }
 
@@ -1052,7 +1134,11 @@ type rowsResult struct {
 }
 
 func (r *rowsResult) Columns() []string { return r.columns }
-func (r *rowsResult) Close() error      { return nil }
+func (r *rowsResult) Close() error {
+	r.rows = nil
+	r.idx = 0
+	return nil
+}
 
 func (r *rowsResult) Next(dest []driver.Value) error {
 	if r.idx >= len(r.rows) {
@@ -1203,6 +1289,9 @@ func appendValue(buf []byte, v any) ([]byte, error) {
 		buf = append(buf, 3)
 		return appendStr(buf, x), nil
 	case []byte:
+		if x == nil {
+			return append(buf, 0), nil
+		}
 		buf = append(buf, 4)
 		return appendBytes(buf, x), nil
 	case time.Time:
@@ -1303,14 +1392,321 @@ func readValue(buf []byte, pos int) (driver.Value, int, error) {
 	}
 }
 
-func decodeError(payload []byte) error {
+func (c *Conn) decodeError(payload []byte) error {
 	if len(payload) < 8 {
-		return &Error{Message: "server error"}
+		c.bad = true
+		return errors.New("rustsql: malformed Error frame")
 	}
 	code := binary.BigEndian.Uint32(payload[0:4])
 	sqliteCode := int32(binary.BigEndian.Uint32(payload[4:8]))
-	msg, _, _ := readStr(payload, 8)
+	msg, _, err := readStr(payload, 8)
+	if err != nil {
+		c.bad = true
+		return fmt.Errorf("rustsql: malformed Error message: %w", err)
+	}
 	return &Error{Code: code, SQLiteCode: sqliteCode, Message: msg}
+}
+
+func (c *Conn) updateTxState(query string) {
+	for _, stmt := range splitSQLStatements(query) {
+		toks := leadingSQLTokens(stmt, 4)
+		if len(toks) == 0 {
+			continue
+		}
+		switch toks[0] {
+		case "BEGIN":
+			c.inTx = true
+			c.explicitTx = true
+		case "COMMIT", "END":
+			c.inTx = false
+			c.explicitTx = false
+			c.savepointDepth = 0
+			c.readOnlyTx = false
+		case "SAVEPOINT":
+			c.inTx = true
+			c.savepointDepth++
+		case "RELEASE":
+			if c.savepointDepth > 0 {
+				c.savepointDepth--
+			}
+			if !c.explicitTx && c.savepointDepth == 0 {
+				c.inTx = false
+			}
+		case "ROLLBACK":
+			isTo := len(toks) >= 2 && toks[1] == "TO"
+			if !isTo && len(toks) >= 3 && toks[1] == "TRANSACTION" && toks[2] == "TO" {
+				isTo = true
+			}
+			if !isTo {
+				c.inTx = false
+				c.explicitTx = false
+				c.savepointDepth = 0
+				c.readOnlyTx = false
+			}
+		}
+	}
+}
+
+func isReadOnlyTxSQL(query string) bool {
+	stmts := splitSQLStatements(query)
+	if len(stmts) == 0 {
+		return true
+	}
+	for _, stmt := range stmts {
+		toks := leadingSQLTokens(stmt, 3)
+		if len(toks) == 0 {
+			continue
+		}
+		switch toks[0] {
+		case "SELECT", "VALUES", "EXPLAIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE":
+			continue
+		case "WITH":
+			// Reject CTE containing write keywords outside quotes/comments
+			if sqlContainsWriteKeyword(stmt) {
+				return false
+			}
+		case "PRAGMA":
+			if strings.Contains(stmt, "=") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func sqlContainsWriteKeyword(sqlStr string) bool {
+	n := len(sqlStr)
+	for i := 0; i < n; {
+		b := sqlStr[i]
+		if b == '-' && i+1 < n && sqlStr[i+1] == '-' {
+			i += 2
+			for i < n && sqlStr[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if b == '/' && i+1 < n && sqlStr[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(sqlStr[i] == '*' && sqlStr[i+1] == '/') {
+				i++
+			}
+			i += 2
+			continue
+		}
+		if b == '\'' || b == '"' || b == '`' {
+			q := b
+			i++
+			for i < n {
+				if sqlStr[i] == q {
+					if i+1 < n && sqlStr[i+1] == q {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if b == '[' {
+			i++
+			for i < n && sqlStr[i] != ']' {
+				i++
+			}
+			i++
+			continue
+		}
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+			start := i
+			i++
+			for i < n && ((sqlStr[i] >= 'a' && sqlStr[i] <= 'z') || (sqlStr[i] >= 'A' && sqlStr[i] <= 'Z') || (sqlStr[i] >= '0' && sqlStr[i] <= '9') || sqlStr[i] == '_') {
+				i++
+			}
+			switch strings.ToUpper(sqlStr[start:i]) {
+			case "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER", "ATTACH", "DETACH", "VACUUM":
+				return true
+			}
+			continue
+		}
+		i++
+	}
+	return false
+}
+
+func splitSQLStatements(sqlStr string) []string {
+	n := len(sqlStr)
+	var out []string
+	start := 0
+	inSingle, inDouble, inBacktick, inBracket := false, false, false, false
+	inLineComment, inBlockComment := false, false
+	sawCreate, sawTrigger := false, false
+	triggerDepth, caseDepth := 0, 0
+	for i := 0; i < n; {
+		b := sqlStr[i]
+		if inLineComment {
+			if b == '\n' {
+				inLineComment = false
+			}
+			i++
+			continue
+		}
+		if inBlockComment {
+			if b == '*' && i+1 < n && sqlStr[i+1] == '/' {
+				inBlockComment = false
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if inSingle {
+			if b == '\'' {
+				if i+1 < n && sqlStr[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				inSingle = false
+			}
+			i++
+			continue
+		}
+		if inDouble {
+			if b == '"' {
+				if i+1 < n && sqlStr[i+1] == '"' {
+					i += 2
+					continue
+				}
+				inDouble = false
+			}
+			i++
+			continue
+		}
+		if inBacktick {
+			if b == '`' {
+				if i+1 < n && sqlStr[i+1] == '`' {
+					i += 2
+					continue
+				}
+				inBacktick = false
+			}
+			i++
+			continue
+		}
+		if inBracket {
+			if b == ']' {
+				inBracket = false
+			}
+			i++
+			continue
+		}
+		if b == '-' && i+1 < n && sqlStr[i+1] == '-' {
+			inLineComment = true
+			i += 2
+			continue
+		}
+		if b == '/' && i+1 < n && sqlStr[i+1] == '*' {
+			inBlockComment = true
+			i += 2
+			continue
+		}
+		if b == '\'' {
+			inSingle = true
+			i++
+			continue
+		}
+		if b == '"' {
+			inDouble = true
+			i++
+			continue
+		}
+		if b == '`' {
+			inBacktick = true
+			i++
+			continue
+		}
+		if b == '[' {
+			inBracket = true
+			i++
+			continue
+		}
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+			ws := i
+			i++
+			for i < n && ((sqlStr[i] >= 'a' && sqlStr[i] <= 'z') || (sqlStr[i] >= 'A' && sqlStr[i] <= 'Z') || (sqlStr[i] >= '0' && sqlStr[i] <= '9') || sqlStr[i] == '_') {
+				i++
+			}
+			w := strings.ToUpper(sqlStr[ws:i])
+			if triggerDepth == 0 {
+				if !sawCreate && w == "CREATE" {
+					sawCreate = true
+				} else if sawCreate && !sawTrigger && w == "TRIGGER" {
+					sawTrigger = true
+				} else if sawTrigger && w == "BEGIN" {
+					triggerDepth = 1
+				}
+			} else if w == "CASE" {
+				caseDepth++
+			} else if w == "END" {
+				if caseDepth > 0 {
+					caseDepth--
+				} else {
+					triggerDepth = 0
+					sawCreate = false
+					sawTrigger = false
+				}
+			}
+			continue
+		}
+		if b == ';' && triggerDepth == 0 {
+			seg := strings.TrimSpace(sqlStr[start:i])
+			if seg != "" {
+				out = append(out, seg)
+			}
+			start = i + 1
+			sawCreate, sawTrigger = false, false
+			caseDepth = 0
+		}
+		i++
+	}
+	if tail := strings.TrimSpace(sqlStr[start:]); tail != "" {
+		out = append(out, tail)
+	}
+	return out
+}
+
+func leadingSQLTokens(sqlStr string, maxTokens int) []string {
+	n := len(sqlStr)
+	out := make([]string, 0, maxTokens)
+	for i := 0; i < n && len(out) < maxTokens; {
+		b := sqlStr[i]
+		if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' {
+			i++
+		} else if b == '-' && i+1 < n && sqlStr[i+1] == '-' {
+			i += 2
+			for i < n && sqlStr[i] != '\n' {
+				i++
+			}
+		} else if b == '/' && i+1 < n && sqlStr[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(sqlStr[i] == '*' && sqlStr[i+1] == '/') {
+				i++
+			}
+			i += 2
+		} else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+			s := i
+			i++
+			for i < n && ((sqlStr[i] >= 'a' && sqlStr[i] <= 'z') || (sqlStr[i] >= 'A' && sqlStr[i] <= 'Z') || (sqlStr[i] >= '0' && sqlStr[i] <= '9') || sqlStr[i] == '_') {
+				i++
+			}
+			out = append(out, strings.ToUpper(sqlStr[s:i]))
+		} else {
+			break
+		}
+	}
+	return out
 }
 
 func toNamedValues(args []driver.Value) []driver.NamedValue {

@@ -3,7 +3,9 @@ package rustsql_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,6 +15,14 @@ import (
 
 	rustsql "github.com/yuhuotech/rustsql/clients/go"
 )
+
+type typedNilValuer struct {
+	v string
+}
+
+func (t *typedNilValuer) Value() (driver.Value, error) {
+	return t.v, nil
+}
 
 func TestRustSQLGoDriverExhaustive(t *testing.T) {
 	dsn := os.Getenv("RUSTSQL_TEST_DSN")
@@ -247,5 +257,57 @@ func TestRustSQLGoDriverExhaustive(t *testing.T) {
 	}
 	if _, err := db2.QueryContext(ctx, `SELECT ?, :b`, 1, sql.Named("b", 2)); err == nil {
 		t.Fatalf("expected error for mixed positional and named params")
+	}
+
+	// 9. Round 2 regressions (GO2-01..GO2-05)
+	// GO2-01: typed-nil driver.Valuer pointer must bind SQL NULL instead of panicking
+	var nilValuer *typedNilValuer
+	var nilType string
+	if err := db2.QueryRowContext(ctx, `SELECT typeof(?)`, nilValuer).Scan(&nilType); err != nil {
+		t.Fatalf("GO2-01 typed-nil driver.Valuer failed: %v", err)
+	}
+	if nilType != "null" {
+		t.Fatalf("GO2-01 expected typeof(typed-nil)='null', got %q", nilType)
+	}
+
+	// GO2-04: []byte(nil) -> SQL NULL, []byte{} -> empty BLOB
+	var nilSliceType, emptySliceType string
+	var emptySliceLen int
+	if err := db2.QueryRowContext(ctx, `SELECT typeof(?), typeof(?), length(?)`, []byte(nil), []byte{}, []byte{}).
+		Scan(&nilSliceType, &emptySliceType, &emptySliceLen); err != nil {
+		t.Fatalf("GO2-04 []byte nil/empty check failed: %v", err)
+	}
+	if nilSliceType != "null" || emptySliceType != "blob" || emptySliceLen != 0 {
+		t.Fatalf("GO2-04 unexpected types: nil=%q empty=%q len=%d", nilSliceType, emptySliceType, emptySliceLen)
+	}
+
+	// GO2-04: BeginTx(ReadOnly: true) must reject writes and allow reads
+	roTx, err := db2.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("GO2-04 BeginTx(ReadOnly): %v", err)
+	}
+	var roCnt int
+	if err := roTx.QueryRowContext(ctx, `SELECT COUNT(*) FROM go_events`).Scan(&roCnt); err != nil {
+		t.Fatalf("GO2-04 read in ReadOnly tx: %v", err)
+	}
+	if _, err := roTx.ExecContext(ctx, `INSERT INTO go_events (id, category, score) VALUES (8888, 'ro', 1.0)`); err == nil {
+		t.Fatalf("GO2-04 expected write inside ReadOnly tx to fail")
+	}
+	if err := roTx.Rollback(); err != nil {
+		t.Fatalf("GO2-04 roTx.Rollback: %v", err)
+	}
+
+	// GO2-05: port 0 rejected; WithTLSConfig clones external tls.Config
+	if _, err := rustsql.OpenConnector("rustsql://root:root@127.0.0.1:0/default"); err == nil {
+		t.Fatalf("GO2-05 expected error for port 0")
+	}
+	origTLS := &tls.Config{ServerName: "orig.example"}
+	c1, err := rustsql.OpenConnector("rustsql://root:root@127.0.0.1:6330/default")
+	if err != nil {
+		t.Fatalf("OpenConnector: %v", err)
+	}
+	_ = c1.WithTLSConfig(origTLS)
+	if origTLS.ServerName != "orig.example" {
+		t.Fatalf("GO2-05 WithTLSConfig mutated caller tls.Config")
 	}
 }

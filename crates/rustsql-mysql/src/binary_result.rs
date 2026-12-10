@@ -1,16 +1,20 @@
 use crate::packet::{
-    MYSQL_TYPE_BLOB, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_FLOAT, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG,
-    MYSQL_TYPE_NULL, MYSQL_TYPE_SHORT, MYSQL_TYPE_STRING, MYSQL_TYPE_TINY, MYSQL_TYPE_VAR_STRING,
-    put_lenenc_str, read_lenenc_int,
+    MYSQL_TYPE_BIT, MYSQL_TYPE_BLOB, MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_DOUBLE,
+    MYSQL_TYPE_FLOAT, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_NULL, MYSQL_TYPE_SHORT,
+    MYSQL_TYPE_STRING, MYSQL_TYPE_TIME, MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_TINY,
+    MYSQL_TYPE_VAR_STRING, MYSQL_TYPE_YEAR, put_lenenc_str, read_lenenc_int,
 };
 use bytes::{BufMut, BytesMut};
 use rustsql_common::{ColumnMeta, Result, RustSqlError, SqlValue};
+use std::collections::HashMap;
 
-/// Decode parameters from MySQL `COM_STMT_EXECUTE` payload (starting after stmt_id, flags, iter_count).
+/// Decode parameters from MySQL `COM_STMT_EXECUTE` payload (starting after stmt_id, flags, iter_count),
+/// optionally merging chunks pre-uploaded via `COM_STMT_SEND_LONG_DATA`.
 pub fn decode_stmt_execute_params(
     data: &[u8],
     param_count: usize,
     cached_types: &mut Vec<(u8, bool)>,
+    long_data: &HashMap<u16, Vec<u8>>,
 ) -> Result<Vec<SqlValue>> {
     if param_count == 0 {
         return Ok(Vec::new());
@@ -28,7 +32,10 @@ pub fn decode_stmt_execute_params(
     pos += 1;
 
     if new_params_bound == 1 {
-        if pos + param_count * 2 > data.len() {
+        let need_bytes = param_count
+            .checked_mul(2)
+            .ok_or_else(|| RustSqlError::Protocol("COM_STMT_EXECUTE param_count overflow".into()))?;
+        if data.len().saturating_sub(pos) < need_bytes {
             return Err(RustSqlError::Protocol(
                 "COM_STMT_EXECUTE param types truncated".into(),
             ));
@@ -44,6 +51,20 @@ pub fn decode_stmt_execute_params(
 
     let mut params = Vec::with_capacity(param_count);
     for i in 0..param_count {
+        if let Ok(idx16) = u16::try_from(i)
+            && let Some(raw) = long_data.get(&idx16)
+        {
+            let (field_type, _) = cached_types
+                .get(i)
+                .copied()
+                .unwrap_or((MYSQL_TYPE_BLOB, false));
+            if matches!(field_type, MYSQL_TYPE_BLOB | 0xf9..=0xfb | MYSQL_TYPE_BIT) {
+                params.push(SqlValue::Blob(raw.clone()));
+            } else {
+                params.push(SqlValue::Text(String::from_utf8_lossy(raw).into_owned()));
+            }
+            continue;
+        }
         let is_null = (null_bitmap[i / 8] & (1 << (i % 8))) != 0;
         if is_null {
             params.push(SqlValue::Null);
@@ -57,6 +78,11 @@ pub fn decode_stmt_execute_params(
         params.push(val);
     }
     Ok(params)
+}
+
+fn read_lenenc_usize(data: &[u8], pos: &mut usize) -> Result<usize> {
+    let raw = read_lenenc_int(data, pos)?;
+    usize::try_from(raw).map_err(|_| RustSqlError::Protocol("binary param length overflow".into()))
 }
 
 fn decode_binary_value(
@@ -87,6 +113,12 @@ fn decode_binary_value(
                 (raw as i16) as i64
             }))
         }
+        MYSQL_TYPE_YEAR => {
+            ensure(data, *pos, 2)?;
+            let raw = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
+            *pos += 2;
+            Ok(SqlValue::Integer(raw as i64))
+        }
         MYSQL_TYPE_LONG | 0x09 /* INT24 */ => {
             ensure(data, *pos, 4)?;
             let raw = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
@@ -102,7 +134,17 @@ fn decode_binary_value(
             let mut arr = [0u8; 8];
             arr.copy_from_slice(&data[*pos..*pos + 8]);
             *pos += 8;
-            Ok(SqlValue::Integer(i64::from_le_bytes(arr)))
+            if unsigned {
+                let u = u64::from_le_bytes(arr);
+                if u <= i64::MAX as u64 {
+                    Ok(SqlValue::Integer(u as i64))
+                } else {
+                    // Preserve exact unsigned 64-bit value as decimal text rather than wrapping negative
+                    Ok(SqlValue::Text(u.to_string()))
+                }
+            } else {
+                Ok(SqlValue::Integer(i64::from_le_bytes(arr)))
+            }
         }
         MYSQL_TYPE_FLOAT => {
             ensure(data, *pos, 4)?;
@@ -117,15 +159,89 @@ fn decode_binary_value(
             *pos += 8;
             Ok(SqlValue::Real(f64::from_le_bytes(arr)))
         }
-        MYSQL_TYPE_BLOB | 0xf9..=0xfb => {
-            let len = read_lenenc_int(data, pos)? as usize;
+        MYSQL_TYPE_DATE | MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP => {
+            ensure(data, *pos, 1)?;
+            let len = data[*pos] as usize;
+            *pos += 1;
+            ensure(data, *pos, len)?;
+            let bytes = &data[*pos..*pos + len];
+            *pos += len;
+            let formatted = match len {
+                0 => {
+                    if field_type == MYSQL_TYPE_DATE {
+                        "0000-00-00".to_string()
+                    } else {
+                        "0000-00-00 00:00:00".to_string()
+                    }
+                }
+                4 => {
+                    let y = u16::from_le_bytes([bytes[0], bytes[1]]);
+                    format!("{y:04}-{:02}-{:02}", bytes[2], bytes[3])
+                }
+                7 => {
+                    let y = u16::from_le_bytes([bytes[0], bytes[1]]);
+                    format!(
+                        "{y:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                        bytes[2], bytes[3], bytes[4], bytes[5], bytes[6]
+                    )
+                }
+                11 => {
+                    let y = u16::from_le_bytes([bytes[0], bytes[1]]);
+                    let micro = u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]);
+                    format!(
+                        "{y:04}-{:02}-{:02} {:02}:{:02}:{:02}.{micro:06}",
+                        bytes[2], bytes[3], bytes[4], bytes[5], bytes[6]
+                    )
+                }
+                _ => {
+                    return Err(RustSqlError::Protocol(format!(
+                        "invalid MySQL binary DATE/DATETIME length: {len}"
+                    )));
+                }
+            };
+            Ok(SqlValue::Text(formatted))
+        }
+        MYSQL_TYPE_TIME => {
+            ensure(data, *pos, 1)?;
+            let len = data[*pos] as usize;
+            *pos += 1;
+            ensure(data, *pos, len)?;
+            let bytes = &data[*pos..*pos + len];
+            *pos += len;
+            let formatted = match len {
+                0 => "00:00:00".to_string(),
+                8 => {
+                    let neg = bytes[0] != 0;
+                    let days = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+                    let hours = days.saturating_mul(24).saturating_add(bytes[5] as u32);
+                    let sign = if neg { "-" } else { "" };
+                    format!("{sign}{hours:02}:{:02}:{:02}", bytes[6], bytes[7])
+                }
+                12 => {
+                    let neg = bytes[0] != 0;
+                    let days = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+                    let hours = days.saturating_mul(24).saturating_add(bytes[5] as u32);
+                    let micro = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+                    let sign = if neg { "-" } else { "" };
+                    format!("{sign}{hours:02}:{:02}:{:02}.{micro:06}", bytes[6], bytes[7])
+                }
+                _ => {
+                    return Err(RustSqlError::Protocol(format!(
+                        "invalid MySQL binary TIME length: {len}"
+                    )));
+                }
+            };
+            Ok(SqlValue::Text(formatted))
+        }
+        MYSQL_TYPE_BLOB | MYSQL_TYPE_BIT | 0xf9..=0xfb => {
+            let len = read_lenenc_usize(data, pos)?;
             ensure(data, *pos, len)?;
             let b = data[*pos..*pos + len].to_vec();
             *pos += len;
             Ok(SqlValue::Blob(b))
         }
         MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_STRING | 0x0f /* VARCHAR */ | 0x00 | 0xf6 /* DECIMAL */ => {
-            let len = read_lenenc_int(data, pos)? as usize;
+            let len = read_lenenc_usize(data, pos)?;
             ensure(data, *pos, len)?;
             let s = String::from_utf8_lossy(&data[*pos..*pos + len]).into_owned();
             *pos += len;
@@ -133,7 +249,7 @@ fn decode_binary_value(
         }
         _ => {
             // Fallback: length-encoded string/bytes
-            let len = read_lenenc_int(data, pos)? as usize;
+            let len = read_lenenc_usize(data, pos)?;
             ensure(data, *pos, len)?;
             let s = String::from_utf8_lossy(&data[*pos..*pos + len]).into_owned();
             *pos += len;

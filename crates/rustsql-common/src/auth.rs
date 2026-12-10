@@ -14,9 +14,70 @@ pub fn hash_password(password: &str) -> String {
     format!("rustsql:{}:{}", hex_encode(&sha256_digest), hex_encode(&stage2))
 }
 
+/// Validate a configured `password_hash` at startup so malformed or unknown prefixed hashes
+/// fail fast instead of silently degrading to plaintext comparisons.
+pub fn validate_password_hash(password_hash: &str) -> Result<()> {
+    if let Some(rest) = password_hash.strip_prefix("rustsql:") {
+        let mut parts = rest.split(':');
+        let sha256_hex = parts
+            .next()
+            .ok_or_else(|| RustSqlError::Config("invalid rustsql password hash".to_string()))?;
+        let mysql_hex = parts.next().ok_or_else(|| {
+            RustSqlError::Config("rustsql password hash missing mysql stage2 segment".to_string())
+        })?;
+        if parts.next().is_some() {
+            return Err(RustSqlError::Config(
+                "rustsql password hash has extra ':' segments".to_string(),
+            ));
+        }
+        let s256 = hex_decode(sha256_hex)
+            .map_err(|e| RustSqlError::Config(format!("invalid rustsql sha256 hash: {e}")))?;
+        if s256.len() != 32 {
+            return Err(RustSqlError::Config(
+                "rustsql sha256 hash must be 32 bytes".to_string(),
+            ));
+        }
+        let msha1 = hex_decode(mysql_hex)
+            .map_err(|e| RustSqlError::Config(format!("invalid rustsql mysql_sha1 hash: {e}")))?;
+        if msha1.len() != 20 {
+            return Err(RustSqlError::Config(
+                "rustsql mysql_sha1 hash must be 20 bytes".to_string(),
+            ));
+        }
+        Ok(())
+    } else if let Some(hex) = password_hash.strip_prefix("sha256:") {
+        let bytes = hex_decode(hex)
+            .map_err(|e| RustSqlError::Config(format!("invalid sha256 password hash: {e}")))?;
+        if bytes.len() != 32 {
+            return Err(RustSqlError::Config(
+                "sha256 hash must be 32 bytes".to_string(),
+            ));
+        }
+        Ok(())
+    } else if let Some(hex) = password_hash.strip_prefix("mysql_sha1:") {
+        let bytes = hex_decode(hex)
+            .map_err(|e| RustSqlError::Config(format!("invalid mysql_sha1 password hash: {e}")))?;
+        if bytes.len() != 20 {
+            return Err(RustSqlError::Config(
+                "mysql_sha1 hash must be 20 bytes".to_string(),
+            ));
+        }
+        Ok(())
+    } else if password_hash.starts_with("plain:") {
+        Ok(())
+    } else if password_hash.contains(':') {
+        Err(RustSqlError::Config(
+            "unknown password hash prefix (expected rustsql:, sha256:, mysql_sha1:, or plain:)"
+                .to_string(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Extract raw 32-byte SHA-256 key from config `password_hash`
 /// (`rustsql:<sha256>:<mysql_sha1>`, `sha256:<hex>`, or `plain:<pwd>`).
-/// Rejects incompatible hash prefixes (e.g. `mysql_sha1:`) instead of falling back to plaintext.
+/// Rejects any unknown or incompatible `<prefix>:` format instead of falling back to plaintext.
 pub fn password_sha256_key(password_hash: &str) -> Result<[u8; 32]> {
     if let Some(rest) = password_hash.strip_prefix("rustsql:") {
         let sha256_hex = rest
@@ -39,12 +100,12 @@ pub fn password_sha256_key(password_hash: &str) -> Result<[u8; 32]> {
     } else if let Some(plain) = password_hash.strip_prefix("plain:") {
         let digest = Sha256::digest(plain.as_bytes());
         Ok(digest.into())
-    } else if password_hash.starts_with("mysql_sha1:") || password_hash.starts_with("scram-sha256:") {
+    } else if password_hash.contains(':') {
         Err(RustSqlError::Config(
             "password hash format does not support native HMAC-SHA256 auth".to_string(),
         ))
     } else {
-        // Fallback: treat unprefixed string as plain password for convenience
+        // Unprefixed plaintext password (must not contain ':'; use `plain:` if password has ':')
         let digest = Sha256::digest(password_hash.as_bytes());
         Ok(digest.into())
     }
@@ -70,29 +131,46 @@ pub fn verify_native_auth(password_hash: &str, nonce: &[u8; 32], client_mac: &[u
     constant_time_eq(&expected, client_mac)
 }
 
+/// Perform equivalent constant-time MAC work for unknown usernames to avoid timing side-channels.
+pub fn verify_native_auth_dummy(nonce: &[u8; 32], client_mac: &[u8; 32]) {
+    let dummy_key = [0u8; 32];
+    let expected = compute_native_auth_mac_from_key(&dummy_key, nonce);
+    let _ = std::hint::black_box(constant_time_eq(&expected, client_mac));
+}
+
 /// Verify MySQL `mysql_native_password` scramble:
 /// `SHA1(password) XOR SHA1(scramble + SHA1(SHA1(password)))`.
-/// Rejects incompatible hash prefixes (`sha256:`, `scram-sha256:`) instead of treating them as plaintext.
+/// Rejects any unknown or incompatible `<prefix>:` format instead of treating it as plaintext.
 pub fn verify_mysql_native_password(
     password_hash: &str,
     scramble: &[u8; 20],
     client_response: &[u8],
 ) -> bool {
     if let Some(rest) = password_hash.strip_prefix("rustsql:") {
-        let Some(hex) = rest.split(':').nth(1) else {
+        let mut parts = rest.split(':');
+        let _sha256 = parts.next();
+        let Some(hex) = parts.next() else {
             return false;
         };
+        if parts.next().is_some() {
+            return false;
+        }
         verify_mysql_with_stage2_hex(hex, scramble, client_response)
     } else if let Some(plain) = password_hash.strip_prefix("plain:") {
         verify_mysql_with_plain(plain, scramble, client_response)
     } else if let Some(hex) = password_hash.strip_prefix("mysql_sha1:") {
         verify_mysql_with_stage2_hex(hex, scramble, client_response)
-    } else if password_hash.starts_with("sha256:") || password_hash.starts_with("scram-sha256:") {
+    } else if password_hash.contains(':') {
         false
     } else {
-        // Unprefixed plaintext fallback
+        // Unprefixed plaintext fallback (no ':' allowed; use `plain:` if password has ':')
         verify_mysql_with_plain(password_hash, scramble, client_response)
     }
+}
+
+/// Perform equivalent MySQL scramble work for unknown usernames to reduce timing side-channels.
+pub fn verify_mysql_native_password_dummy(scramble: &[u8; 20], client_response: &[u8]) {
+    let _ = std::hint::black_box(verify_mysql_with_plain("dummy", scramble, client_response));
 }
 
 fn verify_mysql_with_plain(plain: &str, scramble: &[u8; 20], client_response: &[u8]) -> bool {
@@ -149,9 +227,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(*x ^ *y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -213,6 +291,20 @@ mod tests {
         let nonce = [0x11u8; 32];
         let forged_mac = compute_native_auth_mac(&mysql_only, &nonce);
         assert!(!verify_native_auth(&mysql_only, &nonce, &forged_mac));
+
+        // Unknown / uppercase hash prefixes must NEVER degrade to plaintext
+        let upper_sha = format!("SHA256:{}", hex_encode(&Sha256::digest(b"secret")));
+        let forged_upper = compute_native_auth_mac(&upper_sha, &nonce);
+        assert!(!verify_native_auth(&upper_sha, &nonce, &forged_upper));
+        assert!(validate_password_hash(&upper_sha).is_err());
+
+        let bcrypt_hash = "bcrypt:$2b$12$example";
+        let forged_bcrypt = compute_native_auth_mac(bcrypt_hash, &nonce);
+        assert!(!verify_native_auth(bcrypt_hash, &nonce, &forged_bcrypt));
+        assert!(validate_password_hash(bcrypt_hash).is_err());
+
+        assert!(validate_password_hash(&hash_password("secret")).is_ok());
+        assert!(validate_password_hash("plain:p:w:d").is_ok());
     }
 
     #[test]

@@ -45,6 +45,8 @@ final class WireClient
     public int $lastChanges = 0;
     public int $lastInsertRowid = 0;
     public bool $inTransaction = false;
+    private bool $explicitTx = false;
+    private int $savepointDepth = 0;
     private bool $closed = false;
 
     /**
@@ -52,25 +54,56 @@ final class WireClient
      */
     public function __construct(string $dsn, ?string $username = null, ?string $password = null, array $options = [])
     {
-        $normalized = $dsn;
-        if (str_starts_with($normalized, 'rustsql:') && !str_starts_with($normalized, 'rustsql://')) {
+        $normalized = trim($dsn);
+        if (stripos($normalized, 'rustsql:') === 0 && stripos($normalized, 'rustsql://') !== 0) {
             $normalized = 'rustsql://' . substr($normalized, 8);
+        } elseif (stripos($normalized, 'rustsql://') === 0) {
+            $normalized = 'rustsql://' . substr($normalized, 10);
         }
         $parts = parse_url($normalized);
-        if (!is_array($parts) || ($parts['scheme'] ?? '') !== 'rustsql') {
-            throw new Exception("Invalid RustSQL DSN: {$dsn}");
+        if (!is_array($parts) || strtolower((string)($parts['scheme'] ?? '')) !== 'rustsql') {
+            throw new Exception('Invalid RustSQL DSN: ' . self::redactDsn($dsn));
+        }
+        if (!isset($parts['host']) || $parts['host'] === '') {
+            throw new Exception('Missing host in RustSQL DSN: ' . self::redactDsn($dsn));
         }
 
-        $rawHost = $parts['host'] ?? '127.0.0.1';
+        $rawHost = $parts['host'];
         $peerName = (str_starts_with($rawHost, '[') && str_ends_with($rawHost, ']'))
             ? substr($rawHost, 1, -1)
             : $rawHost;
+        if ($peerName === '') {
+            throw new Exception('Missing host in RustSQL DSN: ' . self::redactDsn($dsn));
+        }
         $connectHost = str_contains($peerName, ':') ? "[{$peerName}]" : $peerName;
-        $port = (int)($parts['port'] ?? 6330);
-        $user = $username !== null && $username !== ''
+
+        // Detect explicit :0 port (parse_url returns port=0 or omits invalid port)
+        $port = 6330;
+        if (array_key_exists('port', $parts)) {
+            $port = (int)$parts['port'];
+            if ($port < 1 || $port > 65535) {
+                throw new Exception("Invalid RustSQL port: {$port}");
+            }
+        } else {
+            // Guard against explicit `:0` where some PHP builds omit or report 0
+            $afterScheme = substr($normalized, 10);
+            $slashOrQ = strcspn($afterScheme, '/?#');
+            $authority = substr($afterScheme, 0, $slashOrQ);
+            $atPos = strrpos($authority, '@');
+            $hostPort = $atPos === false ? $authority : substr($authority, $atPos + 1);
+            if (preg_match('/(?:\]:|:)(\d+)$/', $hostPort, $pm) === 1) {
+                $pVal = (int)$pm[1];
+                if ($pVal < 1 || $pVal > 65535) {
+                    throw new Exception("Invalid RustSQL port: {$pVal}");
+                }
+                $port = $pVal;
+            }
+        }
+
+        $user = ($username !== null && $username !== '')
             ? $username
             : (isset($parts['user']) && $parts['user'] !== '' ? rawurldecode($parts['user']) : 'root');
-        $pass = $password !== null
+        $pass = ($password !== null && $password !== '')
             ? $password
             : (isset($parts['pass']) ? rawurldecode($parts['pass']) : '');
 
@@ -81,27 +114,24 @@ final class WireClient
             $db = 'default';
         }
 
-        $query = [];
-        if (isset($parts['query'])) {
-            parse_str($parts['query'], $query);
-        }
+        $query = isset($parts['query']) ? self::parseQuery($parts['query']) : [];
 
         $timeoutSec = 10.0;
         if (array_key_exists('timeout_ms', $query)) {
             $rawTimeout = $query['timeout_ms'];
-            if (!is_numeric($rawTimeout) || (float)$rawTimeout <= 0.0) {
-                throw new Exception("Invalid RustSQL timeout_ms: " . (string)$rawTimeout);
+            if ($rawTimeout === '' || !is_numeric($rawTimeout) || (float)$rawTimeout <= 0.0) {
+                throw new Exception("Invalid RustSQL timeout_ms: {$rawTimeout}");
             }
             $timeoutSec = ((float)$rawTimeout) / 1000.0;
         }
         if (array_key_exists('timeout', $options)) {
             if (!is_numeric($options['timeout']) || (float)$options['timeout'] <= 0.0) {
-                throw new Exception("Invalid RustSQL timeout option");
+                throw new Exception('Invalid RustSQL timeout option');
             }
             $timeoutSec = (float)$options['timeout'];
         }
 
-        $eng = strtolower((string)($query['engine'] ?? 'auto'));
+        $eng = strtolower($query['engine'] ?? 'auto');
         $this->defaultEngineHint = match ($eng) {
             '', 'auto' => 0,
             'olap' => 1,
@@ -112,20 +142,62 @@ final class WireClient
         $tlsRaw = strtolower((string)($options['tls'] ?? $query['tls'] ?? 'off'));
         $tlsMode = match ($tlsRaw) {
             '', 'off', 'false', '0' => 'off',
-            'require', 'on', 'true', '1', 'prefer' => 'require',
+            'require', 'on', 'true', '1' => 'require',
+            'prefer' => 'prefer',
             'insecure' => 'insecure',
             default => throw new Exception("Unsupported RustSQL tls mode: {$tlsRaw}"),
         };
-        $caFile = (string)($options['ca_pem'] ?? $query['ca_pem'] ?? '');
+        $caFile = '';
+        if (array_key_exists('ca_pem', $options)) {
+            $caFile = (string)$options['ca_pem'];
+            if ($caFile === '') {
+                throw new Exception('ca_pem option cannot be empty');
+            }
+        } elseif (array_key_exists('ca_pem', $query)) {
+            $caFile = $query['ca_pem'];
+            if ($caFile === '') {
+                throw new Exception('ca_pem query parameter cannot be empty');
+            }
+        }
         if ($caFile !== '' && $tlsMode === 'off') {
             $tlsMode = 'require';
         }
         $useTls = $tlsMode !== 'off';
+        $preferFallback = $tlsMode === 'prefer';
 
+        $sock = $this->dialSocket($connectHost, $peerName, $port, $timeoutSec, $useTls, $tlsMode === 'insecure', $caFile, $preferFallback);
+        stream_set_blocking($sock, true);
+        $totalUs = max(1000, (int)round($timeoutSec * 1000000));
+        $sec = intdiv($totalUs, 1000000);
+        $usec = $totalUs % 1000000;
+        stream_set_timeout($sock, $sec, $usec);
+        $this->socket = $sock;
+
+        try {
+            $this->handshake($user, $pass, $db);
+        } catch (\Throwable $e) {
+            $this->close();
+            throw $e;
+        }
+    }
+
+    /**
+     * @return resource
+     */
+    private function dialSocket(
+        string $connectHost,
+        string $peerName,
+        int $port,
+        float $timeoutSec,
+        bool $useTls,
+        bool $insecure,
+        string $caFile,
+        bool $preferFallback
+    ) {
         $scheme = $useTls ? 'tls' : 'tcp';
         $contextOpts = [];
         if ($useTls) {
-            $verify = $tlsMode !== 'insecure';
+            $verify = !$insecure;
             $cryptoMethod = defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT')
                 ? (STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT)
                 : STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT;
@@ -145,6 +217,7 @@ final class WireClient
 
         $errno = 0;
         $errstr = '';
+        error_clear_last();
         $sock = @stream_socket_client(
             "{$scheme}://{$connectHost}:{$port}",
             $errno,
@@ -153,26 +226,80 @@ final class WireClient
             STREAM_CLIENT_CONNECT,
             $ctx
         );
+        if ($sock === false && $useTls && $preferFallback) {
+            $errno = 0;
+            $errstr = '';
+            error_clear_last();
+            $sock = @stream_socket_client(
+                "tcp://{$connectHost}:{$port}",
+                $errno,
+                $errstr,
+                $timeoutSec,
+                STREAM_CLIENT_CONNECT
+            );
+        }
         if ($sock === false) {
             $lastErr = error_get_last();
-            $detail = $errstr !== '' ? $errstr : (is_array($lastErr) ? (string)($lastErr['message'] ?? 'unknown error') : 'unknown error');
+            $detail = $errstr !== ''
+                ? $errstr
+                : (is_array($lastErr) ? (string)($lastErr['message'] ?? 'unknown error') : 'unknown error');
             throw new Exception("RustSQL connect failed ({$errno}): {$detail}");
         }
-        stream_set_blocking($sock, true);
-        $sec = (int)floor($timeoutSec);
-        $usec = (int)round(($timeoutSec - $sec) * 1000000);
-        if ($sec === 0 && $usec === 0) {
-            $usec = 1000;
-        }
-        stream_set_timeout($sock, $sec, $usec);
-        $this->socket = $sock;
+        return $sock;
+    }
 
-        try {
-            $this->handshake($user, $pass, $db);
-        } catch (\Throwable $e) {
-            $this->close();
-            throw $e;
+    /**
+     * Hand-written RFC 3986 query string parser that preserves `+` literally and never turns keys into arrays.
+     *
+     * @return array<string, string>
+     */
+    private static function parseQuery(string $rawQuery): array
+    {
+        $out = [];
+        if ($rawQuery === '') {
+            return $out;
         }
+        foreach (explode('&', $rawQuery) as $pair) {
+            if ($pair === '') {
+                continue;
+            }
+            $eq = strpos($pair, '=');
+            if ($eq === false) {
+                $out[rawurldecode($pair)] = '';
+            } else {
+                $k = rawurldecode(substr($pair, 0, $eq));
+                $v = rawurldecode(substr($pair, $eq + 1));
+                $out[$k] = $v;
+            }
+        }
+        return $out;
+    }
+
+    public static function redactDsn(string $dsn): string
+    {
+        $schemePos = strpos($dsn, '://');
+        if ($schemePos !== false) {
+            $authStart = $schemePos + 3;
+        } elseif (stripos($dsn, 'rustsql:') === 0) {
+            $authStart = 8;
+        } else {
+            return $dsn;
+        }
+        $tail = substr($dsn, $authStart);
+        $authEndOffset = strcspn($tail, '/?#');
+        $authority = substr($tail, 0, $authEndOffset);
+        $atPos = strrpos($authority, '@');
+        if ($atPos === false) {
+            return $dsn;
+        }
+        $userInfo = substr($authority, 0, $atPos);
+        $colonPos = strpos($userInfo, ':');
+        if ($colonPos === false) {
+            return $dsn;
+        }
+        return substr($dsn, 0, $authStart + $colonPos + 1)
+            . '***'
+            . substr($dsn, $authStart + $atPos);
     }
 
     private function handshake(string $user, string $pass, string $db): void
@@ -361,18 +488,26 @@ final class WireClient
         if ($fh === false) {
             throw new Exception("Failed opening temporary backup file: {$tmpPath}");
         }
+        @chmod($tmpPath, 0600);
         $written = 0;
         $moved = false;
+        $streamActive = false;
         try {
             $this->writeFrame(self::MSG_DUMP_DB, 0, '');
+            $streamActive = true;
             while (true) {
                 [$mt, $flags, $payload] = $this->readFrame();
                 if ($mt === self::MSG_ERROR) {
+                    $streamActive = false;
                     $this->throwServerError($payload);
                 }
                 if ($mt !== self::MSG_DUMP_CHUNK) {
+                    $streamActive = false;
                     $this->close();
                     throw new Exception(sprintf('Unexpected dump message 0x%02x', $mt));
+                }
+                if (($flags & self::FLAG_MORE) === 0) {
+                    $streamActive = false;
                 }
                 $len = strlen($payload);
                 $off = 0;
@@ -384,7 +519,7 @@ final class WireClient
                     $off += $n;
                 }
                 $written += $len;
-                if (($flags & self::FLAG_MORE) === 0) {
+                if (!$streamActive) {
                     break;
                 }
             }
@@ -405,6 +540,10 @@ final class WireClient
             $moved = true;
             return $written;
         } finally {
+            if ($streamActive) {
+                // Unread DumpChunk frames remain on the wire; close connection to prevent stream desync
+                $this->close();
+            }
             if ($fh !== null) {
                 @fclose($fh);
             }
@@ -453,6 +592,10 @@ final class WireClient
                     throw $e;
                 }
             } elseif ($mt === self::MSG_ROW_CHUNK) {
+                if (!$hasResultSet) {
+                    $this->close();
+                    throw new Exception('Received RowChunk before ResultHeader');
+                }
                 if ($plen < 8) {
                     $this->close();
                     throw new Exception('Truncated RowChunk frame');
@@ -460,13 +603,9 @@ final class WireClient
                 $hdr = unpack('Nrc/Ncc', substr($payload, 0, 8));
                 $rc = (int)$hdr['rc'];
                 $cc = (int)$hdr['cc'];
-                if ($hasResultSet && $cc !== count($columns)) {
+                if ($rc > 0 && ($cc === 0 || $cc !== count($columns) || $rc > intdiv($plen - 8, $cc))) {
                     $this->close();
-                    throw new Exception("RowChunk column count mismatch: {$cc} != " . count($columns));
-                }
-                if ($cc > 0 && $rc > intdiv($plen - 8, $cc)) {
-                    $this->close();
-                    throw new Exception("RowChunk exceeds payload size: {$rc}x{$cc}");
+                    throw new Exception("Invalid RowChunk dimensions: {$rc}x{$cc} (expected cols=" . count($columns) . ')');
                 }
                 $pos = 8;
                 try {
@@ -521,18 +660,338 @@ final class WireClient
 
     private function updateTxState(string $sql): void
     {
-        $stripped = self::stripLeadingComments($sql);
-        $up = strtoupper($stripped);
-        if (str_starts_with($up, 'BEGIN')) {
-            $this->inTransaction = true;
-        } elseif (str_starts_with($up, 'COMMIT') || str_starts_with($up, 'END')) {
-            $this->inTransaction = false;
-        } elseif (str_starts_with($up, 'ROLLBACK')) {
-            $rest = ltrim(substr($up, 8));
-            if (!str_starts_with($rest, 'TO')) {
+        foreach (self::splitSqlStatements($sql) as $stmt) {
+            $toks = self::leadingSqlTokens($stmt, 3);
+            if ($toks === []) {
+                continue;
+            }
+            $kw = $toks[0];
+            if ($kw === 'BEGIN') {
+                $this->inTransaction = true;
+                $this->explicitTx = true;
+            } elseif ($kw === 'SAVEPOINT') {
+                $this->inTransaction = true;
+                $this->savepointDepth++;
+            } elseif ($kw === 'RELEASE') {
+                if ($this->savepointDepth > 0) {
+                    $this->savepointDepth--;
+                }
+                if (!$this->explicitTx && $this->savepointDepth === 0) {
+                    $this->inTransaction = false;
+                }
+            } elseif ($kw === 'COMMIT' || $kw === 'END') {
                 $this->inTransaction = false;
+                $this->explicitTx = false;
+                $this->savepointDepth = 0;
+            } elseif ($kw === 'ROLLBACK') {
+                $isTo = (isset($toks[1]) && $toks[1] === 'TO')
+                    || (isset($toks[1], $toks[2]) && $toks[1] === 'TRANSACTION' && $toks[2] === 'TO');
+                if (!$isTo) {
+                    $this->inTransaction = false;
+                    $this->explicitTx = false;
+                    $this->savepointDepth = 0;
+                }
             }
         }
+    }
+
+    /**
+     * Lexical SQL read-only check covering multi-statement scripts, CTE writes, and read-only PRAGMAs.
+     */
+    public static function isReadOnlySql(string $sql): bool
+    {
+        $stmts = self::splitSqlStatements($sql);
+        if ($stmts === []) {
+            return true;
+        }
+        $introspectionPragmas = [
+            'table_info' => true,
+            'table_xinfo' => true,
+            'table_list' => true,
+            'index_list' => true,
+            'index_info' => true,
+            'index_xinfo' => true,
+            'foreign_key_list' => true,
+            'foreign_key_check' => true,
+            'database_list' => true,
+            'collation_list' => true,
+            'function_list' => true,
+            'module_list' => true,
+            'pragma_list' => true,
+            'compile_options' => true,
+            'integrity_check' => true,
+            'quick_check' => true,
+        ];
+        foreach ($stmts as $stmt) {
+            $toks = self::leadingSqlTokens($stmt, 2);
+            if ($toks === []) {
+                continue;
+            }
+            $kw = $toks[0];
+            if ($kw === 'SELECT' || $kw === 'VALUES' || $kw === 'EXPLAIN' || $kw === 'SHOW') {
+                continue;
+            }
+            if ($kw === 'WITH') {
+                if (self::sqlHasTopLevelWriteKeyword($stmt)) {
+                    return false;
+                }
+                continue;
+            }
+            if ($kw === 'PRAGMA') {
+                $stripped = ltrim(self::stripLeadingComments($stmt));
+                $rest = trim((string)preg_replace('/^PRAGMA\b/i', '', $stripped));
+                $rest = rtrim($rest, "; \t\n\r\0\x0B");
+                if ($rest === '' || str_contains($rest, '=')) {
+                    return false;
+                }
+                $parenPos = strpos($rest, '(');
+                $namePart = trim($parenPos === false ? $rest : substr($rest, 0, $parenPos));
+                $dotPos = strrpos($namePart, '.');
+                $rawName = trim($dotPos === false ? $namePart : substr($namePart, $dotPos + 1), "\"`[]");
+                $lower = strtolower($rawName);
+                if ($lower === '') {
+                    return false;
+                }
+                if ($parenPos !== false && !isset($introspectionPragmas[$lower])) {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private static function splitSqlStatements(string $sql): array
+    {
+        $out = [];
+        $n = strlen($sql);
+        $start = 0;
+        $inSq = false;
+        $inDq = false;
+        $inBt = false;
+        $inBr = false;
+        $inLine = false;
+        $inBlock = false;
+        $sawCreate = false;
+        $sawTrigger = false;
+        $triggerDepth = 0;
+        $caseDepth = 0;
+
+        for ($i = 0; $i < $n; $i++) {
+            $ch = $sql[$i];
+            if ($inLine) {
+                if ($ch === "\n") {
+                    $inLine = false;
+                }
+                continue;
+            }
+            if ($inBlock) {
+                if ($ch === '*' && $i + 1 < $n && $sql[$i + 1] === '/') {
+                    $inBlock = false;
+                    $i++;
+                }
+                continue;
+            }
+            if ($inSq) {
+                if ($ch === "'" && $i + 1 < $n && $sql[$i + 1] === "'") {
+                    $i++;
+                } elseif ($ch === "'") {
+                    $inSq = false;
+                }
+                continue;
+            }
+            if ($inDq) {
+                if ($ch === '"' && $i + 1 < $n && $sql[$i + 1] === '"') {
+                    $i++;
+                } elseif ($ch === '"') {
+                    $inDq = false;
+                }
+                continue;
+            }
+            if ($inBt) {
+                if ($ch === '`' && $i + 1 < $n && $sql[$i + 1] === '`') {
+                    $i++;
+                } elseif ($ch === '`') {
+                    $inBt = false;
+                }
+                continue;
+            }
+            if ($inBr) {
+                if ($ch === ']') {
+                    $inBr = false;
+                }
+                continue;
+            }
+            if ($ch === '-' && $i + 1 < $n && $sql[$i + 1] === '-') {
+                $inLine = true;
+                $i++;
+                continue;
+            }
+            if ($ch === '/' && $i + 1 < $n && $sql[$i + 1] === '*') {
+                $inBlock = true;
+                $i++;
+                continue;
+            }
+            if ($ch === "'") {
+                $inSq = true;
+                continue;
+            }
+            if ($ch === '"') {
+                $inDq = true;
+                continue;
+            }
+            if ($ch === '`') {
+                $inBt = true;
+                continue;
+            }
+            if ($ch === '[') {
+                $inBr = true;
+                continue;
+            }
+            if (ctype_alpha($ch) || $ch === '_') {
+                $j = $i + 1;
+                while ($j < $n && (ctype_alnum($sql[$j]) || $sql[$j] === '_')) {
+                    $j++;
+                }
+                $w = strtoupper(substr($sql, $i, $j - $i));
+                if ($triggerDepth === 0) {
+                    if (!$sawCreate && $w === 'CREATE') {
+                        $sawCreate = true;
+                    } elseif ($sawCreate && !$sawTrigger && $w === 'TRIGGER') {
+                        $sawTrigger = true;
+                    } elseif ($sawTrigger && $w === 'BEGIN') {
+                        $triggerDepth = 1;
+                    }
+                } elseif ($w === 'CASE') {
+                    $caseDepth++;
+                } elseif ($w === 'END') {
+                    if ($caseDepth > 0) {
+                        $caseDepth--;
+                    } else {
+                        $triggerDepth = 0;
+                        $sawCreate = false;
+                        $sawTrigger = false;
+                    }
+                }
+                $i = $j - 1;
+                continue;
+            }
+            if ($ch === ';' && $triggerDepth === 0) {
+                $seg = trim(substr($sql, $start, $i - $start));
+                if ($seg !== '') {
+                    $out[] = $seg;
+                }
+                $start = $i + 1;
+                $sawCreate = false;
+                $sawTrigger = false;
+                $caseDepth = 0;
+            }
+        }
+        $tail = trim(substr($sql, $start));
+        if ($tail !== '') {
+            $out[] = $tail;
+        }
+        return $out;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private static function leadingSqlTokens(string $sql, int $maxTokens): array
+    {
+        $n = strlen($sql);
+        $i = 0;
+        $out = [];
+        while ($i < $n && count($out) < $maxTokens) {
+            $ch = $sql[$i];
+            if (ctype_space($ch)) {
+                $i++;
+            } elseif ($ch === '-' && $i + 1 < $n && $sql[$i + 1] === '-') {
+                $nl = strpos($sql, "\n", $i + 2);
+                $i = $nl === false ? $n : $nl + 1;
+            } elseif ($ch === '/' && $i + 1 < $n && $sql[$i + 1] === '*') {
+                $end = strpos($sql, '*/', $i + 2);
+                $i = $end === false ? $n : $end + 2;
+            } elseif (ctype_alpha($ch) || $ch === '_') {
+                $j = $i + 1;
+                while ($j < $n && (ctype_alnum($sql[$j]) || $sql[$j] === '_')) {
+                    $j++;
+                }
+                $out[] = strtoupper(substr($sql, $i, $j - $i));
+                $i = $j;
+            } else {
+                break;
+            }
+        }
+        return $out;
+    }
+
+    private static function sqlHasTopLevelWriteKeyword(string $sql): bool
+    {
+        $n = strlen($sql);
+        $depth = 0;
+        for ($i = 0; $i < $n; $i++) {
+            $ch = $sql[$i];
+            if ($ch === '-' && $i + 1 < $n && $sql[$i + 1] === '-') {
+                $nl = strpos($sql, "\n", $i + 2);
+                if ($nl === false) {
+                    break;
+                }
+                $i = $nl;
+                continue;
+            }
+            if ($ch === '/' && $i + 1 < $n && $sql[$i + 1] === '*') {
+                $end = strpos($sql, '*/', $i + 2);
+                if ($end === false) {
+                    break;
+                }
+                $i = $end + 1;
+                continue;
+            }
+            if ($ch === "'" || $ch === '"' || $ch === '`') {
+                $q = $ch;
+                $i++;
+                while ($i < $n) {
+                    if ($sql[$i] === $q) {
+                        if ($i + 1 < $n && $sql[$i + 1] === $q) {
+                            $i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    $i++;
+                }
+                continue;
+            }
+            if ($ch === '[') {
+                $end = strpos($sql, ']', $i + 1);
+                if ($end === false) {
+                    break;
+                }
+                $i = $end;
+                continue;
+            }
+            if ($ch === '(') {
+                $depth++;
+            } elseif ($ch === ')') {
+                $depth = max(0, $depth - 1);
+            } elseif ($depth === 0 && (ctype_alpha($ch) || $ch === '_')) {
+                $j = $i + 1;
+                while ($j < $n && (ctype_alnum($sql[$j]) || $sql[$j] === '_')) {
+                    $j++;
+                }
+                $tok = strtoupper(substr($sql, $i, $j - $i));
+                if (in_array($tok, ['INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'CREATE', 'DROP', 'ALTER', 'ATTACH', 'DETACH', 'VACUUM'], true)) {
+                    return true;
+                }
+                $i = $j - 1;
+            }
+        }
+        return false;
     }
 
     private static function stripLeadingComments(string $sql): string
@@ -568,24 +1027,50 @@ final class WireClient
         }
     }
 
+    private function writeAll(string $data): void
+    {
+        $total = strlen($data);
+        $sent = 0;
+        $zeroRetries = 0;
+        while ($sent < $total) {
+            $chunk = ($sent === 0 && $total <= self::WRITE_CHUNK_SIZE)
+                ? $data
+                : substr($data, $sent, self::WRITE_CHUNK_SIZE);
+            $n = @fwrite($this->socket, $chunk);
+            if ($n === false) {
+                $meta = is_resource($this->socket) ? stream_get_meta_data($this->socket) : [];
+                $this->close();
+                throw new Exception(!empty($meta['timed_out']) ? 'RustSQL socket write timed out' : 'Failed writing frame to RustSQL server');
+            }
+            if ($n === 0) {
+                $meta = is_resource($this->socket) ? stream_get_meta_data($this->socket) : [];
+                if (!empty($meta['timed_out'])) {
+                    $this->close();
+                    throw new Exception('RustSQL socket write timed out');
+                }
+                if (!empty($meta['eof']) || ++$zeroRetries > 16) {
+                    $this->close();
+                    throw new Exception('Failed writing frame to RustSQL server');
+                }
+                usleep(1000);
+                continue;
+            }
+            $zeroRetries = 0;
+            $sent += $n;
+        }
+    }
+
     private function writeFrame(int $msgType, int $flags, string $payload): void
     {
         $payloadLen = strlen($payload);
         if ($payloadLen > self::MAX_PAYLOAD_LEN) {
             throw new Exception("RustSQL outbound frame payload too large: {$payloadLen}");
         }
-        $frame = "RS" . pack('CCN', $msgType, $flags, $payloadLen) . $payload;
-        $total = strlen($frame);
-        $sent = 0;
-        while ($sent < $total) {
-            $chunk = substr($frame, $sent, self::WRITE_CHUNK_SIZE);
-            $n = @fwrite($this->socket, $chunk);
-            if ($n === false || $n === 0) {
-                $timedOut = is_resource($this->socket) && !empty(stream_get_meta_data($this->socket)['timed_out']);
-                $this->close();
-                throw new Exception($timedOut ? 'RustSQL socket write timed out' : 'Failed writing frame to RustSQL server');
-            }
-            $sent += $n;
+        // Send header and payload separately to avoid doubling memory on large frames
+        $hdr = 'RS' . pack('CCN', $msgType, $flags, $payloadLen);
+        $this->writeAll($hdr);
+        if ($payloadLen > 0) {
+            $this->writeAll($payload);
         }
         @fflush($this->socket);
     }
@@ -619,13 +1104,28 @@ final class WireClient
     {
         $buf = '';
         $rem = $n;
+        $emptyRetries = 0;
         while ($rem > 0) {
             $chunk = @fread($this->socket, $rem);
-            if ($chunk === false || $chunk === '') {
-                $timedOut = is_resource($this->socket) && !empty(stream_get_meta_data($this->socket)['timed_out']);
+            if ($chunk === false) {
+                $meta = is_resource($this->socket) ? stream_get_meta_data($this->socket) : [];
                 $this->close();
-                throw new Exception($timedOut ? 'RustSQL socket read timed out' : 'RustSQL connection closed unexpectedly');
+                throw new Exception(!empty($meta['timed_out']) ? 'RustSQL socket read timed out' : 'RustSQL connection closed unexpectedly');
             }
+            if ($chunk === '') {
+                $meta = is_resource($this->socket) ? stream_get_meta_data($this->socket) : [];
+                if (!empty($meta['timed_out'])) {
+                    $this->close();
+                    throw new Exception('RustSQL socket read timed out');
+                }
+                if (!empty($meta['eof']) || feof($this->socket) || ++$emptyRetries > 16) {
+                    $this->close();
+                    throw new Exception('RustSQL connection closed unexpectedly');
+                }
+                usleep(1000);
+                continue;
+            }
+            $emptyRetries = 0;
             $buf .= $chunk;
             $rem -= strlen($chunk);
         }
@@ -635,7 +1135,8 @@ final class WireClient
     private function throwServerError(string $payload): void
     {
         if (strlen($payload) < 8) {
-            throw new Exception('RustSQL server error');
+            $this->close();
+            throw new Exception('Truncated RustSQL server error frame');
         }
         $code = (int)unpack('N', substr($payload, 0, 4))[1];
         $sqliteRaw = (int)unpack('N', substr($payload, 4, 4))[1];
@@ -645,10 +1146,52 @@ final class WireClient
             try {
                 [$msg] = self::unpackStr($payload, 8);
             } catch (\Throwable) {
-                $msg = 'RustSQL error (malformed error message)';
+                $this->close();
+                throw new Exception('Malformed RustSQL server error message');
             }
         }
         throw new Exception($msg, $code, $sqliteCode);
+    }
+
+    /**
+     * Validate and normalize PDO/SQLite3 parameter arrays: rejects mixed positional & named keys,
+     * rejects negative positional indices, and preserves sparse positional gaps as NULL.
+     *
+     * @param array<int|string, mixed>|null $params
+     * @return array<int|string, mixed>|null
+     */
+    public static function normalizeParams(?array $params): ?array
+    {
+        if ($params === null || $params === []) {
+            return null;
+        }
+        $hasStringKeys = false;
+        $hasIntKeys = false;
+        foreach (array_keys($params) as $k) {
+            if (is_string($k)) {
+                $hasStringKeys = true;
+            } else {
+                $hasIntKeys = true;
+            }
+        }
+        if ($hasStringKeys && $hasIntKeys) {
+            throw new Exception('Cannot mix positional and named parameters');
+        }
+        if ($hasStringKeys) {
+            return $params;
+        }
+        $keys = array_keys($params);
+        $minKey = min($keys);
+        $maxKey = max($keys);
+        if ($minKey < 0) {
+            throw new Exception("Invalid positional parameter index: {$minKey}");
+        }
+        $start = $minKey === 0 ? 0 : 1;
+        $dense = [];
+        for ($i = $start; $i <= $maxKey; $i++) {
+            $dense[] = array_key_exists($i, $params) ? $params[$i] : null;
+        }
+        return $dense;
     }
 
     private static function packStr(string $s): string
@@ -661,26 +1204,20 @@ final class WireClient
      */
     private static function packParams(?array $params): string
     {
-        if ($params === null || $params === []) {
+        $normalized = self::normalizeParams($params);
+        if ($normalized === null || $normalized === []) {
             return "\x00";
         }
-        $isAssoc = false;
-        foreach (array_keys($params) as $k) {
-            if (is_string($k)) {
-                $isAssoc = true;
-                break;
-            }
-        }
-        if ($isAssoc) {
-            $out = "\x02" . pack('N', count($params));
-            foreach ($params as $k => $v) {
+        $firstKey = array_key_first($normalized);
+        if (is_string($firstKey)) {
+            $out = "\x02" . pack('N', count($normalized));
+            foreach ($normalized as $k => $v) {
                 $out .= self::packStr((string)$k) . self::packValue($v);
             }
             return $out;
         }
-        $vals = array_values($params);
-        $out = "\x01" . pack('N', count($vals));
-        foreach ($vals as $v) {
+        $out = "\x01" . pack('N', count($normalized));
+        foreach ($normalized as $v) {
             $out .= self::packValue($v);
         }
         return $out;

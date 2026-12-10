@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand};
 use rustsql_common::Config;
 use rustsql_common::auth::hash_password;
+use std::io::Read;
 use std::path::PathBuf;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -36,15 +37,38 @@ enum Commands {
     /// Start the RustSQL database server (default)
     Serve,
     /// Generate a secure password hash for rustsql.toml (supports both native and MySQL auth)
-    HashPassword { password: String },
+    HashPassword {
+        /// Plaintext password to hash (prefer --stdin to avoid shell history / argv exposure)
+        password: Option<String>,
+        /// Read password from stdin instead of command-line arguments
+        #[arg(long)]
+        stdin: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
 
-    if let Some(Commands::HashPassword { password }) = cli.command {
-        println!("{}", hash_password(&password));
+    if let Some(Commands::HashPassword { password, stdin }) = cli.command {
+        let raw = if stdin {
+            if password.is_some() {
+                eprintln!("Error: specify either a positional password or --stdin, not both");
+                std::process::exit(1);
+            }
+            let mut input = String::new();
+            if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+                eprintln!("Error: failed to read password from stdin: {e}");
+                std::process::exit(1);
+            }
+            input.trim_end_matches(['\r', '\n']).to_string()
+        } else if let Some(pw) = password {
+            pw
+        } else {
+            eprintln!("Error: provide a password argument or pass --stdin");
+            std::process::exit(1);
+        };
+        println!("{}", hash_password(&raw));
         return;
     }
 
@@ -63,7 +87,12 @@ async fn main() {
                 std::process::exit(1);
             }
         },
-        None => Config::default(),
+        None => {
+            warn!(
+                "No --config specified: starting with default development credentials (root/root) bound to 127.0.0.1. Provide a rustsql.toml with hashed passwords before exposing to a network."
+            );
+            Config::default()
+        }
     };
 
     if let Some(d) = cli.data_dir {

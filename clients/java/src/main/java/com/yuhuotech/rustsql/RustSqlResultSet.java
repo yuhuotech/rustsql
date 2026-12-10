@@ -31,6 +31,9 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.format.DateTimeParseException;
 import java.util.Calendar;
 import java.util.HashMap;
 import java.util.List;
@@ -104,8 +107,12 @@ final class RustSqlResultSet implements ResultSet {
         closed = true;
     }
 
+    private static final BigDecimal BD_LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
+    private static final BigDecimal BD_LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
+
     @Override
-    public boolean wasNull() {
+    public boolean wasNull() throws SQLException {
+        ensureOpen();
         return lastWasNull;
     }
 
@@ -122,38 +129,67 @@ final class RustSqlResultSet implements ResultSet {
         Object v = rawGet(columnIndex);
         if (v == null) return false;
         if (v instanceof Boolean) return (Boolean) v;
-        if (v instanceof Number) return ((Number) v).longValue() != 0L;
+        if (v instanceof Number) return ((Number) v).doubleValue() != 0.0;
         String s = v.toString().trim().toLowerCase(Locale.ROOT);
         return "1".equals(s) || "true".equals(s) || "t".equals(s) || "yes".equals(s);
     }
 
     @Override
     public byte getByte(int columnIndex) throws SQLException {
-        return (byte) getLong(columnIndex);
+        long v = getLong(columnIndex);
+        if (v < Byte.MIN_VALUE || v > Byte.MAX_VALUE) {
+            throw new SQLException("Value out of byte range: " + v, "22003");
+        }
+        return (byte) v;
     }
 
     @Override
     public short getShort(int columnIndex) throws SQLException {
-        return (short) getLong(columnIndex);
+        long v = getLong(columnIndex);
+        if (v < Short.MIN_VALUE || v > Short.MAX_VALUE) {
+            throw new SQLException("Value out of short range: " + v, "22003");
+        }
+        return (short) v;
     }
 
     @Override
     public int getInt(int columnIndex) throws SQLException {
-        return (int) getLong(columnIndex);
+        long v = getLong(columnIndex);
+        if (v < Integer.MIN_VALUE || v > Integer.MAX_VALUE) {
+            throw new SQLException("Value out of int range: " + v, "22003");
+        }
+        return (int) v;
     }
 
     @Override
     public long getLong(int columnIndex) throws SQLException {
         Object v = rawGet(columnIndex);
         if (v == null) return 0L;
-        if (v instanceof Number) return ((Number) v).longValue();
+        if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
+            return ((Number) v).longValue();
+        }
+        if (v instanceof Double || v instanceof Float) {
+            double d = ((Number) v).doubleValue();
+            if (!Double.isFinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+                throw new SQLException("Floating value out of long range: " + d, "22003");
+            }
+            return (long) d;
+        }
+        if (v instanceof Number) {
+            return ((Number) v).longValue();
+        }
         String s = v.toString().trim();
         try {
             return Long.parseLong(s);
         } catch (NumberFormatException e) {
             try {
-                return (long) Double.parseDouble(s);
-            } catch (NumberFormatException e2) {
+                BigDecimal bd = new BigDecimal(s);
+                BigDecimal truncated = bd.setScale(0, RoundingMode.DOWN);
+                if (truncated.compareTo(BD_LONG_MIN) < 0 || truncated.compareTo(BD_LONG_MAX) > 0) {
+                    throw new SQLException("Value out of long range: " + v, "22003");
+                }
+                return truncated.longValueExact();
+            } catch (NumberFormatException | ArithmeticException e2) {
                 throw new SQLException("Cannot convert value to long: " + v, "22003", e2);
             }
         }
@@ -281,6 +317,9 @@ final class RustSqlResultSet implements ResultSet {
 
     @Override
     public <T> T getObject(int columnIndex, Class<T> type) throws SQLException {
+        if (type == null) {
+            throw new SQLException("Target type cannot be null");
+        }
         Object v = rawGet(columnIndex);
         if (v == null) return null;
         if (type == Object.class) return type.cast(v);
@@ -339,10 +378,10 @@ final class RustSqlResultSet implements ResultSet {
     @Override
     public boolean relative(int delta) throws SQLException {
         ensureOpen();
-        int target = cursor + delta;
-        if (target < 0) { cursor = -1; return false; }
+        long target = (long) cursor + (long) delta;
+        if (target < 0L) { cursor = -1; return false; }
         if (target >= rows.size()) { cursor = rows.size(); return false; }
-        cursor = target;
+        cursor = (int) target;
         return true;
     }
 
@@ -361,7 +400,7 @@ final class RustSqlResultSet implements ResultSet {
     @Override public int getConcurrency() { return CONCUR_READ_ONLY; }
     @Override public Statement getStatement() { return statement; }
     @Override public boolean isClosed() { return closed; }
-    @Override public int getHoldability() { return HOLD_CURSORS_OVER_COMMIT; }
+    @Override public int getHoldability() { return CLOSE_CURSORS_AT_COMMIT; }
 
     @Override
     public Date getDate(int columnIndex, Calendar cal) throws SQLException {
@@ -389,14 +428,33 @@ final class RustSqlResultSet implements ResultSet {
         if (v == null) return null;
         if (v instanceof Number) return new Time(((Number) v).longValue());
         String s = v.toString().trim();
-        String timePart = s.length() >= 19 ? s.substring(11, 19) : s;
         try {
+            // Try full ISO-8601 timestamp with timezone offset first (e.g. 2026-06-15T12:30:00+08:00 or ...Z)
+            if (s.length() >= 19 && (s.charAt(10) == 'T' || s.charAt(10) == ' ')) {
+                String iso = s.charAt(10) == ' ' ? s.substring(0, 10) + 'T' + s.substring(11) : s;
+                try {
+                    OffsetDateTime odt = OffsetDateTime.parse(iso);
+                    return new Time(odt.toInstant().toEpochMilli());
+                } catch (DateTimeParseException ignored) {
+                    LocalDateTime ldt = LocalDateTime.parse(iso);
+                    if (cal != null && cal.getTimeZone() != null) {
+                        return new Time(ldt.atZone(cal.getTimeZone().toZoneId()).toInstant().toEpochMilli());
+                    }
+                    return Time.valueOf(ldt.toLocalTime());
+                }
+            }
+            // Try OffsetTime (e.g. 12:30:00+08:00 or 12:30:00Z)
+            try {
+                OffsetTime ot = OffsetTime.parse(s);
+                return new Time(ot.atDate(LocalDate.of(1970, 1, 1)).toInstant().toEpochMilli());
+            } catch (DateTimeParseException ignored) {
+            }
+            LocalTime lt = LocalTime.parse(s);
             if (cal != null && cal.getTimeZone() != null) {
-                LocalTime lt = LocalTime.parse(timePart);
                 long ms = LocalDate.of(1970, 1, 1).atTime(lt).atZone(cal.getTimeZone().toZoneId()).toInstant().toEpochMilli();
                 return new Time(ms);
             }
-            return Time.valueOf(timePart);
+            return Time.valueOf(lt);
         } catch (IllegalArgumentException | DateTimeException e) {
             throw new SQLException("Cannot convert value to Time: " + v, "22007", e);
         }
@@ -409,14 +467,35 @@ final class RustSqlResultSet implements ResultSet {
         Object v = rawGet(columnIndex);
         if (v == null) return null;
         if (v instanceof Number) return new Timestamp(((Number) v).longValue());
-        String s = v.toString().trim().replace('T', ' ');
-        if (s.endsWith("Z")) s = s.substring(0, s.length() - 1);
-        if (s.length() == 10) s = s + " 00:00:00";
+        String s = v.toString().trim();
         try {
-            Timestamp ts = Timestamp.valueOf(s);
+            if (s.length() == 10) {
+                LocalDate ld = LocalDate.parse(s);
+                if (cal != null && cal.getTimeZone() != null) {
+                    return Timestamp.from(ld.atStartOfDay(cal.getTimeZone().toZoneId()).toInstant());
+                }
+                return Timestamp.valueOf(ld.atStartOfDay());
+            }
+            String iso = (s.length() > 10 && s.charAt(10) == ' ')
+                    ? s.substring(0, 10) + 'T' + s.substring(11)
+                    : s;
+            // Parse ISO-8601 instant / offset timestamp preserving exact UTC instant (Z or +HH:MM/-HH:MM)
+            try {
+                Instant inst = OffsetDateTime.parse(iso).toInstant();
+                return Timestamp.from(inst);
+            } catch (DateTimeParseException ignored) {
+            }
+            try {
+                LocalDateTime ldt = LocalDateTime.parse(iso);
+                if (cal != null && cal.getTimeZone() != null) {
+                    return Timestamp.from(ldt.atZone(cal.getTimeZone().toZoneId()).toInstant());
+                }
+                return Timestamp.valueOf(ldt);
+            } catch (DateTimeParseException ignored) {
+            }
+            Timestamp ts = Timestamp.valueOf(s.replace('T', ' '));
             if (cal != null && cal.getTimeZone() != null) {
-                LocalDateTime ldt = ts.toLocalDateTime();
-                return Timestamp.from(ldt.atZone(cal.getTimeZone().toZoneId()).toInstant());
+                return Timestamp.from(ts.toLocalDateTime().atZone(cal.getTimeZone().toZoneId()).toInstant());
             }
             return ts;
         } catch (IllegalArgumentException | DateTimeException e) {

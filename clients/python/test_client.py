@@ -176,7 +176,92 @@ def run_exhaustive_suite(target: str, expect_remote: bool) -> None:
             assert False, "expected OverflowError for >int64"
         except OverflowError:
             pass
+
+        # 9. Round 2 regressions (PY2-01..PY2-06)
+        from collections import OrderedDict
+
+        # PY2-04: extra unused named keys allowed (matches stdlib sqlite3), Mapping accepted,
+        #         executemany clears stale description & rejects SELECT
+        cur_em = c_reg.cursor()
+        cur_em.execute("SELECT :a AS x", OrderedDict([("a", 42), ("unused_extra", 99)]))
+        em_row = cur_em.fetchone()
+        assert em_row["x"] == 42 and tuple(em_row) == (42,)
+        cur_em.executemany("INSERT INTO py_full (id, service, latency_ms, raw) VALUES (?, ?, ?, ?)", [])
+        assert cur_em.description is None and cur_em.fetchall() == []
+        try:
+            cur_em.executemany("SELECT ?", [(1,)])
+            assert False, "PY2-04 expected ProgrammingError on executemany(SELECT)"
+        except rustsql.ProgrammingError:
+            pass
+
+        # PY2-05: non-DML rowcount == -1, top-level SAVEPOINT/RELEASE & ROLLBACK /* c */ TO tracking
+        cur_ddl = c_reg.execute("CREATE TABLE IF NOT EXISTS py_r2 (id INTEGER PRIMARY KEY)")
+        assert cur_ddl.rowcount == -1
+        c_reg.commit()
+        assert c_reg.in_transaction is False
+        c_reg.execute("SAVEPOINT sp1")
+        assert c_reg.in_transaction is True
+        c_reg.execute("ROLLBACK /* keep */ TO sp1")
+        assert c_reg.in_transaction is True
+        c_reg.execute("RELEASE sp1")
+        assert c_reg.in_transaction is False
+
+        # PY2-02: executescript with autocommit=False must NOT silently auto-commit
+        c_ac = rustsql.connect(target, autocommit=False)
+        try:
+            c_ac.execute("DELETE FROM py_r2")
+            c_ac.execute("INSERT INTO py_r2 VALUES (1)")
+            c_ac.executescript("INSERT INTO py_r2 VALUES (2);")
+            c_ac.rollback()
+            assert c_ac.execute("SELECT COUNT(*) FROM py_r2").fetchone() == (0,)
+        finally:
+            c_ac.close()
+
+        # PY2-01: custom text_factory exception must mark connection broken instead of desync
+        c_tf = rustsql.connect(target)
+        def _boom(_raw: bytes) -> str:
+            raise ValueError("boom_tf")
+        c_tf.text_factory = _boom
+        try:
+            c_tf.execute("SELECT 'hello'")
+            assert False, "expected ValueError from text_factory"
+        except ValueError:
+            pass
+        try:
+            c_tf.execute("SELECT 1")
+            assert False, "PY2-01 expected OperationalError on broken connection after text_factory crash"
+        except rustsql.OperationalError:
+            pass
+        c_tf.close()
+
+        # PY2-06: missing host, invalid port, empty timeout_ms, invalid engine hint
+        for bad_dsn in (
+            "rustsql:///default",
+            "rustsql://127.0.0.1:0/default",
+            "rustsql://127.0.0.1:99999/default",
+            "rustsql://127.0.0.1:6330/default?timeout_ms=",
+            "rustsql://127.0.0.1:6330/default?ca_pem=",
+        ):
+            try:
+                rustsql.connect(bad_dsn)
+                assert False, f"PY2-06 expected ProgrammingError for {bad_dsn}"
+            except rustsql.ProgrammingError:
+                pass
+        try:
+            c_reg.execute("SELECT 1", engine="bogus")
+            assert False, "PY2-06 expected ProgrammingError for invalid engine"
+        except rustsql.ProgrammingError:
+            pass
+
         c_reg.close()
+    else:
+        # PY2-05: local set_trace_callback must not double-fire
+        local_traces = []
+        c_loc = rustsql.connect(":memory:")
+        c_loc.set_trace_callback(lambda s: local_traces.append(s))
+        c_loc.execute("SELECT 1")
+        assert len(local_traces) == 1, f"PY2-05 expected 1 trace callback, got {len(local_traces)}"
+        c_loc.close()
 
 
 def main() -> None:
