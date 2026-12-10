@@ -95,9 +95,11 @@ int rustsql_bind_named_text(rustsql_stmt *stmt, const char *name, const char *va
 int rustsql_bind_named_blob(rustsql_stmt *stmt, const char *name, const void *val, int nbytes);
 
 /* Stepping & resetting */
-int rustsql_step(rustsql_stmt *stmt);
-int rustsql_reset(rustsql_stmt *stmt);
-int rustsql_finalize(rustsql_stmt *stmt);
+int         rustsql_step(rustsql_stmt *stmt);
+int         rustsql_reset(rustsql_stmt *stmt);
+int         rustsql_finalize(rustsql_stmt *stmt);
+rustsql_conn *rustsql_stmt_conn(const rustsql_stmt *stmt);
+const char *rustsql_stmt_errmsg(const rustsql_stmt *stmt);
 
 /* 0-based result column inspection (matches sqlite3_column_*) */
 int         rustsql_column_count(const rustsql_stmt *stmt);

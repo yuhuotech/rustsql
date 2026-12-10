@@ -146,21 +146,18 @@ private:
 
 class Statement {
 public:
-    Statement(rustsql_conn *conn, rustsql_stmt *stmt) : conn_(conn), stmt_(stmt) {}
+    explicit Statement(rustsql_stmt *stmt) : stmt_(stmt) {}
     ~Statement() { if (stmt_) rustsql_finalize(stmt_); }
 
     Statement(const Statement &) = delete;
     Statement &operator=(const Statement &) = delete;
-    Statement(Statement &&o) noexcept : conn_(o.conn_), stmt_(o.stmt_) {
-        o.conn_ = nullptr;
+    Statement(Statement &&o) noexcept : stmt_(o.stmt_) {
         o.stmt_ = nullptr;
     }
     Statement &operator=(Statement &&o) noexcept {
         if (this != &o) {
             if (stmt_) rustsql_finalize(stmt_);
-            conn_ = o.conn_;
             stmt_ = o.stmt_;
-            o.conn_ = nullptr;
             o.stmt_ = nullptr;
         }
         return *this;
@@ -257,12 +254,18 @@ public:
         int rc = rustsql_step(stmt_);
         if (rc == RUSTSQL_ROW) return true;
         if (rc == RUSTSQL_DONE) return false;
-        throw Error(rc, rustsql_errmsg(conn_));
+        throw Error(rc, rustsql_stmt_errmsg(stmt_));
     }
 
     int64_t execute() {
-        (void)step();
-        return rustsql_changes(conn_);
+        bool has_row = step();
+        bool has_cols = rustsql_column_count(stmt_) > 0;
+        if (has_row || has_cols) {
+            (void)rustsql_reset(stmt_);
+            return 0;
+        }
+        rustsql_conn *c = rustsql_stmt_conn(stmt_);
+        return c ? rustsql_changes(c) : 0;
     }
 
     std::vector<Row> query_all() {
@@ -311,10 +314,9 @@ public:
 
 private:
     void check(int rc) const {
-        if (rc != RUSTSQL_OK) throw Error(rc, rustsql_errmsg(conn_));
+        if (rc != RUSTSQL_OK) throw Error(rc, rustsql_stmt_errmsg(stmt_));
     }
 
-    rustsql_conn *conn_;
     rustsql_stmt *stmt_;
 };
 
@@ -485,7 +487,7 @@ public:
     Statement prepare(const std::string &sql) {
         rustsql_stmt *s = nullptr;
         check(rustsql_prepare(conn_, sql.c_str(), &s));
-        return Statement(conn_, s);
+        return Statement(s);
     }
 
     std::vector<Row> query(const std::string &sql) {

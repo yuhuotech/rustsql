@@ -599,6 +599,16 @@ int rustsql_reset(rustsql_stmt *s) {
     return RUSTSQL_OK;
 }
 
+rustsql_conn *rustsql_stmt_conn(const rustsql_stmt *s) {
+    return s ? s->conn : NULL;
+}
+
+const char *rustsql_stmt_errmsg(const rustsql_stmt *s) {
+    if (!s) return "invalid statement handle";
+    if (!s->conn) return "statement connection is closed";
+    return rustsql_errmsg(s->conn);
+}
+
 int rustsql_finalize(rustsql_stmt *s) {
     if (!s) return RUSTSQL_OK;
     if (s->conn) {

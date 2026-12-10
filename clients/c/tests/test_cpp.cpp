@@ -154,6 +154,28 @@ int main() {
         CHECK(nr[0].get<std::string>(0) == "hello");
         CHECK(nr[0].get<bool>(1) == true);
         CHECK(nr[0].is_null(2));
+
+        // FIX-04: Statement::execute() on SELECT (non-empty and empty) must reset and return 0, not stale changes()
+        CHECK(conn.prepare("INSERT INTO cpp_users VALUES (777, 'tmp', 1.0, NULL)").execute() == 1);
+        CHECK(conn.prepare("SELECT 1").execute() == 0);
+        CHECK(conn.prepare("SELECT * FROM cpp_users WHERE id = -999").execute() == 0);
+        CHECK(conn.prepare("DELETE FROM cpp_users WHERE id = 777").execute() == 1);
+
+        // FIX-04: Statement outliving its Connection must fail cleanly with Error, never heap-use-after-free
+        {
+            auto dangling_stmt = [&]() {
+                rustsql::Connection ephemeral(dsn);
+                return ephemeral.prepare("SELECT 1");
+            }();
+            bool caught_closed = false;
+            try {
+                (void)dangling_stmt.step();
+            } catch (const rustsql::Error &e) {
+                caught_closed = true;
+                CHECK(e.code() == RUSTSQL_MISUSE);
+            }
+            CHECK(caught_closed);
+        }
     }
 
     // 5. Real CA-verified TLS connection
