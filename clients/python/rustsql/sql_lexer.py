@@ -12,16 +12,20 @@ _RUSTSQL_META_DUMP_RE = re.compile(
 
 
 def _strip_leading_comments(sql: str) -> str:
-    s = sql.lstrip()
-    while True:
-        if s.startswith("--"):
-            nl = s.find("\n")
-            s = "" if nl == -1 else s[nl + 1 :].lstrip()
-        elif s.startswith("/*"):
-            end = s.find("*/")
-            s = "" if end == -1 else s[end + 2 :].lstrip()
+    n = len(sql)
+    i = 0
+    while i < n:
+        while i < n and sql[i].isspace():
+            i += 1
+        if i + 1 < n and sql[i] == "-" and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+        elif i + 1 < n and sql[i] == "/" and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
         else:
-            return s
+            break
+    return sql[i:]
 
 
 def _leading_tokens(sql: str, max_tokens: int = 4) -> List[str]:
@@ -54,6 +58,19 @@ def _leading_keyword(sql: str) -> str:
     return toks[0] if toks else ""
 
 
+def _is_trigger_header(words: List[str]) -> bool:
+    if len(words) >= 2 and words[0] == "CREATE" and words[1] == "TRIGGER":
+        return True
+    if (
+        len(words) >= 3
+        and words[0] == "CREATE"
+        and words[1] in ("TEMP", "TEMPORARY")
+        and words[2] == "TRIGGER"
+    ):
+        return True
+    return False
+
+
 def _split_sql_statements(sql: str) -> List[str]:
     stmts: List[str] = []
     n = len(sql)
@@ -65,9 +82,9 @@ def _split_sql_statements(sql: str) -> List[str]:
     in_br = False
     in_line = False
     in_block = False
-    saw_create = False
-    saw_trigger = False
-    trigger_depth = 0
+    stmt_words: List[str] = []
+    is_trigger_stmt = False
+    in_trigger_body = False
     case_depth = 0
     while i < n:
         ch = sql[i]
@@ -141,31 +158,32 @@ def _split_sql_statements(sql: str) -> List[str]:
             while j < n and (sql[j].isalnum() or sql[j] == "_"):
                 j += 1
             w = sql[i:j].upper()
-            if trigger_depth == 0:
-                if not saw_create and w == "CREATE":
-                    saw_create = True
-                elif saw_create and not saw_trigger and w == "TRIGGER":
-                    saw_trigger = True
-                elif saw_trigger and w == "BEGIN":
-                    trigger_depth = 1
-            elif w == "CASE":
-                case_depth += 1
-            elif w == "END":
-                if case_depth > 0:
-                    case_depth -= 1
-                else:
-                    trigger_depth = 0
-                    saw_create = False
-                    saw_trigger = False
+            if len(stmt_words) < 4:
+                stmt_words.append(w)
+                if not is_trigger_stmt and _is_trigger_header(stmt_words):
+                    is_trigger_stmt = True
+            if is_trigger_stmt:
+                if not in_trigger_body and w == "BEGIN":
+                    in_trigger_body = True
+                    case_depth = 0
+                elif in_trigger_body:
+                    if w == "CASE":
+                        case_depth += 1
+                    elif w == "END":
+                        if case_depth > 0:
+                            case_depth -= 1
+                        else:
+                            in_trigger_body = False
             i = j
             continue
-        if ch == ";" and trigger_depth == 0:
+        if ch == ";" and not in_trigger_body:
             part = _strip_leading_comments(sql[start:i]).strip()
             if part:
                 stmts.append(part)
             start = i + 1
-            saw_create = False
-            saw_trigger = False
+            stmt_words.clear()
+            is_trigger_stmt = False
+            in_trigger_body = False
             case_depth = 0
         i += 1
     if start < n:
@@ -175,12 +193,62 @@ def _split_sql_statements(sql: str) -> List[str]:
     return stmts
 
 
-def _with_has_top_level_keyword(sql: str, targets: Tuple[str, ...]) -> bool:
-    """Scan a `WITH ...` statement at paren depth 0 outside quotes/comments for target keywords."""
-    depth = 0
-    i = 0
+def _skip_ws_comments(sql: str, i: int) -> int:
     n = len(sql)
     while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            break
+    return i
+
+
+def _read_word(sql: str, i: int) -> Tuple[str, int]:
+    n = len(sql)
+    if i >= n or not (sql[i].isalpha() or sql[i] == "_"):
+        return "", i
+    j = i + 1
+    while j < n and (sql[j].isalnum() or sql[j] == "_"):
+        j += 1
+    return sql[i:j].upper(), j
+
+
+def _skip_ident(sql: str, i: int) -> int:
+    n = len(sql)
+    if i >= n:
+        return -1
+    ch = sql[i]
+    if ch in ('"', "`"):
+        i += 1
+        while i < n:
+            if sql[i] == ch:
+                if i + 1 < n and sql[i + 1] == ch:
+                    i += 2
+                    continue
+                return i + 1
+            i += 1
+        return -1
+    if ch == "[":
+        end = sql.find("]", i + 1)
+        return -1 if end == -1 else end + 1
+    w, j = _read_word(sql, i)
+    return j if w else -1
+
+
+def _skip_balanced_parens(sql: str, i: int) -> int:
+    n = len(sql)
+    if i >= n or sql[i] != "(":
+        return -1
+    depth = 1
+    i += 1
+    while i < n and depth > 0:
         ch = sql[i]
         if ch == "-" and i + 1 < n and sql[i + 1] == "-":
             nl = sql.find("\n", i + 2)
@@ -188,7 +256,9 @@ def _with_has_top_level_keyword(sql: str, targets: Tuple[str, ...]) -> bool:
             continue
         if ch == "/" and i + 1 < n and sql[i + 1] == "*":
             end = sql.find("*/", i + 2)
-            i = n if end == -1 else end + 2
+            if end == -1:
+                return -1
+            i = end + 2
             continue
         if ch in ("'", '"', "`"):
             q = ch
@@ -209,17 +279,55 @@ def _with_has_top_level_keyword(sql: str, targets: Tuple[str, ...]) -> bool:
         if ch == "(":
             depth += 1
         elif ch == ")":
-            depth = max(0, depth - 1)
-        elif depth == 0 and (ch.isalpha() or ch == "_"):
-            j = i + 1
-            while j < n and (sql[j].isalnum() or sql[j] == "_"):
-                j += 1
-            if sql[i:j].upper() in targets:
-                return True
-            i = j
-            continue
+            depth -= 1
         i += 1
-    return False
+    return i if depth == 0 else -1
+
+
+def _cte_main_verb(sql: str) -> str:
+    """Parse a SQLite `WITH [RECURSIVE] ... <VERB>` header and return the main query verb."""
+    n = len(sql)
+    i = _skip_ws_comments(sql, 0)
+    w, j = _read_word(sql, i)
+    if w != "WITH":
+        return ""
+    i = _skip_ws_comments(sql, j)
+    w, j = _read_word(sql, i)
+    if w == "RECURSIVE":
+        i = _skip_ws_comments(sql, j)
+    while True:
+        i = _skip_ident(sql, i)
+        if i < 0:
+            return ""
+        i = _skip_ws_comments(sql, i)
+        if i < n and sql[i] == "(":
+            i = _skip_balanced_parens(sql, i)
+            if i < 0:
+                return ""
+            i = _skip_ws_comments(sql, i)
+        w, j = _read_word(sql, i)
+        if w != "AS":
+            return ""
+        i = _skip_ws_comments(sql, j)
+        w, j = _read_word(sql, i)
+        if w == "NOT":
+            i = _skip_ws_comments(sql, j)
+            w2, j2 = _read_word(sql, i)
+            if w2 != "MATERIALIZED":
+                return ""
+            i = _skip_ws_comments(sql, j2)
+        elif w == "MATERIALIZED":
+            i = _skip_ws_comments(sql, j)
+        i = _skip_balanced_parens(sql, i)
+        if i < 0:
+            return ""
+        i = _skip_ws_comments(sql, i)
+        if i < n and sql[i] == ",":
+            i = _skip_ws_comments(sql, i + 1)
+            continue
+        break
+    verb, _ = _read_word(sql, i)
+    return verb
 
 
 def _is_dml_or_with_dml(sql: str) -> bool:
@@ -227,7 +335,7 @@ def _is_dml_or_with_dml(sql: str) -> bool:
     if kw in ("INSERT", "UPDATE", "DELETE", "REPLACE"):
         return True
     if kw == "WITH":
-        return _with_has_top_level_keyword(sql, ("INSERT", "UPDATE", "DELETE", "REPLACE"))
+        return _cte_main_verb(sql) in ("INSERT", "UPDATE", "DELETE", "REPLACE")
     return False
 
 
@@ -240,5 +348,5 @@ def _is_insert_or_replace(sql: str) -> bool:
     if kw in ("INSERT", "REPLACE"):
         return True
     if kw == "WITH":
-        return _with_has_top_level_keyword(last, ("INSERT", "REPLACE"))
+        return _cte_main_verb(last) in ("INSERT", "REPLACE")
     return False

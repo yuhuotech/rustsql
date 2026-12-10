@@ -13,6 +13,13 @@ import Database, {
   constants,
 } from "./index.mjs";
 import { FrameReader, MSG_DUMP_CHUNK, MSG_ERROR } from "./wire.mjs";
+import {
+  extractNamedPlaceholders,
+  isReaderSql,
+  isReadonlySql,
+  normalizeBindArgs,
+  splitSqlStatements,
+} from "./sql_utils.mjs";
 
 const dsn = process.env.RUSTSQL_TEST_DSN;
 
@@ -352,6 +359,35 @@ await runExhaustiveSuite(":memory:", false);
   sock3.emit("close");
   await assert.rejects(() => p1, /Connection closed/);
   await assert.rejects(() => p2, /Connection closed/);
+}
+
+// FIX-05 SQL lexer, CTE main verb, readonly PRAGMA, numeric named & __proto__ bind regressions
+{
+  assert.equal(
+    splitSqlStatements("SELECT create, trigger, begin FROM t; DROP TABLE t").length,
+    2,
+    "loose CREATE/TRIGGER/BEGIN must not merge statements"
+  );
+  assert.equal(
+    splitSqlStatements("SELECT 1; -- trailing comment").length,
+    1,
+    "comment-only trailing segment must not produce a second statement"
+  );
+  assert.equal(isReadonlySql("SELECT create, trigger, begin FROM t; DROP TABLE t"), false);
+  assert.equal(isReadonlySql("WITH c AS (SELECT 'abc' AS s) SELECT REPLACE(s, 'a', 'z') FROM c"), true);
+  assert.equal(isReadonlySql("WITH c AS (SELECT 1) DELETE FROM t"), false);
+  assert.equal(isReadonlySql("PRAGMA optimize"), false);
+  assert.equal(isReadonlySql("PRAGMA wal_checkpoint"), false);
+  assert.equal(isReadonlySql("PRAGMA foreign_keys"), true);
+  assert.equal(isReadonlySql("PRAGMA table_info(t)"), true);
+  assert.equal(isReaderSql("WITH c AS (SELECT 1) INSERT INTO t VALUES (1)"), false);
+  assert.equal(isReaderSql("WITH c AS (SELECT 1) INSERT INTO t VALUES (1) RETURNING *"), true);
+  assert.equal(isReaderSql("WITH c AS (SELECT 1) SELECT * FROM c"), true);
+  const numPh = extractNamedPlaceholders("SELECT $1, :2, @3");
+  assert.ok(numPh.full.has("$1") && numPh.full.has(":2") && numPh.full.has("@3"));
+  const protoBound = normalizeBindArgs([{ ["__proto__"]: 42 }], "SELECT :__proto__", true, false);
+  assert.equal(Object.prototype.hasOwnProperty.call(protoBound, "__proto__"), true);
+  assert.equal(protoBound["__proto__"], 42);
 }
 
 console.log("Exhaustive Node.js suite (local SQLite) PASSED!");

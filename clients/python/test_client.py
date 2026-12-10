@@ -265,6 +265,26 @@ def run_exhaustive_suite(target: str, expect_remote: bool) -> None:
 
 
 def main() -> None:
+    # Offline sql_lexer unit regressions (FIX-05)
+    from rustsql.sql_lexer import (
+        _is_dml_or_with_dml,
+        _is_insert_or_replace,
+        _split_sql_statements,
+    )
+
+    assert len(_split_sql_statements("SELECT create, trigger, begin FROM t; BEGIN")) == 2, (
+        "FIX-05: loose CREATE/TRIGGER/BEGIN words must not swallow following statement"
+    )
+    assert not _is_dml_or_with_dml("WITH c AS (SELECT 'a' AS s) SELECT REPLACE(s, 'a', 'b') FROM c"), (
+        "FIX-05: WITH ... SELECT REPLACE(...) must not be classified as DML"
+    )
+    assert not _is_insert_or_replace("WITH c AS (SELECT 'a' AS s) SELECT REPLACE(s, 'a', 'b') FROM c"), (
+        "FIX-05: WITH ... SELECT REPLACE(...) must not be classified as INSERT/REPLACE"
+    )
+    assert _is_dml_or_with_dml("WITH c AS (SELECT 1) DELETE FROM t")
+    assert _is_insert_or_replace("WITH c AS (SELECT 1) INSERT INTO t VALUES (1)")
+    assert _is_insert_or_replace("WITH c AS (SELECT 1) REPLACE INTO t VALUES (1)")
+
     run_exhaustive_suite(":memory:", expect_remote=False)
     print("Exhaustive Python sqlite3 suite (local :memory:) PASSED!")
 

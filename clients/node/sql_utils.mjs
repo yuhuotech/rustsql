@@ -19,17 +19,27 @@ const INTROSPECTION_PRAGMAS = new Set([
   "quick_check",
 ]);
 
-const WRITE_KEYWORDS = new Set([
-  "INSERT",
-  "UPDATE",
-  "DELETE",
-  "REPLACE",
-  "CREATE",
-  "DROP",
-  "ALTER",
-  "ATTACH",
-  "DETACH",
-  "VACUUM",
+const READ_SETTING_PRAGMAS = new Set([
+  "journal_mode",
+  "synchronous",
+  "foreign_keys",
+  "cache_size",
+  "page_size",
+  "page_count",
+  "freelist_count",
+  "schema_version",
+  "user_version",
+  "application_id",
+  "encoding",
+  "busy_timeout",
+  "query_only",
+  "temp_store",
+  "mmap_size",
+  "wal_autocheckpoint",
+  "max_page_count",
+  "auto_vacuum",
+  "data_version",
+  "read_uncommitted",
 ]);
 
 export function leadingSqlTokens(sql, maxTokens = 4) {
@@ -122,19 +132,166 @@ function scanSqlKeywords(sql, predicate, { topLevelOnly = false } = {}) {
   return false;
 }
 
-function isReadonlyPragmaStmt(stmt) {
-  let s = stmt.trimStart();
-  while (true) {
-    if (s.startsWith("--")) {
-      const nl = s.indexOf("\n");
-      s = nl === -1 ? "" : s.slice(nl + 1).trimStart();
-    } else if (s.startsWith("/*")) {
-      const end = s.indexOf("*/");
-      s = end === -1 ? "" : s.slice(end + 2).trimStart();
+function stripLeadingComments(sql) {
+  const n = sql.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && /\s/.test(sql[i])) i++;
+    if (sql[i] === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i + 2);
+      i = nl === -1 ? n : nl + 1;
+    } else if (sql[i] === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end === -1 ? n : end + 2;
     } else {
       break;
     }
   }
+  return sql.slice(i);
+}
+
+function skipWsComments(sql, i) {
+  const n = sql.length;
+  while (i < n) {
+    const ch = sql[i];
+    if (/\s/.test(ch)) {
+      i++;
+    } else if (ch === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i + 2);
+      i = nl === -1 ? n : nl + 1;
+    } else if (ch === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end === -1 ? n : end + 2;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function readWord(sql, i) {
+  const n = sql.length;
+  if (i >= n || !/[A-Za-z_]/.test(sql[i])) return ["", i];
+  let j = i + 1;
+  while (j < n && /[A-Za-z0-9_]/.test(sql[j])) j++;
+  return [sql.slice(i, j).toUpperCase(), j];
+}
+
+function skipIdent(sql, i) {
+  const n = sql.length;
+  if (i >= n) return -1;
+  const ch = sql[i];
+  if (ch === '"' || ch === "`") {
+    i++;
+    while (i < n) {
+      if (sql[i] === ch) {
+        if (sql[i + 1] === ch) {
+          i += 2;
+          continue;
+        }
+        return i + 1;
+      }
+      i++;
+    }
+    return -1;
+  }
+  if (ch === "[") {
+    const end = sql.indexOf("]", i + 1);
+    return end === -1 ? -1 : end + 1;
+  }
+  const [w, j] = readWord(sql, i);
+  return w ? j : -1;
+}
+
+function skipBalancedParens(sql, i) {
+  const n = sql.length;
+  if (i >= n || sql[i] !== "(") return -1;
+  let depth = 1;
+  i++;
+  while (i < n && depth > 0) {
+    const ch = sql[i];
+    if (ch === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i + 2);
+      i = nl === -1 ? n : nl + 1;
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      if (end === -1) return -1;
+      i = end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const q = ch;
+      i++;
+      while (i < n) {
+        if (sql[i] === q) {
+          if (sql[i + 1] === q) {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      const end = sql.indexOf("]", i + 1);
+      i = end === -1 ? n : end + 1;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    i++;
+  }
+  return depth === 0 ? i : -1;
+}
+
+function cteMainVerb(sql) {
+  const n = sql.length;
+  let i = skipWsComments(sql, 0);
+  let [w, j] = readWord(sql, i);
+  if (w !== "WITH") return "";
+  i = skipWsComments(sql, j);
+  [w, j] = readWord(sql, i);
+  if (w === "RECURSIVE") i = skipWsComments(sql, j);
+  while (true) {
+    i = skipIdent(sql, i);
+    if (i < 0) return "";
+    i = skipWsComments(sql, i);
+    if (i < n && sql[i] === "(") {
+      i = skipBalancedParens(sql, i);
+      if (i < 0) return "";
+      i = skipWsComments(sql, i);
+    }
+    [w, j] = readWord(sql, i);
+    if (w !== "AS") return "";
+    i = skipWsComments(sql, j);
+    [w, j] = readWord(sql, i);
+    if (w === "NOT") {
+      i = skipWsComments(sql, j);
+      const [w2, j2] = readWord(sql, i);
+      if (w2 !== "MATERIALIZED") return "";
+      i = skipWsComments(sql, j2);
+    } else if (w === "MATERIALIZED") {
+      i = skipWsComments(sql, j);
+    }
+    i = skipBalancedParens(sql, i);
+    if (i < 0) return "";
+    i = skipWsComments(sql, i);
+    if (i < n && sql[i] === ",") {
+      i = skipWsComments(sql, i + 1);
+      continue;
+    }
+    break;
+  }
+  return readWord(sql, i)[0];
+}
+
+function isReadonlyPragmaStmt(stmt) {
+  const s = stripLeadingComments(stmt).trimStart();
   const rest = s.replace(/^PRAGMA\b/i, "").trim().replace(/;+$/, "").trim();
   if (!rest || rest.includes("=")) return false;
   const parenIdx = rest.indexOf("(");
@@ -148,7 +305,7 @@ function isReadonlyPragmaStmt(stmt) {
   if (parenIdx !== -1) {
     return INTROSPECTION_PRAGMAS.has(lower);
   }
-  return true;
+  return INTROSPECTION_PRAGMAS.has(lower) || READ_SETTING_PRAGMAS.has(lower);
 }
 
 function isSingleStmtReadonly(stmt) {
@@ -157,7 +314,8 @@ function isSingleStmtReadonly(stmt) {
     return true;
   }
   if (kw === "WITH") {
-    return !scanSqlKeywords(stmt, (tok) => WRITE_KEYWORDS.has(tok), { topLevelOnly: true });
+    const verb = cteMainVerb(stmt);
+    return verb === "SELECT" || verb === "VALUES";
   }
   if (kw === "PRAGMA") {
     return isReadonlyPragmaStmt(stmt);
@@ -170,8 +328,13 @@ export function isReaderSql(sql) {
   if (stmts.length === 0) return false;
   const first = stmts[0];
   const kw = leadingKeyword(first);
-  if (kw === "SELECT" || kw === "WITH" || kw === "VALUES" || kw === "EXPLAIN" || kw === "SHOW") {
+  if (kw === "SELECT" || kw === "VALUES" || kw === "EXPLAIN" || kw === "SHOW") {
     return true;
+  }
+  if (kw === "WITH") {
+    const verb = cteMainVerb(first);
+    if (verb === "SELECT" || verb === "VALUES") return true;
+    return scanSqlKeywords(first, (tok) => tok === "RETURNING");
   }
   if (kw === "PRAGMA") {
     return isReadonlyPragmaStmt(first);
@@ -194,11 +357,25 @@ export function defineProp(obj, key, value) {
   });
 }
 
+function isTriggerHeader(words) {
+  if (words.length >= 2 && words[0] === "CREATE" && words[1] === "TRIGGER") return true;
+  if (
+    words.length >= 3 &&
+    words[0] === "CREATE" &&
+    (words[1] === "TEMP" || words[1] === "TEMPORARY") &&
+    words[2] === "TRIGGER"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function splitSqlStatements(sql) {
   const out = [];
   let start = 0;
   let inSq = false, inDq = false, inBt = false, inBr = false, inLine = false, inBlock = false;
-  let sawCreate = false, sawTrigger = false, triggerDepth = 0, caseDepth = 0;
+  const stmtWords = [];
+  let isTriggerStmt = false, inTriggerBody = false, caseDepth = 0;
   const n = sql.length;
   for (let i = 0; i < n; i++) {
     const ch = sql[i];
@@ -218,30 +395,37 @@ export function splitSqlStatements(sql) {
       let j = i + 1;
       while (j < n && /[A-Za-z0-9_]/.test(sql[j])) j++;
       const w = sql.slice(i, j).toUpperCase();
-      if (triggerDepth === 0) {
-        if (!sawCreate && w === "CREATE") sawCreate = true;
-        else if (sawCreate && !sawTrigger && w === "TRIGGER") sawTrigger = true;
-        else if (sawTrigger && w === "BEGIN") triggerDepth = 1;
-      } else if (w === "CASE") {
-        caseDepth++;
-      } else if (w === "END") {
-        if (caseDepth > 0) caseDepth--;
-        else { triggerDepth = 0; sawCreate = false; sawTrigger = false; }
+      if (stmtWords.length < 4) {
+        stmtWords.push(w);
+        if (!isTriggerStmt && isTriggerHeader(stmtWords)) isTriggerStmt = true;
+      }
+      if (isTriggerStmt) {
+        if (!inTriggerBody && w === "BEGIN") {
+          inTriggerBody = true;
+          caseDepth = 0;
+        } else if (inTriggerBody) {
+          if (w === "CASE") caseDepth++;
+          else if (w === "END") {
+            if (caseDepth > 0) caseDepth--;
+            else inTriggerBody = false;
+          }
+        }
       }
       i = j - 1;
       continue;
     }
-    if (ch === ";" && triggerDepth === 0) {
+    if (ch === ";" && !inTriggerBody) {
       const part = sql.slice(start, i).trim();
-      if (part) out.push(part);
+      if (stripLeadingComments(part).trim()) out.push(part);
       start = i + 1;
-      sawCreate = false;
-      sawTrigger = false;
+      stmtWords.length = 0;
+      isTriggerStmt = false;
+      inTriggerBody = false;
       caseDepth = 0;
     }
   }
   const tail = sql.slice(start).trim();
-  if (tail) out.push(tail);
+  if (stripLeadingComments(tail).trim()) out.push(tail);
   return out;
 }
 
@@ -263,7 +447,7 @@ export function extractNamedPlaceholders(sql) {
     if (ch === '"') { inDq = true; continue; }
     if (ch === "`") { inBt = true; continue; }
     if (ch === "[") { inBr = true; continue; }
-    if ((ch === ":" || ch === "@" || ch === "$") && i + 1 < sql.length && /[A-Za-z_]/.test(sql[i + 1])) {
+    if ((ch === ":" || ch === "@" || ch === "$") && i + 1 < sql.length && /[A-Za-z0-9_]/.test(sql[i + 1])) {
       let j = i + 1;
       while (j < sql.length && /[A-Za-z0-9_]/.test(sql[j])) j++;
       const f = sql.slice(i, j);
@@ -283,7 +467,7 @@ export function normalizeBindArgs(args, sql, allowBareNamed, allowUnknownNamed) 
     if (Array.isArray(first)) return first.map((v) => (v === undefined ? null : v));
     if (isPlainObject(first)) {
       const allowed = extractNamedPlaceholders(sql);
-      const cleaned = {};
+      const cleaned = Object.create(null);
       for (const [k, v] of Object.entries(first)) {
         const hasPrefix = k.startsWith(":") || k.startsWith("@") || k.startsWith("$");
         if (!hasPrefix && !allowBareNamed) {
@@ -294,7 +478,7 @@ export function normalizeBindArgs(args, sql, allowBareNamed, allowUnknownNamed) 
           if (allowUnknownNamed) continue;
           throw new SqliteError(`Unknown named parameter '${k}'`, "SQLITE_RANGE", 25);
         }
-        cleaned[k] = v === undefined ? null : v;
+        defineProp(cleaned, k, v === undefined ? null : v);
       }
       return cleaned;
     }
@@ -347,7 +531,7 @@ function rewriteSqlPlaceholders(sql, onPositional, onNamed) {
       i = j - 1;
       continue;
     }
-    if ((ch === ":" || ch === "@" || ch === "$") && i + 1 < sql.length && /[A-Za-z_]/.test(sql[i + 1])) {
+    if ((ch === ":" || ch === "@" || ch === "$") && i + 1 < sql.length && /[A-Za-z0-9_]/.test(sql[i + 1])) {
       let j = i + 1;
       while (j < sql.length && /[A-Za-z0-9_]/.test(sql[j])) j++;
       const full = sql.slice(i, j);

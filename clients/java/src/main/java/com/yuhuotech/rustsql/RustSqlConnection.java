@@ -143,13 +143,43 @@ public final class RustSqlConnection implements Connection {
         return out;
     }
 
-    private static List<String> splitSqlStatements(String sql) {
+    private static boolean isTriggerHeader(List<String> words) {
+        if (words.size() >= 2 && "CREATE".equals(words.get(0)) && "TRIGGER".equals(words.get(1))) {
+            return true;
+        }
+        return words.size() >= 3
+                && "CREATE".equals(words.get(0))
+                && ("TEMP".equals(words.get(1)) || "TEMPORARY".equals(words.get(1)))
+                && "TRIGGER".equals(words.get(2));
+    }
+
+    private static String stripLeadingComments(String sql) {
+        int n = sql.length();
+        int i = 0;
+        while (i < n) {
+            while (i < n && Character.isWhitespace(sql.charAt(i))) i++;
+            if (i + 1 < n && sql.charAt(i) == '-' && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < n && sql.charAt(i) != '\n') i++;
+            } else if (i + 1 < n && sql.charAt(i) == '/' && sql.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < n && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) i++;
+                i = (i + 1 < n) ? i + 2 : n;
+            } else {
+                break;
+            }
+        }
+        return sql.substring(i);
+    }
+
+    static List<String> splitSqlStatements(String sql) {
         List<String> out = new ArrayList<>();
         int n = sql.length();
         int start = 0;
         boolean inSq = false, inDq = false, inBt = false, inBr = false, inLine = false, inBlock = false;
-        boolean sawCreate = false, sawTrigger = false;
-        int triggerDepth = 0, caseDepth = 0;
+        List<String> stmtWords = new ArrayList<>(4);
+        boolean isTriggerStmt = false, inTriggerBody = false;
+        int caseDepth = 0;
         for (int i = 0; i < n; i++) {
             char ch = sql.charAt(i);
             if (inLine) { if (ch == '\n') inLine = false; continue; }
@@ -168,30 +198,40 @@ public final class RustSqlConnection implements Connection {
                 int j = i + 1;
                 while (j < n && (Character.isLetterOrDigit(sql.charAt(j)) || sql.charAt(j) == '_')) j++;
                 String w = sql.substring(i, j).toUpperCase(Locale.ROOT);
-                if (triggerDepth == 0) {
-                    if (!sawCreate && "CREATE".equals(w)) sawCreate = true;
-                    else if (sawCreate && !sawTrigger && "TRIGGER".equals(w)) sawTrigger = true;
-                    else if (sawTrigger && "BEGIN".equals(w)) triggerDepth = 1;
-                } else if ("CASE".equals(w)) {
-                    caseDepth++;
-                } else if ("END".equals(w)) {
-                    if (caseDepth > 0) caseDepth--;
-                    else { triggerDepth = 0; sawCreate = false; sawTrigger = false; }
+                if (stmtWords.size() < 4) {
+                    stmtWords.add(w);
+                    if (!isTriggerStmt && isTriggerHeader(stmtWords)) {
+                        isTriggerStmt = true;
+                    }
+                }
+                if (isTriggerStmt) {
+                    if (!inTriggerBody && "BEGIN".equals(w)) {
+                        inTriggerBody = true;
+                        caseDepth = 0;
+                    } else if (inTriggerBody) {
+                        if ("CASE".equals(w)) {
+                            caseDepth++;
+                        } else if ("END".equals(w)) {
+                            if (caseDepth > 0) caseDepth--;
+                            else inTriggerBody = false;
+                        }
+                    }
                 }
                 i = j - 1;
                 continue;
             }
-            if (ch == ';' && triggerDepth == 0) {
+            if (ch == ';' && !inTriggerBody) {
                 String seg = sql.substring(start, i).trim();
-                if (!seg.isEmpty()) out.add(seg);
+                if (!stripLeadingComments(seg).trim().isEmpty()) out.add(seg);
                 start = i + 1;
-                sawCreate = false;
-                sawTrigger = false;
+                stmtWords.clear();
+                isTriggerStmt = false;
+                inTriggerBody = false;
                 caseDepth = 0;
             }
         }
         String tail = sql.substring(start).trim();
-        if (!tail.isEmpty()) out.add(tail);
+        if (!stripLeadingComments(tail).trim().isEmpty()) out.add(tail);
         return out;
     }
 

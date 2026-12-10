@@ -308,6 +308,11 @@ public final class RustSqlJdbcTest {
             check(conn.getHoldability() == ResultSet.CLOSE_CURSORS_AT_COMMIT &&
                     dmd.getResultSetHoldability() == ResultSet.CLOSE_CURSORS_AT_COMMIT,
                     "JAVA2-06 holdability must be consistent");
+            // FIX-05: strict CREATE [TEMP] TRIGGER splitter must not swallow statements on identifier collisions
+            check(RustSqlConnection.splitSqlStatements("SELECT create, trigger, begin FROM t; BEGIN").size() == 2,
+                    "FIX-05 loose CREATE/TRIGGER/BEGIN must split into 2 statements");
+            check(RustSqlConnection.splitSqlStatements("SELECT 1; -- trailing comment").size() == 1,
+                    "FIX-05 trailing comment-only segment must be ignored");
         }
 
         // 8. DataSource + Real CA-verified TLS test (if RUSTSQL_TEST_TLS_DSN is provided)

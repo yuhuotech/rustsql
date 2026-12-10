@@ -176,6 +176,17 @@ function runSqlite3Suite(string $target, bool $expectRemote): void
     $db->close();
 }
 
+// Offline SqlLexer regressions (FIX-05)
+check(count(\RustSql\SqlLexer::splitSqlStatements('SELECT create, trigger, begin FROM t; DROP TABLE t')) === 2, 'FIX-05 loose CREATE/TRIGGER/BEGIN');
+check(\RustSql\SqlLexer::isReadOnlySql('SELECT create, trigger, begin FROM t; DROP TABLE t') === false, 'FIX-05 readonly bypass blocked');
+check(\RustSql\SqlLexer::isReadOnlySql("WITH c AS (SELECT 'abc' AS s) SELECT REPLACE(s, 'a', 'z') FROM c") === true, 'FIX-05 CTE SELECT REPLACE allowed');
+check(\RustSql\SqlLexer::isReadOnlySql('WITH c AS (SELECT 1) DELETE FROM t') === false, 'FIX-05 CTE DELETE blocked');
+check(\RustSql\SqlLexer::isReadOnlySql('PRAGMA optimize') === false, 'FIX-05 bare mutating PRAGMA blocked');
+check(\RustSql\SqlLexer::isReadOnlySql('PRAGMA wal_checkpoint') === false, 'FIX-05 bare wal_checkpoint blocked');
+check(\RustSql\SqlLexer::isReadOnlySql('PRAGMA foreign_keys') === true, 'FIX-05 read-setting PRAGMA allowed');
+check(\RustSql\SqlLexer::isReadOnlySql('BEGIN DEFERRED') === true, 'FIX-05 BEGIN DEFERRED allowed in readonly');
+check(\RustSql\SqlLexer::isReadOnlySql('BEGIN IMMEDIATE') === false, 'FIX-05 BEGIN IMMEDIATE blocked in readonly');
+
 if (class_exists(\PDO::class) && in_array('sqlite', \PDO::getAvailableDrivers(), true)) {
     runPdoSuite('sqlite::memory:', false);
     echo "PHP PDO suite (local sqlite::memory:) PASSED!\n";

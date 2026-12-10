@@ -29,8 +29,33 @@ final class SqlLexer
         'quick_check' => true,
     ];
 
+    /** @var array<string, bool> */
+    private const READ_SETTING_PRAGMAS = [
+        'journal_mode' => true,
+        'synchronous' => true,
+        'foreign_keys' => true,
+        'cache_size' => true,
+        'page_size' => true,
+        'page_count' => true,
+        'freelist_count' => true,
+        'schema_version' => true,
+        'user_version' => true,
+        'application_id' => true,
+        'encoding' => true,
+        'busy_timeout' => true,
+        'query_only' => true,
+        'temp_store' => true,
+        'mmap_size' => true,
+        'wal_autocheckpoint' => true,
+        'max_page_count' => true,
+        'auto_vacuum' => true,
+        'data_version' => true,
+        'read_uncommitted' => true,
+    ];
+
     /**
-     * Lexical SQL read-only check covering multi-statement scripts, CTE writes, and read-only PRAGMAs.
+     * Lexical SQL read-only check covering multi-statement scripts, CTE writes,
+     * read-only transactions, and two-tier read-only PRAGMA allowlists.
      */
     public static function isReadOnlySql(string $sql): bool
     {
@@ -39,16 +64,34 @@ final class SqlLexer
             return true;
         }
         foreach ($stmts as $stmt) {
-            $toks = self::leadingSqlTokens($stmt, 2);
+            $toks = self::leadingSqlTokens($stmt, 3);
             if ($toks === []) {
                 continue;
             }
             $kw = $toks[0];
-            if ($kw === 'SELECT' || $kw === 'VALUES' || $kw === 'EXPLAIN' || $kw === 'SHOW') {
+            if (
+                $kw === 'SELECT'
+                || $kw === 'VALUES'
+                || $kw === 'EXPLAIN'
+                || $kw === 'SHOW'
+                || $kw === 'COMMIT'
+                || $kw === 'END'
+                || $kw === 'ROLLBACK'
+                || $kw === 'SAVEPOINT'
+                || $kw === 'RELEASE'
+            ) {
+                continue;
+            }
+            if ($kw === 'BEGIN') {
+                // SQLite OPEN_READONLY permits deferred read transactions but rejects IMMEDIATE/EXCLUSIVE.
+                if (isset($toks[1]) && ($toks[1] === 'IMMEDIATE' || $toks[1] === 'EXCLUSIVE')) {
+                    return false;
+                }
                 continue;
             }
             if ($kw === 'WITH') {
-                if (self::sqlHasTopLevelWriteKeyword($stmt)) {
+                $verb = self::cteMainVerb($stmt);
+                if ($verb !== 'SELECT' && $verb !== 'VALUES') {
                     return false;
                 }
                 continue;
@@ -68,7 +111,11 @@ final class SqlLexer
                 if ($lower === '') {
                     return false;
                 }
-                if ($parenPos !== false && !isset(self::INTROSPECTION_PRAGMAS[$lower])) {
+                if ($parenPos !== false) {
+                    if (!isset(self::INTROSPECTION_PRAGMAS[$lower])) {
+                        return false;
+                    }
+                } elseif (!isset(self::INTROSPECTION_PRAGMAS[$lower]) && !isset(self::READ_SETTING_PRAGMAS[$lower])) {
                     return false;
                 }
                 continue;
@@ -76,6 +123,20 @@ final class SqlLexer
             return false;
         }
         return true;
+    }
+
+    /**
+     * @param array<int, string> $words
+     */
+    private static function isTriggerHeader(array $words): bool
+    {
+        if (count($words) >= 2 && $words[0] === 'CREATE' && $words[1] === 'TRIGGER') {
+            return true;
+        }
+        return count($words) >= 3
+            && $words[0] === 'CREATE'
+            && ($words[1] === 'TEMP' || $words[1] === 'TEMPORARY')
+            && $words[2] === 'TRIGGER';
     }
 
     /**
@@ -92,9 +153,10 @@ final class SqlLexer
         $inBr = false;
         $inLine = false;
         $inBlock = false;
-        $sawCreate = false;
-        $sawTrigger = false;
-        $triggerDepth = 0;
+        /** @var array<int, string> $stmtWords */
+        $stmtWords = [];
+        $isTriggerStmt = false;
+        $inTriggerBody = false;
         $caseDepth = 0;
 
         for ($i = 0; $i < $n; $i++) {
@@ -174,41 +236,45 @@ final class SqlLexer
                     $j++;
                 }
                 $w = strtoupper(substr($sql, $i, $j - $i));
-                if ($triggerDepth === 0) {
-                    if (!$sawCreate && $w === 'CREATE') {
-                        $sawCreate = true;
-                    } elseif ($sawCreate && !$sawTrigger && $w === 'TRIGGER') {
-                        $sawTrigger = true;
-                    } elseif ($sawTrigger && $w === 'BEGIN') {
-                        $triggerDepth = 1;
+                if (count($stmtWords) < 4) {
+                    $stmtWords[] = $w;
+                    if (!$isTriggerStmt && self::isTriggerHeader($stmtWords)) {
+                        $isTriggerStmt = true;
                     }
-                } elseif ($w === 'CASE') {
-                    $caseDepth++;
-                } elseif ($w === 'END') {
-                    if ($caseDepth > 0) {
-                        $caseDepth--;
-                    } else {
-                        $triggerDepth = 0;
-                        $sawCreate = false;
-                        $sawTrigger = false;
+                }
+                if ($isTriggerStmt) {
+                    if (!$inTriggerBody && $w === 'BEGIN') {
+                        $inTriggerBody = true;
+                        $caseDepth = 0;
+                    } elseif ($inTriggerBody) {
+                        if ($w === 'CASE') {
+                            $caseDepth++;
+                        } elseif ($w === 'END') {
+                            if ($caseDepth > 0) {
+                                $caseDepth--;
+                            } else {
+                                $inTriggerBody = false;
+                            }
+                        }
                     }
                 }
                 $i = $j - 1;
                 continue;
             }
-            if ($ch === ';' && $triggerDepth === 0) {
+            if ($ch === ';' && !$inTriggerBody) {
                 $seg = trim(substr($sql, $start, $i - $start));
-                if ($seg !== '') {
+                if (trim(self::stripLeadingComments($seg)) !== '') {
                     $out[] = $seg;
                 }
                 $start = $i + 1;
-                $sawCreate = false;
-                $sawTrigger = false;
+                $stmtWords = [];
+                $isTriggerStmt = false;
+                $inTriggerBody = false;
                 $caseDepth = 0;
             }
         }
         $tail = trim(substr($sql, $start));
-        if ($tail !== '') {
+        if (trim(self::stripLeadingComments($tail)) !== '') {
             $out[] = $tail;
         }
         return $out;
@@ -246,26 +312,92 @@ final class SqlLexer
         return $out;
     }
 
-    private static function sqlHasTopLevelWriteKeyword(string $sql): bool
+    private static function skipWsComments(string $sql, int $i): int
     {
         $n = strlen($sql);
-        $depth = 0;
-        for ($i = 0; $i < $n; $i++) {
+        while ($i < $n) {
+            $ch = $sql[$i];
+            if (ctype_space($ch)) {
+                $i++;
+            } elseif ($ch === '-' && $i + 1 < $n && $sql[$i + 1] === '-') {
+                $nl = strpos($sql, "\n", $i + 2);
+                $i = $nl === false ? $n : $nl + 1;
+            } elseif ($ch === '/' && $i + 1 < $n && $sql[$i + 1] === '*') {
+                $end = strpos($sql, '*/', $i + 2);
+                $i = $end === false ? $n : $end + 2;
+            } else {
+                break;
+            }
+        }
+        return $i;
+    }
+
+    /**
+     * @return array{0: string, 1: int}
+     */
+    private static function readWord(string $sql, int $i): array
+    {
+        $n = strlen($sql);
+        if ($i >= $n || (!ctype_alpha($sql[$i]) && $sql[$i] !== '_')) {
+            return ['', $i];
+        }
+        $j = $i + 1;
+        while ($j < $n && (ctype_alnum($sql[$j]) || $sql[$j] === '_')) {
+            $j++;
+        }
+        return [strtoupper(substr($sql, $i, $j - $i)), $j];
+    }
+
+    private static function skipIdent(string $sql, int $i): int
+    {
+        $n = strlen($sql);
+        if ($i >= $n) {
+            return -1;
+        }
+        $ch = $sql[$i];
+        if ($ch === '"' || $ch === '`') {
+            $i++;
+            while ($i < $n) {
+                if ($sql[$i] === $ch) {
+                    if ($i + 1 < $n && $sql[$i + 1] === $ch) {
+                        $i += 2;
+                        continue;
+                    }
+                    return $i + 1;
+                }
+                $i++;
+            }
+            return -1;
+        }
+        if ($ch === '[') {
+            $end = strpos($sql, ']', $i + 1);
+            return $end === false ? -1 : $end + 1;
+        }
+        [$w, $j] = self::readWord($sql, $i);
+        return $w !== '' ? $j : -1;
+    }
+
+    private static function skipBalancedParens(string $sql, int $i): int
+    {
+        $n = strlen($sql);
+        if ($i >= $n || $sql[$i] !== '(') {
+            return -1;
+        }
+        $depth = 1;
+        $i++;
+        while ($i < $n && $depth > 0) {
             $ch = $sql[$i];
             if ($ch === '-' && $i + 1 < $n && $sql[$i + 1] === '-') {
                 $nl = strpos($sql, "\n", $i + 2);
-                if ($nl === false) {
-                    break;
-                }
-                $i = $nl;
+                $i = $nl === false ? $n : $nl + 1;
                 continue;
             }
             if ($ch === '/' && $i + 1 < $n && $sql[$i + 1] === '*') {
                 $end = strpos($sql, '*/', $i + 2);
                 if ($end === false) {
-                    break;
+                    return -1;
                 }
-                $i = $end + 1;
+                $i = $end + 2;
                 continue;
             }
             if ($ch === "'" || $ch === '"' || $ch === '`') {
@@ -277,6 +409,7 @@ final class SqlLexer
                             $i += 2;
                             continue;
                         }
+                        $i++;
                         break;
                     }
                     $i++;
@@ -285,29 +418,73 @@ final class SqlLexer
             }
             if ($ch === '[') {
                 $end = strpos($sql, ']', $i + 1);
-                if ($end === false) {
-                    break;
-                }
-                $i = $end;
+                $i = $end === false ? $n : $end + 1;
                 continue;
             }
             if ($ch === '(') {
                 $depth++;
             } elseif ($ch === ')') {
-                $depth = max(0, $depth - 1);
-            } elseif ($depth === 0 && (ctype_alpha($ch) || $ch === '_')) {
-                $j = $i + 1;
-                while ($j < $n && (ctype_alnum($sql[$j]) || $sql[$j] === '_')) {
-                    $j++;
-                }
-                $tok = strtoupper(substr($sql, $i, $j - $i));
-                if (in_array($tok, ['INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'CREATE', 'DROP', 'ALTER', 'ATTACH', 'DETACH', 'VACUUM'], true)) {
-                    return true;
-                }
-                $i = $j - 1;
+                $depth--;
             }
+            $i++;
         }
-        return false;
+        return $depth === 0 ? $i : -1;
+    }
+
+    private static function cteMainVerb(string $sql): string
+    {
+        $n = strlen($sql);
+        $i = self::skipWsComments($sql, 0);
+        [$w, $j] = self::readWord($sql, $i);
+        if ($w !== 'WITH') {
+            return '';
+        }
+        $i = self::skipWsComments($sql, $j);
+        [$w, $j] = self::readWord($sql, $i);
+        if ($w === 'RECURSIVE') {
+            $i = self::skipWsComments($sql, $j);
+        }
+        while (true) {
+            $i = self::skipIdent($sql, $i);
+            if ($i < 0) {
+                return '';
+            }
+            $i = self::skipWsComments($sql, $i);
+            if ($i < $n && $sql[$i] === '(') {
+                $i = self::skipBalancedParens($sql, $i);
+                if ($i < 0) {
+                    return '';
+                }
+                $i = self::skipWsComments($sql, $i);
+            }
+            [$w, $j] = self::readWord($sql, $i);
+            if ($w !== 'AS') {
+                return '';
+            }
+            $i = self::skipWsComments($sql, $j);
+            [$w, $j] = self::readWord($sql, $i);
+            if ($w === 'NOT') {
+                $i = self::skipWsComments($sql, $j);
+                [$w2, $j2] = self::readWord($sql, $i);
+                if ($w2 !== 'MATERIALIZED') {
+                    return '';
+                }
+                $i = self::skipWsComments($sql, $j2);
+            } elseif ($w === 'MATERIALIZED') {
+                $i = self::skipWsComments($sql, $j);
+            }
+            $i = self::skipBalancedParens($sql, $i);
+            if ($i < 0) {
+                return '';
+            }
+            $i = self::skipWsComments($sql, $i);
+            if ($i < $n && $sql[$i] === ',') {
+                $i = self::skipWsComments($sql, $i + 1);
+                continue;
+            }
+            break;
+        }
+        return self::readWord($sql, $i)[0];
     }
 
     private static function stripLeadingComments(string $sql): string
