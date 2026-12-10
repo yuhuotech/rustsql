@@ -1,6 +1,12 @@
 <div align="center">
 
-# RustSQL
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/logo.svg">
+  <img alt="RustSQL — Remote SQLite &amp; Columnar OLAP" src="assets/logo.svg" width="380">
+</picture>
+
+<br/>
 
 **单二进制、零外部依赖（零 Java）的远程 SQLite + 高性能列存分析数据库服务**
 
