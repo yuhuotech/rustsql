@@ -99,6 +99,7 @@ final class DsnParser
             default => throw new Exception("Unsupported RustSQL engine hint: {$eng}"),
         };
 
+        $tlsExplicit = array_key_exists('tls', $options) || array_key_exists('tls', $query);
         $tlsRaw = strtolower((string)($options['tls'] ?? $query['tls'] ?? 'off'));
         $tlsMode = match ($tlsRaw) {
             '', 'off', 'false', '0' => 'off',
@@ -119,7 +120,7 @@ final class DsnParser
                 throw new Exception('ca_pem query parameter cannot be empty');
             }
         }
-        if ($caFile !== '' && $tlsMode === 'off') {
+        if ($caFile !== '' && !$tlsExplicit) {
             $tlsMode = 'require';
         }
 
@@ -166,28 +167,34 @@ final class DsnParser
 
     public static function redactDsn(string $dsn): string
     {
-        $schemePos = strpos($dsn, '://');
-        if ($schemePos !== false) {
-            $authStart = $schemePos + 3;
-        } elseif (stripos($dsn, 'rustsql:') === 0) {
+        $s = trim($dsn);
+        if (stripos($s, 'rustsql://') === 0) {
+            $authStart = 10;
+        } elseif (stripos($s, 'rustsql:') === 0) {
             $authStart = 8;
         } else {
-            return $dsn;
+            $schemePos = strpos($s, '://');
+            $qPos = strpos($s, '?');
+            if ($schemePos !== false && ($qPos === false || $schemePos < $qPos)) {
+                $authStart = $schemePos + 3;
+            } else {
+                return $s;
+            }
         }
-        $tail = substr($dsn, $authStart);
+        $tail = substr($s, $authStart);
         $authEndOffset = strcspn($tail, '/?#');
         $authority = substr($tail, 0, $authEndOffset);
         $atPos = strrpos($authority, '@');
         if ($atPos === false) {
-            return $dsn;
+            return $s;
         }
         $userInfo = substr($authority, 0, $atPos);
         $colonPos = strpos($userInfo, ':');
         if ($colonPos === false) {
-            return $dsn;
+            return $s;
         }
-        return substr($dsn, 0, $authStart + $colonPos + 1)
+        return substr($s, 0, $authStart + $colonPos + 1)
             . '***'
-            . substr($dsn, $authStart + $atPos);
+            . substr($s, $authStart + $atPos);
     }
 }

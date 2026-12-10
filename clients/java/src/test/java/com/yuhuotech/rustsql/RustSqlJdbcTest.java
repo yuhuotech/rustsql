@@ -313,6 +313,16 @@ public final class RustSqlJdbcTest {
                     "FIX-05 loose CREATE/TRIGGER/BEGIN must split into 2 statements");
             check(RustSqlConnection.splitSqlStatements("SELECT 1; -- trailing comment").size() == 1,
                     "FIX-05 trailing comment-only segment must be ignored");
+            // FIX-06a: redactUrl handles leading whitespace & query ://, underscore hostname, implicit ca_pem TLS
+            String r1 = DsnParser.redactUrl("  jdbc:rustsql:root:s3cr3t@host:6330/db");
+            check(!r1.contains("s3cr3t") && r1.contains("root:***@host:6330/db"), "FIX-06a redactUrl trimmed: " + r1);
+            String r2 = DsnParser.redactUrl("jdbc:rustsql:root:s3cr3t@host:6330/db?ca_pem=file:///tmp/ca.pem");
+            check(!r2.contains("s3cr3t") && r2.contains("root:***@host:6330/db"), "FIX-06a redactUrl with file://: " + r2);
+            WireProtocol.DsnConfig underCfg = DsnParser.parseDsn("jdbc:rustsql://u:p@rustsql_primary:6331/mydb?ca_pem=/tmp/ca.pem", null);
+            check("rustsql_primary".equals(underCfg.host) && underCfg.port == 6331 && "require".equals(underCfg.tlsMode),
+                    "FIX-06a underscore host & implicit tls=require failed");
+            WireProtocol.DsnConfig offCfg = DsnParser.parseDsn("jdbc:rustsql://u:p@rustsql_primary:6331/mydb?tls=off&ca_pem=/tmp/ca.pem", null);
+            check("off".equals(offCfg.tlsMode), "FIX-06a explicit tls=off must be respected");
         }
 
         // 8. DataSource + Real CA-verified TLS test (if RUSTSQL_TEST_TLS_DSN is provided)

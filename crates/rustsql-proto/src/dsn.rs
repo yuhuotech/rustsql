@@ -69,6 +69,7 @@ impl Dsn {
             .unwrap_or_else(|| "default".to_string());
 
         let mut tls = TlsMode::Off;
+        let mut tls_explicit = false;
         let mut ca_pem: Option<String> = None;
         let mut timeout_ms = 10_000u64;
         let mut engine_hint = EngineHint::Auto;
@@ -76,6 +77,7 @@ impl Dsn {
         for (k, v) in url.query_pairs() {
             match k.as_ref() {
                 "tls" => {
+                    tls_explicit = true;
                     tls = match v.to_ascii_lowercase().as_str() {
                         "require" | "true" | "1" | "on" => TlsMode::Require,
                         "prefer" => TlsMode::Prefer,
@@ -118,6 +120,10 @@ impl Dsn {
                 }
                 _ => {}
             }
+        }
+
+        if ca_pem.is_some() && !tls_explicit {
+            tls = TlsMode::Require;
         }
 
         Ok(Self {
@@ -192,5 +198,12 @@ mod tests {
         assert_eq!(v6.addr(), "[::1]:6330");
         assert_eq!(v6.tls_server_name(), "::1");
         assert_eq!(v6.ca_pem.as_deref(), Some("/tmp/ca.pem"));
+
+        // FIX-06a: ca_pem without explicit tls implies Require; explicit tls=off is respected
+        let implicit_tls = Dsn::parse("rustsql://127.0.0.1/default?ca_pem=/tmp/ca.pem").unwrap();
+        assert_eq!(implicit_tls.tls, TlsMode::Require);
+        let explicit_off =
+            Dsn::parse("rustsql://127.0.0.1/default?tls=off&ca_pem=/tmp/ca.pem").unwrap();
+        assert_eq!(explicit_off.tls, TlsMode::Off);
     }
 }

@@ -285,6 +285,14 @@ def main() -> None:
     assert _is_insert_or_replace("WITH c AS (SELECT 1) INSERT INTO t VALUES (1)")
     assert _is_insert_or_replace("WITH c AS (SELECT 1) REPLACE INTO t VALUES (1)")
 
+    # Offline DSN parser regressions (FIX-06a)
+    from rustsql.wire import _parse_dsn
+
+    parsed_ca = _parse_dsn("rustsql://127.0.0.1/default?ca_pem=/tmp/ca.pem", 10.0)
+    assert parsed_ca.use_tls is True, "FIX-06a: ca_pem without explicit tls must default to TLS require"
+    parsed_off = _parse_dsn("rustsql://127.0.0.1/default?tls=off&ca_pem=/tmp/ca.pem", 10.0)
+    assert parsed_off.use_tls is False, "FIX-06a: explicit tls=off must be respected"
+
     run_exhaustive_suite(":memory:", expect_remote=False)
     print("Exhaustive Python sqlite3 suite (local :memory:) PASSED!")
 

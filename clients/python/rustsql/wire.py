@@ -104,6 +104,7 @@ def _parse_dsn(dsn: str, default_timeout: float) -> _ParsedDsn:
     else:
         raise ProgrammingError(f"Invalid engine hint: {eng!r}")
 
+    tls_explicit = "tls" in qs
     tls_mode = qs.get("tls", ["off"])[0].lower()
     prefer_tls = False
     if tls_mode in ("", "off", "false", "0"):
@@ -127,6 +128,8 @@ def _parse_dsn(dsn: str, default_timeout: float) -> _ParsedDsn:
         ca_pem = qs["ca_pem"][0]
         if not ca_pem:
             raise ProgrammingError("ca_pem cannot be empty")
+        if not tls_explicit:
+            use_tls = True
 
     return _ParsedDsn(
         host=host,

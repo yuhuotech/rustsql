@@ -4,7 +4,7 @@ import path from "node:path";
 import util from "node:util";
 import { createRequire } from "node:module";
 import { MessageChannel, Worker, receiveMessageOnPort } from "node:worker_threads";
-import { SqliteError, sqliteCodeToName } from "./wire.mjs";
+import { SqliteError, redactDsn, sqliteCodeToName } from "./wire.mjs";
 import { isReadonlySql, leadingSqlTokens, splitSqlStatements } from "./sql_utils.mjs";
 import { SQLTagStore, Statement, StatementSync } from "./sync_statement.mjs";
 
@@ -615,7 +615,8 @@ class BaseDatabase {
   }
 
   [util.inspect.custom]() {
-    return `RustSQLDatabase { name: ${JSON.stringify(this.name)}, remote: ${this.isRemote}, open: ${this._isOpen}, inTransaction: ${this.inTransaction} }`;
+    const safeName = this.isRemote ? redactDsn(this.name) : this.name;
+    return `RustSQLDatabase { name: ${JSON.stringify(safeName)}, remote: ${this.isRemote}, open: ${this._isOpen}, inTransaction: ${this.inTransaction} }`;
   }
 }
 

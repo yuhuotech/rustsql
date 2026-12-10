@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import util from "node:util";
 import Database, {
   DatabaseSync,
   RustSqlClient,
@@ -388,6 +389,24 @@ await runExhaustiveSuite(":memory:", false);
   const protoBound = normalizeBindArgs([{ ["__proto__"]: 42 }], "SELECT :__proto__", true, false);
   assert.equal(Object.prototype.hasOwnProperty.call(protoBound, "__proto__"), true);
   assert.equal(protoBound["__proto__"], 42);
+}
+
+// FIX-06a DSN & inspect redaction regressions
+{
+  const dummyCa = path.join(os.tmpdir(), `rustsql_dummy_ca_${process.pid}.pem`);
+  fs.writeFileSync(dummyCa, "DUMMY");
+  try {
+    const { parseDsn } = await import("./wire.mjs");
+    const cfgImplicit = parseDsn(`rustsql://127.0.0.1/default?ca_pem=${encodeURIComponent(dummyCa)}`);
+    assert.equal(cfgImplicit.useTls, true, "ca_pem without explicit tls must default to useTls=true");
+    const cfgExplicitOff = parseDsn(`rustsql://127.0.0.1/default?tls=off&ca_pem=${encodeURIComponent(dummyCa)}`);
+    assert.equal(cfgExplicitOff.useTls, false, "explicit tls=off must be respected");
+  } finally {
+    fs.rmSync(dummyCa, { force: true });
+  }
+  const unopened = new DatabaseSync("rustsql://root:supersecretpw@127.0.0.1:6330/default", { open: false });
+  const inspected = util.inspect(unopened);
+  assert.ok(!inspected.includes("supersecretpw"), `util.inspect leaked password: ${inspected}`);
 }
 
 console.log("Exhaustive Node.js suite (local SQLite) PASSED!");

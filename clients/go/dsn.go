@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"strconv"
@@ -38,7 +39,6 @@ func (d *Driver) OpenConnector(dsn string) (driver.Connector, error) {
 
 // Connector implements database/sql/driver.Connector for use with sql.OpenDB.
 type Connector struct {
-	dsn       string
 	cfg       *dsnConfig
 	tlsConfig *tls.Config
 	driver    *Driver
@@ -51,7 +51,6 @@ func OpenConnector(dsn string) (*Connector, error) {
 		return nil, err
 	}
 	return &Connector{
-		dsn:    dsn,
 		cfg:    cfg,
 		driver: &Driver{},
 	}, nil
@@ -88,10 +87,38 @@ type dsnConfig struct {
 	caPEMPath  string
 }
 
+func redactDSN(raw string) string {
+	s := strings.TrimSpace(raw)
+	idx := strings.Index(s, "://")
+	if idx < 0 {
+		return s
+	}
+	authStart := idx + 3
+	tail := s[authStart:]
+	authEnd := strings.IndexAny(tail, "/?#")
+	if authEnd < 0 {
+		authEnd = len(tail)
+	}
+	authority := tail[:authEnd]
+	at := strings.LastIndexByte(authority, '@')
+	if at < 0 {
+		return s
+	}
+	colon := strings.IndexByte(authority[:at], ':')
+	if colon < 0 {
+		return s
+	}
+	return s[:authStart+colon+1] + "***" + s[authStart+at:]
+}
+
 func parseDSN(raw string) (*dsnConfig, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("rustsql: invalid DSN: %w", err)
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return nil, fmt.Errorf("rustsql: invalid DSN %q: %v", redactDSN(raw), ue.Err)
+		}
+		return nil, fmt.Errorf("rustsql: invalid DSN %q", redactDSN(raw))
 	}
 	if u.Scheme != "rustsql" {
 		return nil, fmt.Errorf("rustsql: unsupported scheme %q", u.Scheme)
@@ -133,10 +160,18 @@ func parseDSN(raw string) (*dsnConfig, error) {
 
 	timeout := 10 * time.Second
 	var hint byte
-	q := u.Query()
-	if ms := q.Get("timeout_ms"); ms != "" {
-		v, err := strconv.Atoi(ms)
-		if err != nil || v <= 0 {
+	q, qerr := url.ParseQuery(u.RawQuery)
+	if qerr != nil {
+		return nil, fmt.Errorf("rustsql: invalid DSN query: %w", qerr)
+	}
+	const maxTimeoutMs = math.MaxInt64 / int64(time.Millisecond)
+	if vals, ok := q["timeout_ms"]; ok {
+		ms := ""
+		if len(vals) > 0 {
+			ms = vals[0]
+		}
+		v, err := strconv.ParseInt(ms, 10, 64)
+		if err != nil || v <= 0 || v > maxTimeoutMs {
 			return nil, fmt.Errorf("rustsql: invalid timeout_ms %q", ms)
 		}
 		timeout = time.Duration(v) * time.Millisecond
@@ -151,6 +186,7 @@ func parseDSN(raw string) (*dsnConfig, error) {
 	default:
 		return nil, fmt.Errorf("rustsql: invalid engine hint %q", q.Get("engine"))
 	}
+	_, tlsExplicit := q["tls"]
 	tlsMode := strings.ToLower(q.Get("tls"))
 	switch tlsMode {
 	case "", "off", "false", "0":
@@ -164,7 +200,16 @@ func parseDSN(raw string) (*dsnConfig, error) {
 	default:
 		return nil, fmt.Errorf("rustsql: invalid tls mode %q", q.Get("tls"))
 	}
-	caPEM := q.Get("ca_pem")
+	caPEM := ""
+	if vals, ok := q["ca_pem"]; ok {
+		if len(vals) == 0 || vals[0] == "" {
+			return nil, errors.New("rustsql: ca_pem cannot be empty")
+		}
+		caPEM = vals[0]
+	}
+	if caPEM != "" && !tlsExplicit {
+		tlsMode = "require"
+	}
 
 	return &dsnConfig{
 		addr:       net.JoinHostPort(host, port),

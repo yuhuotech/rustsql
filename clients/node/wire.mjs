@@ -238,6 +238,24 @@ export function decodeError(payload, reader = null) {
   }
 }
 
+export function redactDsn(dsn) {
+  if (typeof dsn !== "string") return "";
+  const s = dsn.trim();
+  const idx = s.indexOf("://");
+  if (idx < 0) return s;
+  const authStart = idx + 3;
+  const slashIdx = s.indexOf("/", authStart);
+  const qIdx = s.indexOf("?", authStart);
+  let authEnd = s.length;
+  if (slashIdx >= 0 && slashIdx < authEnd) authEnd = slashIdx;
+  if (qIdx >= 0 && qIdx < authEnd) authEnd = qIdx;
+  const atIdx = s.lastIndexOf("@", authEnd - 1);
+  if (atIdx < authStart) return s;
+  const colonIdx = s.indexOf(":", authStart);
+  if (colonIdx < 0 || colonIdx > atIdx) return s;
+  return `${s.slice(0, colonIdx + 1)}***${s.slice(atIdx)}`;
+}
+
 export function parseDsn(dsn, defaultTimeoutMs = 10000) {
   let u;
   try {
@@ -277,6 +295,7 @@ export function parseDsn(dsn, defaultTimeoutMs = 10000) {
     timeoutMs = parsed;
   }
 
+  const tlsExplicit = u.searchParams.has("tls");
   const tlsMode = (u.searchParams.get("tls") || "off").toLowerCase();
   let useTls = false;
   let preferTls = false;
@@ -302,6 +321,9 @@ export function parseDsn(dsn, defaultTimeoutMs = 10000) {
       throw new RustSqlError("ca_pem cannot be empty");
     }
     ca = fs.readFileSync(caPemPath);
+    if (!tlsExplicit) {
+      useTls = true;
+    }
   }
 
   return { host, port, username, password, database, defaultHint, timeoutMs, useTls, preferTls, insecure, ca };

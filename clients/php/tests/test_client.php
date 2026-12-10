@@ -187,6 +187,11 @@ check(\RustSql\SqlLexer::isReadOnlySql('PRAGMA foreign_keys') === true, 'FIX-05 
 check(\RustSql\SqlLexer::isReadOnlySql('BEGIN DEFERRED') === true, 'FIX-05 BEGIN DEFERRED allowed in readonly');
 check(\RustSql\SqlLexer::isReadOnlySql('BEGIN IMMEDIATE') === false, 'FIX-05 BEGIN IMMEDIATE blocked in readonly');
 
+// Offline DsnParser regressions (FIX-06a)
+check(\RustSql\DsnParser::redactDsn('  rustsql:root:s3cr3t@127.0.0.1/db?ca_pem=file:///ca.pem') === 'rustsql:root:***@127.0.0.1/db?ca_pem=file:///ca.pem', 'FIX-06a redactDsn trimmed & file://');
+check(\RustSql\DsnParser::parse('rustsql://127.0.0.1/db?ca_pem=/tmp/ca.pem')['tlsMode'] === 'require', 'FIX-06a ca_pem implies tls=require');
+check(\RustSql\DsnParser::parse('rustsql://127.0.0.1/db?tls=off&ca_pem=/tmp/ca.pem')['tlsMode'] === 'off', 'FIX-06a explicit tls=off honored');
+
 if (class_exists(\PDO::class) && in_array('sqlite', \PDO::getAvailableDrivers(), true)) {
     runPdoSuite('sqlite::memory:', false);
     echo "PHP PDO suite (local sqlite::memory:) PASSED!\n";

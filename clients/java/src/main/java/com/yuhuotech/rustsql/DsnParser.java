@@ -37,13 +37,51 @@ final class DsnParser {
         }
 
         String host = uri.getHost();
+        int rawPort = uri.getPort();
+        String rawUserInfo = uri.getRawUserInfo();
+        // Java's URI.getHost() returns null for registry-based authorities (e.g. Docker hostnames
+        // containing underscores like `rustsql_primary`). Fall back to parsing rawAuthority directly.
         if (host == null || host.isEmpty()) {
-            throw new SQLException("Missing host in RustSQL URL: " + redactUrl(rawUrl), "08001");
+            String rawAuthority = uri.getRawAuthority();
+            if (rawAuthority == null || rawAuthority.isEmpty()) {
+                throw new SQLException("Missing host in RustSQL URL: " + redactUrl(rawUrl), "08001");
+            }
+            int at = rawAuthority.lastIndexOf('@');
+            String hostPort;
+            if (at >= 0) {
+                rawUserInfo = rawAuthority.substring(0, at);
+                hostPort = rawAuthority.substring(at + 1);
+            } else {
+                hostPort = rawAuthority;
+            }
+            if (hostPort.startsWith("[")) {
+                int close = hostPort.indexOf(']');
+                if (close < 0) {
+                    throw new SQLException("Invalid IPv6 host in RustSQL URL: " + redactUrl(rawUrl), "08001");
+                }
+                host = hostPort.substring(1, close);
+                String rem = hostPort.substring(close + 1);
+                if (rem.startsWith(":")) {
+                    rawPort = parseExplicitPort(rem.substring(1));
+                } else if (!rem.isEmpty()) {
+                    throw new SQLException("Invalid authority in RustSQL URL: " + redactUrl(rawUrl), "08001");
+                }
+            } else {
+                int colon = hostPort.lastIndexOf(':');
+                if (colon >= 0) {
+                    host = hostPort.substring(0, colon);
+                    rawPort = parseExplicitPort(hostPort.substring(colon + 1));
+                } else {
+                    host = hostPort;
+                }
+            }
+            if (host.isEmpty()) {
+                throw new SQLException("Missing host in RustSQL URL: " + redactUrl(rawUrl), "08001");
+            }
         }
         if (host.startsWith("[") && host.endsWith("]") && host.length() >= 2) {
             host = host.substring(1, host.length() - 1);
         }
-        int rawPort = uri.getPort();
         if (rawPort == 0 || rawPort > 65535) {
             throw new SQLException("Invalid port in RustSQL URL: " + rawPort, "08001");
         }
@@ -51,7 +89,6 @@ final class DsnParser {
 
         String user = "root";
         String password = "";
-        String rawUserInfo = uri.getRawUserInfo();
         if (rawUserInfo != null && !rawUserInfo.isEmpty()) {
             int colon = rawUserInfo.indexOf(':');
             if (colon >= 0) {
@@ -80,6 +117,7 @@ final class DsnParser {
             timeoutMs = parsePositiveTimeoutMs(query.get("timeout_ms"));
         }
         String eng = query.getOrDefault("engine", "auto").toLowerCase(Locale.ROOT);
+        boolean tlsExplicit = query.containsKey("tls");
         String tlsMode = query.getOrDefault("tls", "off").toLowerCase(Locale.ROOT);
         String caPem = null;
         if (query.containsKey("ca_pem")) {
@@ -97,6 +135,7 @@ final class DsnParser {
                 password = info.getProperty("password");
             }
             if (info.getProperty("tls") != null) {
+                tlsExplicit = true;
                 tlsMode = info.getProperty("tls").toLowerCase(Locale.ROOT);
             }
             if (info.getProperty("ca_pem") != null) {
@@ -115,8 +154,23 @@ final class DsnParser {
 
         byte hint = parseEngineHint(eng);
         tlsMode = normalizeTlsMode(tlsMode);
+        if (caPem != null && !tlsExplicit) {
+            tlsMode = "require";
+        }
 
         return new WireProtocol.DsnConfig(host, port, user, password, db, timeoutMs, hint, tlsMode, caPem);
+    }
+
+    private static int parseExplicitPort(String portStr) throws SQLException {
+        try {
+            int p = Integer.parseInt(portStr);
+            if (p < 1 || p > 65535) {
+                throw new SQLException("Invalid port in RustSQL URL: " + portStr, "08001");
+            }
+            return p;
+        } catch (NumberFormatException e) {
+            throw new SQLException("Invalid port in RustSQL URL: " + portStr, "08001", e);
+        }
     }
 
     private static int parsePositiveTimeoutMs(String raw) throws SQLException {
@@ -168,25 +222,33 @@ final class DsnParser {
 
     static String redactUrl(String rawUrl) {
         if (rawUrl == null) return "";
+        String s = rawUrl.trim();
         int authStart;
-        int schemeIdx = rawUrl.indexOf("://");
-        if (schemeIdx >= 0) {
-            authStart = schemeIdx + 3;
-        } else if (rawUrl.startsWith("jdbc:rustsql:")) {
+        if (s.startsWith("jdbc:rustsql://")) {
+            authStart = "jdbc:rustsql://".length();
+        } else if (s.startsWith("rustsql://")) {
+            authStart = "rustsql://".length();
+        } else if (s.startsWith("jdbc:rustsql:")) {
             authStart = "jdbc:rustsql:".length();
         } else {
-            return rawUrl;
+            int schemeIdx = s.indexOf("://");
+            int qOrSlash = s.indexOf('?');
+            if (schemeIdx >= 0 && (qOrSlash < 0 || schemeIdx < qOrSlash)) {
+                authStart = schemeIdx + 3;
+            } else {
+                return s;
+            }
         }
-        int slashIdx = rawUrl.indexOf('/', authStart);
-        int qIdx = rawUrl.indexOf('?', authStart);
-        int authorityEnd = rawUrl.length();
+        int slashIdx = s.indexOf('/', authStart);
+        int qIdx = s.indexOf('?', authStart);
+        int authorityEnd = s.length();
         if (slashIdx >= 0 && slashIdx < authorityEnd) authorityEnd = slashIdx;
         if (qIdx >= 0 && qIdx < authorityEnd) authorityEnd = qIdx;
-        int atIdx = rawUrl.lastIndexOf('@', authorityEnd - 1);
-        if (atIdx < authStart) return rawUrl;
-        int colonIdx = rawUrl.indexOf(':', authStart);
-        if (colonIdx < 0 || colonIdx > atIdx) return rawUrl;
-        return rawUrl.substring(0, colonIdx + 1) + "***" + rawUrl.substring(atIdx);
+        int atIdx = s.lastIndexOf('@', authorityEnd - 1);
+        if (atIdx < authStart) return s;
+        int colonIdx = s.indexOf(':', authStart);
+        if (colonIdx < 0 || colonIdx > atIdx) return s;
+        return s.substring(0, colonIdx + 1) + "***" + s.substring(atIdx);
     }
 
     static String percentDecode(String s) throws SQLException {
