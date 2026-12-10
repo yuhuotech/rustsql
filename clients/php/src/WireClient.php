@@ -132,6 +132,9 @@ final class WireClient
                 'crypto_method' => $cryptoMethod,
             ];
             if ($caFile !== '') {
+                if (!is_readable($caFile)) {
+                    throw new Exception("Failed reading ca_pem file: {$caFile}");
+                }
                 $sslOpts['cafile'] = $caFile;
             }
             $contextOpts['ssl'] = $sslOpts;
@@ -150,16 +153,28 @@ final class WireClient
             $ctx
         );
         if ($sock === false && $useTls && $preferFallback) {
-            $errno = 0;
-            $errstr = '';
-            error_clear_last();
-            $sock = @stream_socket_client(
-                "tcp://{$connectHost}:{$port}",
-                $errno,
-                $errstr,
-                $timeoutSec,
-                STREAM_CLIENT_CONNECT
-            );
+            $lastErr = error_get_last();
+            $tlsDetail = strtolower($errstr !== '' ? $errstr : (is_array($lastErr) ? (string)($lastErr['message'] ?? '') : ''));
+            $isCertOrTimeout = str_contains($tlsDetail, 'certificate')
+                || str_contains($tlsDetail, 'verify failed')
+                || str_contains($tlsDetail, 'self-signed')
+                || str_contains($tlsDetail, 'self signed')
+                || str_contains($tlsDetail, 'did not match')
+                || str_contains($tlsDetail, 'local issuer')
+                || str_contains($tlsDetail, 'hostname')
+                || str_contains($tlsDetail, 'timed out');
+            if (!$isCertOrTimeout) {
+                $errno = 0;
+                $errstr = '';
+                error_clear_last();
+                $sock = @stream_socket_client(
+                    "tcp://{$connectHost}:{$port}",
+                    $errno,
+                    $errstr,
+                    $timeoutSec,
+                    STREAM_CLIENT_CONNECT
+                );
+            }
         }
         if ($sock === false) {
             $lastErr = error_get_last();

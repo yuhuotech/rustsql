@@ -295,6 +295,43 @@ async fn run_ca_tls_and_mysql_upgrade_checks() {
         .unwrap();
     assert_eq!(v3, 99);
 
+    // FIX-06b: tls=prefer with an untrusted CA must fail closed on TLS certificate verification
+    // instead of silently falling back to a plaintext connection attempt.
+    let wrong_ca_key = tls_dir.path().join("wrong_ca.key");
+    let wrong_ca_cert = tls_dir.path().join("wrong_ca.crt");
+    let wrong_ca_gen = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            wrong_ca_key.to_str().unwrap(),
+            "-out",
+            wrong_ca_cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=WrongCA",
+        ])
+        .output()
+        .unwrap();
+    assert!(wrong_ca_gen.status.success());
+    let wrong_prefer_dsn = format!(
+        "rustsql://root:root@{tls_addr}/default?tls=prefer&ca_pem={}",
+        wrong_ca_cert.to_str().unwrap()
+    );
+    let wrong_prefer_err = Client::connect(&wrong_prefer_dsn)
+        .await
+        .err()
+        .expect("tls=prefer with untrusted CA must fail");
+    let err_str = wrong_prefer_err.to_string();
+    assert!(
+        err_str.contains("TLS handshake failed"),
+        "tls=prefer with untrusted CA must fail directly at TLS verification, not fall back to plaintext; got: {err_str}"
+    );
+
     verify_mysql_ssl_upgrade(mysql_tls_addr, &ca_cert).await;
 
     drop(tls_client);

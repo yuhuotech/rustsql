@@ -69,8 +69,10 @@ static int rs_parse_dsn_query(const char *qmark, const char *dsn_end, rs_dsn *d,
                 if (v[0] == '\0' || strcasecmp(v, "off") == 0 || strcasecmp(v, "false") == 0 || strcmp(v, "0") == 0) {
                     d->tls_mode = 0;
                 } else if (strcasecmp(v, "require") == 0 || strcasecmp(v, "on") == 0 ||
-                           strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0 || strcasecmp(v, "prefer") == 0) {
+                           strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0) {
                     d->tls_mode = 1;
+                } else if (strcasecmp(v, "prefer") == 0) {
+                    d->tls_mode = 3;
                 } else if (strcasecmp(v, "insecure") == 0) {
                     d->tls_mode = 2;
                 } else {
@@ -316,7 +318,9 @@ static int rs_tcp_connect(const rs_dsn *d, int *out_fd, char *errbuf, size_t err
 }
 
 static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effective_ca,
-                            int verify_peer, char *errbuf, size_t errbuf_len) {
+                            int verify_peer, int *out_allow_fallback,
+                            char *errbuf, size_t errbuf_len) {
+    if (out_allow_fallback) *out_allow_fallback = 0;
 #ifdef RUSTSQL_ENABLE_TLS
     ERR_clear_error();
     c->ssl_ctx = SSL_CTX_new(TLS_client_method());
@@ -378,6 +382,16 @@ static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effect
     int crc = SSL_connect(c->ssl);
     if (crc != 1) {
         int ssl_err = SSL_get_error(c->ssl, crc);
+        int saved_errno = errno;
+        long vr = SSL_get_verify_result(c->ssl);
+        unsigned long oerr = ERR_peek_error();
+        int is_cert_err = (vr != X509_V_OK) ||
+                          (oerr != 0 && ERR_GET_REASON(oerr) == SSL_R_CERTIFICATE_VERIFY_FAILED);
+        int is_timeout = (ssl_err == SSL_ERROR_SYSCALL &&
+                          (saved_errno == ETIMEDOUT || saved_errno == EAGAIN || saved_errno == EWOULDBLOCK));
+        if (out_allow_fallback && !is_cert_err && !is_timeout) {
+            *out_allow_fallback = 1;
+        }
         if (errbuf && errbuf_len > 0) rs_format_tls_err("TLS handshake failed", ssl_err, errbuf, errbuf_len);
         return RUSTSQL_ERROR;
     }
@@ -387,6 +401,26 @@ static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effect
     (void)c; (void)d; (void)effective_ca; (void)verify_peer;
     rs_write_errbuf(errbuf, errbuf_len, "TLS requested but library was built without OpenSSL");
     return RUSTSQL_ERROR;
+#endif
+}
+
+static void rs_reset_tls_state(rustsql_conn *c) {
+#ifdef RUSTSQL_ENABLE_TLS
+    if (c->ssl) {
+        SSL_free(c->ssl);
+        c->ssl = NULL;
+    }
+    if (c->bio_meth) {
+        BIO_meth_free(c->bio_meth);
+        c->bio_meth = NULL;
+    }
+    if (c->ssl_ctx) {
+        SSL_CTX_free(c->ssl_ctx);
+        c->ssl_ctx = NULL;
+    }
+    c->tls_connected = 0;
+#else
+    (void)c;
 #endif
 }
 
@@ -521,12 +555,31 @@ int rustsql_open_tls_ex(const char *dsn_str, const char *ca_pem_path, int verify
 
     const char *effective_ca = (ca_pem_path && *ca_pem_path) ? ca_pem_path : (d.ca_pem[0] ? d.ca_pem : NULL);
     int want_tls = (d.tls_mode != 0) || (ca_pem_path && *ca_pem_path) || (verify_peer >= 0);
+    int prefer_fallback = (d.tls_mode == 3) && !(ca_pem_path && *ca_pem_path) && (verify_peer < 0);
     if (want_tls) {
-        rc = rs_tls_handshake(c, &d, effective_ca, verify_peer, errbuf, errbuf_len);
+        int allow_fallback = 0;
+        rc = rs_tls_handshake(c, &d, effective_ca, verify_peer, &allow_fallback, errbuf, errbuf_len);
         if (rc != RUSTSQL_OK) {
-            rustsql_close(c);
-            rs_secure_zero(&d, sizeof(d));
-            return rc;
+            if (prefer_fallback && allow_fallback) {
+                rs_reset_tls_state(c);
+                if (c->fd >= 0) {
+                    close(c->fd);
+                    c->fd = -1;
+                }
+                if (errbuf && errbuf_len > 0) errbuf[0] = '\0';
+                int plain_fd = -1;
+                rc = rs_tcp_connect(&d, &plain_fd, errbuf, errbuf_len);
+                if (rc != RUSTSQL_OK) {
+                    rustsql_close(c);
+                    rs_secure_zero(&d, sizeof(d));
+                    return rc;
+                }
+                c->fd = plain_fd;
+            } else {
+                rustsql_close(c);
+                rs_secure_zero(&d, sizeof(d));
+                return rc;
+            }
         }
     }
 

@@ -142,11 +142,22 @@ fn build_insecure_tls_config() -> Arc<ClientConfig> {
     Arc::new(cfg)
 }
 
+fn is_tls_cert_verification_error(err: &std::io::Error) -> bool {
+    if let Some(tls_err) = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        return matches!(tls_err, rustls::Error::InvalidCertificate(_));
+    }
+    false
+}
+
 pub(crate) async fn connect_stream(
     dsn: &Dsn,
     tls_config: Option<Arc<ClientConfig>>,
     timeout: Duration,
 ) -> Result<ClientStream> {
+    let explicit_tls_cfg = tls_config.is_some();
     let effective_tls = match (dsn.tls, tls_config) {
         (_, Some(cfg)) => Some(cfg),
         (TlsMode::Off, None) => None,
@@ -183,7 +194,11 @@ pub(crate) async fn connect_stream(
         let connector = TlsConnector::from(cfg);
         match tokio::time::timeout(timeout, connector.connect(server_name, tcp)).await {
             Ok(Ok(tls_stream)) => Ok(ClientStream::Tls(Box::new(tls_stream))),
-            Ok(Err(_)) if dsn.tls == TlsMode::Prefer => {
+            Ok(Err(e))
+                if dsn.tls == TlsMode::Prefer
+                    && !explicit_tls_cfg
+                    && !is_tls_cert_verification_error(&e) =>
+            {
                 let plain_tcp = tokio::time::timeout(timeout, TcpStream::connect(dsn.addr()))
                     .await
                     .map_err(|_| {

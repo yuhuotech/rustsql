@@ -123,7 +123,7 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 		}
 		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
 		nc, err = tlsDialer.DialContext(ctx, "tcp", cfg.addr)
-		if err != nil && cfg.tlsMode == "prefer" && customTLS == nil {
+		if err != nil && cfg.tlsMode == "prefer" && customTLS == nil && ctx.Err() == nil && !isTLSCertVerifyError(err) {
 			nc, err = dialer.DialContext(ctx, "tcp", cfg.addr)
 		}
 	} else {
@@ -151,6 +151,19 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 		return nil, err
 	}
 	return c, nil
+}
+
+func isTLSCertVerifyError(err error) bool {
+	var certVerifyErr *tls.CertificateVerificationError
+	var unknownAuthErr x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var certInvalidErr x509.CertificateInvalidError
+	var sysRootsErr x509.SystemRootsError
+	return errors.As(err, &certVerifyErr) ||
+		errors.As(err, &unknownAuthErr) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &certInvalidErr) ||
+		errors.As(err, &sysRootsErr)
 }
 
 func (c *Conn) performHandshake(cfg *dsnConfig) error {

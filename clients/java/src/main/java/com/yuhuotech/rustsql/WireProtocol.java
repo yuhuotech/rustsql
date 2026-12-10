@@ -165,11 +165,50 @@ final class WireProtocol implements AutoCloseable {
         return WireCodec.buildSslContextFromCaPem(caPemPath);
     }
 
+    private static boolean isTlsCertVerifyFailure(Throwable err) {
+        for (Throwable cur = err; cur != null; cur = cur.getCause()) {
+            if (cur instanceof java.security.cert.CertificateException
+                    || cur instanceof java.security.cert.CertPathValidatorException
+                    || cur instanceof java.security.cert.CertPathBuilderException
+                    || cur instanceof javax.net.ssl.SSLPeerUnverifiedException) {
+                return true;
+            }
+            if (cur instanceof javax.net.ssl.SSLHandshakeException) {
+                String m = cur.getMessage();
+                if (m != null) {
+                    String lower = m.toLowerCase(java.util.Locale.ROOT);
+                    if (lower.contains("pkix path")
+                            || lower.contains("certificate")
+                            || lower.contains("hostname")
+                            || lower.contains("no subject alternative")) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     static WireProtocol connect(DsnConfig cfg, SSLContext customSslContext) throws SQLException {
         Socket sock = null;
         try {
             boolean useTls = customSslContext != null || !"off".equals(cfg.tlsMode);
             boolean preferFallback = customSslContext == null && "prefer".equals(cfg.tlsMode);
+
+            // Build/validate SSLContext & CA PEM up front so invalid CA configuration always fails fast.
+            SSLContext sslCtx = null;
+            if (useTls) {
+                sslCtx = customSslContext;
+                if (sslCtx == null) {
+                    if ("insecure".equals(cfg.tlsMode)) {
+                        sslCtx = WireCodec.buildInsecureSslContext();
+                    } else if (cfg.caPemPath != null && !cfg.caPemPath.isEmpty()) {
+                        sslCtx = WireCodec.buildSslContextFromCaPem(Path.of(cfg.caPemPath));
+                    } else {
+                        sslCtx = SSLContext.getDefault();
+                    }
+                }
+            }
 
             Socket rawSock = new Socket();
             rawSock.connect(new InetSocketAddress(cfg.host, cfg.port), cfg.timeoutMs);
@@ -179,24 +218,17 @@ final class WireProtocol implements AutoCloseable {
 
             if (useTls) {
                 try {
-                    SSLContext sslCtx = customSslContext;
-                    if (sslCtx == null) {
-                        if ("insecure".equals(cfg.tlsMode)) {
-                            sslCtx = WireCodec.buildInsecureSslContext();
-                        } else if (cfg.caPemPath != null && !cfg.caPemPath.isEmpty()) {
-                            sslCtx = WireCodec.buildSslContextFromCaPem(Path.of(cfg.caPemPath));
-                        } else {
-                            sslCtx = SSLContext.getDefault();
-                        }
-                    }
                     SSLSocketFactory factory = sslCtx.getSocketFactory();
                     SSLSocket tlsSock = (SSLSocket) factory.createSocket(rawSock, cfg.host, cfg.port, true);
                     tlsSock.setSoTimeout(cfg.timeoutMs);
-                    WireCodec.configureTlsSocket(tlsSock, !"insecure".equals(cfg.tlsMode));
+                    boolean verifyHost = customSslContext != null || !"insecure".equals(cfg.tlsMode);
+                    WireCodec.configureTlsSocket(tlsSock, verifyHost);
                     tlsSock.startHandshake();
                     sock = tlsSock;
                 } catch (Exception tlsErr) {
-                    if (!preferFallback) {
+                    if (!preferFallback
+                            || tlsErr instanceof java.net.SocketTimeoutException
+                            || isTlsCertVerifyFailure(tlsErr)) {
                         throw tlsErr;
                     }
                     closeQuietly(sock);

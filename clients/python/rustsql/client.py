@@ -178,6 +178,9 @@ class Connection:
                     ctx.verify_mode = ssl.CERT_NONE
                 try:
                     sock = ctx.wrap_socket(sock, server_hostname=cfg.host)
+                except ssl.SSLCertVerificationError:
+                    # Never silently downgrade tls=prefer when peer certificate verification fails.
+                    raise
                 except (ssl.SSLError, OSError):
                     if not cfg.prefer_tls:
                         raise

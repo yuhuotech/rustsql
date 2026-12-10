@@ -329,6 +329,23 @@ export function parseDsn(dsn, defaultTimeoutMs = 10000) {
   return { host, port, username, password, database, defaultHint, timeoutMs, useTls, preferTls, insecure, ca };
 }
 
+function isTlsCertVerifyError(err) {
+  const code = err && typeof err.code === "string" ? err.code : "";
+  if (
+    code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" ||
+    code === "UNABLE_TO_GET_ISSUER_CERT" ||
+    code === "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" ||
+    code === "SELF_SIGNED_CERT_IN_CHAIN" ||
+    code === "DEPTH_ZERO_SELF_SIGNED_CERT" ||
+    code === "ERR_TLS_CERT_ALTNAME_INVALID" ||
+    code === "HOSTNAME_MISMATCH" ||
+    code.startsWith("CERT_")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function dialSocket(cfg) {
   const dial = (withTls) =>
     new Promise((resolve, reject) => {
@@ -374,7 +391,7 @@ export async function dialSocket(cfg) {
   try {
     socket = await dial(cfg.useTls);
   } catch (err) {
-    if (cfg.preferTls) {
+    if (cfg.preferTls && !isTlsCertVerifyError(err) && !(err instanceof RustSqlError && /timeout/i.test(err.message))) {
       socket = await dial(false);
     } else {
       throw err;
