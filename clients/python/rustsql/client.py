@@ -218,7 +218,7 @@ class Connection:
                 raise OperationalError(f"Expected AuthOk, got 0x{mt:02x}")
             (self.session_id,) = struct.unpack_from(">Q", payload, 0)
             self.database, _ = _unpack_str(memoryview(payload), 8)
-        except Exception:
+        except BaseException:
             try:
                 sock.close()
             except OSError:
@@ -715,10 +715,12 @@ class Connection:
         with self._lock:
             if self._closed:
                 return
-            self._closed = True
             if self._local_conn is not None:
+                # Close local SQLite handle before marking _closed so cross-thread close
+                # errors do not brick the owning thread or leak the handle.
                 self._local_conn.close()
                 self._local_conn = None
+            self._closed = True
             sock = self._sock
             self._sock = None
             if sock is not None:
@@ -749,6 +751,9 @@ class Connection:
         except OSError as exc:
             self._mark_broken()
             raise OperationalError(f"Socket write failed: {exc}") from exc
+        except BaseException:
+            self._mark_broken()
+            raise
 
     def _read_frame(self) -> Tuple[int, int, bytes]:
         sock = self._sock
@@ -770,6 +775,9 @@ class Connection:
             if isinstance(exc, OperationalError):
                 raise
             raise OperationalError(f"Socket read failed: {exc}") from exc
+        except BaseException:
+            self._mark_broken()
+            raise
 
     def _raise_error(self, payload: bytes) -> None:
         if len(payload) < 8:

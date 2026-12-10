@@ -92,7 +92,7 @@ def _map_remote_error(message: str, code: int, sqlite_code: int) -> Error:
         return _make_error(ProgrammingError, message, code=code, sqlite_code=sqlite_code)
     if code == 1007:  # Config
         return _make_error(ProgrammingError, message, code=code, sqlite_code=sqlite_code)
-    if code == 1010:  # Internal
+    if code == 1999:  # Internal
         return _make_error(InternalError, message, code=code, sqlite_code=sqlite_code)
     if code == 1003:  # Protocol
         return _make_error(DatabaseError, message, code=code, sqlite_code=sqlite_code)

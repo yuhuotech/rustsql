@@ -293,6 +293,72 @@ def main() -> None:
     parsed_off = _parse_dsn("rustsql://127.0.0.1/default?tls=off&ca_pem=/tmp/ca.pem", 10.0)
     assert parsed_off.use_tls is False, "FIX-06a: explicit tls=off must be respected"
 
+    # Offline FIX-07 regressions: code 1999 -> InternalError, cross-thread close, KeyboardInterrupt desync guard
+    from rustsql.errors import _map_remote_error
+
+    mapped_internal = _map_remote_error("internal boom", code=1999, sqlite_code=0)
+    assert isinstance(mapped_internal, rustsql.InternalError), (
+        f"FIX-07: code 1999 must map to InternalError, got {type(mapped_internal).__name__}"
+    )
+
+    import threading
+
+    local_c = rustsql.connect(":memory:", check_same_thread=True)
+    thread_err = []
+
+    def _try_close() -> None:
+        try:
+            local_c.close()
+        except Exception as exc:
+            thread_err.append(exc)
+
+    t = threading.Thread(target=_try_close)
+    t.start()
+    t.join()
+    assert len(thread_err) == 1 and isinstance(thread_err[0], rustsql.ProgrammingError)
+    # Owner thread must still be able to use and cleanly close local_c
+    assert local_c.execute("SELECT 7").fetchone() == (7,)
+    local_c.close()
+
+    class _InterruptSock:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def sendall(self, _data: bytes) -> None:
+            raise KeyboardInterrupt("simulated ctrl-c during write")
+
+        def recv(self, _n: int) -> bytes:
+            raise KeyboardInterrupt("simulated ctrl-c during read")
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_conn = rustsql.Connection.__new__(rustsql.Connection)
+    fake_conn._closed = False
+    fake_conn._broken = False
+    fake_conn._sock = _InterruptSock()
+    try:
+        fake_conn._write_frame(0x40, 0, b"")
+        assert False, "expected KeyboardInterrupt"
+    except KeyboardInterrupt:
+        pass
+    assert fake_conn._broken is True and fake_conn._sock is None, (
+        "FIX-07: KeyboardInterrupt during _write_frame must mark connection broken"
+    )
+
+    fake_conn2 = rustsql.Connection.__new__(rustsql.Connection)
+    fake_conn2._closed = False
+    fake_conn2._broken = False
+    fake_conn2._sock = _InterruptSock()
+    try:
+        fake_conn2._read_frame()
+        assert False, "expected KeyboardInterrupt"
+    except KeyboardInterrupt:
+        pass
+    assert fake_conn2._broken is True and fake_conn2._sock is None, (
+        "FIX-07: KeyboardInterrupt during _read_frame must mark connection broken"
+    )
+
     run_exhaustive_suite(":memory:", expect_remote=False)
     print("Exhaustive Python sqlite3 suite (local :memory:) PASSED!")
 

@@ -209,10 +209,10 @@ class Cursor:
         seen_header = False
         tf = self._conn.text_factory
         while True:
-            mt, _, payload = self._conn._read_frame()
-            mv = memoryview(payload)
             server_err_raised = False
             try:
+                mt, _, payload = self._conn._read_frame()
+                mv = memoryview(payload)
                 if mt == MSG_RESULT_HEADER:
                     if len(mv) < 5:
                         raise DatabaseError("Truncated ResultHeader")
