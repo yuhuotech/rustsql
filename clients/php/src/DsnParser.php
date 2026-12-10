@@ -1,0 +1,193 @@
+<?php
+
+declare(strict_types=1);
+
+namespace RustSql;
+
+/**
+ * Pure-PHP RustSQL DSN parser and credential redactor.
+ */
+final class DsnParser
+{
+    /**
+     * @param array<string, mixed> $options
+     * @return array{connectHost: string, peerName: string, port: int, user: string, pass: string, db: string, timeoutSec: float, engineHint: int, tlsMode: string, caFile: string}
+     */
+    public static function parse(string $dsn, ?string $username = null, ?string $password = null, array $options = []): array
+    {
+        $normalized = trim($dsn);
+        if (stripos($normalized, 'rustsql:') === 0 && stripos($normalized, 'rustsql://') !== 0) {
+            $normalized = 'rustsql://' . substr($normalized, 8);
+        } elseif (stripos($normalized, 'rustsql://') === 0) {
+            $normalized = 'rustsql://' . substr($normalized, 10);
+        }
+        $parts = parse_url($normalized);
+        if (!is_array($parts) || strtolower((string)($parts['scheme'] ?? '')) !== 'rustsql') {
+            throw new Exception('Invalid RustSQL DSN: ' . self::redactDsn($dsn));
+        }
+        if (!isset($parts['host']) || $parts['host'] === '') {
+            throw new Exception('Missing host in RustSQL DSN: ' . self::redactDsn($dsn));
+        }
+
+        $rawHost = $parts['host'];
+        $peerName = (str_starts_with($rawHost, '[') && str_ends_with($rawHost, ']'))
+            ? substr($rawHost, 1, -1)
+            : $rawHost;
+        if ($peerName === '') {
+            throw new Exception('Missing host in RustSQL DSN: ' . self::redactDsn($dsn));
+        }
+        $connectHost = str_contains($peerName, ':') ? "[{$peerName}]" : $peerName;
+
+        // Detect explicit :0 port (parse_url returns port=0 or omits invalid port)
+        $port = 6330;
+        if (array_key_exists('port', $parts)) {
+            $port = (int)$parts['port'];
+            if ($port < 1 || $port > 65535) {
+                throw new Exception("Invalid RustSQL port: {$port}");
+            }
+        } else {
+            $afterScheme = substr($normalized, 10);
+            $slashOrQ = strcspn($afterScheme, '/?#');
+            $authority = substr($afterScheme, 0, $slashOrQ);
+            $atPos = strrpos($authority, '@');
+            $hostPort = $atPos === false ? $authority : substr($authority, $atPos + 1);
+            if (preg_match('/(?:\]:|:)(\d+)$/', $hostPort, $pm) === 1) {
+                $pVal = (int)$pm[1];
+                if ($pVal < 1 || $pVal > 65535) {
+                    throw new Exception("Invalid RustSQL port: {$pVal}");
+                }
+                $port = $pVal;
+            }
+        }
+
+        $user = ($username !== null && $username !== '')
+            ? $username
+            : (isset($parts['user']) && $parts['user'] !== '' ? rawurldecode($parts['user']) : 'root');
+        $pass = ($password !== null && $password !== '')
+            ? $password
+            : (isset($parts['pass']) ? rawurldecode($parts['pass']) : '');
+
+        $path = ltrim($parts['path'] ?? '', '/');
+        $slashPos = strpos($path, '/');
+        $db = rawurldecode($slashPos === false ? $path : substr($path, 0, $slashPos));
+        if ($db === '') {
+            $db = 'default';
+        }
+
+        $query = isset($parts['query']) ? self::parseQuery($parts['query']) : [];
+
+        $timeoutSec = 10.0;
+        if (array_key_exists('timeout_ms', $query)) {
+            $rawTimeout = $query['timeout_ms'];
+            if ($rawTimeout === '' || !is_numeric($rawTimeout) || (float)$rawTimeout <= 0.0) {
+                throw new Exception("Invalid RustSQL timeout_ms: {$rawTimeout}");
+            }
+            $timeoutSec = ((float)$rawTimeout) / 1000.0;
+        }
+        if (array_key_exists('timeout', $options)) {
+            if (!is_numeric($options['timeout']) || (float)$options['timeout'] <= 0.0) {
+                throw new Exception('Invalid RustSQL timeout option');
+            }
+            $timeoutSec = (float)$options['timeout'];
+        }
+
+        $eng = strtolower($query['engine'] ?? 'auto');
+        $engineHint = match ($eng) {
+            '', 'auto' => 0,
+            'olap' => 1,
+            'sqlite' => 2,
+            default => throw new Exception("Unsupported RustSQL engine hint: {$eng}"),
+        };
+
+        $tlsRaw = strtolower((string)($options['tls'] ?? $query['tls'] ?? 'off'));
+        $tlsMode = match ($tlsRaw) {
+            '', 'off', 'false', '0' => 'off',
+            'require', 'on', 'true', '1' => 'require',
+            'prefer' => 'prefer',
+            'insecure' => 'insecure',
+            default => throw new Exception("Unsupported RustSQL tls mode: {$tlsRaw}"),
+        };
+        $caFile = '';
+        if (array_key_exists('ca_pem', $options)) {
+            $caFile = (string)$options['ca_pem'];
+            if ($caFile === '') {
+                throw new Exception('ca_pem option cannot be empty');
+            }
+        } elseif (array_key_exists('ca_pem', $query)) {
+            $caFile = $query['ca_pem'];
+            if ($caFile === '') {
+                throw new Exception('ca_pem query parameter cannot be empty');
+            }
+        }
+        if ($caFile !== '' && $tlsMode === 'off') {
+            $tlsMode = 'require';
+        }
+
+        return [
+            'connectHost' => $connectHost,
+            'peerName' => $peerName,
+            'port' => $port,
+            'user' => $user,
+            'pass' => $pass,
+            'db' => $db,
+            'timeoutSec' => $timeoutSec,
+            'engineHint' => $engineHint,
+            'tlsMode' => $tlsMode,
+            'caFile' => $caFile,
+        ];
+    }
+
+    /**
+     * Hand-written RFC 3986 query string parser that preserves `+` literally and never turns keys into arrays.
+     *
+     * @return array<string, string>
+     */
+    public static function parseQuery(string $rawQuery): array
+    {
+        $out = [];
+        if ($rawQuery === '') {
+            return $out;
+        }
+        foreach (explode('&', $rawQuery) as $pair) {
+            if ($pair === '') {
+                continue;
+            }
+            $eq = strpos($pair, '=');
+            if ($eq === false) {
+                $out[rawurldecode($pair)] = '';
+            } else {
+                $k = rawurldecode(substr($pair, 0, $eq));
+                $v = rawurldecode(substr($pair, $eq + 1));
+                $out[$k] = $v;
+            }
+        }
+        return $out;
+    }
+
+    public static function redactDsn(string $dsn): string
+    {
+        $schemePos = strpos($dsn, '://');
+        if ($schemePos !== false) {
+            $authStart = $schemePos + 3;
+        } elseif (stripos($dsn, 'rustsql:') === 0) {
+            $authStart = 8;
+        } else {
+            return $dsn;
+        }
+        $tail = substr($dsn, $authStart);
+        $authEndOffset = strcspn($tail, '/?#');
+        $authority = substr($tail, 0, $authEndOffset);
+        $atPos = strrpos($authority, '@');
+        if ($atPos === false) {
+            return $dsn;
+        }
+        $userInfo = substr($authority, 0, $atPos);
+        $colonPos = strpos($userInfo, ':');
+        if ($colonPos === false) {
+            return $dsn;
+        }
+        return substr($dsn, 0, $authStart + $colonPos + 1)
+            . '***'
+            . substr($dsn, $authStart + $atPos);
+    }
+}

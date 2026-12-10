@@ -35,6 +35,18 @@ impl Drop for SessionGuard {
     }
 }
 
+struct NativeSession {
+    mgr: Arc<DatabaseManager>,
+    user: UserConfig,
+    current_db: String,
+    session_id: u64,
+    allow_zstd: bool,
+    slow_us: u64,
+    prepared: HashMap<u32, String>,
+    prepared_total_bytes: usize,
+    next_stmt_id: u32,
+}
+
 /// Handle a single `rustsql://` native binary protocol connection.
 pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
@@ -57,145 +69,10 @@ pub async fn handle_native_connection_with_shutdown<S: AsyncRead + AsyncWrite + 
         session_id,
     };
 
-    // 1-4. Complete authentication handshake within HANDSHAKE_TIMEOUT (strict frame cap, no Zstd)
-    let auth_fut = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let Some(hello) =
-            read_message_limited(&mut stream, MAX_HANDSHAKE_PAYLOAD_LEN, false).await?
-        else {
-            return Ok::<_, RustSqlError>(None);
-        };
-        let (proto_version, username, req_db, client_caps) = match hello {
-            Message::AuthHello {
-                proto_version,
-                username,
-                database,
-                client_caps,
-            } => (proto_version, username, database, client_caps),
-            other => {
-                send_error(
-                    &mut stream,
-                    &RustSqlError::Protocol(format!(
-                        "expected AuthHello, got {:?}",
-                        other.msg_type()
-                    )),
-                    false,
-                )
-                .await?;
-                return Ok(None);
-            }
-        };
-
-        if proto_version != PROTO_VERSION {
-            send_error(
-                &mut stream,
-                &RustSqlError::Protocol(format!("unsupported protocol version {proto_version}")),
-                false,
-            )
-            .await?;
-            return Ok(None);
-        }
-
-        let allow_zstd = (client_caps & CAP_ZSTD) != 0;
-        let server_caps = CAP_ZSTD;
-
-        let mut nonce = [0u8; 32];
-        rand::rng().fill_bytes(&mut nonce);
-        write_message(
-            &mut stream,
-            &Message::AuthChallenge {
-                nonce,
-                server_version: format!("rustsql/{}", env!("CARGO_PKG_VERSION")),
-                server_caps,
-            },
-            false,
-        )
-        .await?;
-
-        let Some(auth_resp) =
-            read_message_limited(&mut stream, MAX_HANDSHAKE_PAYLOAD_LEN, false).await?
-        else {
-            return Ok(None);
-        };
-        let client_mac = match auth_resp {
-            Message::AuthResponse { auth_mac } => auth_mac,
-            _ => {
-                send_error(
-                    &mut stream,
-                    &RustSqlError::Auth("expected AuthResponse".into()),
-                    false,
-                )
-                .await?;
-                return Ok(None);
-            }
-        };
-
-        let user: UserConfig = match mgr.config().find_user(&username) {
-            Some(u) if verify_native_auth(&u.password_hash, &nonce, &client_mac) => u.clone(),
-            Some(_) => {
-                send_error(
-                    &mut stream,
-                    &RustSqlError::Auth(format!("authentication failed for user '{username}'")),
-                    false,
-                )
-                .await?;
-                return Ok(None);
-            }
-            None => {
-                // Execute constant-work dummy verification to reduce username enumeration timing side-channels.
-                verify_native_auth_dummy(&nonce, &client_mac);
-                send_error(
-                    &mut stream,
-                    &RustSqlError::Auth(format!("authentication failed for user '{username}'")),
-                    false,
-                )
-                .await?;
-                return Ok(None);
-            }
-        };
-
-        let raw_db = if req_db.is_empty() {
-            mgr.config().server.default_database.clone()
-        } else {
-            req_db
-        };
-        let current_db = match sanitize_db_name(&raw_db) {
-            Ok(db) => db,
-            Err(e) => {
-                send_error(&mut stream, &e, false).await?;
-                return Ok(None);
-            }
-        };
-
-        if !user.can_access_db(&current_db) {
-            send_error(
-                &mut stream,
-                &RustSqlError::Permission(format!(
-                    "user '{}' cannot access database '{current_db}'",
-                    user.username
-                )),
-                false,
-            )
-            .await?;
-            return Ok(None);
-        }
-        if let Err(e) = mgr.get_db(&current_db) {
-            send_error(&mut stream, &e, false).await?;
-            return Ok(None);
-        }
-
-        write_message(
-            &mut stream,
-            &Message::AuthOk {
-                session_id,
-                database: current_db.clone(),
-            },
-            false,
-        )
-        .await?;
-
-        Ok(Some((user, current_db, allow_zstd)))
-    });
-
+    let auth_fut = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        perform_native_auth(&mut stream, &mgr, session_id),
+    );
     let auth_outcome = tokio::select! {
         biased;
         _ = wait_shutdown(&mut shutdown_rx) => return Ok(()),
@@ -204,284 +81,434 @@ pub async fn handle_native_connection_with_shutdown<S: AsyncRead + AsyncWrite + 
         }
     };
 
-    let Some((user, mut current_db, allow_zstd)) = auth_outcome else {
+    let Some((user, current_db, allow_zstd)) = auth_outcome else {
         return Ok(());
     };
 
-    let mut prepared: HashMap<u32, String> = HashMap::new();
-    let mut prepared_total_bytes = 0usize;
-    let mut next_stmt_id = 1u32;
     let slow_us = mgr.config().server.slow_query_ms * 1000;
-
-    // 5. Command loop (cooperatively exits when server initiates graceful shutdown)
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        let msg = tokio::select! {
-            biased;
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-            res = read_message_limited(&mut stream, MAX_PAYLOAD_LEN, allow_zstd) => {
-                match res? {
-                    Some(m) => m,
-                    None => break,
-                }
-            }
-        };
-
-        match msg {
-            Message::Ping => {
-                write_message(&mut stream, &Message::Pong, false).await?;
-            }
-            Message::DumpDb => match mgr.dump_database_tempfile(&current_db).await {
-                Ok(tmp) => {
-                    let mut file = match tokio::fs::File::open(tmp.path()).await {
-                        Ok(f) => f,
-                        Err(e) => {
-                            send_error(&mut stream, &RustSqlError::from(e), allow_zstd).await?;
-                            continue;
-                        }
-                    };
-                    stream_dump_file(&mut stream, &mut file, allow_zstd).await?;
-                }
-                Err(e) => send_error(&mut stream, &e, allow_zstd).await?,
-            },
-            Message::UseDb { database } => {
-                let target_db = match sanitize_db_name(&database) {
-                    Ok(db) => db,
-                    Err(e) => {
-                        send_error(&mut stream, &e, allow_zstd).await?;
-                        continue;
-                    }
-                };
-                if !user.can_access_db(&target_db) {
-                    send_error(
-                        &mut stream,
-                        &RustSqlError::Permission(format!("access denied to '{target_db}'")),
-                        allow_zstd,
-                    )
-                    .await?;
-                    continue;
-                }
-                if current_db != target_db && mgr.is_session_in_tx(&current_db, session_id) {
-                    send_error(
-                        &mut stream,
-                        &RustSqlError::Protocol(format!(
-                            "cannot switch database from '{current_db}' to '{target_db}' while a transaction is active; COMMIT or ROLLBACK first"
-                        )),
-                        allow_zstd,
-                    )
-                    .await?;
-                    continue;
-                }
-                match mgr.get_db(&target_db) {
-                    Ok(_) => {
-                        if current_db != target_db {
-                            prepared.clear();
-                            prepared_total_bytes = 0;
-                        }
-                        current_db = target_db.clone();
-                        write_message(
-                            &mut stream,
-                            &Message::AuthOk {
-                                session_id,
-                                database: target_db,
-                            },
-                            false,
-                        )
-                        .await?;
-                    }
-                    Err(e) => send_error(&mut stream, &e, allow_zstd).await?,
-                }
-            }
-            Message::Prepare { sql } => {
-                if prepared.len() >= MAX_PREPARED_STMTS {
-                    send_error(
-                        &mut stream,
-                        &RustSqlError::Protocol(
-                            "max prepared statements per connection exceeded".into(),
-                        ),
-                        allow_zstd,
-                    )
-                    .await?;
-                    continue;
-                }
-                if sql.len() > MAX_PREPARED_SQL_LEN {
-                    send_error(
-                        &mut stream,
-                        &RustSqlError::Protocol(format!(
-                            "prepared SQL exceeds max length ({MAX_PREPARED_SQL_LEN} bytes)"
-                        )),
-                        allow_zstd,
-                    )
-                    .await?;
-                    continue;
-                }
-                if prepared_total_bytes.saturating_add(sql.len()) > MAX_PREPARED_TOTAL_BYTES {
-                    send_error(
-                        &mut stream,
-                        &RustSqlError::Protocol(format!(
-                            "total prepared SQL memory exceeds limit ({MAX_PREPARED_TOTAL_BYTES} bytes)"
-                        )),
-                        allow_zstd,
-                    )
-                    .await?;
-                    continue;
-                }
-                if let SqlAccess::Forbidden(reason) = classify_sql_access(&sql) {
-                    send_error(&mut stream, &RustSqlError::Permission(reason), allow_zstd).await?;
-                    continue;
-                }
-                match mgr.prepare_param_count(&current_db, &sql).await {
-                    Ok(param_count) => {
-                        let mut stmt_id = next_stmt_id;
-                        while prepared.contains_key(&stmt_id) {
-                            stmt_id = stmt_id.wrapping_add(1).max(1);
-                        }
-                        next_stmt_id = stmt_id.wrapping_add(1).max(1);
-                        prepared_total_bytes = prepared_total_bytes.saturating_add(sql.len());
-                        prepared.insert(stmt_id, sql);
-                        write_message(
-                            &mut stream,
-                            &Message::PrepareOk {
-                                stmt_id,
-                                param_count,
-                            },
-                            false,
-                        )
-                        .await?;
-                    }
-                    Err(e) => send_error(&mut stream, &e, allow_zstd).await?,
-                }
-            }
-            Message::CloseStmt { stmt_id } => {
-                if let Some(removed) = prepared.remove(&stmt_id) {
-                    prepared_total_bytes = prepared_total_bytes.saturating_sub(removed.len());
-                }
-            }
-            Message::Execute {
-                stmt_id,
-                hint,
-                params,
-            } => {
-                let Some(sql) = prepared.get(&stmt_id).cloned() else {
-                    send_error(
-                        &mut stream,
-                        &RustSqlError::Protocol(format!("unknown prepared stmt_id {stmt_id}")),
-                        allow_zstd,
-                    )
-                    .await?;
-                    continue;
-                };
-                run_and_send(
-                    &mut stream,
-                    &mgr,
-                    &current_db,
-                    &user,
-                    session_id,
-                    &sql,
-                    params,
-                    hint,
-                    allow_zstd,
-                    slow_us,
-                )
-                .await?;
-            }
-            Message::Query { hint, sql, params } => {
-                debug!(session_id, db = %current_db, "native Query: {sql}");
-                run_and_send(
-                    &mut stream,
-                    &mgr,
-                    &current_db,
-                    &user,
-                    session_id,
-                    &sql,
-                    params,
-                    hint,
-                    allow_zstd,
-                    slow_us,
-                )
-                .await?;
-            }
-            other => {
-                send_error(
-                    &mut stream,
-                    &RustSqlError::Protocol(format!(
-                        "unexpected message {:?}",
-                        other.msg_type()
-                    )),
-                    allow_zstd,
-                )
-                .await?;
-            }
-        }
-    }
-
-    Ok(())
+    let mut session = NativeSession {
+        mgr,
+        user,
+        current_db,
+        session_id,
+        allow_zstd,
+        slow_us,
+        prepared: HashMap::new(),
+        prepared_total_bytes: 0,
+        next_stmt_id: 1,
+    };
+    session.run_loop(&mut stream, shutdown_rx).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_and_send<S: AsyncRead + AsyncWrite + Unpin>(
+async fn perform_native_auth<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     mgr: &DatabaseManager,
-    current_db: &str,
-    user: &UserConfig,
     session_id: u64,
-    sql: &str,
-    params: QueryParams,
-    hint: EngineHint,
-    allow_zstd: bool,
-    slow_us: u64,
-) -> Result<()> {
-    match classify_sql_access(sql) {
-        SqlAccess::ReadOnly => {}
-        SqlAccess::Forbidden(reason) => {
-            return send_error(stream, &RustSqlError::Permission(reason), allow_zstd).await;
+) -> Result<Option<(UserConfig, String, bool)>> {
+    let Some(hello) = read_message_limited(stream, MAX_HANDSHAKE_PAYLOAD_LEN, false).await? else {
+        return Ok(None);
+    };
+    let (proto_version, username, req_db, client_caps) = match hello {
+        Message::AuthHello {
+            proto_version,
+            username,
+            database,
+            client_caps,
+        } => (proto_version, username, database, client_caps),
+        other => {
+            send_error(
+                stream,
+                &RustSqlError::Protocol(format!(
+                    "expected AuthHello, got {:?}",
+                    other.msg_type()
+                )),
+                false,
+            )
+            .await?;
+            return Ok(None);
         }
-        SqlAccess::Write => {
-            if !user.role.can_write() {
-                return send_error(
-                    stream,
-                    &RustSqlError::Permission(format!("user '{}' is read-only", user.username)),
-                    allow_zstd,
-                )
-                .await;
+    };
+
+    if proto_version != PROTO_VERSION {
+        send_error(
+            stream,
+            &RustSqlError::Protocol(format!("unsupported protocol version {proto_version}")),
+            false,
+        )
+        .await?;
+        return Ok(None);
+    }
+
+    let allow_zstd = (client_caps & CAP_ZSTD) != 0;
+    let mut nonce = [0u8; 32];
+    rand::rng().fill_bytes(&mut nonce);
+    write_message(
+        stream,
+        &Message::AuthChallenge {
+            nonce,
+            server_version: format!("rustsql/{}", env!("CARGO_PKG_VERSION")),
+            server_caps: CAP_ZSTD,
+        },
+        false,
+    )
+    .await?;
+
+    let Some(auth_resp) =
+        read_message_limited(stream, MAX_HANDSHAKE_PAYLOAD_LEN, false).await?
+    else {
+        return Ok(None);
+    };
+    let client_mac = match auth_resp {
+        Message::AuthResponse { auth_mac } => auth_mac,
+        _ => {
+            send_error(
+                stream,
+                &RustSqlError::Auth("expected AuthResponse".into()),
+                false,
+            )
+            .await?;
+            return Ok(None);
+        }
+    };
+
+    let user: UserConfig = match mgr.config().find_user(&username) {
+        Some(u) if verify_native_auth(&u.password_hash, &nonce, &client_mac) => u.clone(),
+        Some(_) => {
+            send_error(
+                stream,
+                &RustSqlError::Auth(format!("authentication failed for user '{username}'")),
+                false,
+            )
+            .await?;
+            return Ok(None);
+        }
+        None => {
+            // Execute constant-work dummy verification to reduce username enumeration timing side-channels.
+            verify_native_auth_dummy(&nonce, &client_mac);
+            send_error(
+                stream,
+                &RustSqlError::Auth(format!("authentication failed for user '{username}'")),
+                false,
+            )
+            .await?;
+            return Ok(None);
+        }
+    };
+
+    let raw_db = if req_db.is_empty() {
+        mgr.config().server.default_database.clone()
+    } else {
+        req_db
+    };
+    let current_db = match sanitize_db_name(&raw_db) {
+        Ok(db) => db,
+        Err(e) => {
+            send_error(stream, &e, false).await?;
+            return Ok(None);
+        }
+    };
+
+    if !user.can_access_db(&current_db) {
+        send_error(
+            stream,
+            &RustSqlError::Permission(format!(
+                "user '{}' cannot access database '{current_db}'",
+                user.username
+            )),
+            false,
+        )
+        .await?;
+        return Ok(None);
+    }
+    if let Err(e) = mgr.get_db(&current_db) {
+        send_error(stream, &e, false).await?;
+        return Ok(None);
+    }
+
+    write_message(
+        stream,
+        &Message::AuthOk {
+            session_id,
+            database: current_db.clone(),
+        },
+        false,
+    )
+    .await?;
+
+    Ok(Some((user, current_db, allow_zstd)))
+}
+
+impl NativeSession {
+    async fn run_loop<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut S,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let msg = tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = read_message_limited(stream, MAX_PAYLOAD_LEN, self.allow_zstd) => {
+                    match res? {
+                        Some(m) => m,
+                        None => break,
+                    }
+                }
+            };
+
+            match msg {
+                Message::Ping => {
+                    write_message(stream, &Message::Pong, false).await?;
+                }
+                Message::DumpDb => self.handle_dump_db(stream).await?,
+                Message::UseDb { database } => self.handle_use_db(stream, &database).await?,
+                Message::Prepare { sql } => self.handle_prepare(stream, sql).await?,
+                Message::CloseStmt { stmt_id } => self.handle_close_stmt(stmt_id),
+                Message::Execute {
+                    stmt_id,
+                    hint,
+                    params,
+                } => self.handle_execute(stream, stmt_id, hint, params).await?,
+                Message::Query { hint, sql, params } => {
+                    debug!(session_id = self.session_id, db = %self.current_db, "native Query: {sql}");
+                    self.run_and_send(stream, &sql, params, hint).await?;
+                }
+                other => {
+                    send_error(
+                        stream,
+                        &RustSqlError::Protocol(format!(
+                            "unexpected message {:?}",
+                            other.msg_type()
+                        )),
+                        self.allow_zstd,
+                    )
+                    .await?;
+                }
             }
         }
-        SqlAccess::AdminDb { target } => {
-            if !user.role.is_admin() || !user.can_access_db(&target) {
-                return send_error(
-                    stream,
-                    &RustSqlError::Permission(format!(
-                        "user '{}' requires admin privilege for database '{target}'",
-                        user.username
-                    )),
-                    allow_zstd,
-                )
-                .await;
+        Ok(())
+    }
+
+    async fn handle_dump_db<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+    ) -> Result<()> {
+        match self.mgr.dump_database_tempfile(&self.current_db).await {
+            Ok(tmp) => {
+                let mut file = match tokio::fs::File::open(tmp.path()).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return send_error(stream, &RustSqlError::from(e), self.allow_zstd).await;
+                    }
+                };
+                stream_dump_file(stream, &mut file, self.allow_zstd).await
             }
+            Err(e) => send_error(stream, &e, self.allow_zstd).await,
         }
     }
 
-    match mgr.execute(current_db, session_id, sql, params, hint).await {
-        Ok(res) => {
-            if slow_us > 0 && res.elapsed_us() >= slow_us {
-                warn!(
-                    session_id,
-                    db = %current_db,
-                    engine = res.engine().as_str(),
-                    elapsed_ms = res.elapsed_us() / 1000,
-                    "slow query: {sql}"
-                );
-            }
-            send_query_result(stream, res, allow_zstd).await
+    async fn handle_use_db<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut S,
+        database: &str,
+    ) -> Result<()> {
+        let target_db = match sanitize_db_name(database) {
+            Ok(db) => db,
+            Err(e) => return send_error(stream, &e, self.allow_zstd).await,
+        };
+        if !self.user.can_access_db(&target_db) {
+            return send_error(
+                stream,
+                &RustSqlError::Permission(format!("access denied to '{target_db}'")),
+                self.allow_zstd,
+            )
+            .await;
         }
-        Err(e) => send_error(stream, &e, allow_zstd).await,
+        if self.current_db != target_db
+            && self.mgr.is_session_in_tx(&self.current_db, self.session_id)
+        {
+            return send_error(
+                stream,
+                &RustSqlError::Protocol(format!(
+                    "cannot switch database from '{}' to '{target_db}' while a transaction is active; COMMIT or ROLLBACK first",
+                    self.current_db
+                )),
+                self.allow_zstd,
+            )
+            .await;
+        }
+        match self.mgr.get_db(&target_db) {
+            Ok(_) => {
+                if self.current_db != target_db {
+                    self.prepared.clear();
+                    self.prepared_total_bytes = 0;
+                }
+                self.current_db = target_db.clone();
+                write_message(
+                    stream,
+                    &Message::AuthOk {
+                        session_id: self.session_id,
+                        database: target_db,
+                    },
+                    false,
+                )
+                .await
+            }
+            Err(e) => send_error(stream, &e, self.allow_zstd).await,
+        }
+    }
+
+    async fn handle_prepare<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut S,
+        sql: String,
+    ) -> Result<()> {
+        if self.prepared.len() >= MAX_PREPARED_STMTS {
+            return send_error(
+                stream,
+                &RustSqlError::Protocol("max prepared statements per connection exceeded".into()),
+                self.allow_zstd,
+            )
+            .await;
+        }
+        if sql.len() > MAX_PREPARED_SQL_LEN {
+            return send_error(
+                stream,
+                &RustSqlError::Protocol(format!(
+                    "prepared SQL exceeds max length ({MAX_PREPARED_SQL_LEN} bytes)"
+                )),
+                self.allow_zstd,
+            )
+            .await;
+        }
+        if self.prepared_total_bytes.saturating_add(sql.len()) > MAX_PREPARED_TOTAL_BYTES {
+            return send_error(
+                stream,
+                &RustSqlError::Protocol(format!(
+                    "total prepared SQL memory exceeds limit ({MAX_PREPARED_TOTAL_BYTES} bytes)"
+                )),
+                self.allow_zstd,
+            )
+            .await;
+        }
+        if let SqlAccess::Forbidden(reason) = classify_sql_access(&sql) {
+            return send_error(stream, &RustSqlError::Permission(reason), self.allow_zstd).await;
+        }
+        match self.mgr.prepare_param_count(&self.current_db, &sql).await {
+            Ok(param_count) => {
+                let mut stmt_id = self.next_stmt_id;
+                while self.prepared.contains_key(&stmt_id) {
+                    stmt_id = stmt_id.wrapping_add(1).max(1);
+                }
+                self.next_stmt_id = stmt_id.wrapping_add(1).max(1);
+                self.prepared_total_bytes = self.prepared_total_bytes.saturating_add(sql.len());
+                self.prepared.insert(stmt_id, sql);
+                write_message(
+                    stream,
+                    &Message::PrepareOk {
+                        stmt_id,
+                        param_count,
+                    },
+                    false,
+                )
+                .await
+            }
+            Err(e) => send_error(stream, &e, self.allow_zstd).await,
+        }
+    }
+
+    fn handle_close_stmt(&mut self, stmt_id: u32) {
+        if let Some(removed) = self.prepared.remove(&stmt_id) {
+            self.prepared_total_bytes = self.prepared_total_bytes.saturating_sub(removed.len());
+        }
+    }
+
+    async fn handle_execute<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        stmt_id: u32,
+        hint: EngineHint,
+        params: QueryParams,
+    ) -> Result<()> {
+        let Some(sql) = self.prepared.get(&stmt_id).cloned() else {
+            return send_error(
+                stream,
+                &RustSqlError::Protocol(format!("unknown prepared stmt_id {stmt_id}")),
+                self.allow_zstd,
+            )
+            .await;
+        };
+        self.run_and_send(stream, &sql, params, hint).await
+    }
+
+    async fn run_and_send<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        sql: &str,
+        params: QueryParams,
+        hint: EngineHint,
+    ) -> Result<()> {
+        match classify_sql_access(sql) {
+            SqlAccess::ReadOnly => {}
+            SqlAccess::Forbidden(reason) => {
+                return send_error(stream, &RustSqlError::Permission(reason), self.allow_zstd)
+                    .await;
+            }
+            SqlAccess::Write => {
+                if !self.user.role.can_write() {
+                    return send_error(
+                        stream,
+                        &RustSqlError::Permission(format!(
+                            "user '{}' is read-only",
+                            self.user.username
+                        )),
+                        self.allow_zstd,
+                    )
+                    .await;
+                }
+            }
+            SqlAccess::AdminDb { target } => {
+                if !self.user.role.is_admin() || !self.user.can_access_db(&target) {
+                    return send_error(
+                        stream,
+                        &RustSqlError::Permission(format!(
+                            "user '{}' requires admin privilege for database '{target}'",
+                            self.user.username
+                        )),
+                        self.allow_zstd,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        match self
+            .mgr
+            .execute(&self.current_db, self.session_id, sql, params, hint)
+            .await
+        {
+            Ok(res) => {
+                if self.slow_us > 0 && res.elapsed_us() >= self.slow_us {
+                    warn!(
+                        session_id = self.session_id,
+                        db = %self.current_db,
+                        engine = res.engine().as_str(),
+                        elapsed_ms = res.elapsed_us() / 1000,
+                        "slow query: {sql}"
+                    );
+                }
+                send_query_result(stream, res, self.allow_zstd).await
+            }
+            Err(e) => send_error(stream, &e, self.allow_zstd).await,
+        }
     }
 }
 

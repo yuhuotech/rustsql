@@ -1,0 +1,284 @@
+mod aggregate;
+mod datetime;
+mod json;
+mod scalar;
+
+use datafusion::arrow::array::{Array, ArrayRef, cast::AsArray};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::{DataFusionError, Result as DfResult, ScalarValue};
+use datafusion::logical_expr::{AggregateUDF, ScalarFunctionArgs, ScalarUDF};
+use datafusion::prelude::SessionContext;
+use std::sync::Arc;
+
+/// Pre-built reusable SQLite UDF / UDAF instances cached on `OlapEngine`.
+pub fn build_sqlite_udfs() -> (Vec<ScalarUDF>, Vec<AggregateUDF>) {
+    let scalars = vec![
+        ScalarUDF::from(scalar::IfNullUdf::new()),
+        ScalarUDF::from(scalar::IifUdf::new()),
+        ScalarUDF::from(scalar::TypeofUdf::new()),
+        ScalarUDF::from(datetime::StrftimeUdf::new()),
+        ScalarUDF::from(datetime::DateFuncUdf::new("date")),
+        ScalarUDF::from(datetime::DateFuncUdf::new("time")),
+        ScalarUDF::from(datetime::DateFuncUdf::new("datetime")),
+        ScalarUDF::from(datetime::UnixEpochUdf::new()),
+        ScalarUDF::from(scalar::InstrUdf::new()),
+        ScalarUDF::from(scalar::SqliteSubstrUdf::new()),
+        ScalarUDF::from(scalar::SqliteRoundUdf::new()),
+        ScalarUDF::from(scalar::SqliteScalarExtremumUdf::new("sqlite_scalar_max", true)),
+        ScalarUDF::from(scalar::SqliteScalarExtremumUdf::new("sqlite_scalar_min", false)),
+        ScalarUDF::from(json::JsonExtractUdf::new()),
+        ScalarUDF::from(json::JsonTypeUdf::new()),
+        ScalarUDF::from(json::JsonArrayLengthUdf::new()),
+        ScalarUDF::from(json::JsonValidUdf::new()),
+    ];
+    let aggs = vec![
+        AggregateUDF::from(aggregate::TotalUdaf::new()),
+        AggregateUDF::from(aggregate::GroupConcatUdaf::new()),
+    ];
+    (scalars, aggs)
+}
+
+/// Register high-frequency SQLite analytical functions into a DataFusion SessionContext.
+pub fn register_sqlite_udfs(ctx: &SessionContext) {
+    let (scalars, aggs) = build_sqlite_udfs();
+    for u in scalars {
+        ctx.register_udf(u);
+    }
+    for a in aggs {
+        ctx.register_udaf(a);
+    }
+}
+
+/// Set of SQLite-compatible function names supported in DataFusion OLAP mode (lowercase).
+pub fn is_supported_olap_function(name: &str) -> bool {
+    matches!(
+        name,
+        // Standard SQL / DataFusion aggregates
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "total"
+            | "group_concat"
+            | "string_agg"
+            | "approx_distinct"
+            | "median"
+            | "stddev"
+            | "variance"
+            // Window functions
+            | "row_number"
+            | "rank"
+            | "dense_rank"
+            | "ntile"
+            | "lag"
+            | "lead"
+            | "first_value"
+            | "last_value"
+            | "nth_value"
+            // SQLite scalar UDFs & standard DataFusion scalars
+            | "ifnull"
+            | "coalesce"
+            | "nullif"
+            | "iif"
+            | "typeof"
+            | "strftime"
+            | "date"
+            | "time"
+            | "datetime"
+            | "unixepoch"
+            | "instr"
+            | "json_extract"
+            | "json_type"
+            | "json_array_length"
+            | "json_valid"
+            | "abs"
+            | "round"
+            | "sqlite_round"
+            | "sqlite_scalar_max"
+            | "sqlite_scalar_min"
+            | "sqlite_substr"
+            | "greatest"
+            | "least"
+            | "ceil"
+            | "ceiling"
+            | "floor"
+            | "pow"
+            | "power"
+            | "mod"
+            | "sign"
+            | "exp"
+            | "length"
+            | "char_length"
+            | "octet_length"
+            | "lower"
+            | "upper"
+            | "trim"
+            | "ltrim"
+            | "rtrim"
+            | "substr"
+            | "substring"
+            | "replace"
+            | "concat"
+            | "concat_ws"
+            | "left"
+            | "right"
+            | "reverse"
+            | "md5"
+    )
+}
+
+pub(super) fn to_arrays(args: &ScalarFunctionArgs) -> DfResult<Vec<ArrayRef>> {
+    let n = args.number_rows;
+    args.args
+        .iter()
+        .map(|arg| arg.clone().into_array(n))
+        .collect()
+}
+
+pub(super) fn value_as_string(arr: &ArrayRef, row: usize) -> Option<String> {
+    if arr.is_null(row) {
+        return None;
+    }
+    match arr.data_type() {
+        DataType::Utf8 => Some(arr.as_string::<i32>().value(row).to_string()),
+        DataType::LargeUtf8 => Some(arr.as_string::<i64>().value(row).to_string()),
+        DataType::Utf8View => Some(arr.as_string_view().value(row).to_string()),
+        DataType::Int64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(row).to_string()),
+        DataType::Int32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int32Type>().value(row).to_string()),
+        DataType::UInt64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt64Type>().value(row).to_string()),
+        DataType::Float64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(row).to_string()),
+        DataType::Float32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row).to_string()),
+        DataType::Boolean => Some(if arr.as_boolean().value(row) { "1" } else { "0" }.to_string()),
+        _ => ScalarValue::try_from_array(arr, row).ok().map(|s| s.to_string()),
+    }
+}
+
+pub(super) fn value_as_i64(arr: &ArrayRef, row: usize) -> Option<i64> {
+    if arr.is_null(row) {
+        return None;
+    }
+    match arr.data_type() {
+        DataType::Int64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(row)),
+        DataType::Int32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int32Type>().value(row) as i64),
+        DataType::Int16 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int16Type>().value(row) as i64),
+        DataType::Int8 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int8Type>().value(row) as i64),
+        DataType::UInt64 => i64::try_from(arr.as_primitive::<datafusion::arrow::datatypes::UInt64Type>().value(row)).ok(),
+        DataType::UInt32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt32Type>().value(row) as i64),
+        DataType::Float64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(row) as i64),
+        DataType::Float32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row) as i64),
+        DataType::Boolean => Some(if arr.as_boolean().value(row) { 1 } else { 0 }),
+        DataType::Utf8 => arr.as_string::<i32>().value(row).trim().parse::<i64>().ok(),
+        DataType::LargeUtf8 => arr.as_string::<i64>().value(row).trim().parse::<i64>().ok(),
+        DataType::Utf8View => arr.as_string_view().value(row).trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+pub(super) fn value_as_f64(arr: &ArrayRef, row: usize) -> Option<f64> {
+    if arr.is_null(row) {
+        return None;
+    }
+    match arr.data_type() {
+        DataType::Float64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(row)),
+        DataType::Float32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row) as f64),
+        DataType::Int64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(row) as f64),
+        DataType::Int32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int32Type>().value(row) as f64),
+        DataType::Int16 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int16Type>().value(row) as f64),
+        DataType::Int8 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int8Type>().value(row) as f64),
+        DataType::UInt64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt64Type>().value(row) as f64),
+        DataType::UInt32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt32Type>().value(row) as f64),
+        DataType::Boolean => Some(if arr.as_boolean().value(row) { 1.0 } else { 0.0 }),
+        DataType::Utf8 => arr.as_string::<i32>().value(row).trim().parse::<f64>().ok(),
+        DataType::LargeUtf8 => arr.as_string::<i64>().value(row).trim().parse::<f64>().ok(),
+        DataType::Utf8View => arr.as_string_view().value(row).trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+pub(super) fn value_is_truthy(arr: &ArrayRef, row: usize) -> bool {
+    if arr.is_null(row) {
+        return false;
+    }
+    match arr.data_type() {
+        DataType::Boolean => arr.as_boolean().value(row),
+        DataType::Int64 => arr.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(row) != 0,
+        DataType::Int32 => arr.as_primitive::<datafusion::arrow::datatypes::Int32Type>().value(row) != 0,
+        DataType::Int16 => arr.as_primitive::<datafusion::arrow::datatypes::Int16Type>().value(row) != 0,
+        DataType::Int8 => arr.as_primitive::<datafusion::arrow::datatypes::Int8Type>().value(row) != 0,
+        DataType::UInt64 => arr.as_primitive::<datafusion::arrow::datatypes::UInt64Type>().value(row) != 0,
+        DataType::UInt32 => arr.as_primitive::<datafusion::arrow::datatypes::UInt32Type>().value(row) != 0,
+        DataType::UInt16 => arr.as_primitive::<datafusion::arrow::datatypes::UInt16Type>().value(row) != 0,
+        DataType::UInt8 => arr.as_primitive::<datafusion::arrow::datatypes::UInt8Type>().value(row) != 0,
+        DataType::Float64 => arr.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(row) != 0.0,
+        DataType::Float32 => arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row) != 0.0,
+        DataType::Utf8 => arr.as_string::<i32>().value(row).trim().parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
+        DataType::LargeUtf8 => arr.as_string::<i64>().value(row).trim().parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
+        DataType::Utf8View => arr.as_string_view().value(row).trim().parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
+        _ => false,
+    }
+}
+
+pub(super) fn is_int_dt(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Boolean
+    )
+}
+
+pub(super) fn is_float_dt(dt: &DataType) -> bool {
+    matches!(dt, DataType::Float32 | DataType::Float64)
+}
+
+pub(super) fn is_binary_dt(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
+}
+
+pub(super) fn is_string_dt(dt: &DataType) -> bool {
+    matches!(dt, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+}
+
+/// Coerce two SQLite branch types (for `IFNULL` / `IIF`) strictly; incompatible pairs such as
+/// `Int64` vs `Utf8` return `Err` so Auto mode falls back to SQLite instead of silently casting to NULL.
+pub(super) fn strict_branch_return_type(a: &DataType, b: &DataType) -> DfResult<DataType> {
+    if *a == DataType::Null {
+        Ok(b.clone())
+    } else if *b == DataType::Null || a == b {
+        Ok(a.clone())
+    } else if is_int_dt(a) && is_int_dt(b) {
+        Ok(DataType::Int64)
+    } else if (is_int_dt(a) || is_float_dt(a)) && (is_int_dt(b) || is_float_dt(b)) {
+        Ok(DataType::Float64)
+    } else if is_string_dt(a) && is_string_dt(b) {
+        Ok(DataType::Utf8)
+    } else if is_binary_dt(a) && is_binary_dt(b) {
+        Ok(DataType::Binary)
+    } else {
+        Err(DataFusionError::Plan(format!(
+            "mixed SQLite branch types ({a:?} vs {b:?}) routed to SQLite"
+        )))
+    }
+}
+
+pub(super) fn strict_cast(arr: &ArrayRef, target_dt: &DataType) -> DfResult<ArrayRef> {
+    if arr.data_type() == target_dt {
+        return Ok(Arc::clone(arr));
+    }
+    let opts = datafusion::arrow::compute::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    datafusion::arrow::compute::cast_with_options(arr, target_dt, &opts)
+        .map_err(|e| DataFusionError::Execution(format!("strict cast error: {e}")))
+}

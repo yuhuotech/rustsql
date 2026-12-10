@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "rustsql_sqlite3.h"
+#include "rustsql_internal.h"
 
-#include <ctype.h>
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -68,131 +68,6 @@ static char *rs_dup_errmsg(const char *m) {
     return copy;
 }
 
-static int rs_drop_is_ident_start(unsigned char ch) {
-    return isalpha(ch) || ch == '_' || ch >= 0x80u;
-}
-
-static int rs_drop_is_ident_cont(unsigned char ch) {
-    return isalnum(ch) || ch == '_' || ch == '$' || ch >= 0x80u;
-}
-
-static size_t rs_drop_skip_ws_comments(const char *sql, size_t pos, size_t avail) {
-    while (pos < avail) {
-        while (pos < avail && isspace((unsigned char)sql[pos])) pos++;
-        if (pos + 1u < avail && sql[pos] == '-' && sql[pos + 1u] == '-') {
-            pos += 2u;
-            while (pos < avail && sql[pos] != '\n') pos++;
-        } else if (pos + 1u < avail && sql[pos] == '/' && sql[pos + 1u] == '*') {
-            pos += 2u;
-            while (pos + 1u < avail && !(sql[pos] == '*' && sql[pos + 1u] == '/')) pos++;
-            pos = (pos + 1u < avail) ? (pos + 2u) : avail;
-        } else {
-            break;
-        }
-    }
-    return pos;
-}
-
-static int rs_drop_next_word(const char *sql, size_t *pos, size_t avail, char *buf, size_t buf_sz) {
-    size_t p = rs_drop_skip_ws_comments(sql, *pos, avail);
-    if (p >= avail || !rs_drop_is_ident_start((unsigned char)sql[p])) {
-        *pos = p;
-        return 0;
-    }
-    size_t start = p++;
-    while (p < avail && rs_drop_is_ident_cont((unsigned char)sql[p])) p++;
-    size_t n = p - start;
-    size_t cp = n < buf_sz - 1u ? n : buf_sz - 1u;
-    memcpy(buf, sql + start, cp);
-    buf[cp] = '\0';
-    *pos = p;
-    return 1;
-}
-
-static int rs_drop_is_empty_stmt(const char *sql, size_t len) {
-    size_t p = rs_drop_skip_ws_comments(sql, 0, len);
-    while (p < len && sql[p] == ';') {
-        p = rs_drop_skip_ws_comments(sql, p + 1u, len);
-    }
-    return p >= len;
-}
-
-/* Find byte offset of end of first SQL statement (inclusive of ';') within zSql[0..avail),
- * respecting string/identifier quotes, comments, and CREATE TRIGGER BEGIN...END blocks. */
-static size_t rs_first_stmt_len(const char *zSql, size_t avail) {
-    size_t p = rs_drop_skip_ws_comments(zSql, 0, avail);
-    int is_trigger = 0;
-    {
-        size_t probe = p;
-        char w1[32], w2[32], w3[32];
-        if (rs_drop_next_word(zSql, &probe, avail, w1, sizeof(w1)) && strcasecmp(w1, "CREATE") == 0 &&
-            rs_drop_next_word(zSql, &probe, avail, w2, sizeof(w2))) {
-            if (strcasecmp(w2, "TRIGGER") == 0) {
-                is_trigger = 1;
-            } else if ((strcasecmp(w2, "TEMP") == 0 || strcasecmp(w2, "TEMPORARY") == 0) &&
-                       rs_drop_next_word(zSql, &probe, avail, w3, sizeof(w3)) &&
-                       strcasecmp(w3, "TRIGGER") == 0) {
-                is_trigger = 1;
-            }
-        }
-    }
-
-    int in_trigger_body = 0;
-    int case_depth = 0;
-    size_t i = p;
-    while (i < avail) {
-        char ch = zSql[i];
-        if (ch == '\'' || ch == '"' || ch == '`') {
-            char q = ch;
-            i++;
-            while (i < avail) {
-                if (zSql[i] == q) {
-                    if (i + 1u < avail && zSql[i + 1u] == q) {
-                        i += 2u;
-                        continue;
-                    }
-                    i++;
-                    break;
-                }
-                i++;
-            }
-        } else if (ch == '[') {
-            i++;
-            while (i < avail && zSql[i] != ']') i++;
-            if (i < avail) i++;
-        } else if (ch == '-' && i + 1u < avail && zSql[i + 1u] == '-') {
-            i += 2u;
-            while (i < avail && zSql[i] != '\n') i++;
-        } else if (ch == '/' && i + 1u < avail && zSql[i + 1u] == '*') {
-            i += 2u;
-            while (i + 1u < avail && !(zSql[i] == '*' && zSql[i + 1u] == '/')) i++;
-            i = (i + 1u < avail) ? (i + 2u) : avail;
-        } else if (rs_drop_is_ident_start((unsigned char)ch)) {
-            size_t start = i++;
-            while (i < avail && rs_drop_is_ident_cont((unsigned char)zSql[i])) i++;
-            if (is_trigger) {
-                size_t wlen = i - start;
-                if (!in_trigger_body && wlen == 5u && strncasecmp(zSql + start, "BEGIN", 5) == 0) {
-                    in_trigger_body = 1;
-                    case_depth = 0;
-                } else if (in_trigger_body) {
-                    if (wlen == 4u && strncasecmp(zSql + start, "CASE", 4) == 0) {
-                        case_depth++;
-                    } else if (wlen == 3u && strncasecmp(zSql + start, "END", 3) == 0) {
-                        if (case_depth > 0) case_depth--;
-                        else in_trigger_body = 0;
-                    }
-                }
-            }
-        } else if (ch == ';' && !in_trigger_body) {
-            return i + 1u;
-        } else {
-            i++;
-        }
-    }
-    return avail;
-}
-
 int rsqlite3_close(rsqlite3 *db) {
     if (!db) return SQLITE_OK;
     if (db->is_remote) {
@@ -253,11 +128,11 @@ int rsqlite3_exec(rsqlite3 *db, const char *sql, rsqlite3_callback callback, voi
     size_t total = strlen(sql);
     size_t offset = 0;
     while (offset < total) {
-        size_t span = rs_first_stmt_len(sql + offset, total - offset);
+        size_t span = rs_stmt_span(sql + offset, total - offset);
         if (span == 0) break;
         const char *seg = sql + offset;
         offset += span;
-        if (rs_drop_is_empty_stmt(seg, span)) continue;
+        if (rs_is_empty_stmt(seg, span)) continue;
 
         char *owned = (char *)malloc(span + 1u);
         if (!owned) return SQLITE_NOMEM;
@@ -343,9 +218,9 @@ int rsqlite3_prepare_v2(rsqlite3 *db, const char *zSql, int nByte, rsqlite3_stmt
     }
 
     size_t avail = (nByte < 0) ? strlen(zSql) : strnlen(zSql, (size_t)nByte);
-    size_t stmt_len = rs_first_stmt_len(zSql, avail);
+    size_t stmt_len = rs_stmt_span(zSql, avail);
     if (pzTail) *pzTail = zSql + stmt_len;
-    if (rs_drop_is_empty_stmt(zSql, stmt_len)) {
+    if (rs_is_empty_stmt(zSql, stmt_len)) {
         return SQLITE_OK;
     }
 

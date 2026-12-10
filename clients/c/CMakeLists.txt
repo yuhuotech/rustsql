@@ -10,7 +10,14 @@ option(RUSTSQL_WITH_TLS "Enable OpenSSL TLS transport support" ON)
 option(RUSTSQL_WITH_SQLITE3_DROPIN "Build dual-mode sqlite3 C API drop-in wrapper" ON)
 option(RUSTSQL_BUILD_TESTS "Build C/C++ test executables" ON)
 
-add_library(rustsql STATIC src/rustsql.c)
+add_library(rustsql STATIC
+    src/rs_crypto.c
+    src/rs_wire.c
+    src/rs_sql.c
+    src/rs_transport.c
+    src/rs_stmt.c
+    src/rs_backup.c
+)
 target_include_directories(rustsql PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(rustsql PRIVATE -Wall -Wextra -Werror)
 

@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod sql_lexer;
 pub mod types;
 pub mod value;
 

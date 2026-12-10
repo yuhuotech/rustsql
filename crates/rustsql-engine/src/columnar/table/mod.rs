@@ -1,0 +1,302 @@
+mod snapshot;
+mod storage;
+
+pub use snapshot::{
+    DeltaEntry, TableManifest, TableSnapshot, affinity_to_arrow_type, build_arrow_schemas,
+    compute_pk_rowid,
+};
+
+use crate::columnar::segment::{SegmentCacheBudget, encode_rowid};
+use crate::sqlite_util::TableSchemaInfo;
+use crate::writer::RowChange;
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
+use roaring::RoaringTreemap;
+use rustsql_common::{ColumnarConfig, Result, SqlValue};
+use snapshot::{build_storage_batch, extract_pk_indices};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+use tracing::warn;
+
+/// Manages a single table's columnar snapshot, atomic mutations, Parquet flush & compaction.
+pub struct ColumnarTable {
+    pub table_name: String,
+    pub dir: PathBuf,
+    pub(super) snapshot: ArcSwap<TableSnapshot>,
+    /// Serializes short in-memory snapshot commits & flushes while readers stay lock-free.
+    pub(super) mutate_lock: Mutex<()>,
+    /// Serializes background compaction disk I/O without blocking writer commits.
+    pub(super) compact_lock: Mutex<()>,
+    /// Monotonic segment ID generator shared across flush, rebuild, and off-lock compaction.
+    pub(super) next_seg_id: AtomicU64,
+    pub(super) budget: Arc<SegmentCacheBudget>,
+    pub(super) cfg: ColumnarConfig,
+}
+
+impl ColumnarTable {
+    pub fn new_empty(
+        info: &TableSchemaInfo,
+        schema_version: i64,
+        dir: PathBuf,
+        budget: Arc<SegmentCacheBudget>,
+        cfg: ColumnarConfig,
+        columnar_ready: bool,
+    ) -> Self {
+        let (user_schema, olap_schema, storage_schema, column_affinities) =
+            build_arrow_schemas(info);
+        let mut dirty_columns = HashSet::new();
+        for c in &info.collated_columns {
+            dirty_columns.insert(c.clone());
+        }
+        let snap = TableSnapshot {
+            table_name: info.name.clone(),
+            has_rowid: info.has_rowid,
+            pk_col_indices: extract_pk_indices(info),
+            schema_fingerprint: info.schema_fingerprint(),
+            schema_version,
+            user_schema,
+            olap_schema,
+            storage_schema,
+            column_affinities,
+            dirty_columns,
+            segments: Vec::new(),
+            deltas: Vec::new(),
+            next_seg_id: 1,
+            committed_seq: 0,
+            flushed_seq: 0,
+            columnar_ready,
+            last_flush: Instant::now(),
+        };
+        Self {
+            table_name: info.name.clone(),
+            dir,
+            snapshot: ArcSwap::from_pointee(snap),
+            mutate_lock: Mutex::new(()),
+            compact_lock: Mutex::new(()),
+            next_seg_id: AtomicU64::new(1),
+            budget,
+            cfg,
+        }
+    }
+
+    pub(super) fn alloc_seg_id(&self) -> u64 {
+        self.next_seg_id.fetch_add(1, Ordering::AcqRel)
+    }
+
+    pub fn snapshot(&self) -> Arc<TableSnapshot> {
+        self.snapshot.load_full()
+    }
+
+    /// Synchronously apply committed row changes from the Writer thread into memory DeltaBuffer.
+    /// Guarantees read-your-writes strong consistency for OLAP queries immediately on commit.
+    pub fn apply_changes(&self, changes: &[&RowChange], committed_seq: u64) -> Result<()> {
+        let _guard = self.mutate_lock.lock();
+        let old = self.snapshot.load_full();
+        if committed_seq > 0 && committed_seq <= old.flushed_seq {
+            return Ok(());
+        }
+        if !old.columnar_ready {
+            let next = TableSnapshot {
+                table_name: old.table_name.clone(),
+                has_rowid: old.has_rowid,
+                pk_col_indices: old.pk_col_indices.clone(),
+                schema_fingerprint: old.schema_fingerprint.clone(),
+                schema_version: old.schema_version,
+                user_schema: Arc::clone(&old.user_schema),
+                olap_schema: Arc::clone(&old.olap_schema),
+                storage_schema: Arc::clone(&old.storage_schema),
+                column_affinities: old.column_affinities.clone(),
+                dirty_columns: old.dirty_columns.clone(),
+                segments: old.segments.clone(),
+                deltas: old.deltas.clone(),
+                next_seg_id: self.next_seg_id.load(Ordering::Acquire),
+                committed_seq,
+                flushed_seq: old.flushed_seq,
+                columnar_ready: false,
+                last_flush: old.last_flush,
+            };
+            self.snapshot.store(Arc::new(next));
+            return Ok(());
+        }
+
+        let mut deleted_old_rowids = RoaringTreemap::new();
+        let mut final_inserts: HashMap<i64, Vec<SqlValue>> = HashMap::new();
+        let mut insert_order: Vec<i64> = Vec::new();
+
+        for ch in changes {
+            match ch {
+                RowChange::Insert { rowid, values, .. } => {
+                    let eff_id = if old.has_rowid {
+                        *rowid
+                    } else {
+                        compute_pk_rowid(values, &old.pk_col_indices)
+                    };
+                    if !final_inserts.contains_key(&eff_id) {
+                        deleted_old_rowids.insert(encode_rowid(eff_id));
+                        insert_order.push(eff_id);
+                    }
+                    final_inserts.insert(eff_id, values.clone());
+                }
+                RowChange::Update {
+                    old_rowid,
+                    new_rowid,
+                    old_values,
+                    values,
+                    ..
+                } => {
+                    let eff_old = if old.has_rowid {
+                        *old_rowid
+                    } else if let Some(ov) = old_values {
+                        compute_pk_rowid(ov, &old.pk_col_indices)
+                    } else {
+                        compute_pk_rowid(values, &old.pk_col_indices)
+                    };
+                    let eff_new = if old.has_rowid {
+                        *new_rowid
+                    } else {
+                        compute_pk_rowid(values, &old.pk_col_indices)
+                    };
+                    if final_inserts.remove(&eff_old).is_none() {
+                        deleted_old_rowids.insert(encode_rowid(eff_old));
+                    }
+                    if !final_inserts.contains_key(&eff_new) {
+                        insert_order.push(eff_new);
+                    }
+                    final_inserts.insert(eff_new, values.clone());
+                }
+                RowChange::Delete {
+                    old_rowid,
+                    old_values,
+                    ..
+                } => {
+                    let eff_old = if old.has_rowid {
+                        *old_rowid
+                    } else if let Some(ov) = old_values {
+                        compute_pk_rowid(ov, &old.pk_col_indices)
+                    } else {
+                        *old_rowid
+                    };
+                    if final_inserts.remove(&eff_old).is_none() {
+                        deleted_old_rowids.insert(encode_rowid(eff_old));
+                    }
+                }
+            }
+        }
+
+        let mut new_segments = old.segments.clone();
+        let mut new_deltas = old.deltas.clone();
+
+        if !deleted_old_rowids.is_empty() {
+            for seg in &mut new_segments {
+                let seg_min = encode_rowid(seg.meta.min_rowid);
+                let seg_max = encode_rowid(seg.meta.max_rowid);
+                let range_overlaps = deleted_old_rowids
+                    .iter()
+                    .any(|enc| enc >= seg_min && enc <= seg_max && !seg.deleted.contains(enc));
+                if range_overlaps {
+                    let seg_rowids = seg.rowids()?;
+                    let exact_hits = seg_rowids.as_ref() & &deleted_old_rowids;
+                    if !exact_hits.is_empty() && !exact_hits.is_subset(&seg.deleted) {
+                        let mut next_del = (*seg.deleted).clone();
+                        next_del |= exact_hits;
+                        *seg = Arc::new(seg.with_deleted(Arc::new(next_del)));
+                    }
+                }
+            }
+
+            for delta in &mut new_deltas {
+                let intersection = &delta.rowids & &deleted_old_rowids;
+                if !intersection.is_empty() {
+                    let mut next_del = (*delta.deleted).clone();
+                    next_del |= intersection;
+                    *delta = Arc::new(delta.with_deleted(Arc::new(next_del)));
+                }
+            }
+        }
+
+        let mut new_dirty = old.dirty_columns.clone();
+        if !final_inserts.is_empty() {
+            let mut rows_vec: Vec<(i64, Vec<SqlValue>)> = Vec::with_capacity(final_inserts.len());
+            for rid in insert_order {
+                if let Some(vals) = final_inserts.remove(&rid) {
+                    rows_vec.push((rid, vals));
+                }
+            }
+            let (batch, rowids) = build_storage_batch(
+                &old.storage_schema,
+                &old.column_affinities,
+                &rows_vec,
+                &mut new_dirty,
+            )?;
+            new_deltas.push(Arc::new(DeltaEntry {
+                batch: Arc::new(batch),
+                rowids,
+                deleted: Arc::new(RoaringTreemap::new()),
+            }));
+        }
+
+        let next = TableSnapshot {
+            table_name: old.table_name.clone(),
+            has_rowid: old.has_rowid,
+            pk_col_indices: old.pk_col_indices.clone(),
+            schema_fingerprint: old.schema_fingerprint.clone(),
+            schema_version: old.schema_version,
+            user_schema: Arc::clone(&old.user_schema),
+            olap_schema: Arc::clone(&old.olap_schema),
+            storage_schema: Arc::clone(&old.storage_schema),
+            column_affinities: old.column_affinities.clone(),
+            dirty_columns: new_dirty,
+            segments: new_segments,
+            deltas: new_deltas,
+            next_seg_id: self.next_seg_id.load(Ordering::Acquire),
+            committed_seq,
+            flushed_seq: old.flushed_seq,
+            columnar_ready: old.columnar_ready,
+            last_flush: old.last_flush,
+        };
+        self.snapshot.store(Arc::new(next));
+        Ok(())
+    }
+
+    /// Update schema after `ALTER TABLE ADD COLUMN` (with NULL default) without rewriting historical Parquet files.
+    pub fn apply_add_columns(&self, new_info: &TableSchemaInfo, new_schema_version: i64) {
+        let _guard = self.mutate_lock.lock();
+        let old = self.snapshot.load_full();
+        let (user_schema, olap_schema, storage_schema, column_affinities) =
+            build_arrow_schemas(new_info);
+
+        let mut dirty_columns = old.dirty_columns.clone();
+        for c in &new_info.collated_columns {
+            dirty_columns.insert(c.clone());
+        }
+        let next = TableSnapshot {
+            table_name: old.table_name.clone(),
+            has_rowid: new_info.has_rowid,
+            pk_col_indices: extract_pk_indices(new_info),
+            schema_fingerprint: new_info.schema_fingerprint(),
+            schema_version: new_schema_version,
+            user_schema,
+            olap_schema,
+            storage_schema,
+            column_affinities,
+            dirty_columns,
+            segments: old.segments.clone(),
+            deltas: old.deltas.clone(),
+            next_seg_id: self.next_seg_id.load(Ordering::Acquire),
+            committed_seq: old.committed_seq,
+            flushed_seq: old.flushed_seq,
+            columnar_ready: old.columnar_ready,
+            last_flush: old.last_flush,
+        };
+        if let Err(e) = storage::persist_manifest(&self.dir, &next) {
+            warn!(
+                "failed to persist manifest after ADD COLUMN for '{}': {e}",
+                next.table_name
+            );
+        }
+        self.snapshot.store(Arc::new(next));
+    }
+}

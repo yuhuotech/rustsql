@@ -1,0 +1,298 @@
+mod exec;
+mod loop_runner;
+
+use crate::sqlite_util::{
+    introspect_user_tables, map_sqlite_err, open_sqlite_conn, with_internal_meta_access,
+};
+use flume::Sender;
+use parking_lot::Mutex;
+use rusqlite::Connection;
+use rustsql_common::{QueryParams, QueryResult, Result, RustSqlError, SqlValue, SqliteConfig};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::oneshot;
+
+/// Row-level change captured in-process via SQLite `preupdate_hook`.
+#[derive(Debug, Clone)]
+pub enum RowChange {
+    Insert {
+        table: String,
+        rowid: i64,
+        values: Vec<SqlValue>,
+    },
+    Update {
+        table: String,
+        old_rowid: i64,
+        new_rowid: i64,
+        old_values: Option<Vec<SqlValue>>,
+        values: Vec<SqlValue>,
+    },
+    Delete {
+        table: String,
+        old_rowid: i64,
+        old_values: Option<Vec<SqlValue>>,
+    },
+}
+
+/// Callback invoked synchronously by the Writer thread immediately after a SQLite
+/// transaction commits (before sending Ok to clients), guaranteeing read-your-writes.
+pub trait ChangeSink: Send + Sync + 'static {
+    fn on_commit(&self, conn: &Connection, changes: Vec<RowChange>, committed_seq: u64);
+    fn on_schema_change(&self, conn: &Connection, new_schema_version: i64);
+    fn on_optimize_table(&self, conn: &Connection, table: Option<&str>) -> Result<()>;
+    fn on_force_rebuild_tables(&self, _conn: &Connection, _tables: Option<&[String]>) {}
+}
+
+pub struct NoopChangeSink;
+impl ChangeSink for NoopChangeSink {
+    fn on_commit(&self, _conn: &Connection, _changes: Vec<RowChange>, _committed_seq: u64) {}
+    fn on_schema_change(&self, _conn: &Connection, _new_schema_version: i64) {}
+    fn on_optimize_table(&self, _conn: &Connection, _table: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) enum WriterCmd {
+    Exec {
+        session_id: u64,
+        sql: String,
+        params: QueryParams,
+        reply: oneshot::Sender<Result<QueryResult>>,
+    },
+    Optimize {
+        table: Option<String>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+}
+
+pub(super) enum CtrlCmd {
+    SessionClosed { session_id: u64 },
+    Shutdown { reply: oneshot::Sender<()> },
+}
+
+pub struct WriterStats {
+    pub write_batches: AtomicU64,
+    pub write_ops: AtomicU64,
+}
+
+/// Single-threaded dedicated SQLite Writer with Group Commit, Savepoint isolation,
+/// explicit transaction session binding, and synchronous CDC hook publishing.
+pub struct WriterHandle {
+    tx: Sender<WriterCmd>,
+    /// Unbounded high-priority control channel so `session_closed` & `shutdown` NEVER block Tokio workers.
+    ctrl_tx: Sender<CtrlCmd>,
+    stats: Arc<WriterStats>,
+    /// Tracks active transaction owner sessions so the router can route reads inside a tx to Writer.
+    tx_owners: Arc<Mutex<HashSet<u64>>>,
+}
+
+impl WriterHandle {
+    pub fn spawn(
+        db_path: PathBuf,
+        cfg: SqliteConfig,
+        sink: Arc<dyn ChangeSink>,
+    ) -> Result<Self> {
+        let mut conn = open_sqlite_conn(&db_path, &cfg, false)?;
+        init_internal_meta(&conn)?;
+
+        let (tx, rx) = flume::bounded::<WriterCmd>(4096);
+        let (ctrl_tx, ctrl_rx) = flume::unbounded::<CtrlCmd>();
+        let stats = Arc::new(WriterStats {
+            write_batches: AtomicU64::new(0),
+            write_ops: AtomicU64::new(0),
+        });
+        let tx_owners = Arc::new(Mutex::new(HashSet::new()));
+
+        let stats_clone = Arc::clone(&stats);
+        let owners_clone = Arc::clone(&tx_owners);
+
+        std::thread::Builder::new()
+            .name(format!(
+                "rustsql-writer-{}",
+                db_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("db")
+            ))
+            .spawn(move || {
+                loop_runner::run_writer_loop(
+                    &mut conn,
+                    cfg,
+                    rx,
+                    ctrl_rx,
+                    sink,
+                    stats_clone,
+                    owners_clone,
+                );
+            })
+            .map_err(|e| RustSqlError::Internal(format!("failed to spawn writer thread: {e}")))?;
+
+        Ok(Self {
+            tx,
+            ctrl_tx,
+            stats,
+            tx_owners,
+        })
+    }
+
+    pub fn is_session_in_tx(&self, session_id: u64) -> bool {
+        self.tx_owners.lock().contains(&session_id)
+    }
+
+    pub async fn execute(
+        &self,
+        session_id: u64,
+        sql: String,
+        params: QueryParams,
+    ) -> Result<QueryResult> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send_async(WriterCmd::Exec {
+                session_id,
+                sql,
+                params,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RustSqlError::Internal("writer channel closed".to_string()))?;
+
+        reply_rx
+            .await
+            .map_err(|_| RustSqlError::Internal("writer dropped reply".to_string()))?
+    }
+
+    pub async fn optimize(&self, table: Option<String>) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send_async(WriterCmd::Optimize {
+                table,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RustSqlError::Internal("writer channel closed".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| RustSqlError::Internal("writer dropped reply".to_string()))?
+    }
+
+    pub fn session_closed(&self, session_id: u64) {
+        let _ = self.ctrl_tx.send(CtrlCmd::SessionClosed { session_id });
+    }
+
+    pub async fn shutdown(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .ctrl_tx
+            .send(CtrlCmd::Shutdown { reply: reply_tx })
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
+    }
+
+    pub fn stats_snapshot(&self) -> (u64, u64) {
+        (
+            self.stats.write_batches.load(Ordering::Relaxed),
+            self.stats.write_ops.load(Ordering::Relaxed),
+        )
+    }
+}
+
+fn init_internal_meta(conn: &Connection) -> Result<()> {
+    with_internal_meta_access(|| {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _rustsql_meta (
+                table_name TEXT PRIMARY KEY,
+                committed_seq INTEGER NOT NULL
+            );",
+        )
+        .map_err(map_sqlite_err)
+    })?;
+    Ok(())
+}
+
+pub fn read_meta_seqs(conn: &Connection) -> Result<HashMap<String, u64>> {
+    let mut stmt = conn
+        .prepare("SELECT table_name, committed_seq FROM _rustsql_meta")
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })
+        .map_err(map_sqlite_err)?;
+    let mut map = HashMap::new();
+    for r in rows {
+        let (k, v) = r.map_err(map_sqlite_err)?;
+        let key = k.to_ascii_lowercase();
+        map.entry(key)
+            .and_modify(|cur: &mut u64| *cur = (*cur).max(v))
+            .or_insert(v);
+    }
+    Ok(map)
+}
+
+pub(super) fn read_max_committed_seq(conn: &Connection) -> u64 {
+    conn.query_row(
+        "SELECT COALESCE(MAX(committed_seq), 0) FROM _rustsql_meta",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0) as u64
+}
+
+pub(super) fn persist_committed_seq_tables(
+    conn: &Connection,
+    tables: &[String],
+    seq: u64,
+) -> Result<()> {
+    if tables.is_empty() {
+        return Ok(());
+    }
+    with_internal_meta_access(|| {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO _rustsql_meta (table_name, committed_seq) VALUES (?1, ?2)
+                 ON CONFLICT(table_name) DO UPDATE SET committed_seq = excluded.committed_seq",
+            )
+            .map_err(map_sqlite_err)?;
+        for tbl in tables {
+            stmt.execute(rusqlite::params![tbl.to_ascii_lowercase(), seq as i64])
+                .map_err(map_sqlite_err)?;
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn persist_committed_seq(
+    conn: &Connection,
+    changes: &[RowChange],
+    seq: u64,
+) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut touched = HashSet::new();
+    for ch in changes {
+        let tbl = match ch {
+            RowChange::Insert { table, .. }
+            | RowChange::Update { table, .. }
+            | RowChange::Delete { table, .. } => table,
+        };
+        touched.insert(tbl.to_ascii_lowercase());
+    }
+    let list: Vec<String> = touched.into_iter().collect();
+    persist_committed_seq_tables(conn, &list, seq)
+}
+
+pub(super) fn bump_all_tables_committed_seq(conn: &Connection, current_seq: &mut u64) {
+    if let Ok(tables) = introspect_user_tables(conn)
+        && !tables.is_empty()
+    {
+        *current_seq += 1;
+        let names: Vec<String> = tables.into_iter().map(|t| t.name).collect();
+        let _ = persist_committed_seq_tables(conn, &names, *current_seq);
+    }
+}
