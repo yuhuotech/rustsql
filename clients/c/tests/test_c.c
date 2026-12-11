@@ -229,6 +229,19 @@ int main(void) {
         const char *tcl_name = rustsql_bind_parameter_name(tcl, 1);
         CHECK(tcl_name != NULL && strcmp(tcl_name, "$ns::var") == 0);
         CHECK(rustsql_finalize(tcl) == RUSTSQL_OK);
+
+        /* Failed multi-statement BEGIN + invalid stmt still tracks active tx; rollback cleans up */
+        CHECK(rustsql_exec(conn, "BEGIN; INSERT INTO no_such_table_xyz VALUES (1)", NULL, NULL) != RUSTSQL_OK);
+        CHECK(rustsql_in_transaction(conn) == 1);
+        CHECK(rustsql_rollback(conn) == RUSTSQL_OK);
+        CHECK(rustsql_in_transaction(conn) == 0);
+        /* Rollback after SQLite ON CONFLICT ROLLBACK auto-rollback succeeds cleanly */
+        CHECK(rustsql_exec(conn, "CREATE TABLE IF NOT EXISTS c_ar_t (id INTEGER PRIMARY KEY)", NULL, NULL) == RUSTSQL_OK);
+        CHECK(rustsql_exec(conn, "DELETE FROM c_ar_t; INSERT INTO c_ar_t VALUES (1)", NULL, NULL) == RUSTSQL_OK);
+        CHECK(rustsql_begin(conn) == RUSTSQL_OK);
+        CHECK(rustsql_exec(conn, "INSERT OR ROLLBACK INTO c_ar_t VALUES (1)", NULL, NULL) != RUSTSQL_OK);
+        CHECK(rustsql_rollback(conn) == RUSTSQL_OK);
+        CHECK(rustsql_in_transaction(conn) == 0);
     }
 
     /* Online serialize() & backup() */

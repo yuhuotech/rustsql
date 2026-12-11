@@ -285,6 +285,36 @@ void rs_update_tx_state(rustsql_conn *c, const char *sql) {
     }
 }
 
+void rs_mark_tx_if_failed_multi_stmt(rustsql_conn *c, const char *sql) {
+    if (!c || !sql) return;
+    size_t total = strlen(sql);
+    size_t offset = 0;
+    size_t stmt_count = 0;
+    while (offset < total) {
+        size_t span = rs_stmt_span(sql + offset, total - offset);
+        if (span == 0) break;
+        if (!rs_is_empty_stmt(sql + offset, span)) stmt_count++;
+        offset += span;
+    }
+    if (stmt_count <= 1u) return;
+    offset = 0;
+    while (offset < total) {
+        size_t span = rs_stmt_span(sql + offset, total - offset);
+        if (span == 0) break;
+        size_t pos = 0;
+        char w1[32];
+        if (rs_next_ident_token(sql + offset, &pos, span, w1, sizeof(w1), 0)) {
+            if (strcasecmp(w1, "BEGIN") == 0) {
+                c->tx_explicit = 1;
+                c->in_transaction = 1;
+            } else if (strcasecmp(w1, "SAVEPOINT") == 0) {
+                c->in_transaction = 1;
+            }
+        }
+        offset += span;
+    }
+}
+
 static int rs_is_readonly_pragma(const char *name, int has_paren) {
     static const char *const inspect_pragmas[] = {
         "table_info", "table_xinfo", "table_list", "index_list", "index_info",

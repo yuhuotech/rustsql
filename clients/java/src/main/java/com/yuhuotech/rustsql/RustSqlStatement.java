@@ -77,12 +77,23 @@ class RustSqlStatement implements Statement {
         return up.startsWith("INSERT") || up.startsWith("REPLACE");
     }
 
+    private WireProtocol.QueryResponse execDirectQuery(String sql) throws SQLException {
+        try {
+            return conn.wire().query(sql, null, conn.wire().defaultEngineHint, queryTimeout);
+        } catch (SQLException e) {
+            if (!conn.isClosed()) {
+                conn.markTxIfFailedMultiStmt(sql);
+            }
+            throw e;
+        }
+    }
+
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
         ensureOpen();
         if (sql == null) throw new SQLException("SQL string cannot be null");
         conn.ensureTransactionIfNeeded(sql);
-        WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint, queryTimeout);
+        WireProtocol.QueryResponse resp = execDirectQuery(sql);
         applyResponse(resp, sql);
         if (currentResultSet == null) {
             return new RustSqlResultSet(this, List.of(), List.of());
@@ -100,7 +111,7 @@ class RustSqlStatement implements Statement {
         ensureOpen();
         if (sql == null) throw new SQLException("SQL string cannot be null");
         conn.ensureTransactionIfNeeded(sql);
-        WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint, queryTimeout);
+        WireProtocol.QueryResponse resp = execDirectQuery(sql);
         applyResponse(resp, sql);
         return Math.max(0L, resp.rowsAffected);
     }
@@ -110,7 +121,7 @@ class RustSqlStatement implements Statement {
         ensureOpen();
         if (sql == null) throw new SQLException("SQL string cannot be null");
         conn.ensureTransactionIfNeeded(sql);
-        WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint, queryTimeout);
+        WireProtocol.QueryResponse resp = execDirectQuery(sql);
         applyResponse(resp, sql);
         return resp.hasResultSet;
     }

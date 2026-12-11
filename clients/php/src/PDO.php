@@ -262,7 +262,14 @@ class PDO
             if (!$wire->inTransaction) {
                 throw new Exception('There is no active transaction');
             }
-            $wire->query('ROLLBACK', null, 2);
+            try {
+                $wire->query('ROLLBACK', null, 2);
+            } catch (Exception $e) {
+                if (!str_contains(strtolower($e->getMessage()), 'no transaction is active')) {
+                    throw $e;
+                }
+                $wire->clearTxState();
+            }
             return true;
         } catch (\Throwable $e) {
             return $this->handleError($e, false);

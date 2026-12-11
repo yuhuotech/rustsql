@@ -181,6 +181,7 @@ size_t   rs_stmt_span(const char *sql, size_t len);
 int      rs_is_empty_stmt(const char *sql, size_t len);
 void     rs_clear_savepoints(rustsql_conn *c);
 void     rs_update_tx_state(rustsql_conn *c, const char *sql);
+void     rs_mark_tx_if_failed_multi_stmt(rustsql_conn *c, const char *sql);
 void     rs_collect_stmt_params(rustsql_stmt *s);
 
 /* rs_stmt.c */

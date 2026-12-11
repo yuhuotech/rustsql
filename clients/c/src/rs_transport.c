@@ -721,6 +721,8 @@ int rustsql_exec(rustsql_conn *c, const char *sql, int64_t *out_rows_affected, i
         rs_update_tx_state(c, sql);
         if (out_rows_affected) *out_rows_affected = has_rs ? 0 : c->changes;
         if (out_last_insert_rowid) *out_last_insert_rowid = has_rs ? 0 : c->last_insert_rowid;
+    } else if (c->fd >= 0) {
+        rs_mark_tx_if_failed_multi_stmt(c, sql);
     }
     return rc;
 }
@@ -728,7 +730,27 @@ int rustsql_exec(rustsql_conn *c, const char *sql, int64_t *out_rows_affected, i
 int rustsql_begin(rustsql_conn *c)           { return rustsql_exec(c, "BEGIN", NULL, NULL); }
 int rustsql_begin_immediate(rustsql_conn *c) { return rustsql_exec(c, "BEGIN IMMEDIATE", NULL, NULL); }
 int rustsql_commit(rustsql_conn *c)          { return rustsql_exec(c, "COMMIT", NULL, NULL); }
-int rustsql_rollback(rustsql_conn *c)        { return rustsql_exec(c, "ROLLBACK", NULL, NULL); }
+
+static int rs_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        if (strncasecmp(p, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+int rustsql_rollback(rustsql_conn *c) {
+    int rc = rustsql_exec(c, "ROLLBACK", NULL, NULL);
+    if (rc != RUSTSQL_OK && c && rs_contains_ci(c->errmsg, "no transaction is active")) {
+        c->in_transaction = 0;
+        c->tx_explicit = 0;
+        rs_clear_savepoints(c);
+        rs_set_err(c, RUSTSQL_OK, "");
+        return RUSTSQL_OK;
+    }
+    return rc;
+}
 
 static int rs_exec_savepoint_cmd(rustsql_conn *c, const char *prefix, const char *name) {
     if (!c || !name || !*name) return RUSTSQL_MISUSE;

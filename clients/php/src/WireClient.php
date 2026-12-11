@@ -287,9 +287,23 @@ final class WireClient
         $hint = $engineHint ?? $this->defaultEngineHint;
         $payload = chr($hint) . WireCodec::packStr($sql) . WireCodec::packParams($params);
         $this->writeFrame(self::MSG_QUERY, 0, $payload);
-        $res = $this->readQueryResult();
+        try {
+            $res = $this->readQueryResult();
+        } catch (\Throwable $e) {
+            if (!$this->isClosed()) {
+                $this->markTxIfFailedMultiStmt($sql);
+            }
+            throw $e;
+        }
         $this->updateTxState($sql);
         return $res;
+    }
+
+    public function clearTxState(): void
+    {
+        $this->inTransaction = false;
+        $this->explicitTx = false;
+        $this->savepoints = [];
     }
 
     /**
@@ -538,6 +552,26 @@ final class WireClient
             } else {
                 $this->close();
                 throw new Exception(sprintf('Unexpected result message 0x%02x', $mt));
+            }
+        }
+    }
+
+    private function markTxIfFailedMultiStmt(string $sql): void
+    {
+        $stmts = SqlLexer::splitSqlStatements($sql);
+        if (count($stmts) <= 1) {
+            return;
+        }
+        foreach ($stmts as $stmt) {
+            $toks = SqlLexer::leadingSqlTokens($stmt, 1);
+            if ($toks === []) {
+                continue;
+            }
+            if ($toks[0] === 'BEGIN') {
+                $this->inTransaction = true;
+                $this->explicitTx = true;
+            } elseif ($toks[0] === 'SAVEPOINT') {
+                $this->inTransaction = true;
             }
         }
     }

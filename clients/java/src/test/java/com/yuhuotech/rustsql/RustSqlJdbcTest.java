@@ -342,6 +342,17 @@ public final class RustSqlJdbcTest {
             }
             // Must NOT throw "no transaction is active" and must leave connection usable
             conn.rollback();
+            // Failed multi-statement BEGIN + invalid stmt must track inTx so rollback cleans up server tx
+            try (Statement st = conn.createStatement()) {
+                boolean caughtMultiFail = false;
+                try {
+                    st.execute("BEGIN; INSERT INTO no_such_table_xyz VALUES (1)");
+                } catch (SQLException e) {
+                    caughtMultiFail = true;
+                }
+                check(caughtMultiFail, "expected multi-statement failure");
+            }
+            conn.rollback();
             conn.setAutoCommit(true);
 
             // FIX-13: OOM-safe getLong on huge exponents, LocalTime/Time precision,

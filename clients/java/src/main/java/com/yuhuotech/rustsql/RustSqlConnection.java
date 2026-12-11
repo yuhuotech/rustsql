@@ -160,6 +160,24 @@ public final class RustSqlConnection implements Connection {
         return out;
     }
 
+    void markTxIfFailedMultiStmt(String sql) {
+        if (sql == null) return;
+        List<String> stmts = splitSqlStatements(sql);
+        if (stmts.size() <= 1) return;
+        synchronized (txLock) {
+            for (String stmt : stmts) {
+                List<String> toks = leadingSqlTokens(stmt, 1);
+                if (toks.isEmpty()) continue;
+                if ("BEGIN".equals(toks.get(0))) {
+                    inTx = true;
+                    explicitTx = true;
+                } else if ("SAVEPOINT".equals(toks.get(0))) {
+                    inTx = true;
+                }
+            }
+        }
+    }
+
     void updateTxStateAfterSql(String sql) {
         if (sql == null) return;
         List<String> stmts = splitSqlStatements(sql);
