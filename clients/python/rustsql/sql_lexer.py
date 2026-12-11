@@ -53,6 +53,55 @@ def _leading_tokens(sql: str, max_tokens: int = 4) -> List[str]:
     return out
 
 
+def _lex_head_tokens(sql: str, max_tokens: int = 5) -> List[str]:
+    """Lex up to max_tokens leading SQL tokens, including quoted savepoint identifiers."""
+    n = len(sql)
+    i = 0
+    out: List[str] = []
+    while i < n and len(out) < max_tokens:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        elif ch in ('"', "`", "'"):
+            q = ch
+            i += 1
+            chars: List[str] = []
+            while i < n:
+                if sql[i] == q:
+                    if i + 1 < n and sql[i + 1] == q:
+                        chars.append(q)
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                chars.append(sql[i])
+                i += 1
+            out.append("".join(chars))
+        elif ch == "[":
+            end = sql.find("]", i + 1)
+            if end == -1:
+                out.append(sql[i + 1 :])
+                i = n
+            else:
+                out.append(sql[i + 1 : end])
+                i = end + 1
+        elif ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] == "_"):
+                j += 1
+            out.append(sql[i:j])
+            i = j
+        else:
+            break
+    return out
+
+
 def _leading_keyword(sql: str) -> str:
     toks = _leading_tokens(sql, 1)
     return toks[0] if toks else ""

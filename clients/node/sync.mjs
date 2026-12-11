@@ -5,7 +5,7 @@ import util from "node:util";
 import { createRequire } from "node:module";
 import { MessageChannel, Worker, receiveMessageOnPort } from "node:worker_threads";
 import { SqliteError, redactDsn, sqliteCodeToName } from "./wire.mjs";
-import { isReadonlySql, leadingSqlTokens, splitSqlStatements } from "./sql_utils.mjs";
+import { isReadonlySql, leadingSqlTokens, lexStmtHeadTokens, splitSqlStatements } from "./sql_utils.mjs";
 import { SQLTagStore, Statement, StatementSync } from "./sync_statement.mjs";
 
 export { SqliteError, Statement, StatementSync };
@@ -57,7 +57,7 @@ class BaseDatabase {
     this._allowExtension = Boolean(options.allowExtension);
     this._txDepth = 0;
     this._explicitTx = false;
-    this._savepointDepth = 0;
+    this._savepoints = [];
     this._isOpen = false;
     this._worker = null;
     this._port = null;
@@ -261,7 +261,7 @@ class BaseDatabase {
     this._signal = null;
     this._txDepth = 0;
     this._explicitTx = false;
-    this._savepointDepth = 0;
+    this._savepoints = [];
   }
 
   prepare(sql) {
@@ -281,37 +281,74 @@ class BaseDatabase {
     return new Statement(this, s, this._local.prepare(s));
   }
 
-  _updateTxDepthAfterExec(sql) {
-    for (const part of splitSqlStatements(sql)) {
-      const toks = leadingSqlTokens(part, 3);
-      if (toks.length === 0) continue;
-      const kw = toks[0];
-      if (kw === "BEGIN") {
+  _recomputeTxDepth() {
+    this._txDepth = (this._explicitTx ? 1 : 0) + this._savepoints.length;
+  }
+
+  _syncLocalTxState() {
+    if (!this.isRemote && this._local && "isTransaction" in this._local && !this._local.isTransaction) {
+      this._explicitTx = false;
+      this._savepoints.length = 0;
+      this._txDepth = 0;
+    }
+  }
+
+  _markTxIfFailedMultiStmt(sql) {
+    const stmts = splitSqlStatements(sql);
+    if (stmts.length <= 1) return;
+    for (const part of stmts) {
+      const toks = leadingSqlTokens(part, 1);
+      if (toks[0] === "BEGIN") {
         this._explicitTx = true;
-        this._txDepth = Math.max(1, this._txDepth + 1);
-      } else if (kw === "SAVEPOINT") {
-        this._savepointDepth++;
-        this._txDepth = Math.max(1, this._txDepth + 1);
-      } else if (kw === "RELEASE") {
-        if (this._savepointDepth > 0) this._savepointDepth--;
-        if (!this._explicitTx && this._savepointDepth === 0) {
-          this._txDepth = 0;
-        } else if (this._txDepth > 1) {
-          this._txDepth--;
-        }
-      } else if (kw === "COMMIT" || kw === "END") {
-        this._txDepth = 0;
-        this._explicitTx = false;
-        this._savepointDepth = 0;
-      } else if (kw === "ROLLBACK") {
-        if (toks[1] === "TO" || (toks[1] === "TRANSACTION" && toks[2] === "TO")) {
-          continue;
-        }
-        this._txDepth = 0;
-        this._explicitTx = false;
-        this._savepointDepth = 0;
+      } else if (toks[0] === "SAVEPOINT") {
+        this._savepoints.push("");
       }
     }
+    this._recomputeTxDepth();
+  }
+
+  _updateTxDepthAfterExec(sql) {
+    for (const part of splitSqlStatements(sql)) {
+      const toks = lexStmtHeadTokens(part, 5);
+      if (toks.length === 0) continue;
+      const kw = toks[0].toUpperCase();
+      if (kw === "BEGIN") {
+        this._explicitTx = true;
+      } else if (kw === "SAVEPOINT") {
+        this._savepoints.push((toks[1] || "").toLowerCase());
+      } else if (kw === "RELEASE") {
+        const name =
+          toks.length >= 3 && toks[1].toUpperCase() === "SAVEPOINT"
+            ? toks[2].toLowerCase()
+            : (toks[1] || "").toLowerCase();
+        const pos = this._savepoints.lastIndexOf(name);
+        if (pos >= 0) {
+          this._savepoints.length = pos;
+        } else if (this._savepoints.length > 0) {
+          this._savepoints.pop();
+        }
+      } else if (kw === "COMMIT" || kw === "END") {
+        this._explicitTx = false;
+        this._savepoints.length = 0;
+      } else if (kw === "ROLLBACK") {
+        let idx = 1;
+        if (idx < toks.length && toks[idx].toUpperCase() === "TRANSACTION") idx++;
+        if (idx < toks.length && toks[idx].toUpperCase() === "TO") {
+          idx++;
+          if (idx < toks.length && toks[idx].toUpperCase() === "SAVEPOINT") idx++;
+          if (idx < toks.length) {
+            const target = toks[idx].toLowerCase();
+            const pos = this._savepoints.lastIndexOf(target);
+            if (pos >= 0) this._savepoints.length = pos + 1;
+          }
+          continue;
+        }
+        this._explicitTx = false;
+        this._savepoints.length = 0;
+      }
+    }
+    this._recomputeTxDepth();
+    this._syncLocalTxState();
   }
 
   exec(sql) {
@@ -323,9 +360,18 @@ class BaseDatabase {
     if (this._verbose) this._verbose(s);
 
     if (this.isRemote) {
-      this._rpc({ op: "query", sql: s, params: null, safeIntegers: false });
+      try {
+        this._rpc({ op: "query", sql: s, params: null, safeIntegers: false });
+      } catch (err) {
+        if (this._isOpen) this._markTxIfFailedMultiStmt(s);
+        throw err;
+      }
     } else {
-      this._local.exec(s);
+      try {
+        this._local.exec(s);
+      } finally {
+        this._syncLocalTxState();
+      }
     }
     this._updateTxDepthAfterExec(s);
     return this;
@@ -353,12 +399,14 @@ class BaseDatabase {
     const makeTx = (beginSql) => {
       return function (...args) {
         db._ensureOpen();
+        db._syncLocalTxState();
         const depth = db._txDepth;
+        const baseSpLen = db._savepoints.length;
+        const spName = `_rs_tx_${depth}`;
         if (depth === 0) {
           db.exec(beginSql);
         } else {
-          db.exec(`SAVEPOINT _rs_tx_${depth}`);
-          db._txDepth = depth + 1;
+          db.exec(`SAVEPOINT ${spName}`);
         }
         try {
           const result = fn.apply(this, args);
@@ -368,8 +416,7 @@ class BaseDatabase {
           if (depth === 0) {
             db.exec("COMMIT");
           } else {
-            db.exec(`RELEASE SAVEPOINT _rs_tx_${depth}`);
-            db._txDepth = depth;
+            db.exec(`RELEASE SAVEPOINT ${spName}`);
           }
           return result;
         } catch (err) {
@@ -377,11 +424,17 @@ class BaseDatabase {
             if (depth === 0) {
               db.exec("ROLLBACK");
             } else {
-              db.exec(`ROLLBACK TO SAVEPOINT _rs_tx_${depth}; RELEASE SAVEPOINT _rs_tx_${depth}`);
-              db._txDepth = depth;
+              db.exec(`ROLLBACK TO SAVEPOINT ${spName}; RELEASE SAVEPOINT ${spName}`);
             }
           } catch (_) {
-            db._txDepth = depth;
+            if (depth === 0) {
+              db._explicitTx = false;
+              db._savepoints.length = 0;
+            } else if (db._savepoints.length > baseSpLen) {
+              db._savepoints.length = baseSpLen;
+            }
+            db._recomputeTxDepth();
+            db._syncLocalTxState();
           }
           throw err;
         }
@@ -606,7 +659,7 @@ class BaseDatabase {
     }
     this._txDepth = 0;
     this._explicitTx = false;
-    this._savepointDepth = 0;
+    this._savepoints = [];
     return this;
   }
 

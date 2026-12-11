@@ -113,20 +113,29 @@ impl<'a> Transaction<'a> {
         self.finished = true;
         self.client.in_transaction = false;
         self.client.explicit_tx = false;
-        self.client.savepoint_depth = 0;
+        self.client.savepoints.clear();
         Ok(())
     }
 
     pub async fn rollback(mut self) -> Result<()> {
         self.client.pending_savepoint_rollbacks.clear();
-        self.client
+        match self
+            .client
             .send_query_raw("ROLLBACK", QueryParams::None, EngineHint::Sqlite)
-            .await?;
+            .await
+        {
+            Ok(_) => {}
+            Err(rustsql_common::RustSqlError::Sqlite { ref message, .. })
+                if message
+                    .to_ascii_lowercase()
+                    .contains("no transaction is active") => {}
+            Err(e) => return Err(e),
+        }
         self.finished = true;
         self.client.pending_rollback = false;
         self.client.in_transaction = false;
         self.client.explicit_tx = false;
-        self.client.savepoint_depth = 0;
+        self.client.savepoints.clear();
         Ok(())
     }
 }
@@ -186,7 +195,7 @@ impl<'a> Savepoint<'a> {
             )
             .await?;
         self.finished = true;
-        self.client.savepoint_depth = self.client.savepoint_depth.saturating_sub(1);
+        self.client.release_savepoint_name(&self.name);
         Ok(())
     }
 
@@ -204,7 +213,7 @@ impl<'a> Savepoint<'a> {
             )
             .await?;
         self.finished = true;
-        self.client.savepoint_depth = self.client.savepoint_depth.saturating_sub(1);
+        self.client.release_savepoint_name(&self.name);
         Ok(())
     }
 }
@@ -227,7 +236,7 @@ async fn create_savepoint<'a>(client: &'a mut Client, name: &str) -> Result<Save
             EngineHint::Sqlite,
         )
         .await?;
-    client.savepoint_depth = client.savepoint_depth.saturating_add(1);
+    client.push_savepoint_name(name);
     let pending_base_len = client.pending_savepoint_rollbacks.len();
     Ok(Savepoint {
         client,

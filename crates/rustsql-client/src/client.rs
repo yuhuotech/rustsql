@@ -35,7 +35,7 @@ pub struct Client {
     last_elapsed_us: u64,
     pub(crate) in_transaction: bool,
     pub(crate) explicit_tx: bool,
-    pub(crate) savepoint_depth: usize,
+    pub(crate) savepoints: Vec<String>,
     pub(crate) pending_rollback: bool,
     pub(crate) pending_savepoint_rollbacks: Vec<String>,
     prepared_sql: HashMap<u32, String>,
@@ -151,7 +151,7 @@ impl Client {
             last_elapsed_us: 0,
             in_transaction: false,
             explicit_tx: false,
-            savepoint_depth: 0,
+            savepoints: Vec::new(),
             pending_rollback: false,
             pending_savepoint_rollbacks: Vec::new(),
             prepared_sql: HashMap::new(),
@@ -257,7 +257,7 @@ impl Client {
                     self.pending_rollback = false;
                     self.in_transaction = false;
                     self.explicit_tx = false;
-                    self.savepoint_depth = 0;
+                    self.savepoints.clear();
                     return Ok(());
                 }
                 Err(RustSqlError::Sqlite { ref message, .. })
@@ -268,7 +268,7 @@ impl Client {
                     self.pending_rollback = false;
                     self.in_transaction = false;
                     self.explicit_tx = false;
-                    self.savepoint_depth = 0;
+                    self.savepoints.clear();
                     return Ok(());
                 }
                 Err(e) => {
@@ -285,20 +285,14 @@ impl Client {
                 .await
             {
                 Ok(_) => {
-                    self.savepoint_depth = self.savepoint_depth.saturating_sub(1);
-                    if !self.explicit_tx && self.savepoint_depth == 0 {
-                        self.in_transaction = false;
-                    }
+                    self.release_savepoint_name(&sp);
                 }
                 Err(RustSqlError::Sqlite { ref message, .. })
                     if message
                         .to_ascii_lowercase()
                         .contains("no such savepoint") =>
                 {
-                    self.savepoint_depth = self.savepoint_depth.saturating_sub(1);
-                    if !self.explicit_tx && self.savepoint_depth == 0 {
-                        self.in_transaction = false;
-                    }
+                    self.release_savepoint_name(&sp);
                 }
                 Err(e) => {
                     self.broken = true;
@@ -378,9 +372,18 @@ impl Client {
         hint: EngineHint,
     ) -> Result<QueryResult> {
         self.flush_pending_cleanup().await?;
-        let res = self.send_query_raw(sql, params, hint).await?;
-        self.update_tx_state(sql);
-        Ok(res)
+        match self.send_query_raw(sql, params, hint).await {
+            Ok(res) => {
+                self.update_tx_state(sql);
+                Ok(res)
+            }
+            Err(e) => {
+                if !self.broken {
+                    self.mark_tx_if_failed_multi_stmt(sql);
+                }
+                Err(e)
+            }
+        }
     }
 
     pub(crate) async fn send_query_raw(
@@ -610,14 +613,57 @@ impl Client {
         res
     }
 
+    pub(crate) fn push_savepoint_name(&mut self, name: &str) {
+        self.in_transaction = true;
+        self.savepoints.push(name.to_ascii_lowercase());
+    }
+
+    pub(crate) fn release_savepoint_name(&mut self, name: &str) {
+        let lower = name.to_ascii_lowercase();
+        if let Some(pos) = self.savepoints.iter().rposition(|n| n == &lower) {
+            self.savepoints.truncate(pos);
+        } else {
+            self.savepoints.pop();
+        }
+        if !self.explicit_tx && self.savepoints.is_empty() {
+            self.in_transaction = false;
+        }
+    }
+
+    fn rollback_to_savepoint_name(&mut self, name: &str) {
+        let lower = name.to_ascii_lowercase();
+        if let Some(pos) = self.savepoints.iter().rposition(|n| n == &lower) {
+            self.savepoints.truncate(pos + 1);
+        }
+    }
+
+    fn mark_tx_if_failed_multi_stmt(&mut self, sql: &str) {
+        let stmts = split_sql_statements(sql);
+        if stmts.len() <= 1 {
+            return;
+        }
+        for stmt in stmts {
+            let toks = leading_words(stmt, 1);
+            match toks.first().map(String::as_str) {
+                Some("BEGIN") => {
+                    self.in_transaction = true;
+                    self.explicit_tx = true;
+                }
+                Some("SAVEPOINT") => {
+                    self.in_transaction = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn update_tx_state(&mut self, sql: &str) {
         for stmt in split_sql_statements(sql) {
-            let mut toks = leading_words(stmt, 4);
+            let toks = lex_stmt_head_tokens(stmt, 5);
             if toks.is_empty() {
                 continue;
             }
-            let first = toks.remove(0);
-            match first.as_str() {
+            match toks[0].to_ascii_uppercase().as_str() {
                 "BEGIN" => {
                     self.in_transaction = true;
                     self.explicit_tx = true;
@@ -625,30 +671,46 @@ impl Client {
                 "COMMIT" | "END" => {
                     self.in_transaction = false;
                     self.explicit_tx = false;
-                    self.savepoint_depth = 0;
+                    self.savepoints.clear();
                 }
                 "SAVEPOINT" => {
-                    self.in_transaction = true;
-                    self.savepoint_depth = self.savepoint_depth.saturating_add(1);
+                    let name = toks.get(1).map(String::as_str).unwrap_or("");
+                    self.push_savepoint_name(name);
                 }
                 "RELEASE" => {
-                    self.savepoint_depth = self.savepoint_depth.saturating_sub(1);
-                    if !self.explicit_tx && self.savepoint_depth == 0 {
-                        self.in_transaction = false;
-                    }
+                    let name = if toks
+                        .get(1)
+                        .is_some_and(|w| w.eq_ignore_ascii_case("SAVEPOINT"))
+                    {
+                        toks.get(2).map(String::as_str).unwrap_or("")
+                    } else {
+                        toks.get(1).map(String::as_str).unwrap_or("")
+                    };
+                    self.release_savepoint_name(name);
                 }
                 "ROLLBACK" => {
-                    let is_to = match toks.first().map(|s| s.as_str()) {
-                        Some("TO") => true,
-                        Some("TRANSACTION") => {
-                            matches!(toks.get(1).map(|s| s.as_str()), Some("TO"))
+                    let mut idx = 1usize;
+                    if toks
+                        .get(idx)
+                        .is_some_and(|w| w.eq_ignore_ascii_case("TRANSACTION"))
+                    {
+                        idx += 1;
+                    }
+                    if toks.get(idx).is_some_and(|w| w.eq_ignore_ascii_case("TO")) {
+                        idx += 1;
+                        if toks
+                            .get(idx)
+                            .is_some_and(|w| w.eq_ignore_ascii_case("SAVEPOINT"))
+                        {
+                            idx += 1;
                         }
-                        _ => false,
-                    };
-                    if !is_to {
+                        if let Some(name) = toks.get(idx) {
+                            self.rollback_to_savepoint_name(name);
+                        }
+                    } else {
                         self.in_transaction = false;
                         self.explicit_tx = false;
-                        self.savepoint_depth = 0;
+                        self.savepoints.clear();
                     }
                 }
                 _ => {}
@@ -745,4 +807,77 @@ impl Client {
             }
         }
     }
+}
+
+/// Lex up to `max_tokens` leading SQL identifier/keyword tokens (including quoted savepoint names).
+fn lex_stmt_head_tokens(stmt: &str, max_tokens: usize) -> Vec<String> {
+    let bytes = stmt.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut out = Vec::with_capacity(max_tokens);
+    while i < n && out.len() < max_tokens {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < n { i + 2 } else { n };
+            continue;
+        }
+        if b == b'"' || b == b'`' || b == b'\'' {
+            let q = b;
+            i += 1;
+            let mut buf = Vec::new();
+            while i < n {
+                if bytes[i] == q {
+                    if i + 1 < n && bytes[i + 1] == q {
+                        buf.push(q);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                buf.push(bytes[i]);
+                i += 1;
+            }
+            out.push(String::from_utf8_lossy(&buf).into_owned());
+            continue;
+        }
+        if b == b'[' {
+            i += 1;
+            let s = i;
+            while i < n && bytes[i] != b']' {
+                i += 1;
+            }
+            out.push(stmt[s..i].to_string());
+            if i < n {
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let s = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(stmt[s..i].to_string());
+            continue;
+        }
+        break;
+    }
+    out
 }

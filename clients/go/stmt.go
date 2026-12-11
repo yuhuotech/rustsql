@@ -26,7 +26,7 @@ func (t *tx) Commit() error {
 	t.done = true
 	t.conn.inTx = false
 	t.conn.explicitTx = false
-	t.conn.savepointDepth = 0
+	t.conn.savepoints = nil
 	if err != nil {
 		t.conn.bad = true
 	}
@@ -42,8 +42,11 @@ func (t *tx) Rollback() error {
 	t.done = true
 	t.conn.inTx = false
 	t.conn.explicitTx = false
-	t.conn.savepointDepth = 0
+	t.conn.savepoints = nil
 	if err != nil {
+		if isNoActiveTxError(err) {
+			return nil
+		}
 		t.conn.bad = true
 	}
 	return err

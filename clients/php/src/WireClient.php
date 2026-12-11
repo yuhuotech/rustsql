@@ -46,7 +46,8 @@ final class WireClient
     public int $lastInsertRowid = 0;
     public bool $inTransaction = false;
     private bool $explicitTx = false;
-    private int $savepointDepth = 0;
+    /** @var array<int, string> */
+    private array $savepoints = [];
     private bool $closed = false;
 
     /**
@@ -544,35 +545,63 @@ final class WireClient
     private function updateTxState(string $sql): void
     {
         foreach (SqlLexer::splitSqlStatements($sql) as $stmt) {
-            $toks = SqlLexer::leadingSqlTokens($stmt, 3);
+            $toks = SqlLexer::lexStmtHeadTokens($stmt, 5);
             if ($toks === []) {
                 continue;
             }
-            $kw = $toks[0];
+            $kw = strtoupper($toks[0]);
             if ($kw === 'BEGIN') {
                 $this->inTransaction = true;
                 $this->explicitTx = true;
             } elseif ($kw === 'SAVEPOINT') {
                 $this->inTransaction = true;
-                $this->savepointDepth++;
+                $this->savepoints[] = strtolower($toks[1] ?? '');
             } elseif ($kw === 'RELEASE') {
-                if ($this->savepointDepth > 0) {
-                    $this->savepointDepth--;
+                $name = (isset($toks[1], $toks[2]) && strtoupper($toks[1]) === 'SAVEPOINT')
+                    ? strtolower($toks[2])
+                    : strtolower($toks[1] ?? '');
+                $found = -1;
+                for ($i = count($this->savepoints) - 1; $i >= 0; $i--) {
+                    if ($this->savepoints[$i] === $name) {
+                        $found = $i;
+                        break;
+                    }
                 }
-                if (!$this->explicitTx && $this->savepointDepth === 0) {
+                if ($found >= 0) {
+                    array_splice($this->savepoints, $found);
+                } elseif ($this->savepoints !== []) {
+                    array_pop($this->savepoints);
+                }
+                if (!$this->explicitTx && $this->savepoints === []) {
                     $this->inTransaction = false;
                 }
             } elseif ($kw === 'COMMIT' || $kw === 'END') {
                 $this->inTransaction = false;
                 $this->explicitTx = false;
-                $this->savepointDepth = 0;
+                $this->savepoints = [];
             } elseif ($kw === 'ROLLBACK') {
-                $isTo = (isset($toks[1]) && $toks[1] === 'TO')
-                    || (isset($toks[1], $toks[2]) && $toks[1] === 'TRANSACTION' && $toks[2] === 'TO');
-                if (!$isTo) {
+                $idx = 1;
+                if (isset($toks[$idx]) && strtoupper($toks[$idx]) === 'TRANSACTION') {
+                    $idx++;
+                }
+                if (isset($toks[$idx]) && strtoupper($toks[$idx]) === 'TO') {
+                    $idx++;
+                    if (isset($toks[$idx]) && strtoupper($toks[$idx]) === 'SAVEPOINT') {
+                        $idx++;
+                    }
+                    if (isset($toks[$idx])) {
+                        $target = strtolower($toks[$idx]);
+                        for ($i = count($this->savepoints) - 1; $i >= 0; $i--) {
+                            if ($this->savepoints[$i] === $target) {
+                                array_splice($this->savepoints, $i + 1);
+                                break;
+                            }
+                        }
+                    }
+                } else {
                     $this->inTransaction = false;
                     $this->explicitTx = false;
-                    $this->savepointDepth = 0;
+                    $this->savepoints = [];
                 }
             }
         }

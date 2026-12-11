@@ -65,7 +65,7 @@ type Conn struct {
 	defaultTimeout time.Duration
 	inTx           bool
 	explicitTx     bool
-	savepointDepth int
+	savepoints     []string
 	readOnlyTx     bool
 	closed         bool
 	bad            bool
@@ -256,13 +256,13 @@ func (c *Conn) ResetSession(ctx context.Context) error {
 	}
 	if c.inTx {
 		c.readOnlyTx = false
-		if _, err := c.execInternal(ctx, "ROLLBACK", nil); err != nil {
+		if _, err := c.execInternal(ctx, "ROLLBACK", nil); err != nil && !isNoActiveTxError(err) {
 			c.bad = true
 			return driver.ErrBadConn
 		}
 		c.inTx = false
 		c.explicitTx = false
-		c.savepointDepth = 0
+		c.savepoints = nil
 	}
 	c.readOnlyTx = false
 	if c.initialDB != "" && c.database != c.initialDB {
@@ -580,6 +580,9 @@ func (c *Conn) sendQuery(ctx context.Context, query string, args []driver.NamedV
 		return nil
 	})
 	if err != nil {
+		if !c.bad {
+			c.markTxIfFailedMultiStmt(query)
+		}
 		return nil, err
 	}
 	c.lastEngine = res.engine

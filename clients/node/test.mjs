@@ -409,6 +409,30 @@ await runExhaustiveSuite(":memory:", false);
   assert.ok(!inspected.includes("supersecretpw"), `util.inspect leaked password: ${inspected}`);
 }
 
+// FIX-09 savepoint stack & local auto-rollback tx state regressions
+{
+  const txDb = new Database(":memory:");
+  txDb.exec("CREATE TABLE tx_u (id INTEGER PRIMARY KEY)");
+  txDb.exec("INSERT INTO tx_u VALUES (1)");
+  txDb.exec("BEGIN");
+  assert.throws(() => txDb.exec("INSERT OR ROLLBACK INTO tx_u VALUES (1)"), Error);
+  assert.equal(txDb.inTransaction, false, "SQLite auto-rollback ends local transaction");
+  // Next db.transaction() must start a top-level BEGIN, NOT a nested SAVEPOINT!
+  const outer = txDb.transaction(() => {
+    txDb.exec("INSERT INTO tx_u VALUES (2)");
+  });
+  outer();
+  assert.equal(txDb.inTransaction, false, "FIX-09: outer transaction must commit cleanly after earlier auto-rollback");
+  assert.equal(txDb.prepare("SELECT COUNT(*) FROM tx_u").pluck().get(), 2);
+
+  // Nested savepoint RELEASE outer must clear tx state
+  const fakeRemote = new DatabaseSync("rustsql://127.0.0.1:6330/default", { open: false });
+  fakeRemote._isOpen = true;
+  fakeRemote._updateTxDepthAfterExec("SAVEPOINT sp1; SAVEPOINT sp2; RELEASE sp1");
+  assert.equal(fakeRemote.inTransaction, false, "FIX-09: RELEASE sp1 must pop nested sp2");
+  txDb.close();
+}
+
 console.log("Exhaustive Node.js suite (local SQLite) PASSED!");
 
 if (!dsn) {

@@ -1,10 +1,25 @@
 package rustsql
 
-import "strings"
+import (
+	"errors"
+	"strings"
+)
 
-func (c *Conn) updateTxState(query string) {
-	for _, stmt := range splitSQLStatements(query) {
-		toks := leadingSQLTokens(stmt, 4)
+func isNoActiveTxError(err error) bool {
+	var rsErr *Error
+	if errors.As(err, &rsErr) {
+		return strings.Contains(strings.ToLower(rsErr.Message), "no transaction is active")
+	}
+	return false
+}
+
+func (c *Conn) markTxIfFailedMultiStmt(query string) {
+	stmts := splitSQLStatements(query)
+	if len(stmts) <= 1 {
+		return
+	}
+	for _, stmt := range stmts {
+		toks := leadingSQLTokens(stmt, 1)
 		if len(toks) == 0 {
 			continue
 		}
@@ -12,30 +27,152 @@ func (c *Conn) updateTxState(query string) {
 		case "BEGIN":
 			c.inTx = true
 			c.explicitTx = true
+		case "SAVEPOINT":
+			c.inTx = true
+		}
+	}
+}
+
+func (c *Conn) releaseSavepointName(name string) {
+	lower := strings.ToLower(name)
+	found := -1
+	for i := len(c.savepoints) - 1; i >= 0; i-- {
+		if c.savepoints[i] == lower {
+			found = i
+			break
+		}
+	}
+	if found >= 0 {
+		c.savepoints = c.savepoints[:found]
+	} else if len(c.savepoints) > 0 {
+		c.savepoints = c.savepoints[:len(c.savepoints)-1]
+	}
+	if !c.explicitTx && len(c.savepoints) == 0 {
+		c.inTx = false
+	}
+}
+
+func (c *Conn) rollbackToSavepointName(name string) {
+	lower := strings.ToLower(name)
+	for i := len(c.savepoints) - 1; i >= 0; i-- {
+		if c.savepoints[i] == lower {
+			c.savepoints = c.savepoints[:i+1]
+			return
+		}
+	}
+}
+
+func lexStmtHeadTokens(sqlStr string, maxTokens int) []string {
+	n := len(sqlStr)
+	out := make([]string, 0, maxTokens)
+	for i := 0; i < n && len(out) < maxTokens; {
+		b := sqlStr[i]
+		if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' {
+			i++
+		} else if b == '-' && i+1 < n && sqlStr[i+1] == '-' {
+			i += 2
+			for i < n && sqlStr[i] != '\n' {
+				i++
+			}
+		} else if b == '/' && i+1 < n && sqlStr[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(sqlStr[i] == '*' && sqlStr[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+		} else if b == '"' || b == '`' || b == '\'' {
+			q := b
+			i++
+			var sb strings.Builder
+			for i < n {
+				if sqlStr[i] == q {
+					if i+1 < n && sqlStr[i+1] == q {
+						sb.WriteByte(q)
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				sb.WriteByte(sqlStr[i])
+				i++
+			}
+			out = append(out, sb.String())
+		} else if b == '[' {
+			i++
+			s := i
+			for i < n && sqlStr[i] != ']' {
+				i++
+			}
+			out = append(out, sqlStr[s:i])
+			if i < n {
+				i++
+			}
+		} else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+			s := i
+			i++
+			for i < n && ((sqlStr[i] >= 'a' && sqlStr[i] <= 'z') || (sqlStr[i] >= 'A' && sqlStr[i] <= 'Z') || (sqlStr[i] >= '0' && sqlStr[i] <= '9') || sqlStr[i] == '_') {
+				i++
+			}
+			out = append(out, sqlStr[s:i])
+		} else {
+			break
+		}
+	}
+	return out
+}
+
+func (c *Conn) updateTxState(query string) {
+	for _, stmt := range splitSQLStatements(query) {
+		toks := lexStmtHeadTokens(stmt, 5)
+		if len(toks) == 0 {
+			continue
+		}
+		switch strings.ToUpper(toks[0]) {
+		case "BEGIN":
+			c.inTx = true
+			c.explicitTx = true
 		case "COMMIT", "END":
 			c.inTx = false
 			c.explicitTx = false
-			c.savepointDepth = 0
+			c.savepoints = nil
 			c.readOnlyTx = false
 		case "SAVEPOINT":
 			c.inTx = true
-			c.savepointDepth++
+			name := ""
+			if len(toks) >= 2 {
+				name = strings.ToLower(toks[1])
+			}
+			c.savepoints = append(c.savepoints, name)
 		case "RELEASE":
-			if c.savepointDepth > 0 {
-				c.savepointDepth--
+			name := ""
+			if len(toks) >= 3 && strings.EqualFold(toks[1], "SAVEPOINT") {
+				name = toks[2]
+			} else if len(toks) >= 2 {
+				name = toks[1]
 			}
-			if !c.explicitTx && c.savepointDepth == 0 {
-				c.inTx = false
-			}
+			c.releaseSavepointName(name)
 		case "ROLLBACK":
-			isTo := len(toks) >= 2 && toks[1] == "TO"
-			if !isTo && len(toks) >= 3 && toks[1] == "TRANSACTION" && toks[2] == "TO" {
-				isTo = true
+			idx := 1
+			if idx < len(toks) && strings.EqualFold(toks[idx], "TRANSACTION") {
+				idx++
 			}
-			if !isTo {
+			if idx < len(toks) && strings.EqualFold(toks[idx], "TO") {
+				idx++
+				if idx < len(toks) && strings.EqualFold(toks[idx], "SAVEPOINT") {
+					idx++
+				}
+				if idx < len(toks) {
+					c.rollbackToSavepointName(toks[idx])
+				}
+			} else {
 				c.inTx = false
 				c.explicitTx = false
-				c.savepointDepth = 0
+				c.savepoints = nil
 				c.readOnlyTx = false
 			}
 		}

@@ -53,3 +53,29 @@ func TestIsReadOnlyTxSQL(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateTxStateSavepointStack(t *testing.T) {
+	c := &Conn{}
+	c.updateTxState("SAVEPOINT sp1")
+	c.updateTxState("SAVEPOINT sp2")
+	if !c.inTx {
+		t.Fatalf("expected inTx=true after SAVEPOINT")
+	}
+	c.updateTxState("RELEASE sp1")
+	if c.inTx {
+		t.Fatalf("FIX-09: RELEASE outer sp1 must pop nested sp2 and clear inTx")
+	}
+
+	// ROLLBACK TO outer discards inner savepoints while keeping outer active
+	c.updateTxState("SAVEPOINT a")
+	c.updateTxState("SAVEPOINT b")
+	c.updateTxState("ROLLBACK TO SAVEPOINT a")
+	if !c.inTx {
+		t.Fatalf("ROLLBACK TO a must keep a active")
+	}
+	c.updateTxState("RELEASE a")
+	if c.inTx {
+		t.Fatalf("RELEASE a after ROLLBACK TO a must end implicit tx")
+	}
+}
+

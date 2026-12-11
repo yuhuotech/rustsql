@@ -279,6 +279,7 @@ class Cursor:
                     return
                 elif mt == MSG_ERROR:
                     server_err_raised = True
+                    self._conn._mark_tx_if_failed_multi_stmt(sql)
                     self._conn._raise_error(payload)
                 else:
                     raise DatabaseError(f"Unexpected message type 0x{mt:02x}")

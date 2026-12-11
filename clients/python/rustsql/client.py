@@ -57,6 +57,7 @@ from .sql_lexer import (
     _RUSTSQL_META_DUMP_RE,
     _is_dml_or_with_dml,
     _leading_tokens,
+    _lex_head_tokens,
     _split_sql_statements,
 )
 from .wire import (
@@ -127,7 +128,7 @@ class Connection:
         self._autocommit: Union[bool, int] = autocommit
         self._in_transaction: bool = False
         self._explicit_tx: bool = False
-        self._savepoint_depth: int = 0
+        self._savepoints: List[str] = []
         self._total_changes: int = 0
         self._local_conn: Optional[_stdlib_sqlite3.Connection] = None
         self._sock: Optional[socket.socket] = None
@@ -347,38 +348,74 @@ class Connection:
             raise OperationalError(f"Unexpected COMMIT reply 0x{mt:02x}")
         self._in_transaction = False
         self._explicit_tx = False
-        self._savepoint_depth = 0
+        self._savepoints.clear()
+
+    def _mark_tx_if_failed_multi_stmt(self, sql: str) -> None:
+        stmts = _split_sql_statements(sql)
+        if len(stmts) <= 1:
+            return
+        for stmt in stmts:
+            toks = _leading_tokens(stmt, 1)
+            if not toks:
+                continue
+            if toks[0] == "BEGIN":
+                self._in_transaction = True
+                self._explicit_tx = True
+            elif toks[0] == "SAVEPOINT":
+                self._in_transaction = True
 
     def _update_tx_state_after_sql(self, sql: str) -> None:
         for stmt in _split_sql_statements(sql):
-            toks = _leading_tokens(stmt, 3)
+            toks = _lex_head_tokens(stmt, 5)
             if not toks:
                 continue
-            kw = toks[0]
+            kw = toks[0].upper()
             if kw == "BEGIN":
                 self._in_transaction = True
                 self._explicit_tx = True
             elif kw == "SAVEPOINT":
                 self._in_transaction = True
-                self._savepoint_depth += 1
+                self._savepoints.append(toks[1].lower() if len(toks) >= 2 else "")
             elif kw == "RELEASE":
-                if self._savepoint_depth > 0:
-                    self._savepoint_depth -= 1
-                if not self._explicit_tx and self._savepoint_depth == 0:
+                if len(toks) >= 3 and toks[1].upper() == "SAVEPOINT":
+                    name = toks[2].lower()
+                elif len(toks) >= 2:
+                    name = toks[1].lower()
+                else:
+                    name = ""
+                found = -1
+                for idx in range(len(self._savepoints) - 1, -1, -1):
+                    if self._savepoints[idx] == name:
+                        found = idx
+                        break
+                if found >= 0:
+                    del self._savepoints[found:]
+                elif self._savepoints:
+                    self._savepoints.pop()
+                if not self._explicit_tx and not self._savepoints:
                     self._in_transaction = False
             elif kw in ("COMMIT", "END"):
                 self._in_transaction = False
                 self._explicit_tx = False
-                self._savepoint_depth = 0
+                self._savepoints.clear()
             elif kw == "ROLLBACK":
-                # `ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>` does NOT end outer transaction
-                if len(toks) >= 2 and toks[1] == "TO":
-                    continue
-                if len(toks) >= 3 and toks[1] == "TRANSACTION" and toks[2] == "TO":
+                idx = 1
+                if idx < len(toks) and toks[idx].upper() == "TRANSACTION":
+                    idx += 1
+                if idx < len(toks) and toks[idx].upper() == "TO":
+                    idx += 1
+                    if idx < len(toks) and toks[idx].upper() == "SAVEPOINT":
+                        idx += 1
+                    if idx < len(toks):
+                        target = toks[idx].lower()
+                        for pos in range(len(self._savepoints) - 1, -1, -1):
+                            if self._savepoints[pos] == target:
+                                del self._savepoints[pos + 1 :]
+                                break
                     continue
                 self._in_transaction = False
                 self._explicit_tx = False
-                self._savepoint_depth = 0
+                self._savepoints.clear()
 
     def cursor(self, factory: Optional[Callable[..., Any]] = None) -> Cursor:
         self._check_open()
@@ -428,13 +465,17 @@ class Connection:
                 self._write_frame(MSG_QUERY, 0, payload)
                 mt, _, resp = self._read_frame()
                 if mt == MSG_ERROR:
-                    self._raise_error(resp)
-                if mt != MSG_RESULT_END:
+                    try:
+                        self._raise_error(resp)
+                    except Error as exc:
+                        if "no transaction is active" not in str(exc).lower():
+                            raise
+                elif mt != MSG_RESULT_END:
                     self._mark_broken()
                     raise OperationalError(f"Unexpected ROLLBACK reply 0x{mt:02x}")
                 self._in_transaction = False
                 self._explicit_tx = False
-                self._savepoint_depth = 0
+                self._savepoints.clear()
                 if self._autocommit is False:
                     self._begin_remote("BEGIN")
 

@@ -44,7 +44,7 @@ public final class RustSqlConnection implements Connection {
     private volatile boolean autoCommit = true;
     private volatile boolean inTx = false;
     private boolean explicitTx = false;
-    private int savepointDepth = 0;
+    private final List<String> savepoints = new ArrayList<>();
     private volatile boolean readOnly = false;
     private volatile int isolationLevel = Connection.TRANSACTION_SERIALIZABLE;
     private final AtomicInteger savepointSeq = new AtomicInteger(1);
@@ -79,38 +79,123 @@ public final class RustSqlConnection implements Connection {
         }
     }
 
+    private void releaseSavepointNameLocked(String name) {
+        String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        int pos = -1;
+        for (int i = savepoints.size() - 1; i >= 0; i--) {
+            if (savepoints.get(i).equals(lower)) {
+                pos = i;
+                break;
+            }
+        }
+        if (pos >= 0) {
+            savepoints.subList(pos, savepoints.size()).clear();
+        } else if (!savepoints.isEmpty()) {
+            savepoints.remove(savepoints.size() - 1);
+        }
+        if (!explicitTx && savepoints.isEmpty()) {
+            inTx = false;
+        }
+    }
+
+    private void rollbackToSavepointNameLocked(String name) {
+        String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        for (int i = savepoints.size() - 1; i >= 0; i--) {
+            if (savepoints.get(i).equals(lower)) {
+                savepoints.subList(i + 1, savepoints.size()).clear();
+                return;
+            }
+        }
+    }
+
+    private static List<String> lexStmtHeadTokens(String sql, int maxTokens) {
+        List<String> out = new ArrayList<>(maxTokens);
+        int i = 0;
+        int n = sql.length();
+        while (i < n && out.size() < maxTokens) {
+            char ch = sql.charAt(i);
+            if (Character.isWhitespace(ch)) {
+                i++;
+            } else if (ch == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < n && sql.charAt(i) != '\n') i++;
+            } else if (ch == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < n && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) i++;
+                i = (i + 1 < n) ? i + 2 : n;
+            } else if (ch == '"' || ch == '`' || ch == '\'') {
+                char q = ch;
+                i++;
+                StringBuilder sb = new StringBuilder();
+                while (i < n) {
+                    if (sql.charAt(i) == q) {
+                        if (i + 1 < n && sql.charAt(i + 1) == q) {
+                            sb.append(q);
+                            i += 2;
+                            continue;
+                        }
+                        i++;
+                        break;
+                    }
+                    sb.append(sql.charAt(i++));
+                }
+                out.add(sb.toString());
+            } else if (ch == '[') {
+                int end = sql.indexOf(']', i + 1);
+                if (end < 0) {
+                    out.add(sql.substring(i + 1));
+                    i = n;
+                } else {
+                    out.add(sql.substring(i + 1, end));
+                    i = end + 1;
+                }
+            } else if (Character.isLetter(ch) || ch == '_') {
+                int start = i++;
+                while (i < n && (Character.isLetterOrDigit(sql.charAt(i)) || sql.charAt(i) == '_')) i++;
+                out.add(sql.substring(start, i));
+            } else {
+                break;
+            }
+        }
+        return out;
+    }
+
     void updateTxStateAfterSql(String sql) {
         if (sql == null) return;
         List<String> stmts = splitSqlStatements(sql);
         synchronized (txLock) {
             for (String stmt : stmts) {
-                List<String> toks = leadingSqlTokens(stmt, 3);
+                List<String> toks = lexStmtHeadTokens(stmt, 5);
                 if (toks.isEmpty()) continue;
-                String kw = toks.get(0);
+                String kw = toks.get(0).toUpperCase(Locale.ROOT);
                 if ("BEGIN".equals(kw)) {
                     inTx = true;
                     explicitTx = true;
                 } else if ("SAVEPOINT".equals(kw)) {
                     inTx = true;
-                    savepointDepth++;
+                    savepoints.add((toks.size() >= 2 ? toks.get(1) : "").toLowerCase(Locale.ROOT));
                 } else if ("RELEASE".equals(kw)) {
-                    if (savepointDepth > 0) savepointDepth--;
-                    if (!explicitTx && savepointDepth == 0) {
-                        inTx = false;
-                    }
+                    String name = (toks.size() >= 3 && "SAVEPOINT".equalsIgnoreCase(toks.get(1)))
+                            ? toks.get(2)
+                            : (toks.size() >= 2 ? toks.get(1) : "");
+                    releaseSavepointNameLocked(name);
                 } else if ("COMMIT".equals(kw) || "END".equals(kw)) {
                     inTx = false;
                     explicitTx = false;
-                    savepointDepth = 0;
+                    savepoints.clear();
                 } else if ("ROLLBACK".equals(kw)) {
-                    boolean isTo = toks.size() >= 2 && "TO".equals(toks.get(1));
-                    if (!isTo && toks.size() >= 3 && "TRANSACTION".equals(toks.get(1)) && "TO".equals(toks.get(2))) {
-                        isTo = true;
-                    }
-                    if (!isTo) {
+                    int idx = 1;
+                    if (idx < toks.size() && "TRANSACTION".equalsIgnoreCase(toks.get(idx))) idx++;
+                    if (idx < toks.size() && "TO".equalsIgnoreCase(toks.get(idx))) {
+                        idx++;
+                        if (idx < toks.size() && "SAVEPOINT".equalsIgnoreCase(toks.get(idx))) idx++;
+                        if (idx < toks.size()) {
+                            rollbackToSavepointNameLocked(toks.get(idx));
+                        }
+                    } else {
                         inTx = false;
                         explicitTx = false;
-                        savepointDepth = 0;
+                        savepoints.clear();
                     }
                 }
             }
@@ -336,7 +421,7 @@ public final class RustSqlConnection implements Connection {
                 wire.query("COMMIT", null, (byte) 2);
                 inTx = false;
                 explicitTx = false;
-                savepointDepth = 0;
+                savepoints.clear();
             }
             this.autoCommit = autoCommit;
         }
@@ -359,7 +444,7 @@ public final class RustSqlConnection implements Connection {
                 wire.query("COMMIT", null, (byte) 2);
                 inTx = false;
                 explicitTx = false;
-                savepointDepth = 0;
+                savepoints.clear();
             }
         }
     }
@@ -372,10 +457,17 @@ public final class RustSqlConnection implements Connection {
                 throw new SQLException("Cannot rollback when autoCommit is enabled");
             }
             if (inTx) {
-                wire.query("ROLLBACK", null, (byte) 2);
+                try {
+                    wire.query("ROLLBACK", null, (byte) 2);
+                } catch (SQLException e) {
+                    String msg = e.getMessage();
+                    if (msg == null || !msg.toLowerCase(Locale.ROOT).contains("no transaction is active")) {
+                        throw e;
+                    }
+                }
                 inTx = false;
                 explicitTx = false;
-                savepointDepth = 0;
+                savepoints.clear();
             }
         }
     }
@@ -388,7 +480,7 @@ public final class RustSqlConnection implements Connection {
             ensureTransactionIfNeeded("SAVEPOINT");
             RustSqlSavepoint sp = new RustSqlSavepoint(savepointSeq.getAndIncrement());
             wire.query("SAVEPOINT \"" + sp.internalName() + "\"", null, (byte) 2);
-            savepointDepth++;
+            savepoints.add(sp.internalName().toLowerCase(Locale.ROOT));
             return sp;
         }
     }
@@ -403,7 +495,7 @@ public final class RustSqlConnection implements Connection {
             ensureTransactionIfNeeded("SAVEPOINT");
             String escaped = name.replace("\"", "\"\"");
             wire.query("SAVEPOINT \"" + escaped + "\"", null, (byte) 2);
-            savepointDepth++;
+            savepoints.add(name.toLowerCase(Locale.ROOT));
             return new RustSqlSavepoint(name);
         }
     }
@@ -416,8 +508,10 @@ public final class RustSqlConnection implements Connection {
             if (!(savepoint instanceof RustSqlSavepoint)) {
                 throw new SQLException("Foreign Savepoint instance");
             }
-            String escaped = ((RustSqlSavepoint) savepoint).internalName().replace("\"", "\"\"");
+            String spName = ((RustSqlSavepoint) savepoint).internalName();
+            String escaped = spName.replace("\"", "\"\"");
             wire.query("ROLLBACK TO SAVEPOINT \"" + escaped + "\"", null, (byte) 2);
+            rollbackToSavepointNameLocked(spName);
         }
     }
 
@@ -429,9 +523,10 @@ public final class RustSqlConnection implements Connection {
             if (!(savepoint instanceof RustSqlSavepoint)) {
                 throw new SQLException("Foreign Savepoint instance");
             }
-            String escaped = ((RustSqlSavepoint) savepoint).internalName().replace("\"", "\"\"");
+            String spName = ((RustSqlSavepoint) savepoint).internalName();
+            String escaped = spName.replace("\"", "\"\"");
             wire.query("RELEASE SAVEPOINT \"" + escaped + "\"", null, (byte) 2);
-            if (savepointDepth > 0) savepointDepth--;
+            releaseSavepointNameLocked(spName);
         }
     }
 

@@ -323,6 +323,26 @@ public final class RustSqlJdbcTest {
                     "FIX-06a underscore host & implicit tls=require failed");
             WireProtocol.DsnConfig offCfg = DsnParser.parseDsn("jdbc:rustsql://u:p@rustsql_primary:6331/mydb?tls=off&ca_pem=/tmp/ca.pem", null);
             check("off".equals(offCfg.tlsMode), "FIX-06a explicit tls=off must be respected");
+            // FIX-09: rollback() recovers cleanly after SQLite ON CONFLICT ROLLBACK auto-rollback
+            conn.setAutoCommit(false);
+            try (Statement st = conn.createStatement()) {
+                st.executeUpdate("CREATE TABLE IF NOT EXISTS java_ar_t (id INTEGER PRIMARY KEY)");
+                st.executeUpdate("DELETE FROM java_ar_t");
+                st.executeUpdate("INSERT INTO java_ar_t VALUES (1)");
+            }
+            conn.commit();
+            try (Statement st = conn.createStatement()) {
+                boolean caughtAr = false;
+                try {
+                    st.executeUpdate("INSERT OR ROLLBACK INTO java_ar_t VALUES (1)");
+                } catch (SQLException e) {
+                    caughtAr = true;
+                }
+                check(caughtAr, "FIX-09 expected PK conflict on INSERT OR ROLLBACK");
+            }
+            // Must NOT throw "no transaction is active" and must leave connection usable
+            conn.rollback();
+            conn.setAutoCommit(true);
         }
 
         // 8. DataSource + Real CA-verified TLS test (if RUSTSQL_TEST_TLS_DSN is provided)

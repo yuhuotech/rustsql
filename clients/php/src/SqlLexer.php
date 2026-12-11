@@ -281,6 +281,66 @@ final class SqlLexer
     }
 
     /**
+     * Lex up to $maxTokens leading SQL tokens, including quoted savepoint identifiers.
+     *
+     * @return array<int, string>
+     */
+    public static function lexStmtHeadTokens(string $sql, int $maxTokens = 5): array
+    {
+        $n = strlen($sql);
+        $i = 0;
+        $out = [];
+        while ($i < $n && count($out) < $maxTokens) {
+            $ch = $sql[$i];
+            if (ctype_space($ch)) {
+                $i++;
+            } elseif ($ch === '-' && $i + 1 < $n && $sql[$i + 1] === '-') {
+                $nl = strpos($sql, "\n", $i + 2);
+                $i = $nl === false ? $n : $nl + 1;
+            } elseif ($ch === '/' && $i + 1 < $n && $sql[$i + 1] === '*') {
+                $end = strpos($sql, '*/', $i + 2);
+                $i = $end === false ? $n : $end + 2;
+            } elseif ($ch === '"' || $ch === '`' || $ch === "'") {
+                $q = $ch;
+                $i++;
+                $buf = '';
+                while ($i < $n) {
+                    if ($sql[$i] === $q) {
+                        if ($i + 1 < $n && $sql[$i + 1] === $q) {
+                            $buf .= $q;
+                            $i += 2;
+                            continue;
+                        }
+                        $i++;
+                        break;
+                    }
+                    $buf .= $sql[$i++];
+                }
+                $out[] = $buf;
+            } elseif ($ch === '[') {
+                $end = strpos($sql, ']', $i + 1);
+                if ($end === false) {
+                    $out[] = substr($sql, $i + 1);
+                    $i = $n;
+                } else {
+                    $out[] = substr($sql, $i + 1, $end - $i - 1);
+                    $i = $end + 1;
+                }
+            } elseif (ctype_alpha($ch) || $ch === '_') {
+                $j = $i + 1;
+                while ($j < $n && (ctype_alnum($sql[$j]) || $sql[$j] === '_')) {
+                    $j++;
+                }
+                $out[] = substr($sql, $i, $j - $i);
+                $i = $j;
+            } else {
+                break;
+            }
+        }
+        return $out;
+    }
+
+    /**
      * @return array<int, string>
      */
     public static function leadingSqlTokens(string $sql, int $maxTokens): array

@@ -67,6 +67,57 @@ export function leadingSqlTokens(sql, maxTokens = 4) {
   return out;
 }
 
+export function lexStmtHeadTokens(sql, maxTokens = 5) {
+  const n = sql.length;
+  const out = [];
+  for (let i = 0; i < n && out.length < maxTokens; ) {
+    const ch = sql[i];
+    if (/\s/.test(ch)) {
+      i++;
+    } else if (ch === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i + 2);
+      i = nl === -1 ? n : nl + 1;
+    } else if (ch === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end === -1 ? n : end + 2;
+    } else if (ch === '"' || ch === "`" || ch === "'") {
+      const q = ch;
+      i++;
+      let buf = "";
+      while (i < n) {
+        if (sql[i] === q) {
+          if (sql[i + 1] === q) {
+            buf += q;
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        buf += sql[i++];
+      }
+      out.push(buf);
+    } else if (ch === "[") {
+      const end = sql.indexOf("]", i + 1);
+      if (end === -1) {
+        out.push(sql.slice(i + 1));
+        i = n;
+      } else {
+        out.push(sql.slice(i + 1, end));
+        i = end + 1;
+      }
+    } else if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(sql[j])) j++;
+      out.push(sql.slice(i, j));
+      i = j;
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
 export function leadingKeyword(sql) {
   const toks = leadingSqlTokens(sql, 1);
   return toks.length > 0 ? toks[0] : "";

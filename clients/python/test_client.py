@@ -359,6 +359,16 @@ def main() -> None:
         "FIX-07: KeyboardInterrupt during _read_frame must mark connection broken"
     )
 
+    # Offline FIX-09 savepoint name stack regression
+    sp_conn = rustsql.Connection.__new__(rustsql.Connection)
+    sp_conn._in_transaction = False
+    sp_conn._explicit_tx = False
+    sp_conn._savepoints = []
+    sp_conn._update_tx_state_after_sql("SAVEPOINT sp1; SAVEPOINT sp2; RELEASE sp1")
+    assert sp_conn._in_transaction is False, (
+        "FIX-09: RELEASE outer sp1 must pop nested sp2 and clear _in_transaction"
+    )
+
     run_exhaustive_suite(":memory:", expect_remote=False)
     print("Exhaustive Python sqlite3 suite (local :memory:) PASSED!")
 

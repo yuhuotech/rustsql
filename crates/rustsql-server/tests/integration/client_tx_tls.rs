@@ -150,6 +150,28 @@ async fn rust_client_exhaustive_tx_helpers_backup_and_tls() {
     let disk_bytes = std::fs::read(&backup_path).unwrap();
     assert!(disk_bytes.starts_with(b"SQLite format 3\0"));
 
+    // 4b. FIX-09: Savepoint name stack & failed multi-statement tx tracking
+    client.execute("SAVEPOINT sp_outer", QueryParams::None).await.unwrap();
+    assert!(client.in_transaction());
+    client.execute("SAVEPOINT sp_inner", QueryParams::None).await.unwrap();
+    client.execute("RELEASE sp_outer", QueryParams::None).await.unwrap();
+    assert!(
+        !client.in_transaction(),
+        "FIX-09: RELEASE sp_outer must pop nested sp_inner and clear in_transaction()"
+    );
+    assert!(
+        client
+            .execute_batch("BEGIN; SELECT * FROM missing_tbl_fix09;")
+            .await
+            .is_err()
+    );
+    assert!(
+        client.in_transaction(),
+        "FIX-09: failed multi-statement script after BEGIN must keep in_transaction() = true"
+    );
+    client.execute("ROLLBACK", QueryParams::None).await.unwrap();
+    assert!(!client.in_transaction());
+
     server.shutdown().await;
 
     // 5. Real end-to-end TLS test with proper CA -> leaf server cert chain (IP:127.0.0.1 SAN)
