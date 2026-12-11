@@ -51,6 +51,38 @@ def _validate_isolation_level(val: Optional[str]) -> Optional[str]:
     return norm
 
 
+def _validate_autocommit(val: Any) -> Union[bool, int]:
+    if type(val) is bool or (type(val) is int and val == LEGACY_TRANSACTION_CONTROL):
+        return val
+    raise ValueError("autocommit must be True, False, or LEGACY_TRANSACTION_CONTROL")
+
+
+def _lookup_adapter(obj: Any) -> Any:
+    proto = getattr(_stdlib_sqlite3, "PrepareProtocol", None)
+    adapters = getattr(_stdlib_sqlite3, "adapters", None)
+    if adapters is not None and proto is not None:
+        for cls in type(obj).__mro__:
+            fn = adapters.get((cls, proto))
+            if fn is not None:
+                # Avoid invoking Python 3.12+ deprecated built-in sqlite3 date/datetime adapters
+                if getattr(fn, "__module__", "") == "sqlite3.dbapi2":
+                    continue
+                return fn(obj)
+    conform = getattr(obj, "__conform__", None)
+    if callable(conform) and proto is not None:
+        adapted = conform(proto)
+        if adapted is not None:
+            return adapted
+    return _UNSET
+
+
+def _lookup_converter(typename: str) -> Any:
+    converters = getattr(_stdlib_sqlite3, "converters", None)
+    if converters is None:
+        return None
+    return converters.get(typename.strip().upper())
+
+
 # ---------------------------------------------------------------------------
 # Complete DB-API 2.0 Exception Hierarchy (100% identical to stdlib sqlite3)
 # ---------------------------------------------------------------------------

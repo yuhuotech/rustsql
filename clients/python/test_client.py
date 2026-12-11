@@ -263,6 +263,72 @@ def run_exhaustive_suite(target: str, expect_remote: bool) -> None:
         assert len(local_traces) == 1, f"PY2-05 expected 1 trace callback, got {len(local_traces)}"
         c_loc.close()
 
+    # FIX-14: custom Cursor subclass factory, strict autocommit validation,
+    #         detect_types + register_adapter/converter, executescript rowcount/total_changes,
+    #         and non-sequence parameter validation (both local & remote!)
+    class CustomCursor(rustsql.Cursor):
+        pass
+
+    class Point:
+        def __init__(self, x: int, y: int) -> None:
+            self.x = x
+            self.y = y
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, Point) and (self.x, self.y) == (other.x, other.y)
+
+    rustsql.register_adapter(Point, lambda p: f"{p.x};{p.y}".encode("utf-8"))
+    rustsql.register_converter("POINT", lambda b: Point(*map(int, b.decode("utf-8").split(";"))))
+
+    c14 = rustsql.connect(target, detect_types=rustsql.PARSE_DECLTYPES | rustsql.PARSE_COLNAMES)
+    # 1. Custom Cursor subclass works in both local and remote modes
+    cc = c14.cursor(CustomCursor)
+    assert isinstance(cc, CustomCursor)
+    assert cc.execute("SELECT 123").fetchone() == (123,)
+
+    # 2. autocommit must reject int 0/1 (not bool) with ValueError
+    for bad_ac in (0, 1, "yes"):
+        try:
+            c14.autocommit = bad_ac  # type: ignore[assignment]
+            assert False, f"FIX-14: autocommit={bad_ac!r} should raise ValueError"
+        except ValueError:
+            pass
+
+    # 3. detect_types (PARSE_DECLTYPES + PARSE_COLNAMES) + register_adapter/converter
+    c14.execute("DROP TABLE IF EXISTS py_fix14_pts")
+    c14.execute("CREATE TABLE py_fix14_pts (id INTEGER PRIMARY KEY, pt POINT)")
+    c14.execute("INSERT INTO py_fix14_pts VALUES (1, ?)", (Point(3, 4),))
+    c14.commit()
+    got_decl = c14.execute("SELECT pt FROM py_fix14_pts WHERE id = 1").fetchone()[0]
+    assert got_decl == Point(3, 4), f"FIX-14 PARSE_DECLTYPES expected Point(3, 4), got {got_decl!r}"
+    cur_col = c14.execute('SELECT pt AS "p [POINT]" FROM py_fix14_pts WHERE id = 1')
+    assert cur_col.description is not None and cur_col.description[0][0] == "p", (
+        f"FIX-14 PARSE_COLNAMES must strip [TYPE] suffix, got {cur_col.description}"
+    )
+    assert cur_col.fetchone()[0] == Point(3, 4)
+
+    # 4. executescript total_changes increments & rowcount is -1
+    before_tc = c14.total_changes
+    sc = c14.executescript(
+        "DROP TABLE IF EXISTS py_fix14_sc; "
+        "CREATE TABLE py_fix14_sc (id INT); "
+        "INSERT INTO py_fix14_sc VALUES (1), (2);"
+    )
+    assert sc.rowcount == -1, f"FIX-14 executescript rowcount expected -1, got {sc.rowcount}"
+    assert c14.total_changes >= before_tc + 2, (
+        f"FIX-14 executescript must increment total_changes by >=2: before={before_tc}, after={c14.total_changes}"
+    )
+
+    # 5. Non-sequence / bare-str params raise ProgrammingError
+    for bad_params in (123, "hello"):
+        try:
+            c14.execute("SELECT ?", bad_params)  # type: ignore[arg-type]
+            assert False, f"FIX-14: params={bad_params!r} must raise ProgrammingError"
+        except rustsql.ProgrammingError:
+            pass
+
+    c14.close()
+
 
 def main() -> None:
     # Offline sql_lexer unit regressions (FIX-05)

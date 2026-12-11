@@ -43,6 +43,7 @@ from .errors import (
     TimestampFromTicks,
     Warning,
     _map_remote_error,
+    _validate_autocommit,
     _validate_isolation_level,
     apilevel,
     complete_statement,
@@ -115,9 +116,11 @@ class Connection:
     ) -> None:
         db_str = os.fspath(database)
         validated_iso = _validate_isolation_level(isolation_level)
+        validated_ac = _validate_autocommit(autocommit)
         self._dsn = db_str
         self._closed = False
         self._broken = False
+        self._detect_types = int(detect_types)
         self._check_same_thread = check_same_thread
         self._thread_id = threading.get_ident()
         self._lock = threading.RLock()
@@ -125,7 +128,7 @@ class Connection:
         self._text_factory: Any = str
         self._trace_callback: Optional[Callable[[str], Any]] = None
         self._isolation_level: Optional[str] = validated_iso
-        self._autocommit: Union[bool, int] = autocommit
+        self._autocommit: Union[bool, int] = validated_ac
         self._in_transaction: bool = False
         self._explicit_tx: bool = False
         self._savepoints: List[str] = []
@@ -282,10 +285,7 @@ class Connection:
     @autocommit.setter
     def autocommit(self, val: Union[bool, int]) -> None:
         self._check_open()
-        if val not in (True, False, LEGACY_TRANSACTION_CONTROL):
-            raise ValueError(
-                "autocommit must be True, False, or LEGACY_TRANSACTION_CONTROL"
-            )
+        val = _validate_autocommit(val)
         if not self.is_remote and self._local_conn is not None and hasattr(self._local_conn, "autocommit"):
             self._local_conn.autocommit = val
             self._autocommit = val
@@ -420,6 +420,14 @@ class Connection:
     def cursor(self, factory: Optional[Callable[..., Any]] = None) -> Cursor:
         self._check_open()
         if factory is not None:
+            if (
+                not self.is_remote
+                and self._local_conn is not None
+                and isinstance(factory, type)
+                and issubclass(factory, _stdlib_sqlite3.Cursor)
+                and not issubclass(factory, Cursor)
+            ):
+                return self._local_conn.cursor(factory)  # type: ignore[return-value]
             return factory(self)
         if not self.is_remote:
             assert self._local_conn is not None

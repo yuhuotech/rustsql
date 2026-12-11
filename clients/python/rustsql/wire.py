@@ -10,7 +10,14 @@ from dataclasses import dataclass
 from typing import Any, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .errors import DatabaseError, InterfaceError, OperationalError, ProgrammingError
+from .errors import (
+    _UNSET,
+    DatabaseError,
+    InterfaceError,
+    OperationalError,
+    ProgrammingError,
+    _lookup_adapter,
+)
 
 # Wire protocol constants
 PROTO_VERSION = 1
@@ -155,7 +162,7 @@ def _pack_bytes(b: bytes) -> bytes:
     return struct.pack(">I", len(b)) + b
 
 
-def _pack_value(v: Any) -> bytes:
+def _pack_value(v: Any, _adapted: bool = False) -> bytes:
     if v is None:
         return b"\x00"
     if isinstance(v, bool):
@@ -170,6 +177,10 @@ def _pack_value(v: Any) -> bytes:
         return b"\x03" + _pack_str(v)
     if isinstance(v, (bytes, bytearray, memoryview)):
         return b"\x04" + _pack_bytes(bytes(v))
+    if not _adapted:
+        adapted = _lookup_adapter(v)
+        if adapted is not _UNSET:
+            return _pack_value(adapted, _adapted=True)
     if isinstance(v, datetime.datetime):
         return b"\x03" + _pack_str(v.isoformat(sep=" "))
     if isinstance(v, datetime.date):
@@ -178,14 +189,20 @@ def _pack_value(v: Any) -> bytes:
 
 
 def _pack_params(params: Optional[Union[Sequence[Any], Mapping[str, Any]]]) -> bytes:
-    if not params:
+    if params is None:
         return b"\x00"
     if isinstance(params, Mapping):
+        if not params:
+            return b"\x00"
         parts = [b"\x02", struct.pack(">I", len(params))]
         for k, v in params.items():
             parts.append(_pack_str(str(k)))
             parts.append(_pack_value(v))
         return b"".join(parts)
+    if isinstance(params, (str, bytes, bytearray)) or not isinstance(params, Sequence):
+        raise ProgrammingError("parameters are of unsupported type")
+    if not params:
+        return b"\x00"
     parts = [b"\x01", struct.pack(">I", len(params))]
     for v in params:
         parts.append(_pack_value(v))

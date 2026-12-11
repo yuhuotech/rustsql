@@ -9,10 +9,13 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Tuple
 
 from .errors import (
     LEGACY_TRANSACTION_CONTROL,
+    PARSE_COLNAMES,
+    PARSE_DECLTYPES,
     DatabaseError,
     ProgrammingError,
     Row,
     _UNSET,
+    _lookup_converter,
 )
 from .sql_lexer import _is_dml_or_with_dml, _is_insert_or_replace
 from .wire import (
@@ -38,6 +41,8 @@ if TYPE_CHECKING:
 class Cursor:
     def __init__(self, conn: "Connection", local_cursor: Optional[_stdlib_sqlite3.Cursor] = None) -> None:
         self._conn = conn
+        if local_cursor is None and not conn.is_remote and conn._local_conn is not None:
+            local_cursor = conn._local_conn.cursor()
         self._local_cur = local_cursor
         self.arraysize: int = 1
         self._row_factory: Any = _UNSET
@@ -189,7 +194,7 @@ class Cursor:
                 self._conn.commit()
             payload = bytes([2]) + _pack_str(sql_script) + b"\x00"
             self._conn._write_frame(MSG_QUERY, 0, payload)
-            self._read_remote_result(sql_script)
+            self._read_remote_result(sql_script, is_script=True)
             return self
 
     def _sync_from_local_cursor(self) -> None:
@@ -202,12 +207,20 @@ class Cursor:
         self._rows = []
         self._pos = 0
 
-    def _read_remote_result(self, sql: str, *, forbid_rows: bool = False) -> None:
+    def _read_remote_result(
+        self,
+        sql: str,
+        *,
+        forbid_rows: bool = False,
+        is_script: bool = False,
+    ) -> None:
         self.description = None
         self._rows = []
         self._pos = 0
         seen_header = False
         tf = self._conn.text_factory
+        detect_types = getattr(self._conn, "_detect_types", 0)
+        col_converters: List[Optional[Callable[[bytes], Any]]] = []
         while True:
             server_err_raised = False
             try:
@@ -222,10 +235,25 @@ class Cursor:
                     self.last_engine = "OLAP" if engine_byte == 1 else "SQLITE"
                     pos = 5
                     desc = []
+                    col_converters = []
                     for _ in range(col_count):
                         name, pos = _unpack_str(mv, pos)
                         decl, pos = _unpack_str(mv, pos)
-                        desc.append((name, decl or None, None, None, None, None, None))
+                        conv = None
+                        out_name = name
+                        if detect_types & PARSE_COLNAMES:
+                            lb = name.find("[")
+                            if lb >= 0:
+                                rb = name.find("]", lb + 1)
+                                if rb > lb + 1:
+                                    conv = _lookup_converter(name[lb + 1 : rb])
+                                    out_name = name[:lb].rstrip()
+                        if conv is None and (detect_types & PARSE_DECLTYPES) and decl:
+                            decl_tok = decl.strip().split()[0].split("(")[0]
+                            if decl_tok:
+                                conv = _lookup_converter(decl_tok)
+                        col_converters.append(conv)
+                        desc.append((out_name, decl or None, None, None, None, None, None))
                     self.description = desc
                     seen_header = True
                 elif mt == MSG_ROW_CHUNK:
@@ -266,16 +294,36 @@ class Cursor:
                         self._rows = []
                         server_err_raised = True
                         raise ProgrammingError("executemany() can only execute DML statements")
-                    if self.description is not None:
+                    if affected > 0:
+                        self._conn._total_changes += int(affected)
+                    if is_script or self.description is not None:
                         self.rowcount = -1
                     else:
                         if _is_dml_or_with_dml(sql):
                             self.rowcount = int(affected)
-                            self._conn._total_changes += int(affected)
                         else:
                             self.rowcount = -1
                         if _is_insert_or_replace(sql):
                             self.lastrowid = last_id
+                    if any(c is not None for c in col_converters) and self._rows:
+                        server_err_raised = True
+                        converted_rows = []
+                        for raw_row in self._rows:
+                            out_row = list(raw_row)
+                            for c_idx, conv in enumerate(col_converters):
+                                if conv is not None and out_row[c_idx] is not None:
+                                    val = out_row[c_idx]
+                                    if isinstance(val, bytes):
+                                        raw_b = val
+                                    elif isinstance(val, str):
+                                        raw_b = val.encode("utf-8")
+                                    elif isinstance(val, (bytearray, memoryview)):
+                                        raw_b = bytes(val)
+                                    else:
+                                        raw_b = str(val).encode("utf-8")
+                                    out_row[c_idx] = conv(raw_b)
+                            converted_rows.append(tuple(out_row))
+                        self._rows = converted_rows
                     return
                 elif mt == MSG_ERROR:
                     server_err_raised = True
