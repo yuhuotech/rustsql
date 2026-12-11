@@ -1,5 +1,8 @@
 use super::exec::{first_keyword, is_group_committable};
-use super::{ChangeSink, CtrlCmd, RowChange, WriterCmd, WriterStats, read_max_committed_seq};
+use super::{
+    ChangeSink, CtrlCmd, RowChange, WriterCmd, WriterStats, read_last_raft_index,
+    read_max_committed_seq,
+};
 use crate::sqlite_util::{get_schema_version, rusqlite_ref_to_sql_value};
 use flume::Receiver;
 use parking_lot::Mutex;
@@ -28,6 +31,8 @@ pub(super) struct WriterRuntime<'a> {
     pub(super) timed_out_sessions: HashSet<u64>,
     pub(super) parked: VecDeque<WriterCmd>,
     pub(super) current_seq: u64,
+    pub(super) last_raft_index: u64,
+    pub(super) raft_state_ready: bool,
     pub(super) last_schema_ver: i64,
     pub(super) active_tx: Option<(u64, Instant)>,
     pub(super) tx_started_by_begin: bool,
@@ -50,8 +55,11 @@ impl<'a> WriterRuntime<'a> {
         stats: Arc<WriterStats>,
         tx_owners: Arc<Mutex<HashSet<u64>>>,
     ) -> Self {
+        let last_raft_index = read_last_raft_index(conn);
         Self {
             current_seq: read_max_committed_seq(conn),
+            last_raft_index,
+            raft_state_ready: last_raft_index > 0,
             last_schema_ver: get_schema_version(conn).unwrap_or(0),
             conn,
             staged,
@@ -125,14 +133,18 @@ impl<'a> WriterRuntime<'a> {
                 let results = self.execute_deterministic_batch(items);
                 let _ = reply.send(results);
             }
-            CtrlCmd::ApplyDeterministicTx { steps, reply } => {
+            CtrlCmd::ApplyDeterministicTx {
+                log_index,
+                steps,
+                reply,
+            } => {
                 if let Some((owner_sid, _)) = self.active_tx {
                     warn!(
                         "preempting active preview transaction for session {owner_sid} to apply Raft tx"
                     );
                     self.rollback_active_tx(owner_sid, true);
                 }
-                let res = self.execute_deterministic_tx(steps);
+                let res = self.execute_deterministic_tx(log_index, steps);
                 let _ = reply.send(res);
             }
             CtrlCmd::Shutdown { reply } => {

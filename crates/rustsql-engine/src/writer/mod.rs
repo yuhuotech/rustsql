@@ -93,10 +93,11 @@ pub(super) enum CtrlCmd {
         reply: oneshot::Sender<()>,
     },
     ApplyDeterministicBatch {
-        items: Vec<DeterministicSqlItem>,
+        items: Vec<(u64, DeterministicSqlItem)>,
         reply: oneshot::Sender<Vec<Result<QueryResult>>>,
     },
     ApplyDeterministicTx {
+        log_index: u64,
         steps: Vec<DeterministicSqlItem>,
         reply: oneshot::Sender<Result<QueryResult>>,
     },
@@ -249,9 +250,10 @@ impl WriterHandle {
 
     /// Apply a batch of Raft-committed deterministic SQL writes atomically (using Group Commit
     /// for contiguous DML items), preempting any stale local preview transaction.
+    /// Each item is paired with its Raft `log_index` for crash-safe idempotent replay.
     pub async fn apply_deterministic_batch(
         &self,
-        items: Vec<DeterministicSqlItem>,
+        items: Vec<(u64, DeterministicSqlItem)>,
     ) -> Result<Vec<Result<QueryResult>>> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.ctrl_tx
@@ -269,11 +271,13 @@ impl WriterHandle {
     /// preempting any stale local preview transaction.
     pub async fn apply_deterministic_tx(
         &self,
+        log_index: u64,
         steps: Vec<DeterministicSqlItem>,
     ) -> Result<QueryResult> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.ctrl_tx
             .send(CtrlCmd::ApplyDeterministicTx {
+                log_index,
                 steps,
                 reply: reply_tx,
             })
@@ -400,4 +404,44 @@ pub(super) fn bump_all_tables_committed_seq(conn: &Connection, current_seq: &mut
         let names: Vec<String> = tables.into_iter().map(|t| t.name).collect();
         let _ = persist_committed_seq_tables(conn, &names, *current_seq);
     }
+}
+
+pub(super) fn read_last_raft_index(conn: &Connection) -> u64 {
+    conn.query_row(
+        "SELECT v FROM _rustsql_raft_state WHERE k = 'last_applied_index'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .ok()
+    .map(|v| v.max(0) as u64)
+    .unwrap_or(0)
+}
+
+pub(super) fn ensure_raft_state_table(conn: &Connection) -> Result<()> {
+    with_internal_meta_access(|| {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _rustsql_raft_state (
+                k TEXT PRIMARY KEY,
+                v INTEGER NOT NULL
+            ) WITHOUT ROWID;",
+        )
+        .map_err(map_sqlite_err)
+    })
+}
+
+pub(super) fn persist_last_raft_index(conn: &Connection, log_index: u64) -> Result<()> {
+    if log_index == 0 {
+        return Ok(());
+    }
+    with_internal_meta_access(|| {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO _rustsql_raft_state (k, v) VALUES ('last_applied_index', ?1)
+                 ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)",
+            )
+            .map_err(map_sqlite_err)?;
+        stmt.execute(rusqlite::params![log_index as i64])
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    })
 }

@@ -1,27 +1,71 @@
 use super::exec::{is_group_committable, record_ddl_table_targets, update_savepoint_marks};
 use super::loop_runner::WriterRuntime;
-use super::DeterministicSqlItem;
+use super::{DeterministicSqlItem, ensure_raft_state_table, persist_last_raft_index};
 use crate::det_vfs::with_deterministic_context;
-use crate::sqlite_util::{execute_on_conn, map_sqlite_err};
-use rustsql_common::{QueryResult, Result, RustSqlError};
+use crate::sqlite_util::{execute_on_conn, get_schema_version, map_sqlite_err};
+use rustsql_common::{EngineKind, QueryResult, Result, RustSqlError};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+fn idempotent_skip_result() -> Result<QueryResult> {
+    Ok(QueryResult::Exec {
+        rows_affected: 0,
+        last_insert_rowid: 0,
+        engine: EngineKind::Sqlite,
+        elapsed_us: 0,
+    })
+}
+
 impl WriterRuntime<'_> {
+    fn ensure_raft_state_ready(&mut self) -> Result<()> {
+        if self.raft_state_ready {
+            return Ok(());
+        }
+        ensure_raft_state_table(self.conn)?;
+        self.raft_state_ready = true;
+        if let Ok(ver) = get_schema_version(self.conn) {
+            self.last_schema_ver = ver;
+        }
+        Ok(())
+    }
+
+    fn persist_raft_index_meta(&mut self, log_index: u64) -> Result<()> {
+        if log_index == 0 {
+            return Ok(());
+        }
+        let before = self.conn.total_changes();
+        let res = persist_last_raft_index(self.conn, log_index);
+        self.meta_changes = self
+            .meta_changes
+            .saturating_add(self.conn.total_changes().saturating_sub(before));
+        res
+    }
+
     /// Apply a sequence of Raft-committed deterministic writes, grouping contiguous
     /// group-committable DML items into a single SQLite WAL transaction.
+    /// Entries with `log_index <= last_raft_index` are skipped idempotently (crash recovery).
     pub(super) fn execute_deterministic_batch(
         &mut self,
-        items: Vec<DeterministicSqlItem>,
+        items: Vec<(u64, DeterministicSqlItem)>,
     ) -> Vec<Result<QueryResult>> {
         if items.is_empty() {
             return Vec::new();
         }
+        if items.iter().any(|(idx, _)| *idx > self.last_raft_index)
+            && let Err(e) = self.ensure_raft_state_ready()
+        {
+            return (0..items.len()).map(|_| Err(e.clone())).collect();
+        }
         let mut results = Vec::with_capacity(items.len());
         let mut idx = 0;
         while idx < items.len() {
-            if !is_group_committable(&items[idx].sql) {
-                let item = &items[idx];
+            let (log_index, ref item) = items[idx];
+            if log_index > 0 && log_index <= self.last_raft_index {
+                results.push(idempotent_skip_result());
+                idx += 1;
+                continue;
+            }
+            if !is_group_committable(&item.sql) {
                 let res = with_deterministic_context(item.wall_time_ms, item.rng_seed, || {
                     self.execute_standalone(0, &item.sql, &item.params)
                 });
@@ -35,6 +79,10 @@ impl WriterRuntime<'_> {
                     self.tx_ddl_tables.clear();
                     self.tx_owners.lock().remove(&0);
                 }
+                if log_index > self.last_raft_index && self.persist_raft_index_meta(log_index).is_ok()
+                {
+                    self.last_raft_index = log_index;
+                }
                 self.stats.write_batches.fetch_add(1, Ordering::Relaxed);
                 self.stats.write_ops.fetch_add(1, Ordering::Relaxed);
                 results.push(res);
@@ -42,7 +90,10 @@ impl WriterRuntime<'_> {
                 continue;
             }
             let start = idx;
-            while idx < items.len() && is_group_committable(&items[idx].sql) {
+            while idx < items.len()
+                && (items[idx].0 == 0 || items[idx].0 > self.last_raft_index)
+                && is_group_committable(&items[idx].1.sql)
+            {
                 idx += 1;
             }
             let group_res = self.execute_deterministic_group_commit(&items[start..idx]);
@@ -57,7 +108,7 @@ impl WriterRuntime<'_> {
 
     fn execute_deterministic_group_commit(
         &mut self,
-        batch: &[DeterministicSqlItem],
+        batch: &[(u64, DeterministicSqlItem)],
     ) -> Vec<Result<QueryResult>> {
         self.staged.lock().clear();
         if let Err(e) = self.conn.execute_batch("BEGIN IMMEDIATE") {
@@ -76,7 +127,7 @@ impl WriterRuntime<'_> {
         let use_savepoints = batch.len() > 1;
         let mut completed: Vec<Result<QueryResult>> = Vec::with_capacity(batch.len());
 
-        for (i, item) in batch.iter().enumerate() {
+        for (i, (log_index, item)) in batch.iter().enumerate() {
             let mark = self.staged.lock().len();
             let before_changes = self.conn.total_changes();
             if use_savepoints && let Err(e) = self.conn.execute_batch("SAVEPOINT _rs_gc") {
@@ -91,12 +142,17 @@ impl WriterRuntime<'_> {
             if self.conn.is_autocommit() {
                 self.staged.lock().clear();
                 let mut out = Vec::with_capacity(batch.len());
-                for prev in &batch[..i] {
-                    out.push(self.replay_single_deterministic(prev));
+                for (prev_idx, prev) in &batch[..i] {
+                    out.push(self.replay_single_deterministic(*prev_idx, prev));
+                }
+                if *log_index > self.last_raft_index
+                    && self.persist_raft_index_meta(*log_index).is_ok()
+                {
+                    self.last_raft_index = *log_index;
                 }
                 out.push(res);
-                for rem in &batch[i + 1..] {
-                    out.push(self.replay_single_deterministic(rem));
+                for (rem_idx, rem) in &batch[i + 1..] {
+                    out.push(self.replay_single_deterministic(*rem_idx, rem));
                 }
                 return out;
             }
@@ -117,6 +173,7 @@ impl WriterRuntime<'_> {
             completed.push(res);
         }
 
+        let max_log_index = batch.iter().map(|(idx, _)| *idx).max().unwrap_or(0);
         let has_changes = !self.staged.lock().is_empty();
         let candidate_seq = if has_changes {
             let next = self.current_seq + 1;
@@ -139,10 +196,29 @@ impl WriterRuntime<'_> {
             None
         };
 
+        if max_log_index > self.last_raft_index
+            && let Err(e) = self.persist_raft_index_meta(max_log_index)
+        {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.staged.lock().clear();
+            let err_msg = format!("failed to persist raft applied index: {e}");
+            return (0..completed.len())
+                .map(|_| {
+                    Err(RustSqlError::Sqlite {
+                        code: 1,
+                        message: err_msg.clone(),
+                    })
+                })
+                .collect();
+        }
+
         match self.conn.execute_batch("COMMIT") {
             Ok(()) => {
                 if let Some(next) = candidate_seq {
                     self.current_seq = next;
+                }
+                if max_log_index > self.last_raft_index {
+                    self.last_raft_index = max_log_index;
                 }
                 let changes = std::mem::take(&mut *self.staged.lock());
                 if !changes.is_empty() {
@@ -167,9 +243,16 @@ impl WriterRuntime<'_> {
         }
     }
 
-    fn replay_single_deterministic(&mut self, item: &DeterministicSqlItem) -> Result<QueryResult> {
+    fn replay_single_deterministic(
+        &mut self,
+        log_index: u64,
+        item: &DeterministicSqlItem,
+    ) -> Result<QueryResult> {
+        if log_index > 0 && log_index <= self.last_raft_index {
+            return idempotent_skip_result();
+        }
         self.staged.lock().clear();
-        with_deterministic_context(item.wall_time_ms, item.rng_seed, || {
+        let res = with_deterministic_context(item.wall_time_ms, item.rng_seed, || {
             if self.conn.is_autocommit() && self.conn.execute_batch("BEGIN IMMEDIATE").is_ok() {
                 return self.execute_wrapped_atomic_dml(&item.sql, &item.params);
             }
@@ -188,14 +271,26 @@ impl WriterRuntime<'_> {
                 self.staged.lock().clear();
             }
             res
-        })
+        });
+        if log_index > self.last_raft_index && self.persist_raft_index_meta(log_index).is_ok() {
+            self.last_raft_index = log_index;
+        }
+        res
     }
 
     /// Atomically replay a Raft-committed multi-statement explicit transaction.
     pub(super) fn execute_deterministic_tx(
         &mut self,
+        log_index: u64,
         steps: Vec<DeterministicSqlItem>,
     ) -> Result<QueryResult> {
+        if log_index > 0 && log_index <= self.last_raft_index {
+            return idempotent_skip_result();
+        }
+        if log_index > self.last_raft_index {
+            self.ensure_raft_state_ready()?;
+        }
+
         let start = Instant::now();
         self.staged.lock().clear();
         self.savepoint_marks.clear();
@@ -264,6 +359,17 @@ impl WriterRuntime<'_> {
             None
         };
 
+        if log_index > self.last_raft_index
+            && self.persist_raft_index_meta(log_index).is_err()
+        {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.staged.lock().clear();
+            return Err(RustSqlError::Sqlite {
+                code: 1,
+                message: "failed to persist cluster transaction raft index".to_string(),
+            });
+        }
+
         if !self.conn.is_autocommit()
             && let Err(e) = self.conn.execute_batch("COMMIT")
         {
@@ -274,6 +380,9 @@ impl WriterRuntime<'_> {
 
         if let Some(next) = candidate_seq {
             self.current_seq = next;
+        }
+        if log_index > self.last_raft_index {
+            self.last_raft_index = log_index;
         }
         let changes = std::mem::take(&mut *self.staged.lock());
         let _ = self.sync_schema_if_changed();
@@ -298,7 +407,7 @@ impl WriterRuntime<'_> {
         Ok(QueryResult::Exec {
             rows_affected: user_changes,
             last_insert_rowid: self.conn.last_insert_rowid(),
-            engine: rustsql_common::EngineKind::Sqlite,
+            engine: EngineKind::Sqlite,
             elapsed_us: start.elapsed().as_micros() as u64,
         })
     }

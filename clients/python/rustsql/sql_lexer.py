@@ -6,7 +6,7 @@ import re
 from typing import List, Tuple
 
 _RUSTSQL_META_DUMP_RE = re.compile(
-    r'^\s*(?:CREATE\s+TABLE|INSERT\s+INTO)\s+"?_rustsql_meta"?(?:\s|\(|$)',
+    r'^\s*(?:CREATE\s+TABLE|INSERT\s+INTO)\s+"?_rustsql_[a-z0-9_]+"?(?:\s|\(|$)',
     re.IGNORECASE,
 )
 

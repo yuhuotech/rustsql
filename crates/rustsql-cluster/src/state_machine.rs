@@ -164,7 +164,7 @@ impl RustSqlStateMachine {
         let mut items = Vec::with_capacity(run.len());
         let mut responders = Vec::with_capacity(run.len());
         for (log_id, item, resp) in run {
-            items.push(item);
+            items.push((log_id.index, item));
             responders.push((log_id.index, resp));
         }
 
@@ -347,7 +347,10 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
                             EntryPayload::Normal(ClusterCommand::ExecTx { db, steps }) => {
                                 let res = match self.mgr.get_db(&db) {
                                     Ok(database) => {
-                                        database.writer.apply_deterministic_tx(steps).await
+                                        database
+                                            .writer
+                                            .apply_deterministic_tx(log_id.index, steps)
+                                            .await
                                     }
                                     Err(e) => Err(e),
                                 };
@@ -658,6 +661,110 @@ mod tests {
             remaining_snaps.len()
         );
 
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crash_recovery_replay_is_idempotent_when_sm_meta_lags_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.columnar.enabled = false;
+        cfg.sqlite.read_pool_size = 1;
+
+        let cluster_dir = dir.path().join(".cluster");
+        let meta_path = cluster_dir.join("sm_meta.json");
+
+        {
+            let mgr = DatabaseManager::open(cfg.clone()).unwrap();
+            let mut sm = RustSqlStateMachine::open(Arc::clone(&mgr), cluster_dir.clone()).unwrap();
+
+            sm.apply(futures::stream::iter(vec![
+                Ok(make_entry(1, "CREATE TABLE bal (amt INTEGER NOT NULL)")),
+                Ok(make_entry(2, "INSERT INTO bal VALUES (100)")),
+            ]))
+            .await
+            .unwrap();
+
+            // Save sm_meta.json at index 2 to simulate crash after index 3..=4 commit to SQLite
+            // but before sm_meta.json is renamed on disk.
+            let stale_meta = std::fs::read(&meta_path).unwrap();
+
+            sm.apply(futures::stream::iter(vec![
+                Ok(make_entry(3, "UPDATE bal SET amt = amt + 25")),
+                Ok(make_entry(4, "UPDATE bal SET amt = amt + 50")),
+            ]))
+            .await
+            .unwrap();
+
+            // Simulate ExecTx (log 5) also committed before crash
+            let lid = LeaderId::new(1, 1);
+            let tx_entry = Entry {
+                log_id: LogId::new(lid, 5),
+                payload: EntryPayload::Normal(ClusterCommand::ExecTx {
+                    db: "default".to_string(),
+                    steps: vec![DeterministicSqlItem {
+                        sql: "UPDATE bal SET amt = amt + 10".to_string(),
+                        params: QueryParams::None,
+                        wall_time_ms: 1_700_000_000_005,
+                        rng_seed: 5,
+                    }],
+                }),
+            };
+            sm.apply(futures::stream::iter(vec![Ok((tx_entry, None))]))
+                .await
+                .unwrap();
+
+            mgr.shutdown().await;
+            std::fs::write(&meta_path, stale_meta).unwrap();
+        }
+
+        // Restart node and replay committed logs 3, 4, 5 as OpenRaft does on recovery
+        let mgr = DatabaseManager::open(cfg).unwrap();
+        let mut sm = RustSqlStateMachine::open(Arc::clone(&mgr), cluster_dir).unwrap();
+        assert_eq!(sm.last_applied_index(), 2);
+
+        let lid = LeaderId::new(1, 1);
+        let tx_entry = Entry {
+            log_id: LogId::new(lid, 5),
+            payload: EntryPayload::Normal(ClusterCommand::ExecTx {
+                db: "default".to_string(),
+                steps: vec![DeterministicSqlItem {
+                    sql: "UPDATE bal SET amt = amt + 10".to_string(),
+                    params: QueryParams::None,
+                    wall_time_ms: 1_700_000_000_005,
+                    rng_seed: 5,
+                }],
+            }),
+        };
+        sm.apply(futures::stream::iter(vec![
+            Ok(make_entry(3, "UPDATE bal SET amt = amt + 25")),
+            Ok(make_entry(4, "UPDATE bal SET amt = amt + 50")),
+            Ok((tx_entry, None)),
+            Ok(make_entry(6, "UPDATE bal SET amt = amt + 1")),
+        ]))
+        .await
+        .unwrap();
+
+        let res = mgr
+            .execute(
+                "default",
+                1,
+                "SELECT amt FROM bal",
+                QueryParams::None,
+                rustsql_common::EngineHint::Sqlite,
+            )
+            .await
+            .unwrap();
+        let amt = match res {
+            QueryResult::Rows { rows, .. } => match rows[0][0] {
+                rustsql_common::SqlValue::Integer(v) => v,
+                _ => panic!("expected integer"),
+            },
+            _ => panic!("expected rows"),
+        };
+        // Expected: 100 + 25 + 50 + 10 + 1 = 186 (NOT 100 + 2*(25+50+10) + 1 = 271!)
+        assert_eq!(amt, 186, "crash recovery replay applied already-committed logs twice");
         mgr.shutdown().await;
     }
 }
