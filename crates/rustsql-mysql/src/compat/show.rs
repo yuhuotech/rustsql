@@ -244,7 +244,7 @@ fn show_variables(start: Instant) -> QueryResult {
         ("sql_mode", "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"),
         ("time_zone", "UTC"),
         ("transaction_isolation", "SERIALIZABLE"),
-        ("version", "8.0.36-rustsql-0.1.0"),
+        ("version", concat!("8.0.36-rustsql-", env!("CARGO_PKG_VERSION"))),
         ("version_comment", "RustSQL (SQLite + DataFusion OLAP)"),
     ];
     let rows = vars

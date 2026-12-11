@@ -190,7 +190,7 @@ fn eval_mysql_probe_select(
 
         let val = match expr_up.as_str() {
             "@@VERSION" | "@@GLOBAL.VERSION" | "@@SESSION.VERSION" | "VERSION()" => {
-                SqlValue::Text("8.0.36-rustsql-0.1.0".to_string())
+                SqlValue::Text(concat!("8.0.36-rustsql-", env!("CARGO_PKG_VERSION")).to_string())
             }
             "@@VERSION_COMMENT" => SqlValue::Text("RustSQL (SQLite + DataFusion OLAP)".to_string()),
             "@@MAX_ALLOWED_PACKET" | "@@GLOBAL.MAX_ALLOWED_PACKET" => SqlValue::Integer(67_108_864),

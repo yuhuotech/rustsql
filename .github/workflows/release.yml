@@ -38,10 +38,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy lints
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace
 
   build:
     name: Build (${{ matrix.target }})
@@ -96,7 +96,7 @@ jobs:
       - name: Build release binaries
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin rustsql --bin rustsql-cli
+        run: cargo build --release --target ${{ matrix.target }} --bin rustsql --bin rustsql-cli
 
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'

@@ -158,7 +158,7 @@ pub fn build_handshake_v10(conn_id: u32, scramble: &[u8; 20], tls_enabled: bool)
     };
     let mut buf = BytesMut::with_capacity(128);
     buf.put_u8(10); // protocol version 10
-    buf.put_slice(b"8.0.36-rustsql-0.1.0\0");
+    buf.put_slice(concat!("8.0.36-rustsql-", env!("CARGO_PKG_VERSION"), "\0").as_bytes());
     buf.put_u32_le(conn_id);
     buf.put_slice(&scramble[0..8]);
     buf.put_u8(0); // filler
