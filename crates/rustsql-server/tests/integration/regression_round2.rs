@@ -1,6 +1,6 @@
 use rustsql_client::{Client, ClientPool};
 use rustsql_common::auth::hash_password;
-use rustsql_common::{Config, QueryParams, RustSqlError, UserConfig, UserRole};
+use rustsql_common::{Config, QueryParams, QueryResult, RustSqlError, SqlValue, UserConfig, UserRole};
 use rustsql_server::start_server;
 use std::process::Command;
 use tempfile::tempdir;
@@ -157,6 +157,145 @@ async fn regression_round2_server_mysql_and_client() {
         is_write,
         rustsql_mysql::compat::CompatOutcome::PassThrough(_)
     ));
+
+    // FIX-10: MySQL information_schema word-boundary, literal preservation, STATISTICS & VIEWS,
+    // and SHOW TABLE STATUS when columnar is disabled.
+    admin
+        .execute("CREATE TABLE is_t (id INTEGER PRIMARY KEY, val TEXT)", QueryParams::None)
+        .await
+        .unwrap();
+    admin
+        .execute("CREATE INDEX idx_is_t_val ON is_t(val)", QueryParams::None)
+        .await
+        .unwrap();
+    admin
+        .execute("CREATE VIEW v_is_t AS SELECT id, val FROM is_t", QueryParams::None)
+        .await
+        .unwrap();
+
+    // Word boundary: my_information_schema.foo must NOT trigger virtual information_schema
+    let non_is = rustsql_mysql::compat::intercept_mysql_compat(
+        &server.mgr,
+        "default",
+        &reader_user,
+        99,
+        "SELECT * FROM my_information_schema.foo",
+        &QueryParams::None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(non_is, rustsql_mysql::compat::CompatOutcome::PassThrough(_)),
+        "FIX-10: my_information_schema.foo must not hijack into virtual information_schema"
+    );
+
+    // String literal preservation: 'information_schema.TABLES' must stay intact
+    let lit_res = rustsql_mysql::compat::intercept_mysql_compat(
+        &server.mgr,
+        "default",
+        &reader_user,
+        99,
+        "SELECT 'information_schema.TABLES' FROM information_schema.TABLES WHERE TABLE_NAME = 'is_t'",
+        &QueryParams::None,
+    )
+    .await
+    .unwrap();
+    match lit_res {
+        rustsql_mysql::compat::CompatOutcome::Handled(QueryResult::Rows { rows, .. }) => {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0][0],
+                SqlValue::Text("information_schema.TABLES".to_string()),
+                "FIX-10: string literal inside information_schema query was corrupted"
+            );
+        }
+        _ => panic!("expected Handled rows"),
+    }
+
+    // STATISTICS must list idx_is_t_val
+    let stats_res = rustsql_mysql::compat::intercept_mysql_compat(
+        &server.mgr,
+        "default",
+        &reader_user,
+        99,
+        "SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_NAME = 'is_t' AND INDEX_NAME = 'idx_is_t_val'",
+        &QueryParams::None,
+    )
+    .await
+    .unwrap();
+    match stats_res {
+        rustsql_mysql::compat::CompatOutcome::Handled(QueryResult::Rows { rows, .. }) => {
+            assert_eq!(
+                rows,
+                vec![vec![
+                    SqlValue::Text("idx_is_t_val".into()),
+                    SqlValue::Text("val".into())
+                ]],
+                "FIX-10: information_schema.STATISTICS must populate indexes"
+            );
+        }
+        _ => panic!("expected STATISTICS rows"),
+    }
+
+    // VIEWS must list v_is_t
+    let views_res = rustsql_mysql::compat::intercept_mysql_compat(
+        &server.mgr,
+        "default",
+        &reader_user,
+        99,
+        "SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_NAME = 'v_is_t'",
+        &QueryParams::None,
+    )
+    .await
+    .unwrap();
+    match views_res {
+        rustsql_mysql::compat::CompatOutcome::Handled(QueryResult::Rows { rows, .. }) => {
+            assert_eq!(
+                rows,
+                vec![vec![SqlValue::Text("v_is_t".into())]],
+                "FIX-10: information_schema.VIEWS must populate views"
+            );
+        }
+        _ => panic!("expected VIEWS rows"),
+    }
+
+    // SHOW TABLE STATUS with columnar.enabled = false must still list SQLite tables
+    {
+        let nocol_dir = tempdir().unwrap();
+        let mut nocol_cfg = Config::default();
+        nocol_cfg.server.data_dir = nocol_dir.path().to_path_buf();
+        nocol_cfg.server.native_listen = "127.0.0.1:0".to_string();
+        nocol_cfg.server.mysql_listen = String::new();
+        nocol_cfg.columnar.enabled = false;
+        let nocol_srv = start_server(nocol_cfg).await.unwrap();
+        let nocol_dsn = format!("rustsql://root:root@{}/default", nocol_srv.native_addr.unwrap());
+        let mut nc = Client::connect(&nocol_dsn).await.unwrap();
+        nc.execute("CREATE TABLE plain_t (id INTEGER PRIMARY KEY)", QueryParams::None)
+            .await
+            .unwrap();
+        let root_user = nocol_srv.mgr.config().find_user("root").unwrap().clone();
+        let status = rustsql_mysql::compat::intercept_mysql_compat(
+            &nocol_srv.mgr,
+            "default",
+            &root_user,
+            1,
+            "SHOW TABLE STATUS",
+            &QueryParams::None,
+        )
+        .await
+        .unwrap();
+        match status {
+            rustsql_mysql::compat::CompatOutcome::Handled(QueryResult::Rows { rows, .. }) => {
+                assert!(
+                    rows.iter().any(|r| r.first() == Some(&SqlValue::Text("plain_t".into()))),
+                    "FIX-10: SHOW TABLE STATUS must list SQLite tables when columnar is disabled, got {rows:?}"
+                );
+            }
+            _ => panic!("expected SHOW TABLE STATUS rows"),
+        }
+        drop(nc);
+        nocol_srv.shutdown().await;
+    }
 
     // 6. SRV2-10: Graceful shutdown with active idle native & MySQL connections completes promptly (< 1s)
     let _idle_native = Client::connect(&admin_dsn).await.unwrap();

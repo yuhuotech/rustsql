@@ -40,7 +40,7 @@ pub(super) async fn handle_show_command(
         check_db_access(user, &target_db)?;
         show_indexes_for_table(mgr, &target_db, &tbl, start).await?
     } else if upper.starts_with("SHOW TABLE STATUS") {
-        show_table_status(mgr, current_db, user, sql, start)?
+        show_table_status(mgr, current_db, user, sql, start).await?
     } else if upper.starts_with("SHOW VARIABLES")
         || upper.starts_with("SHOW GLOBAL VARIABLES")
         || upper.starts_with("SHOW SESSION VARIABLES")
@@ -143,7 +143,7 @@ async fn show_create_table(
     ))
 }
 
-fn show_table_status(
+async fn show_table_status(
     mgr: &DatabaseManager,
     current_db: &str,
     user: &UserConfig,
@@ -153,17 +153,40 @@ fn show_table_status(
     let target_db = extract_from_db(sql).unwrap_or_else(|| current_db.to_string());
     check_db_access(user, &target_db)?;
     let db = mgr.get_db(&target_db)?;
-    let rows = db
+    let row_counts: std::collections::HashMap<String, i64> = db
         .columnar
         .table_stats()
         .into_iter()
-        .map(|t| {
-            vec![
-                SqlValue::Text(t.table_name),
+        .map(|t| (t.table_name.to_ascii_lowercase(), t.total_rows as i64))
+        .collect();
+    let master = db
+        .readers
+        .query(
+            "SELECT name FROM sqlite_master \
+             WHERE type = 'table' \
+               AND name NOT LIKE 'sqlite_%' \
+               AND name NOT LIKE '_rustsql_%' \
+             ORDER BY name"
+                .to_string(),
+            QueryParams::None,
+        )
+        .await?;
+    let mut rows = Vec::new();
+    if let QueryResult::Rows { rows: tbl_rows, .. } = master {
+        for r in tbl_rows {
+            let Some(tbl_name) = r.first().and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let cnt = row_counts
+                .get(&tbl_name.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0);
+            rows.push(vec![
+                SqlValue::Text(tbl_name.to_string()),
                 SqlValue::Text("RustSQL".into()),
                 SqlValue::Integer(10),
                 SqlValue::Text("Dynamic".into()),
-                SqlValue::Integer(t.total_rows as i64),
+                SqlValue::Integer(cnt),
                 SqlValue::Integer(0),
                 SqlValue::Integer(0),
                 SqlValue::Integer(0),
@@ -177,9 +200,9 @@ fn show_table_status(
                 SqlValue::Null,
                 SqlValue::Text(String::new()),
                 SqlValue::Text(String::new()),
-            ]
-        })
-        .collect();
+            ]);
+        }
+    }
     let columns = [
         "Name",
         "Engine",

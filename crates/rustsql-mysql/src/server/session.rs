@@ -33,6 +33,7 @@ struct PreparedStmt {
     param_types: Vec<(u8, bool)>,
     long_data: HashMap<u16, Vec<u8>>,
     long_data_bytes: usize,
+    long_data_overflow: bool,
 }
 
 pub(super) struct MysqlSession {
@@ -77,7 +78,7 @@ impl MysqlSession {
             }
             let pkt = tokio::select! {
                 biased;
-                _ = shutdown_rx.changed() => break,
+                _ = wait_shutdown(&mut shutdown_rx) => break,
                 res = ps.read_packet() => match res? {
                     Some(p) => p,
                     None => break,
@@ -299,6 +300,7 @@ impl MysqlSession {
                         param_types: Vec::new(),
                         long_data: HashMap::new(),
                         long_data_bytes: 0,
+                        long_data_overflow: false,
                     },
                 );
 
@@ -341,20 +343,28 @@ impl MysqlSession {
     }
 
     fn handle_stmt_send_long_data(&mut self, payload: &[u8]) {
-        // MySQL protocol mandates NO server response for COM_STMT_SEND_LONG_DATA (0x18)
+        // MySQL protocol mandates NO server response for COM_STMT_SEND_LONG_DATA (0x18).
+        // Record overflow explicitly so COM_STMT_EXECUTE returns an error instead of silently truncating data.
         if payload.len() >= 6 {
             let stmt_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
             let param_id = u16::from_le_bytes([payload[4], payload[5]]);
             let chunk = &payload[6..];
             if let Some(st) = self.stmts.get_mut(&stmt_id)
                 && (param_id as usize) < st.param_count
-                && st.long_data_bytes.saturating_add(chunk.len()) <= MAX_LONG_DATA_PER_STMT
             {
-                st.long_data_bytes = st.long_data_bytes.saturating_add(chunk.len());
-                st.long_data
-                    .entry(param_id)
-                    .or_default()
-                    .extend_from_slice(chunk);
+                if st.long_data_overflow
+                    || st.long_data_bytes.saturating_add(chunk.len()) > MAX_LONG_DATA_PER_STMT
+                {
+                    st.long_data_overflow = true;
+                    st.long_data.clear();
+                    st.long_data_bytes = 0;
+                } else {
+                    st.long_data_bytes = st.long_data_bytes.saturating_add(chunk.len());
+                    st.long_data
+                        .entry(param_id)
+                        .or_default()
+                        .extend_from_slice(chunk);
+                }
             }
         }
     }
@@ -375,15 +385,22 @@ impl MysqlSession {
         }
         let stmt_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
         let params_res = if let Some(st) = self.stmts.get_mut(&stmt_id) {
-            let res = decode_stmt_execute_params(
-                &payload[9..],
-                st.param_count,
-                &mut st.param_types,
-                &st.long_data,
-            )
-            .map(|p| (st.sql.clone(), p));
+            let res = if st.long_data_overflow {
+                Err(RustSqlError::Protocol(format!(
+                    "COM_STMT_SEND_LONG_DATA exceeded maximum statement budget ({MAX_LONG_DATA_PER_STMT} bytes)"
+                )))
+            } else {
+                decode_stmt_execute_params(
+                    &payload[9..],
+                    st.param_count,
+                    &mut st.param_types,
+                    &st.long_data,
+                )
+                .map(|p| (st.sql.clone(), p))
+            };
             st.long_data.clear();
             st.long_data_bytes = 0;
+            st.long_data_overflow = false;
             res
         } else {
             Err(RustSqlError::Protocol(format!("unknown stmt_id {stmt_id}")))
@@ -447,6 +464,7 @@ impl MysqlSession {
                 st.param_types.clear();
                 st.long_data.clear();
                 st.long_data_bytes = 0;
+                st.long_data_overflow = false;
                 ps.write_packet(&build_ok_packet(0, 0, cur_status, 0))
                     .await?;
             } else {
@@ -499,7 +517,9 @@ impl MysqlSession {
             }
             CompatOutcome::PassThrough(rewritten) => {
                 check_sql_permission(&self.user, &rewritten)?;
-                self.mgr
+                let start = Instant::now();
+                let res = self
+                    .mgr
                     .execute(
                         &self.current_db,
                         self.session_id,
@@ -507,8 +527,30 @@ impl MysqlSession {
                         params,
                         EngineHint::Auto,
                     )
-                    .await
+                    .await?;
+                let slow_ms = self.mgr.config().server.slow_query_ms;
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                if slow_ms > 0 && elapsed_us >= slow_ms.saturating_mul(1000) {
+                    warn!(
+                        session_id = self.session_id,
+                        db = %self.current_db,
+                        elapsed_us,
+                        "slow mysql query: {rewritten}"
+                    );
+                }
+                Ok(res)
             }
+        }
+    }
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -612,4 +654,77 @@ async fn send_binary_result<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustsql_common::{Config, UserRole};
+
+    #[tokio::test]
+    async fn send_long_data_overflow_sets_error_flag_instead_of_truncating() {
+        let dir_path = std::env::temp_dir().join(format!(
+            "rustsql_mysql_long_data_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_path);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir_path.clone());
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir_path;
+        let mgr = DatabaseManager::open(cfg).unwrap();
+        let user = UserConfig {
+            username: "root".into(),
+            password_hash: String::new(),
+            role: UserRole::Admin,
+            databases: vec!["*".into()],
+        };
+        let mut sess = MysqlSession::new(mgr, user, "default".into(), 1, false);
+        sess.stmts.insert(
+            1,
+            PreparedStmt {
+                sql: "SELECT ?".into(),
+                param_count: 1,
+                param_types: Vec::new(),
+                long_data: HashMap::new(),
+                long_data_bytes: MAX_LONG_DATA_PER_STMT - 4,
+                long_data_overflow: false,
+            },
+        );
+        // Send 8 bytes -> exceeds MAX_LONG_DATA_PER_STMT
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u32.to_le_bytes()); // stmt_id = 1
+        payload.extend_from_slice(&0u16.to_le_bytes()); // param_id = 0
+        payload.extend_from_slice(b"12345678");
+        sess.handle_stmt_send_long_data(&payload);
+
+        let st = sess.stmts.get(&1).unwrap();
+        assert!(st.long_data_overflow, "overflow flag must be set");
+        assert!(st.long_data.is_empty(), "buffered data should be freed on overflow");
+
+        // Now execute via in-memory duplex stream and verify ERR packet (0xFF) is returned
+        let (mut client_io, server_io) = tokio::io::duplex(4096);
+        let mut ps = PacketStream::new(server_io);
+        let exec_payload = [
+            1, 0, 0, 0, // stmt_id = 1
+            0, // flags
+            1, 0, 0, 0, // iteration_count = 1
+        ];
+        sess.handle_stmt_execute(&mut ps, &exec_payload).await.unwrap();
+        let mut client_ps = PacketStream::new(&mut client_io);
+        let resp = client_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(resp[0], 0xFF, "COM_STMT_EXECUTE must return MySQL ERR packet on long_data overflow");
+        assert!(
+            String::from_utf8_lossy(&resp).contains("COM_STMT_SEND_LONG_DATA"),
+            "ERR message must explain long_data overflow"
+        );
+        // Flag must be cleared for next execution
+        assert!(!sess.stmts.get(&1).unwrap().long_data_overflow);
+    }
 }

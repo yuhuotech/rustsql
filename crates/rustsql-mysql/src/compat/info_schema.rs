@@ -59,12 +59,15 @@ pub(super) fn references_information_schema_outside_literals(sql: &str) -> bool 
             i += 1;
             continue;
         }
-        if let Some(rest) = lower.get(i..)
-            && (rest.starts_with("information_schema.")
+        if let Some(rest) = lower.get(i..) {
+            let word_boundary = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if (word_boundary && rest.starts_with("information_schema."))
                 || rest.starts_with("`information_schema`.")
-                || rest.starts_with("\"information_schema\"."))
-        {
-            return true;
+                || rest.starts_with("\"information_schema\".")
+            {
+                return true;
+            }
         }
         i += 1;
     }
@@ -224,7 +227,91 @@ fn populate_database_metadata(
                     rusqlite::params![db_name, db_name, tbl.name, col.name, col.pk],
                 )
                 .map_err(map_sqlite_err)?;
+                mem.execute(
+                    "INSERT INTO STATISTICS VALUES (
+                        'def', ?, ?, 0, ?, 'PRIMARY', ?, ?, 'A', 0, NULL, NULL, ?, 'BTREE', '', ''
+                    )",
+                    rusqlite::params![db_name, tbl.name, db_name, col.pk, col.name, is_nullable],
+                )
+                .map_err(map_sqlite_err)?;
             }
+        }
+
+        // Populate secondary / explicit indexes into information_schema.STATISTICS
+        let escaped_tbl = tbl.name.replace('"', "\"\"");
+        if let Ok(mut idx_stmt) = conn.prepare(&format!("PRAGMA index_list(\"{escaped_tbl}\")"))
+            && let Ok(idx_rows) = idx_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3).unwrap_or_default(),
+                ))
+            })
+        {
+            for idx_item in idx_rows.flatten() {
+                let (idx_name, is_unique, origin) = idx_item;
+                if origin.eq_ignore_ascii_case("pk") {
+                    continue;
+                }
+                let escaped_idx = idx_name.replace('"', "\"\"");
+                if let Ok(mut col_stmt) =
+                    conn.prepare(&format!("PRAGMA index_info(\"{escaped_idx}\")"))
+                    && let Ok(col_rows) = col_stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                {
+                    let non_unique = if is_unique != 0 { 0i64 } else { 1i64 };
+                    for (seqno, col_opt) in col_rows.flatten() {
+                        if let Some(col_name) = col_opt {
+                            mem.execute(
+                                "INSERT INTO STATISTICS VALUES (
+                                    'def', ?, ?, ?, ?, ?, ?, ?, 'A', 0, NULL, NULL, 'YES', 'BTREE', '', ''
+                                )",
+                                rusqlite::params![
+                                    db_name,
+                                    tbl.name,
+                                    non_unique,
+                                    db_name,
+                                    idx_name,
+                                    seqno + 1,
+                                    col_name,
+                                ],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Populate user views into information_schema.VIEWS and information_schema.TABLES
+    if let Ok(mut view_stmt) = conn.prepare(
+        "SELECT name, COALESCE(sql, '') FROM sqlite_master \
+         WHERE type = 'view' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_rustsql_%' \
+         ORDER BY name",
+    ) && let Ok(view_rows) = view_stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) {
+        for (vname, vsql) in view_rows.flatten() {
+            mem.execute(
+                "INSERT INTO VIEWS VALUES (
+                    'def', ?, ?, ?, 'NONE', 'NO', 'root@%', 'DEFINER', 'utf8mb4', 'utf8mb4_general_ci'
+                )",
+                rusqlite::params![db_name, vname, vsql],
+            )
+            .map_err(map_sqlite_err)?;
+            mem.execute(
+                "INSERT INTO TABLES VALUES (
+                    'def', ?, ?, 'VIEW', NULL, NULL, NULL, NULL,
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'VIEW'
+                )",
+                rusqlite::params![db_name, vname],
+            )
+            .map_err(map_sqlite_err)?;
         }
     }
     Ok(())
@@ -233,21 +320,96 @@ fn populate_database_metadata(
 fn strip_information_schema_qualifier(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let lower = sql.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
-    let mut i = 0;
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
 
-    while i < lower_bytes.len() {
-        let rest = &lower[i..];
-        if rest.starts_with("`information_schema`.") {
-            out.push_str("main.");
-            i += "`information_schema`.".len();
-        } else if rest.starts_with("\"information_schema\".") {
-            out.push_str("main.");
-            i += "\"information_schema\".".len();
-        } else if rest.starts_with("information_schema.") {
-            out.push_str("main.");
-            i += "information_schema.".len();
-        } else if let Some(ch) = sql[i..].chars().next() {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            if let Some(ch) = sql[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                out.push_str("*/");
+                i += 2;
+                continue;
+            }
+            if let Some(ch) = sql[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    out.push_str("''");
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            if let Some(ch) = sql[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            out.push_str("--");
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            out.push_str("/*");
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = lower.get(i..) {
+            let word_boundary = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if rest.starts_with("`information_schema`.") {
+                out.push_str("main.");
+                i += "`information_schema`.".len();
+                continue;
+            }
+            if rest.starts_with("\"information_schema\".") {
+                out.push_str("main.");
+                i += "\"information_schema\".".len();
+                continue;
+            }
+            if word_boundary && rest.starts_with("information_schema.") {
+                out.push_str("main.");
+                i += "information_schema.".len();
+                continue;
+            }
+        }
+        if let Some(ch) = sql[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
         } else {
