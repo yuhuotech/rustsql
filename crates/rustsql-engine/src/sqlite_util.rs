@@ -142,7 +142,15 @@ pub fn open_sqlite_conn(path: &Path, cfg: &SqliteConfig, read_only: bool) -> Res
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
-    let mut conn = Connection::open_with_flags(path, flags).map_err(map_sqlite_err)?;
+    let mut conn = if read_only {
+        Connection::open_with_flags(path, flags).map_err(map_sqlite_err)?
+    } else {
+        crate::det_vfs::ensure_det_vfs_registered()?;
+        let c = Connection::open_with_flags_and_vfs(path, flags, crate::det_vfs::DET_VFS_NAME)
+            .map_err(map_sqlite_err)?;
+        crate::det_vfs::install_deterministic_rng_functions(&c)?;
+        c
+    };
     apply_pragmas(&conn, cfg, read_only)?;
     harden_sqlite_conn(&mut conn, read_only)?;
     Ok(conn)

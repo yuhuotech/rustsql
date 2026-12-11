@@ -6,7 +6,8 @@ pub mod types;
 pub mod value;
 
 pub use config::{
-    ColumnarConfig, Config, OlapConfig, ServerConfig, SqliteConfig, TlsConfig, UserConfig, UserRole,
+    ClusterConfig, ClusterPeerConfig, ClusterRole, ColumnarConfig, Config, OlapConfig,
+    ReadConsistency, ServerConfig, SqliteConfig, TlsConfig, UserConfig, UserRole,
 };
 pub use error::{Result, RustSqlError};
 pub use types::{

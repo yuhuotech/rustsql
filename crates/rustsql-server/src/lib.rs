@@ -1,8 +1,9 @@
 pub mod native;
 pub mod tls;
 
+use rustsql_cluster::ClusterCoordinator;
 use rustsql_common::{Config, Result, RustSqlError};
-use rustsql_engine::DatabaseManager;
+use rustsql_engine::{DatabaseManager, QueryBackend, StandaloneBackend};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +35,10 @@ impl Drop for ConnCountGuard {
 pub struct RunningServer {
     pub native_addr: Option<SocketAddr>,
     pub mysql_addr: Option<SocketAddr>,
+    pub cluster_addr: Option<SocketAddr>,
     pub mgr: Arc<DatabaseManager>,
+    pub backend: Arc<dyn QueryBackend>,
+    pub cluster: Option<Arc<ClusterCoordinator>>,
     shutdown_tx: watch::Sender<bool>,
     join_handles: Vec<tokio::task::JoinHandle<()>>,
     conn_sem: Arc<Semaphore>,
@@ -53,15 +57,32 @@ impl RunningServer {
             self.conn_sem.acquire_many(self.max_connections),
         )
         .await;
-        self.mgr.shutdown().await;
+        self.backend.shutdown().await;
     }
 }
 
-/// Start the RustSQL server (both native `rustsql://` and MySQL Wire Protocol listeners).
+/// Start the RustSQL server (native `rustsql://`, MySQL Wire Protocol, and optional OpenRaft cluster).
 pub async fn start_server(cfg: Config) -> Result<RunningServer> {
     cfg.validate()?;
+    let cfg = cfg.effective_runtime_config();
     let tls_acceptor = tls::build_tls_acceptor(&cfg.tls)?;
     let mgr = DatabaseManager::open(cfg.clone())?;
+
+    let (backend, cluster, cluster_addr): (
+        Arc<dyn QueryBackend>,
+        Option<Arc<ClusterCoordinator>>,
+        Option<SocketAddr>,
+    ) = if cfg.cluster.enabled {
+        let coord = ClusterCoordinator::start(Arc::clone(&mgr), &cfg).await?;
+        let addr = coord.cluster_addr();
+        (
+            Arc::clone(&coord) as Arc<dyn QueryBackend>,
+            Some(coord),
+            Some(addr),
+        )
+    } else {
+        (StandaloneBackend::new(Arc::clone(&mgr)), None, None)
+    };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let max_conns = cfg.server.max_connections.max(1);
@@ -86,6 +107,7 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
         );
 
         let mgr_c = Arc::clone(&mgr);
+        let backend_c = Arc::clone(&backend);
         let sem_c = Arc::clone(&conn_sem);
         let sid_c = Arc::clone(&next_sid);
         let mut rx = shutdown_rx.clone();
@@ -105,6 +127,7 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
                                 };
                                 let sid = sid_c.fetch_add(1, Ordering::Relaxed);
                                 let mgr_conn = Arc::clone(&mgr_c);
+                                let backend_conn = Arc::clone(&backend_c);
                                 let tls_conn = tls_c.clone();
                                 let conn_guard = ConnCountGuard::new(Arc::clone(&mgr_conn));
                                 let conn_shutdown = rx.clone();
@@ -135,9 +158,9 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
                                         match accepted {
                                             None => Ok(()),
                                             Some(Ok(Ok(tls_stream))) => {
-                                                native::handle_native_connection_with_shutdown(
+                                                native::handle_native_connection_with_backend(
                                                     tls_stream,
-                                                    Arc::clone(&mgr_conn),
+                                                    Arc::clone(&backend_conn),
                                                     sid,
                                                     conn_shutdown,
                                                 )
@@ -151,9 +174,9 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
                                             )),
                                         }
                                     } else {
-                                        native::handle_native_connection_with_shutdown(
+                                        native::handle_native_connection_with_backend(
                                             stream,
-                                            Arc::clone(&mgr_conn),
+                                            Arc::clone(&backend_conn),
                                             sid,
                                             conn_shutdown,
                                         )
@@ -192,6 +215,7 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
         );
 
         let mgr_c = Arc::clone(&mgr);
+        let backend_c = Arc::clone(&backend);
         let sem_c = Arc::clone(&conn_sem);
         let sid_c = Arc::clone(&next_sid);
         let mut rx = shutdown_rx.clone();
@@ -211,6 +235,7 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
                                 };
                                 let sid = sid_c.fetch_add(1, Ordering::Relaxed);
                                 let mgr_conn = Arc::clone(&mgr_c);
+                                let backend_conn = Arc::clone(&backend_c);
                                 let tls_conn = tls_c.clone();
                                 let conn_guard = ConnCountGuard::new(Arc::clone(&mgr_conn));
                                 let conn_shutdown = rx.clone();
@@ -218,9 +243,9 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
                                 tokio::spawn(async move {
                                     let _permit = permit;
                                     let _conn_guard = conn_guard;
-                                    if let Err(e) = rustsql_mysql::handle_mysql_connection_with_tls_and_shutdown(
+                                    if let Err(e) = rustsql_mysql::handle_mysql_connection_with_backend(
                                         stream,
-                                        Arc::clone(&mgr_conn),
+                                        Arc::clone(&backend_conn),
                                         sid,
                                         tls_conn,
                                         conn_shutdown,
@@ -243,7 +268,10 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
     Ok(RunningServer {
         native_addr,
         mysql_addr,
+        cluster_addr,
         mgr,
+        backend,
+        cluster,
         shutdown_tx,
         join_handles,
         conn_sem,

@@ -256,10 +256,70 @@ export function redactDsn(dsn) {
   return `${s.slice(0, colonIdx + 1)}***${s.slice(atIdx)}`;
 }
 
+function parseSingleEndpoint(ep) {
+  if (ep.startsWith("[")) {
+    const rbr = ep.indexOf("]");
+    if (rbr < 0) throw new RustSqlError(`Unclosed IPv6 bracket in RustSQL DSN: ${ep}`);
+    const h = ep.slice(1, rbr);
+    if (!h) throw new RustSqlError("Missing IPv6 host in RustSQL DSN");
+    const rem = ep.slice(rbr + 1);
+    if (!rem) return { host: h, port: 6330 };
+    if (!rem.startsWith(":")) throw new RustSqlError(`Invalid IPv6 endpoint in RustSQL DSN: ${ep}`);
+    const pStr = rem.slice(1);
+    const p = Number(pStr);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      throw new RustSqlError(`Invalid port in RustSQL DSN: ${pStr}`);
+    }
+    return { host: h, port: p };
+  }
+  const colon = ep.lastIndexOf(":");
+  if (colon >= 0) {
+    const h = ep.slice(0, colon);
+    const pStr = ep.slice(colon + 1);
+    if (!h || h.includes(":")) throw new RustSqlError(`Invalid host endpoint in RustSQL DSN: ${ep}`);
+    const p = Number(pStr);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      throw new RustSqlError(`Invalid port in RustSQL DSN: ${pStr}`);
+    }
+    return { host: h, port: p };
+  }
+  return { host: ep, port: 6330 };
+}
+
+function splitMultiHostDsn(dsn) {
+  if (typeof dsn !== "string" || !dsn.toLowerCase().startsWith("rustsql://")) {
+    return { normalized: dsn, endpoints: null };
+  }
+  const rest = dsn.slice(10);
+  let authEnd = rest.length;
+  for (const sep of ["/", "?", "#"]) {
+    const idx = rest.indexOf(sep);
+    if (idx >= 0 && idx < authEnd) authEnd = idx;
+  }
+  const authority = rest.slice(0, authEnd);
+  const suffix = rest.slice(authEnd);
+  const at = authority.lastIndexOf("@");
+  const userinfo = at >= 0 ? authority.slice(0, at + 1) : "";
+  const hostsPart = at >= 0 ? authority.slice(at + 1) : authority;
+  if (!hostsPart.includes(",")) {
+    return { normalized: dsn, endpoints: null };
+  }
+  const endpoints = [];
+  let firstRaw = "";
+  for (const rawEp of hostsPart.split(",")) {
+    const ep = rawEp.trim();
+    if (!ep) throw new RustSqlError("Empty host entry in multi-host RustSQL DSN");
+    endpoints.push(parseSingleEndpoint(ep));
+    if (!firstRaw) firstRaw = ep;
+  }
+  return { normalized: `rustsql://${userinfo}${firstRaw}${suffix}`, endpoints };
+}
+
 export function parseDsn(dsn, defaultTimeoutMs = 10000) {
+  const { normalized, endpoints: multiEndpoints } = splitMultiHostDsn(dsn);
   let u;
   try {
-    u = new URL(dsn);
+    u = new URL(normalized);
   } catch (err) {
     throw new RustSqlError(`Invalid RustSQL DSN: ${err.message}`);
   }
@@ -326,7 +386,8 @@ export function parseDsn(dsn, defaultTimeoutMs = 10000) {
     }
   }
 
-  return { host, port, username, password, database, defaultHint, timeoutMs, useTls, preferTls, insecure, ca };
+  const endpoints = multiEndpoints && multiEndpoints.length > 0 ? multiEndpoints : [{ host, port }];
+  return { host, port, endpoints, username, password, database, defaultHint, timeoutMs, useTls, preferTls, insecure, ca };
 }
 
 function isTlsCertVerifyError(err) {
@@ -347,6 +408,22 @@ function isTlsCertVerifyError(err) {
 }
 
 export async function dialSocket(cfg) {
+  const endpoints = Array.isArray(cfg.endpoints) && cfg.endpoints.length > 0
+    ? cfg.endpoints
+    : [{ host: cfg.host, port: cfg.port }];
+  let lastErr = null;
+  for (const ep of endpoints) {
+    try {
+      return await dialSingleEndpoint(cfg, ep.host, ep.port);
+    } catch (err) {
+      if (isTlsCertVerifyError(err)) throw err;
+      lastErr = err;
+    }
+  }
+  throw lastErr || new RustSqlError("No endpoints configured in RustSQL DSN");
+}
+
+async function dialSingleEndpoint(cfg, host, port) {
   const dial = (withTls) =>
     new Promise((resolve, reject) => {
       let settled = false;
@@ -373,16 +450,16 @@ export async function dialSocket(cfg) {
       const s = withTls
         ? tls.connect(
             {
-              host: cfg.host,
-              port: cfg.port,
-              servername: net.isIP(cfg.host) ? undefined : cfg.host,
+              host,
+              port,
+              servername: net.isIP(host) ? undefined : host,
               rejectUnauthorized: !cfg.insecure,
               minVersion: "TLSv1.2",
               ca: cfg.ca,
             },
             onReady
           )
-        : net.createConnection({ host: cfg.host, port: cfg.port }, onReady);
+        : net.createConnection({ host, port }, onReady);
       s.setTimeout(cfg.timeoutMs, onTimeout);
       s.once("error", onErr);
     });

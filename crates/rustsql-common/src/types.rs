@@ -109,7 +109,7 @@ impl QueryParams {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum QueryResult {
     Rows {
         columns: Vec<ColumnMeta>,

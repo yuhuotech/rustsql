@@ -8,6 +8,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use datafusion::sql::sqlparser::dialect::SQLiteDialect;
 use datafusion::sql::sqlparser::parser::Parser;
+use rustsql_common::ClusterRole;
 
 /// Database-level admin DDL detected before routing to a specific database.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,12 +17,29 @@ pub enum DbAdminCommand {
     DropDatabase { target: String, if_exists: bool },
 }
 
+/// Cluster-level admin DDL (`ALTER CLUSTER ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterAdminCommand {
+    AddNode {
+        id: u64,
+        addr: String,
+        role: ClusterRole,
+    },
+    RemoveNode {
+        id: u64,
+    },
+    TransferLeader {
+        target_id: u64,
+    },
+}
+
 /// Security classification of a SQL statement for RBAC enforcement (shared by Native & MySQL).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqlAccess {
     ReadOnly,
     Write,
     AdminDb { target: String },
+    AdminCluster,
     Forbidden(String),
 }
 
@@ -77,6 +95,69 @@ pub fn parse_db_admin_sql(sql: &str) -> Option<DbAdminCommand> {
 
 fn unquote_ident(s: &str) -> String {
     s.trim_matches(['"', '`', '[', ']']).to_string()
+}
+
+fn unquote_literal(s: &str) -> String {
+    s.trim_matches(['\'', '"', '`']).to_string()
+}
+
+/// Parse cluster membership / leadership management DDL:
+/// - `ALTER CLUSTER ADD NODE <id> '<addr>' [DATA|VOTER]`
+/// - `ALTER CLUSTER REMOVE NODE <id>`
+/// - `ALTER CLUSTER TRANSFER LEADER TO <id>`
+pub fn parse_cluster_admin_sql(sql: &str) -> Option<ClusterAdminCommand> {
+    if has_multiple_statements(sql) {
+        return None;
+    }
+    let clean = strip_leading_comments(sql)
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    let tokens: Vec<&str> = clean.split_whitespace().collect();
+    if tokens.len() < 5
+        || !tokens[0].eq_ignore_ascii_case("ALTER")
+        || !tokens[1].eq_ignore_ascii_case("CLUSTER")
+    {
+        return None;
+    }
+    if tokens[2].eq_ignore_ascii_case("ADD")
+        && tokens[3].eq_ignore_ascii_case("NODE")
+        && (tokens.len() == 6 || tokens.len() == 7)
+    {
+        let id: u64 = tokens[4].parse().ok()?;
+        let addr = unquote_literal(tokens[5]);
+        if id == 0 || addr.is_empty() {
+            return None;
+        }
+        let role = match tokens.get(6).map(|s| s.to_ascii_uppercase()).as_deref() {
+            None | Some("DATA") => ClusterRole::Data,
+            Some("VOTER") => ClusterRole::Voter,
+            _ => return None,
+        };
+        return Some(ClusterAdminCommand::AddNode { id, addr, role });
+    }
+    if tokens[2].eq_ignore_ascii_case("REMOVE")
+        && tokens[3].eq_ignore_ascii_case("NODE")
+        && tokens.len() == 5
+    {
+        let id: u64 = tokens[4].parse().ok()?;
+        if id == 0 {
+            return None;
+        }
+        return Some(ClusterAdminCommand::RemoveNode { id });
+    }
+    if tokens[2].eq_ignore_ascii_case("TRANSFER")
+        && tokens[3].eq_ignore_ascii_case("LEADER")
+        && tokens.len() == 6
+        && tokens[4].eq_ignore_ascii_case("TO")
+    {
+        let target_id: u64 = tokens[5].parse().ok()?;
+        if target_id == 0 {
+            return None;
+        }
+        return Some(ClusterAdminCommand::TransferLeader { target_id });
+    }
+    None
 }
 
 /// Recursively verify a parsed `Query` contains ONLY read-only `SetExpr` nodes (no data-modifying
@@ -165,12 +246,15 @@ pub fn classify_sql_access(sql: &str) -> SqlAccess {
         };
         return SqlAccess::AdminDb { target };
     }
+    if parse_cluster_admin_sql(trimmed).is_some() {
+        return SqlAccess::AdminCluster;
+    }
     let clean = strip_leading_comments(trimmed);
     if let Some(admin) = parse_admin_command(clean) {
         return match admin {
-            AdminCommand::ShowRustSqlStatus | AdminCommand::ShowRustSqlTables => {
-                SqlAccess::ReadOnly
-            }
+            AdminCommand::ShowRustSqlStatus
+            | AdminCommand::ShowRustSqlTables
+            | AdminCommand::ShowRustSqlCluster => SqlAccess::ReadOnly,
             AdminCommand::OptimizeTable(_) => SqlAccess::Write,
         };
     }

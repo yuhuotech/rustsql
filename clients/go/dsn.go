@@ -75,9 +75,15 @@ func (c *Connector) Driver() driver.Driver {
 	return c.driver
 }
 
+type dsnEndpoint struct {
+	addr string
+	host string
+}
+
 type dsnConfig struct {
 	addr       string
 	host       string
+	endpoints  []dsnEndpoint
 	user       string
 	password   string
 	database   string
@@ -85,6 +91,89 @@ type dsnConfig struct {
 	engineHint byte
 	tlsMode    string
 	caPEMPath  string
+}
+
+func splitMultiHostDSN(raw string) (string, []dsnEndpoint, error) {
+	if !strings.HasPrefix(raw, "rustsql://") {
+		return raw, nil, nil
+	}
+	rest := raw[len("rustsql://"):]
+	authEnd := strings.IndexAny(rest, "/?#")
+	if authEnd < 0 {
+		authEnd = len(rest)
+	}
+	authority := rest[:authEnd]
+	suffix := rest[authEnd:]
+	at := strings.LastIndexByte(authority, '@')
+	userinfo := ""
+	hostsPart := authority
+	if at >= 0 {
+		userinfo = authority[:at+1]
+		hostsPart = authority[at+1:]
+	}
+	if !strings.ContainsRune(hostsPart, ',') {
+		return raw, nil, nil
+	}
+	parts := strings.Split(hostsPart, ",")
+	endpoints := make([]dsnEndpoint, 0, len(parts))
+	firstRaw := ""
+	for _, rawEp := range parts {
+		ep := strings.TrimSpace(rawEp)
+		if ep == "" {
+			return "", nil, errors.New("rustsql: empty host entry in multi-host DSN")
+		}
+		h, p, err := parseSingleEndpoint(ep)
+		if err != nil {
+			return "", nil, err
+		}
+		if firstRaw == "" {
+			firstRaw = ep
+		}
+		endpoints = append(endpoints, dsnEndpoint{
+			addr: net.JoinHostPort(h, p),
+			host: h,
+		})
+	}
+	return "rustsql://" + userinfo + firstRaw + suffix, endpoints, nil
+}
+
+func parseSingleEndpoint(ep string) (string, string, error) {
+	if strings.HasPrefix(ep, "[") {
+		rbr := strings.IndexByte(ep, ']')
+		if rbr < 0 {
+			return "", "", fmt.Errorf("rustsql: unclosed IPv6 bracket in %q", ep)
+		}
+		host := ep[1:rbr]
+		if host == "" {
+			return "", "", errors.New("rustsql: missing IPv6 host")
+		}
+		rem := ep[rbr+1:]
+		if rem == "" {
+			return host, "6330", nil
+		}
+		if !strings.HasPrefix(rem, ":") {
+			return "", "", fmt.Errorf("rustsql: invalid IPv6 endpoint %q", ep)
+		}
+		port := rem[1:]
+		pv, err := strconv.Atoi(port)
+		if err != nil || pv < 1 || pv > 65535 {
+			return "", "", fmt.Errorf("rustsql: invalid port %q", port)
+		}
+		return host, port, nil
+	}
+	if idx := strings.LastIndexByte(ep, ':'); idx >= 0 {
+		host := ep[:idx]
+		port := ep[idx+1:]
+		if host == "" || strings.ContainsRune(host, ':') {
+			return "", "", fmt.Errorf("rustsql: invalid endpoint %q", ep)
+		}
+		pv, err := strconv.Atoi(port)
+		if err != nil || pv < 1 || pv > 65535 {
+			return "", "", fmt.Errorf("rustsql: invalid port %q", port)
+		}
+		return host, port, nil
+	}
+	return ep, "6330", nil
 }
 
 func redactDSN(raw string) string {
@@ -112,7 +201,11 @@ func redactDSN(raw string) string {
 }
 
 func parseDSN(raw string) (*dsnConfig, error) {
-	u, err := url.Parse(raw)
+	normalized, endpoints, serr := splitMultiHostDSN(raw)
+	if serr != nil {
+		return nil, serr
+	}
+	u, err := url.Parse(normalized)
 	if err != nil {
 		var ue *url.Error
 		if errors.As(err, &ue) {
@@ -211,9 +304,17 @@ func parseDSN(raw string) (*dsnConfig, error) {
 		tlsMode = "require"
 	}
 
+	firstAddr := net.JoinHostPort(host, port)
+	if len(endpoints) == 0 {
+		endpoints = []dsnEndpoint{{addr: firstAddr, host: host}}
+	} else {
+		endpoints[0] = dsnEndpoint{addr: firstAddr, host: host}
+	}
+
 	return &dsnConfig{
-		addr:       net.JoinHostPort(host, port),
+		addr:       firstAddr,
 		host:       host,
+		endpoints:  endpoints,
 		user:       user,
 		password:   password,
 		database:   db,

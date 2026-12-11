@@ -10,6 +10,7 @@ pub struct Config {
     pub sqlite: SqliteConfig,
     pub columnar: ColumnarConfig,
     pub olap: OlapConfig,
+    pub cluster: ClusterConfig,
     pub users: Vec<UserConfig>,
 }
 
@@ -21,6 +22,7 @@ impl Default for Config {
             sqlite: SqliteConfig::default(),
             columnar: ColumnarConfig::default(),
             olap: OlapConfig::default(),
+            cluster: ClusterConfig::default(),
             users: vec![UserConfig {
                 username: "root".to_string(),
                 password_hash: "plain:root".to_string(),
@@ -42,7 +44,11 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.server.native_listen.is_empty() && self.server.mysql_listen.is_empty() {
+        let voter_only = self.cluster.enabled && self.cluster.role == ClusterRole::Voter;
+        if !voter_only
+            && self.server.native_listen.is_empty()
+            && self.server.mysql_listen.is_empty()
+        {
             return Err(RustSqlError::Config(
                 "at least one of server.native_listen or server.mysql_listen must be set"
                     .to_string(),
@@ -142,7 +148,22 @@ impl Config {
             }
             crate::auth::validate_password_hash(&u.password_hash)?;
         }
+        self.cluster.validate()?;
         Ok(())
+    }
+
+    /// Return an effective runtime config where voting-only cluster nodes automatically
+    /// disable columnar storage and trim memory caches to keep low-spec witness machines lean.
+    pub fn effective_runtime_config(&self) -> Self {
+        let mut cfg = self.clone();
+        if cfg.cluster.enabled && cfg.cluster.role == ClusterRole::Voter {
+            cfg.columnar.enabled = false;
+            cfg.sqlite.read_pool_size = 1;
+            cfg.sqlite.mmap_size_mb = cfg.sqlite.mmap_size_mb.min(64);
+            cfg.sqlite.cache_size_kb = cfg.sqlite.cache_size_kb.min(8192);
+            cfg.olap.memory_limit_mb = cfg.olap.memory_limit_mb.min(256);
+        }
+        cfg
     }
 
     pub fn find_user(&self, username: &str) -> Option<&UserConfig> {
@@ -288,5 +309,164 @@ impl UserConfig {
             let dt = d.trim();
             dt == "*" || dt.eq_ignore_ascii_case(target)
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterRole {
+    /// Full HTAP data node (SQLite + Parquet columnar + DataFusion OLAP + client traffic).
+    #[default]
+    Data,
+    /// Lightweight voting witness node (columnar disabled, Raft voting & row-store WAL only).
+    Voter,
+}
+
+impl ClusterRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Data => "data",
+            Self::Voter => "voter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadConsistency {
+    /// Read-your-writes within a session (waits briefly for follower apply if needed, else 0ms local read).
+    #[default]
+    Session,
+    /// Always read locally without waiting (lowest latency, eventual consistency on followers).
+    Local,
+    /// Quorum-confirmed linearizable read (ReadIndex on leader).
+    Linearizable,
+}
+
+impl ReadConsistency {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Local => "local",
+            Self::Linearizable => "linearizable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterPeerConfig {
+    pub id: u64,
+    pub addr: String,
+    #[serde(default)]
+    pub role: ClusterRole,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClusterConfig {
+    pub enabled: bool,
+    pub node_id: u64,
+    pub role: ClusterRole,
+    pub listen: String,
+    pub advertise_addr: String,
+    pub bootstrap: bool,
+    pub auth_secret: String,
+    pub read_consistency: ReadConsistency,
+    pub heartbeat_interval_ms: u64,
+    pub election_timeout_min_ms: u64,
+    pub election_timeout_max_ms: u64,
+    pub snapshot_logs_since_last: u64,
+    pub max_in_snapshot_log_to_keep: u64,
+    pub forward_timeout_ms: u64,
+    pub sync_read_timeout_ms: u64,
+    pub peers: Vec<ClusterPeerConfig>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_id: 1,
+            role: ClusterRole::Data,
+            listen: "0.0.0.0:6331".to_string(),
+            advertise_addr: "127.0.0.1:6331".to_string(),
+            bootstrap: false,
+            auth_secret: String::new(),
+            read_consistency: ReadConsistency::Session,
+            heartbeat_interval_ms: 120,
+            election_timeout_min_ms: 0,
+            election_timeout_max_ms: 0,
+            snapshot_logs_since_last: 2000,
+            max_in_snapshot_log_to_keep: 500,
+            forward_timeout_ms: 15_000,
+            sync_read_timeout_ms: 5_000,
+            peers: Vec::new(),
+        }
+    }
+}
+
+impl ClusterConfig {
+    pub fn effective_election_timeouts_ms(&self) -> (u64, u64) {
+        if self.election_timeout_min_ms > 0 && self.election_timeout_max_ms > 0 {
+            return (self.election_timeout_min_ms, self.election_timeout_max_ms);
+        }
+        match self.role {
+            ClusterRole::Data => (350, 700),
+            ClusterRole::Voter => (1200, 2000),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.node_id == 0 {
+            return Err(RustSqlError::Config(
+                "cluster.node_id must be >= 1".to_string(),
+            ));
+        }
+        if self.listen.trim().is_empty() {
+            return Err(RustSqlError::Config(
+                "cluster.listen must be set when cluster.enabled = true".to_string(),
+            ));
+        }
+        if self.advertise_addr.trim().is_empty() {
+            return Err(RustSqlError::Config(
+                "cluster.advertise_addr must be set when cluster.enabled = true".to_string(),
+            ));
+        }
+        if self.heartbeat_interval_ms < 20 {
+            return Err(RustSqlError::Config(
+                "cluster.heartbeat_interval_ms must be >= 20".to_string(),
+            ));
+        }
+        let (min_e, max_e) = self.effective_election_timeouts_ms();
+        if min_e <= self.heartbeat_interval_ms || max_e <= min_e {
+            return Err(RustSqlError::Config(format!(
+                "invalid cluster election timeouts: heartbeat={}ms, min={}ms, max={}ms",
+                self.heartbeat_interval_ms, min_e, max_e
+            )));
+        }
+        let mut seen_ids = std::collections::HashSet::new();
+        for p in &self.peers {
+            if p.id == 0 {
+                return Err(RustSqlError::Config(
+                    "cluster.peers[].id must be >= 1".to_string(),
+                ));
+            }
+            if p.addr.trim().is_empty() {
+                return Err(RustSqlError::Config(format!(
+                    "cluster.peers[id={}].addr must not be empty",
+                    p.id
+                )));
+            }
+            if !seen_ids.insert(p.id) {
+                return Err(RustSqlError::Config(format!(
+                    "duplicate peer id {} in cluster.peers",
+                    p.id
+                )));
+            }
+        }
+        Ok(())
     }
 }

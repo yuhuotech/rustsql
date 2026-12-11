@@ -8,7 +8,7 @@ use crate::packet::{
 use rand::RngCore;
 use rustsql_common::auth::{verify_mysql_native_password, verify_mysql_native_password_dummy};
 use rustsql_common::{Result, RustSqlError, UserConfig};
-use rustsql_engine::DatabaseManager;
+use rustsql_engine::{DatabaseManager, QueryBackend, StandaloneBackend};
 use rustsql_engine::manager::sanitize_db_name;
 use rustsql_engine::router::{SqlAccess, classify_sql_access};
 use session::MysqlSession;
@@ -24,13 +24,13 @@ use tokio_rustls::TlsAcceptor;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct SessionGuard {
-    mgr: Arc<DatabaseManager>,
+    backend: Arc<dyn QueryBackend>,
     session_id: u64,
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.mgr.session_closed(self.session_id);
+        self.backend.session_closed(self.session_id);
     }
 }
 
@@ -96,10 +96,23 @@ pub async fn handle_mysql_connection_with_tls_and_shutdown(
     mgr: Arc<DatabaseManager>,
     session_id: u64,
     tls_acceptor: Option<TlsAcceptor>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let backend: Arc<dyn QueryBackend> = StandaloneBackend::new(mgr);
+    handle_mysql_connection_with_backend(stream, backend, session_id, tls_acceptor, shutdown_rx)
+        .await
+}
+
+/// Handle a MySQL connection backed by any `QueryBackend` (Standalone or OpenRaft Cluster).
+pub async fn handle_mysql_connection_with_backend(
+    stream: TcpStream,
+    backend: Arc<dyn QueryBackend>,
+    session_id: u64,
+    tls_acceptor: Option<TlsAcceptor>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let _guard = SessionGuard {
-        mgr: Arc::clone(&mgr),
+        backend: Arc::clone(&backend),
         session_id,
     };
     let tls_enabled = tls_acceptor.is_some();
@@ -176,7 +189,7 @@ pub async fn handle_mysql_connection_with_tls_and_shutdown(
         return Ok(());
     };
     let Some(mut session) =
-        authenticate_session(&mut ps, mgr, session_id, &scramble, resp, &auth_bytes).await?
+        authenticate_session(&mut ps, backend, session_id, &scramble, resp, &auth_bytes).await?
     else {
         return Ok(());
     };
@@ -190,8 +203,9 @@ pub async fn handle_mysql_connection<S: AsyncRead + AsyncWrite + Unpin>(
     session_id: u64,
 ) -> Result<()> {
     let (_tx, shutdown_rx) = watch::channel(false);
+    let backend: Arc<dyn QueryBackend> = StandaloneBackend::new(mgr);
     let _guard = SessionGuard {
-        mgr: Arc::clone(&mgr),
+        backend: Arc::clone(&backend),
         session_id,
     };
     let mut ps = PacketStream::new(stream);
@@ -219,7 +233,7 @@ pub async fn handle_mysql_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     };
     let Some(mut session) =
-        authenticate_session(&mut ps, mgr, session_id, &scramble, resp, &auth_bytes).await?
+        authenticate_session(&mut ps, backend, session_id, &scramble, resp, &auth_bytes).await?
     else {
         return Ok(());
     };
@@ -244,12 +258,13 @@ async fn complete_auth_switch<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn authenticate_session<S: AsyncRead + AsyncWrite + Unpin>(
     ps: &mut PacketStream<S>,
-    mgr: Arc<DatabaseManager>,
+    backend: Arc<dyn QueryBackend>,
     session_id: u64,
     scramble: &[u8; 20],
     resp: HandshakeResponse,
     auth_bytes: &[u8],
 ) -> Result<Option<MysqlSession>> {
+    let mgr = backend.local_manager();
     let user: UserConfig = match mgr.config().find_user(&resp.username) {
         Some(u) if verify_mysql_native_password(&u.password_hash, scramble, auth_bytes) => {
             u.clone()
@@ -317,7 +332,7 @@ async fn authenticate_session<S: AsyncRead + AsyncWrite + Unpin>(
 
     let deprecate_eof = (resp.capabilities & CLIENT_DEPRECATE_EOF) != 0;
     Ok(Some(MysqlSession::new(
-        mgr,
+        backend,
         user,
         current_db,
         session_id,
@@ -335,8 +350,12 @@ async fn send_auth_err<S: AsyncRead + AsyncWrite + Unpin>(
     ps.flush().await
 }
 
-pub(super) fn status_flags_for(mgr: &DatabaseManager, current_db: &str, session_id: u64) -> u16 {
-    if mgr.is_session_in_tx(current_db, session_id) {
+pub(super) fn status_flags_for(
+    backend: &dyn QueryBackend,
+    current_db: &str,
+    session_id: u64,
+) -> u16 {
+    if backend.is_session_in_tx(current_db, session_id) {
         SERVER_STATUS_IN_TRANS
     } else {
         SERVER_STATUS_AUTOCOMMIT
@@ -359,6 +378,15 @@ pub(super) fn check_sql_permission(user: &UserConfig, sql: &str) -> Result<()> {
             if !user.role.is_admin() || !user.can_access_db(&target) {
                 return Err(RustSqlError::Permission(format!(
                     "user '{}' requires admin privilege for database '{target}'",
+                    user.username
+                )));
+            }
+            Ok(())
+        }
+        SqlAccess::AdminCluster => {
+            if !user.role.is_admin() {
+                return Err(RustSqlError::Permission(format!(
+                    "user '{}' requires admin privilege for cluster operations",
                     user.username
                 )));
             }

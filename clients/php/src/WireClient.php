@@ -60,30 +60,43 @@ final class WireClient
 
         $useTls = $cfg['tlsMode'] !== 'off';
         $preferFallback = $cfg['tlsMode'] === 'prefer';
+        $endpoints = $cfg['endpoints'] ?? [[
+            'connectHost' => $cfg['connectHost'],
+            'peerName' => $cfg['peerName'],
+            'port' => $cfg['port'],
+        ]];
 
-        $sock = $this->dialSocket(
-            $cfg['connectHost'],
-            $cfg['peerName'],
-            $cfg['port'],
-            $cfg['timeoutSec'],
-            $useTls,
-            $cfg['tlsMode'] === 'insecure',
-            $cfg['caFile'],
-            $preferFallback
-        );
-        stream_set_blocking($sock, true);
-        $totalUs = max(1000, (int)round($cfg['timeoutSec'] * 1000000));
-        $sec = intdiv($totalUs, 1000000);
-        $usec = $totalUs % 1000000;
-        stream_set_timeout($sock, $sec, $usec);
-        $this->socket = $sock;
-
-        try {
-            $this->handshake($cfg['user'], $cfg['pass'], $cfg['db']);
-        } catch (\Throwable $e) {
-            $this->close();
-            throw $e;
+        $lastErr = null;
+        foreach ($endpoints as $ep) {
+            $this->closed = false;
+            try {
+                $sock = $this->dialSocket(
+                    $ep['connectHost'],
+                    $ep['peerName'],
+                    $ep['port'],
+                    $cfg['timeoutSec'],
+                    $useTls,
+                    $cfg['tlsMode'] === 'insecure',
+                    $cfg['caFile'],
+                    $preferFallback
+                );
+                stream_set_blocking($sock, true);
+                $totalUs = max(1000, (int)round($cfg['timeoutSec'] * 1000000));
+                $sec = intdiv($totalUs, 1000000);
+                $usec = $totalUs % 1000000;
+                stream_set_timeout($sock, $sec, $usec);
+                $this->socket = $sock;
+                $this->handshake($cfg['user'], $cfg['pass'], $cfg['db']);
+                return;
+            } catch (\Throwable $e) {
+                $this->close();
+                if ($e instanceof Exception && in_array($e->getCode(), [1004, 1005, 1006, 1007], true)) {
+                    throw $e;
+                }
+                $lastErr = $e;
+            }
         }
+        throw $lastErr ?? new Exception('No endpoints configured in RustSQL DSN');
     }
 
     public static function redactDsn(string $dsn): string

@@ -99,6 +99,48 @@ impl<'a> WriterRuntime<'a> {
         let _ = reply.send(());
     }
 
+    fn handle_ctrl_cmd(&mut self, ctrl: CtrlCmd) {
+        match ctrl {
+            CtrlCmd::SessionClosed { session_id } => {
+                self.timed_out_sessions.remove(&session_id);
+                if self.active_tx.is_some_and(|(owner, _)| owner == session_id) {
+                    debug!("session {session_id} closed mid-transaction; rolling back");
+                    self.rollback_active_tx(session_id, false);
+                }
+            }
+            CtrlCmd::ForceRollbackTx { session_id, reply } => {
+                self.timed_out_sessions.remove(&session_id);
+                if self.active_tx.is_some_and(|(owner, _)| owner == session_id) {
+                    self.rollback_active_tx(session_id, false);
+                }
+                let _ = reply.send(());
+            }
+            CtrlCmd::ApplyDeterministicBatch { items, reply } => {
+                if let Some((owner_sid, _)) = self.active_tx {
+                    warn!(
+                        "preempting active preview transaction for session {owner_sid} to apply Raft batch"
+                    );
+                    self.rollback_active_tx(owner_sid, true);
+                }
+                let results = self.execute_deterministic_batch(items);
+                let _ = reply.send(results);
+            }
+            CtrlCmd::ApplyDeterministicTx { steps, reply } => {
+                if let Some((owner_sid, _)) = self.active_tx {
+                    warn!(
+                        "preempting active preview transaction for session {owner_sid} to apply Raft tx"
+                    );
+                    self.rollback_active_tx(owner_sid, true);
+                }
+                let res = self.execute_deterministic_tx(steps);
+                let _ = reply.send(res);
+            }
+            CtrlCmd::Shutdown { reply } => {
+                self.pending_shutdown = Some(reply);
+            }
+        }
+    }
+
     /// Process one iteration while an explicit transaction owns the writer. Returns `false` to exit.
     fn step_active_tx(
         &mut self,
@@ -108,22 +150,10 @@ impl<'a> WriterRuntime<'a> {
         ctrl_rx: &Receiver<CtrlCmd>,
     ) -> bool {
         while let Ok(ctrl) = ctrl_rx.try_recv() {
-            match ctrl {
-                CtrlCmd::SessionClosed { session_id } => {
-                    self.timed_out_sessions.remove(&session_id);
-                    if session_id == owner_sid {
-                        debug!("session {owner_sid} closed mid-transaction; rolling back");
-                        self.rollback_active_tx(owner_sid, false);
-                    }
-                }
-                CtrlCmd::Shutdown { reply } => {
-                    self.pending_shutdown = Some(reply);
-                    break;
-                }
+            self.handle_ctrl_cmd(ctrl);
+            if self.pending_shutdown.is_some() || self.active_tx.is_none() {
+                return true;
             }
-        }
-        if self.pending_shutdown.is_some() || self.active_tx.is_none() {
-            return true;
         }
 
         let remaining = self.tx_timeout.saturating_sub(started_at.elapsed());
@@ -151,15 +181,8 @@ impl<'a> WriterRuntime<'a> {
 
         match event {
             NextEvent::Disconnected => return false,
-            NextEvent::Ctrl(CtrlCmd::SessionClosed { session_id }) => {
-                self.timed_out_sessions.remove(&session_id);
-                if session_id == owner_sid {
-                    debug!("session {owner_sid} closed mid-transaction; rolling back");
-                    self.rollback_active_tx(owner_sid, false);
-                }
-            }
-            NextEvent::Ctrl(CtrlCmd::Shutdown { reply }) => {
-                self.pending_shutdown = Some(reply);
+            NextEvent::Ctrl(ctrl) => {
+                self.handle_ctrl_cmd(ctrl);
             }
             NextEvent::Work(WriterCmd::Exec {
                 session_id,
@@ -171,6 +194,29 @@ impl<'a> WriterRuntime<'a> {
                     return true;
                 }
                 let res = self.execute_in_explicit_tx(session_id, &sql, &params);
+                self.stats.write_ops.fetch_add(1, Ordering::Relaxed);
+                if self.conn.is_autocommit() {
+                    self.active_tx = None;
+                    self.tx_started_by_begin = false;
+                    self.savepoint_marks.clear();
+                    self.tx_ddl_tables.clear();
+                    self.tx_owners.lock().remove(&owner_sid);
+                }
+                let _ = reply.send(res);
+            }
+            NextEvent::Work(WriterCmd::ExecDeterministic {
+                session_id,
+                item,
+                reply,
+            }) if session_id == owner_sid => {
+                if reply.is_closed() {
+                    return true;
+                }
+                let res = crate::det_vfs::with_deterministic_context(
+                    item.wall_time_ms,
+                    item.rng_seed,
+                    || self.execute_in_explicit_tx(session_id, &item.sql, &item.params),
+                );
                 self.stats.write_ops.fetch_add(1, Ordering::Relaxed);
                 if self.conn.is_autocommit() {
                     self.active_tx = None;
@@ -228,18 +274,10 @@ impl<'a> WriterRuntime<'a> {
     /// Process one iteration in autocommit / Group Commit mode. Returns `false` to exit.
     fn step_autocommit(&mut self, rx: &Receiver<WriterCmd>, ctrl_rx: &Receiver<CtrlCmd>) -> bool {
         while let Ok(ctrl) = ctrl_rx.try_recv() {
-            match ctrl {
-                CtrlCmd::Shutdown { reply } => {
-                    self.pending_shutdown = Some(reply);
-                    break;
-                }
-                CtrlCmd::SessionClosed { session_id } => {
-                    self.timed_out_sessions.remove(&session_id);
-                }
+            self.handle_ctrl_cmd(ctrl);
+            if self.pending_shutdown.is_some() {
+                return true;
             }
-        }
-        if self.pending_shutdown.is_some() {
-            return true;
         }
 
         let first_cmd = if let Some(c) = self.parked.pop_front() {
@@ -257,12 +295,8 @@ impl<'a> WriterRuntime<'a> {
                 .wait();
             match ev {
                 NextEvent::Disconnected => return false,
-                NextEvent::Ctrl(CtrlCmd::Shutdown { reply }) => {
-                    self.pending_shutdown = Some(reply);
-                    return true;
-                }
-                NextEvent::Ctrl(CtrlCmd::SessionClosed { session_id }) => {
-                    self.timed_out_sessions.remove(&session_id);
+                NextEvent::Ctrl(ctrl) => {
+                    self.handle_ctrl_cmd(ctrl);
                     return true;
                 }
                 NextEvent::Work(c) => c,
@@ -274,6 +308,32 @@ impl<'a> WriterRuntime<'a> {
                 if !reply.is_closed() {
                     let res = self.sink.on_optimize_table(self.conn, table.as_deref());
                     let _ = reply.send(res);
+                }
+            }
+            WriterCmd::ExecDeterministic {
+                session_id,
+                item,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return true;
+                }
+                let mut reply_opt = Some(reply);
+                if self.handle_timed_out_session(session_id, &item.sql, &mut reply_opt) {
+                    return true;
+                }
+                let reply = reply_opt.expect("reply present when not handled");
+                let res = crate::det_vfs::with_deterministic_context(
+                    item.wall_time_ms,
+                    item.rng_seed,
+                    || self.execute_standalone(session_id, &item.sql, &item.params),
+                );
+                self.stats.write_batches.fetch_add(1, Ordering::Relaxed);
+                self.stats.write_ops.fetch_add(1, Ordering::Relaxed);
+                if reply.send(res).is_err()
+                    && self.active_tx.is_some_and(|(sid, _)| sid == session_id)
+                {
+                    self.rollback_active_tx(session_id, false);
                 }
             }
             WriterCmd::Exec {

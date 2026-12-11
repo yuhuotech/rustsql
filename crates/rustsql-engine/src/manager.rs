@@ -1,7 +1,10 @@
 use crate::columnar::ColumnarStore;
 use crate::olap::OlapEngine;
 use crate::reader_pool::{ReaderPool, TempDumpFile};
-use crate::router::{AdminCommand, DbAdminCommand, RouteDecision, parse_db_admin_sql, route_sql};
+use crate::router::{
+    AdminCommand, DbAdminCommand, RouteDecision, parse_cluster_admin_sql, parse_db_admin_sql,
+    route_sql,
+};
 use crate::sqlite_util::{open_sqlite_conn, with_internal_meta_access};
 use crate::writer::WriterHandle;
 use parking_lot::{Mutex, RwLock};
@@ -274,6 +277,24 @@ impl Database {
                     elapsed_us: start.elapsed().as_micros() as u64,
                 })
             }
+            AdminCommand::ShowRustSqlCluster => Ok(QueryResult::Rows {
+                columns: vec![
+                    ColumnMeta::new("metric", "TEXT"),
+                    ColumnMeta::new("value", "TEXT"),
+                ],
+                rows: vec![
+                    vec![
+                        SqlValue::Text("mode".into()),
+                        SqlValue::Text("standalone".into()),
+                    ],
+                    vec![
+                        SqlValue::Text("state".into()),
+                        SqlValue::Text("Standalone".into()),
+                    ],
+                ],
+                engine: EngineKind::Sqlite,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            }),
             AdminCommand::OptimizeTable(tbl) => {
                 self.writer.optimize(tbl).await?;
                 Ok(QueryResult::Exec {
@@ -464,6 +485,12 @@ impl DatabaseManager {
         params: QueryParams,
         hint: EngineHint,
     ) -> Result<QueryResult> {
+        if parse_cluster_admin_sql(sql).is_some() {
+            return Err(RustSqlError::Cluster(
+                "cluster mode is not enabled (set [cluster] enabled = true in config)".to_string(),
+            ));
+        }
+
         // Handle CREATE DATABASE / DROP DATABASE at manager level
         if let Some(cmd) = parse_db_admin_sql(sql) {
             let start = Instant::now();
@@ -514,6 +541,122 @@ impl DatabaseManager {
     pub async fn dump_database_bytes(&self, db_name: &str) -> Result<Vec<u8>> {
         let db = self.get_db(db_name)?;
         db.readers.dump_sqlite_bytes().await
+    }
+
+    /// Export consistent SQLite binary snapshots of every managed database for Raft snapshotting.
+    pub async fn export_all_databases_for_snapshot(&self) -> Result<Vec<(String, TempDumpFile)>> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let names = self.list_databases();
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let db = self.get_db(&name)?;
+            let dump = db.readers.dump_sqlite_to_tempfile().await?;
+            out.push((name, dump));
+        }
+        Ok(out)
+    }
+
+    /// Atomically replace all local databases from an incoming Raft snapshot.
+    /// Shuts down existing DB handles, clears stale WAL/SHM/columnar artifacts, copies each
+    /// snapshot `main.db` into place, and reopens all databases (rebuilding columnar on data nodes).
+    pub async fn replace_all_databases_from_snapshot(
+        &self,
+        snapshot_dbs: Vec<(String, PathBuf)>,
+    ) -> Result<()> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let old_dbs: Vec<(String, Arc<Database>)> = {
+            let mut guard = self.dbs.write();
+            guard.drain().collect()
+        };
+        for (_, db) in old_dbs {
+            db.shutdown().await;
+        }
+
+        let data_dir = self.cfg.server.data_dir.clone();
+        let keep_names: std::collections::HashSet<String> = snapshot_dbs
+            .iter()
+            .map(|(n, _)| n.to_ascii_lowercase())
+            .collect();
+
+        // Remove stale database directories no longer present in the snapshot (preserving `.cluster`, `.spill`, etc.)
+        let data_dir_clean = data_dir.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if let Ok(entries) = std::fs::read_dir(&data_dir_clean) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    if !keep_names.contains(&name.to_ascii_lowercase()) {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
+                }
+            }
+            for (name, src_path) in snapshot_dbs {
+                let db_dir = data_dir_clean.join(&name);
+                std::fs::create_dir_all(&db_dir)?;
+                let main_path = db_dir.join("main.db");
+                let _ = std::fs::remove_file(db_dir.join("main.db-wal"));
+                let _ = std::fs::remove_file(db_dir.join("main.db-shm"));
+                let columnar_dir = db_dir.join("columnar");
+                if columnar_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&columnar_dir);
+                }
+                std::fs::copy(&src_path, &main_path)?;
+                let f = std::fs::File::open(&main_path)?;
+                let _ = f.sync_all();
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| RustSqlError::Internal(format!("snapshot replace join error: {e}")))??;
+
+        // Reopen all restored databases (and ensure default_database exists if snapshot was empty)
+        let cfg = self.cfg.clone();
+        let restored = tokio::task::spawn_blocking(move || -> Result<Vec<(String, Arc<Database>)>> {
+            let mut opened = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&data_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if name.starts_with('.') || !path.join("main.db").exists() {
+                        continue;
+                    }
+                    let key = sanitize_db_name(name)?;
+                    let db = Database::open(key.clone(), path, &cfg)?;
+                    opened.push((key, db));
+                }
+            }
+            if opened.is_empty() {
+                let def = sanitize_db_name(&cfg.server.default_database)?;
+                let db = Database::open(def.clone(), data_dir.join(&def), &cfg)?;
+                opened.push((def, db));
+            }
+            Ok(opened)
+        })
+        .await
+        .map_err(|e| RustSqlError::Internal(format!("snapshot reopen join error: {e}")))??;
+
+        let mut guard = self.dbs.write();
+        for (k, db) in restored {
+            guard.insert(k, db);
+        }
+        Ok(())
+    }
+
+    pub fn active_connections_count(&self) -> u64 {
+        self.active_connections.load(Ordering::Relaxed)
     }
 
     pub fn session_closed(&self, session_id: u64) {

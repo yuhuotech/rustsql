@@ -35,6 +35,18 @@ memory_limit_mb = 4096
 spill_dir = "./data/.spill"
 min_rows_for_olap = 5000
 
+# Optional built-in OpenRaft HA cluster mode (disabled by default = standalone zero-overhead mode).
+# See `config/cluster-node1.example.toml`, `cluster-node2.example.toml`, and `cluster-voter.example.toml`
+# for ready-to-use 2+1 deployment templates.
+[cluster]
+enabled = false
+# node_id = 1
+# role = "data"                      # "data" | "voter"
+# listen = "0.0.0.0:6331"
+# advertise_addr = "10.0.0.1:6331"
+# auth_secret = "change-me-shared-cluster-secret"
+# read_consistency = "session"       # "session" (default RYW) | "local" | "linearizable"
+
 [[users]]
 username = "root"
 # Use `rustsql hash-password <password>` to generate `rustsql:<sha256>:<mysql_sha1>`

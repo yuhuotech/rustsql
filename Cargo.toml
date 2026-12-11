@@ -4,6 +4,7 @@ members = [
     "crates/rustsql-common",
     "crates/rustsql-proto",
     "crates/rustsql-engine",
+    "crates/rustsql-cluster",
     "crates/rustsql-mysql",
     "crates/rustsql-server",
     "crates/rustsql-client",
@@ -21,6 +22,7 @@ license = "Apache-2.0"
 rustsql-common = { path = "crates/rustsql-common" }
 rustsql-proto = { path = "crates/rustsql-proto" }
 rustsql-engine = { path = "crates/rustsql-engine" }
+rustsql-cluster = { path = "crates/rustsql-cluster" }
 rustsql-mysql = { path = "crates/rustsql-mysql" }
 rustsql-client = { path = "crates/rustsql-client" }
 
@@ -32,6 +34,7 @@ rustls-pemfile = "2.2"
 bytes = "1.10"
 futures = "0.3"
 async-trait = "0.1"
+openraft = { version = "0.10", default-features = false, features = ["tokio-rt", "serde"] }
 
 # SQLite & OLAP columnar engine (100% native, zero JVM)
 rusqlite = { version = "0.43", features = [

@@ -7,5 +7,5 @@ pub use codec::{
     FRAME_MAGIC, MAX_HANDSHAKE_PAYLOAD_LEN, MAX_PAYLOAD_LEN, PROTO_VERSION, read_message,
     read_message_limited, write_message,
 };
-pub use dsn::{Dsn, TlsMode};
+pub use dsn::{Dsn, DsnEndpoint, TlsMode};
 pub use message::{ColumnDef, Message, MsgType, RowChunkData};

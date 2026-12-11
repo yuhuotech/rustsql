@@ -52,9 +52,13 @@ SQLite 在本地开发与中小型项目中极其优雅，但一旦进入生产�
 - **单二进制、零外部中间件、零 Java**
   - 编译产物为唯一的可执行文件 `./rustsql`，无需部署 JVM、对象存储、消息队列或协调服务；列存目录可随时从主库追平或一键重建，断电不丢数。
 - **双协议 + 多语言零依赖 SDK**
-  - 原生二进制协议：`rustsql://user:pass@host:6330/db`（固定 8 字节帧头、HMAC-SHA256 挑战认证、Zstd 可选压缩、无损传输 SQLite 5 大存储类型）。
-  - MySQL 兼容端口（默认 `:3307`）：兼容 MySQL 8 认证、`COM_QUERY` 与二进制预处理语句、`SHOW`/`DESCRIBE` 翻译与**虚拟 `information_schema` 视图**。
+  - 原生二进制协议：`rustsql://user:pass@host1:6330,host2:6330/db`（固定 8 字节帧头、HMAC-SHA256 挑战认证、Zstd 可选压缩、原生多节点自动故障切换、无损传输 SQLite 5 大存储类型）。
+  - MySQL 兼容端口（默认 `:3307`）：兼容 MySQL 8 认证、`COM_QUERY` 与二进制预处理语句、`SHOW`/`DESCRIBE` 翻译与**虚拟 `information_schema` 视图**（集群模式下同样支持 Follower 透明转发写入）。
   - 内置零三方依赖的 **7 语言** 原生客户端：**Node.js**（100% 平替 `better-sqlite3` & `node:sqlite` + 异步）、**Python**（100% 平替标准库 `sqlite3`）、**Go**（全量 `database/sql/driver`）、**Rust**（异步 SDK + 连接池 + RAII 事务/Savepoint）、**Java**（JDBC 4.3 + `DataSource`）、**PHP**（PDO & `SQLite3` 双模式平替）、**C / C++**（纯 C11 + C++17 RAII + `sqlite3` C API 双模式平替）。
+- **单机 / 高可用集群双模一体（内置 OpenRaft 2+1）**
+  - 默认 `cluster.enabled = false` 保持零开销单机模式；开启 `cluster.enabled = true` 即可组成多节点高可用集群，无需部署 etcd/ZooKeeper 等任何外部协调组件。
+  - 原生支持 **2+1 低成本高可用拓扑**（2 台高配 `data` 节点 + 1 台独立低配 `voter` 仲裁节点）：`voter` 自动关闭列存/OLAP 以省资源并在意外当选主节点时自动让位给健康 `data` 节点；任意单机宕机秒级自动选主且不丢已提交数据。
+  - 集群下各 `data` 节点本地实时维护独立列存并直接承载多核 DataFusion OLAP 查询，默认 `session` 级读己之写（RYW）一致性，**读分析性能不降反升**。
 
 ---
 
@@ -90,7 +94,7 @@ SQLite 在本地开发与中小型项目中极其优雅，但一旦进入生产�
         └── columnar/                    # 派生列存加速目录（Parquet + manifest）
 ```
 
-详细架构、协议字节布局与设计取舍见 [docs/DESIGN.md](docs/DESIGN.md)。
+详细架构、协议字节布局与设计取舍见 [docs/DESIGN.md](docs/DESIGN.md)，内置 2+1 OpenRaft 高可用集群架构与一致性设计见 [docs/CLUSTER_DESIGN.md](docs/CLUSTER_DESIGN.md)。
 
 ---
 
@@ -179,16 +183,69 @@ mysql -h 127.0.0.1 -P 3307 -u root -proot -D default
 ```sql
 SHOW RUSTSQL STATUS;                    -- 查看连接数、OLAP/SQLite 路由比例、写队列与列存缓存占用
 SHOW RUSTSQL TABLES;                    -- 查看各表行数、Parquet 段数、增量行数、删除数、脏列清单
+SHOW RUSTSQL CLUSTER;                   -- 查看当前运行模式（standalone/cluster）、节点角色、Leader 与复制延迟
 OPTIMIZE TABLE orders;                  -- 手动触发列存立即刷盘与 Compaction
 /*+ ENGINE(OLAP) */   SELECT ...;       -- 强制指定走 DataFusion 列存引擎（便于压测与排障）
 /*+ ENGINE(SQLITE) */ SELECT ...;       -- 强制指定走 SQLite 只读池
+/*+ CONSISTENCY(STRONG) */ SELECT ...;  -- 集群模式下按语句覆盖读一致性（LOCAL / SESSION / STRONG）
 ```
+
+---
+
+## 高可用集群部署（单机 / 2+1 双模一体）
+
+同一个 `rustsql` 二进制同时支持**单机部署**（默认 `cluster.enabled = false`，零 Raft 开销）和**高可用集群部署**（`cluster.enabled = true`，内置 OpenRaft 共识 + 确定性时间/随机 VFS 状态机复制 + HMAC-SHA256 内部 RPC 鉴权），无需引入任何外部中间件。
+
+### 推荐 2+1 拓扑（两台业务物理机 + 一台轻量仲裁机）
+
+| 节点 | 角色 (`cluster.role`) | 建议硬件 | 职责与行为 |
+| :--- | :--- | :--- | :--- |
+| Node 1 | `"data"` | 高配物理机 A（多核 + NVMe） | 完整 SQLite + 实时列存 + DataFusion OLAP；对外开放 `:6330` / `:3307` |
+| Node 2 | `"data"` | 高配物理机 B（多核 + NVMe） | 完整 SQLite + 实时列存 + DataFusion OLAP；对外开放 `:6330` / `:3307` |
+| Node 3 | `"voter"` | 独立低配机器 / 小规格云主机（1C1G 起） | 仅保存 SQLite + Raft 日志参与选主仲裁；自动关闭列存/OLAP、可不监听业务端口，并在健康 `data` 节点追平时自动让位 Leader |
+
+> 任意一台机器（哪怕是主 Data 节点或 Voter 节点）宕机，剩余 2 节点仍满足多数派（2/3），秒级自动选主并持续提供读写与 OLAP 查询服务。
+
+### 集群快速启动
+
+仓库 `config/` 目录已提供开箱即用的 2+1 模板：
+
+```bash
+# 物理机 A (10.0.0.1) — Data 节点 1
+cp config/cluster-node1.example.toml rustsql.toml && ./target/release/rustsql -c rustsql.toml
+
+# 物理机 B (10.0.0.2) — Data 节点 2
+cp config/cluster-node2.example.toml rustsql.toml && ./target/release/rustsql -c rustsql.toml
+
+# 独立轻量机器 C (10.0.0.3) — Voter 仲裁节点 3
+cp config/cluster-voter.example.toml rustsql.toml && ./target/release/rustsql -c rustsql.toml
+```
+
+所有节点配置相同的 `cluster.auth_secret` 与 `[[cluster.peers]]` 列表即可自动完成首次初始化与选主。日常扩缩容与主从切换可直接通过 SQL 完成（仅 `admin` 账号）：
+
+```sql
+SHOW RUSTSQL CLUSTER;
+ALTER CLUSTER ADD NODE 4 '10.0.0.4:6331' DATA;   -- 动态扩容新节点（自动走 zstd+SHA-256 快照追平）
+ALTER CLUSTER REMOVE NODE 4;                     -- 安全下线节点
+ALTER CLUSTER TRANSFER LEADER TO 2;              -- 计划维护前平滑切主
+```
+
+### 业务接入与读性能表现
+
+- **原生多节点自动切流**：全部 7 语言原生 SDK 均支持逗号分隔多节点 DSN，遇到宕机/超时节点自动故障切换至健康节点，鉴权失败（密码/权限/库不存在）则立即报错不盲目重试：
+  ```text
+  rustsql://root:your-pass@10.0.0.1:6330,10.0.0.2:6330/default?timeout_ms=5000
+  ```
+- **MySQL 协议同样完整可用**：通过任意一个 `data` 节点的 `:3307`（或在其前挂 VIP / HAProxy / Keepalived）连接 Navicat / DBeaver / `mysql` CLI，落到 Follower 的写操作与显式事务会自动透明转发至 Leader 经 Raft 提交。
+- **查询性能不降反升**：每个 `data` 节点本地均持有完整 SQLite 与实时同步的 Arrow/Parquet 列存，OLAP 统计汇总直接在本地多核执行，可把报表读分摊到多台机器；默认 `read_consistency = "session"` 保证同一连接写后立即可见（Read-Your-Writes），需要跨连接绝对强一致时可在单条查询前加 `/*+ CONSISTENCY(STRONG) */`。
+
+完整集群设计与容灾矩阵详见 [docs/CLUSTER_DESIGN.md](docs/CLUSTER_DESIGN.md)。
 
 ---
 
 ## 多语言原生客户端与兼容度总览（零三方依赖）
 
-连接串统一格式：`rustsql://[user[:password]@]host[:port]/database[?timeout_ms=5000&engine=auto|olap|sqlite&tls=off|require|insecure]`
+连接串统一格式：`rustsql://[user[:password]@]host1[:port][,host2[:port],...]/database[?timeout_ms=5000&engine=auto|olap|sqlite&tls=off|require|insecure]`（单机填 1 个地址，集群填多个 `data` 节点地址自动故障切换）。
 
 ### 生态兼容度总览表
 

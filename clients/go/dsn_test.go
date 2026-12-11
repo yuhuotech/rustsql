@@ -56,6 +56,37 @@ func TestParseDSNFailClosedAndRedaction(t *testing.T) {
 	}
 }
 
+func TestParseMultiHostDSN(t *testing.T) {
+	cfg, err := parseDSN("rustsql://alice:pw123@10.0.0.1:6330,10.0.0.2,[::1]:6332/analytics?timeout_ms=3000&tls=off")
+	if err != nil {
+		t.Fatalf("parseDSN multi-host failed: %v", err)
+	}
+	if len(cfg.endpoints) != 3 {
+		t.Fatalf("expected 3 endpoints, got %d (%+v)", len(cfg.endpoints), cfg.endpoints)
+	}
+	if cfg.endpoints[0].addr != "10.0.0.1:6330" || cfg.endpoints[0].host != "10.0.0.1" {
+		t.Fatalf("unexpected endpoint[0]: %+v", cfg.endpoints[0])
+	}
+	if cfg.endpoints[1].addr != "10.0.0.2:6330" || cfg.endpoints[1].host != "10.0.0.2" {
+		t.Fatalf("unexpected endpoint[1]: %+v", cfg.endpoints[1])
+	}
+	if cfg.endpoints[2].addr != "[::1]:6332" || cfg.endpoints[2].host != "::1" {
+		t.Fatalf("unexpected endpoint[2]: %+v", cfg.endpoints[2])
+	}
+	if cfg.user != "alice" || cfg.password != "pw123" || cfg.database != "analytics" {
+		t.Fatalf("unexpected credentials/db: user=%q db=%q", cfg.user, cfg.database)
+	}
+
+	// Empty endpoint entry must fail and redact password
+	_, err = parseDSN("rustsql://alice:topsecret@10.0.0.1:6330,,10.0.0.2:6330/default")
+	if err == nil {
+		t.Fatalf("expected error for empty endpoint in multi-host DSN")
+	}
+	if strings.Contains(err.Error(), "topsecret") {
+		t.Fatalf("multi-host DSN error leaked password: %v", err)
+	}
+}
+
 func TestWithTLSConfigClonesAndIsolatesConnector(t *testing.T) {
 	origTLS := &tls.Config{ServerName: "orig.example"}
 	c1, err := OpenConnector("rustsql://root:root@127.0.0.1:6330/default")

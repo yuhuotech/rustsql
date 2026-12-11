@@ -86,6 +86,26 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	endpoints := cfg.endpoints
+	if len(endpoints) == 0 {
+		endpoints = []dsnEndpoint{{addr: cfg.addr, host: cfg.host}}
+	}
+	var lastErr error
+	for _, ep := range endpoints {
+		c, err := connectEndpoint(ctx, cfg, ep, customTLS)
+		if err == nil {
+			return c, nil
+		}
+		var srvErr *Error
+		if errors.As(err, &srvErr) && (srvErr.Code == 1004 || srvErr.Code == 1005 || srvErr.Code == 1006 || srvErr.Code == 1007) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func connectEndpoint(ctx context.Context, cfg *dsnConfig, ep dsnEndpoint, customTLS *tls.Config) (*Conn, error) {
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && cfg.timeout > 0 {
 		ctx, cancel = context.WithTimeout(ctx, cfg.timeout)
@@ -101,11 +121,11 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 		if customTLS != nil {
 			tlsCfg = customTLS.Clone()
 			if tlsCfg.ServerName == "" {
-				tlsCfg.ServerName = cfg.host
+				tlsCfg.ServerName = ep.host
 			}
 		} else {
 			tlsCfg = &tls.Config{
-				ServerName:         cfg.host,
+				ServerName:         ep.host,
 				InsecureSkipVerify: cfg.tlsMode == "insecure",
 				MinVersion:         tls.VersionTLS12,
 			}
@@ -122,12 +142,12 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 			}
 		}
 		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
-		nc, err = tlsDialer.DialContext(ctx, "tcp", cfg.addr)
+		nc, err = tlsDialer.DialContext(ctx, "tcp", ep.addr)
 		if err != nil && cfg.tlsMode == "prefer" && customTLS == nil && ctx.Err() == nil && !isTLSCertVerifyError(err) {
-			nc, err = dialer.DialContext(ctx, "tcp", cfg.addr)
+			nc, err = dialer.DialContext(ctx, "tcp", ep.addr)
 		}
 	} else {
-		nc, err = dialer.DialContext(ctx, "tcp", cfg.addr)
+		nc, err = dialer.DialContext(ctx, "tcp", ep.addr)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("rustsql: connect failed: %w", err)

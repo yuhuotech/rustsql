@@ -4,7 +4,10 @@ import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
@@ -27,6 +30,33 @@ final class DsnParser {
         }
         if (!normalized.startsWith("rustsql://")) {
             throw new SQLException("Unsupported RustSQL URL scheme: " + redactUrl(rawUrl), "08001");
+        }
+
+        List<WireProtocol.DsnEndpoint> multiEndpoints = null;
+        String rest = normalized.substring("rustsql://".length());
+        int authEnd = rest.length();
+        for (char sep : new char[]{'/', '?', '#'}) {
+            int idx = rest.indexOf(sep);
+            if (idx >= 0 && idx < authEnd) authEnd = idx;
+        }
+        String authority = rest.substring(0, authEnd);
+        String suffix = rest.substring(authEnd);
+        int atPos = authority.lastIndexOf('@');
+        String userinfoPrefix = atPos >= 0 ? authority.substring(0, atPos + 1) : "";
+        String hostsPart = atPos >= 0 ? authority.substring(atPos + 1) : authority;
+        if (hostsPart.indexOf(',') >= 0) {
+            String[] rawParts = hostsPart.split(",", -1);
+            multiEndpoints = new ArrayList<>(rawParts.length);
+            String firstRaw = null;
+            for (String rawEp : rawParts) {
+                String ep = rawEp.trim();
+                if (ep.isEmpty()) {
+                    throw new SQLException("Empty host entry in multi-host RustSQL URL: " + redactUrl(rawUrl), "08001");
+                }
+                multiEndpoints.add(parseSingleEndpoint(ep, rawUrl));
+                if (firstRaw == null) firstRaw = ep;
+            }
+            normalized = "rustsql://" + userinfoPrefix + firstRaw + suffix;
         }
 
         URI uri;
@@ -158,7 +188,43 @@ final class DsnParser {
             tlsMode = "require";
         }
 
-        return new WireProtocol.DsnConfig(host, port, user, password, db, timeoutMs, hint, tlsMode, caPem);
+        List<WireProtocol.DsnEndpoint> endpoints = (multiEndpoints != null && !multiEndpoints.isEmpty())
+                ? Collections.unmodifiableList(multiEndpoints)
+                : Collections.singletonList(new WireProtocol.DsnEndpoint(host, port));
+        return new WireProtocol.DsnConfig(host, port, endpoints, user, password, db, timeoutMs, hint, tlsMode, caPem);
+    }
+
+    private static WireProtocol.DsnEndpoint parseSingleEndpoint(String ep, String rawUrl) throws SQLException {
+        String h;
+        int p = 6330;
+        if (ep.startsWith("[")) {
+            int close = ep.indexOf(']');
+            if (close < 0) {
+                throw new SQLException("Invalid IPv6 host in RustSQL URL: " + redactUrl(rawUrl), "08001");
+            }
+            h = ep.substring(1, close);
+            if (h.isEmpty()) {
+                throw new SQLException("Missing IPv6 host in RustSQL URL: " + redactUrl(rawUrl), "08001");
+            }
+            String rem = ep.substring(close + 1);
+            if (rem.startsWith(":")) {
+                p = parseExplicitPort(rem.substring(1));
+            } else if (!rem.isEmpty()) {
+                throw new SQLException("Invalid IPv6 endpoint in RustSQL URL: " + redactUrl(rawUrl), "08001");
+            }
+        } else {
+            int colon = ep.lastIndexOf(':');
+            if (colon >= 0) {
+                h = ep.substring(0, colon);
+                if (h.isEmpty() || h.indexOf(':') >= 0) {
+                    throw new SQLException("Invalid host endpoint in RustSQL URL: " + redactUrl(rawUrl), "08001");
+                }
+                p = parseExplicitPort(ep.substring(colon + 1));
+            } else {
+                h = ep;
+            }
+        }
+        return new WireProtocol.DsnEndpoint(h, p);
     }
 
     private static int parseExplicitPort(String portStr) throws SQLException {

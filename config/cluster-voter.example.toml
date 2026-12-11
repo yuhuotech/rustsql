@@ -1,0 +1,44 @@
+# RustSQL 2+1 Cluster Template - Node 3 (Independent Low-spec Voting Machine C)
+# Runs with `role = "voter"`: automatically disables Parquet columnar & trims memory caches.
+# Does not need to serve client traffic (native_listen / mysql_listen can stay empty).
+# Recommended: use a standard SSD disk so quorum fsync stays fast if a Data node fails.
+
+[server]
+data_dir = "/var/lib/rustsql/voter"
+native_listen = ""
+mysql_listen = ""
+max_connections = 64
+default_database = "default"
+
+[cluster]
+enabled = true
+node_id = 3
+role = "voter"
+listen = "0.0.0.0:6331"
+advertise_addr = "10.0.0.3:6331"
+bootstrap = false
+auth_secret = "change-me-cluster-secret"
+heartbeat_interval_ms = 120
+snapshot_logs_since_last = 2000
+max_in_snapshot_log_to_keep = 500
+
+[[cluster.peers]]
+id = 1
+addr = "10.0.0.1:6331"
+role = "data"
+
+[[cluster.peers]]
+id = 2
+addr = "10.0.0.2:6331"
+role = "data"
+
+[[cluster.peers]]
+id = 3
+addr = "10.0.0.3:6331"
+role = "voter"
+
+[[users]]
+username = "root"
+password_hash = "plain:root"
+role = "admin"
+databases = ["*"]

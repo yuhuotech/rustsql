@@ -3,7 +3,7 @@ use rustsql_common::auth::{verify_native_auth, verify_native_auth_dummy};
 use rustsql_common::{
     EngineHint, QueryParams, QueryResult, Result, RustSqlError, SqlValue, UserConfig,
 };
-use rustsql_engine::DatabaseManager;
+use rustsql_engine::{DatabaseManager, QueryBackend, StandaloneBackend};
 use rustsql_engine::manager::sanitize_db_name;
 use rustsql_engine::router::{SqlAccess, classify_sql_access};
 use rustsql_proto::{
@@ -25,18 +25,18 @@ const MAX_PREPARED_SQL_LEN: usize = 1024 * 1024;
 const MAX_PREPARED_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 struct SessionGuard {
-    mgr: Arc<DatabaseManager>,
+    backend: Arc<dyn QueryBackend>,
     session_id: u64,
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.mgr.session_closed(self.session_id);
+        self.backend.session_closed(self.session_id);
     }
 }
 
 struct NativeSession {
-    mgr: Arc<DatabaseManager>,
+    backend: Arc<dyn QueryBackend>,
     user: UserConfig,
     current_db: String,
     session_id: u64,
@@ -59,19 +59,31 @@ pub async fn handle_native_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// Handle a `rustsql://` native binary protocol connection with cooperative shutdown notification.
 pub async fn handle_native_connection_with_shutdown<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
+    stream: S,
     mgr: Arc<DatabaseManager>,
+    session_id: u64,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let backend: Arc<dyn QueryBackend> = StandaloneBackend::new(mgr);
+    handle_native_connection_with_backend(stream, backend, session_id, shutdown_rx).await
+}
+
+/// Handle a `rustsql://` native connection backed by any `QueryBackend` (Standalone or Cluster).
+pub async fn handle_native_connection_with_backend<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    backend: Arc<dyn QueryBackend>,
     session_id: u64,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let _guard = SessionGuard {
-        mgr: Arc::clone(&mgr),
+        backend: Arc::clone(&backend),
         session_id,
     };
+    let mgr = backend.local_manager();
 
     let auth_fut = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        perform_native_auth(&mut stream, &mgr, session_id),
+        perform_native_auth(&mut stream, mgr, session_id),
     );
     let auth_outcome = tokio::select! {
         biased;
@@ -87,7 +99,7 @@ pub async fn handle_native_connection_with_shutdown<S: AsyncRead + AsyncWrite + 
 
     let slow_us = mgr.config().server.slow_query_ms.saturating_mul(1000);
     let mut session = NativeSession {
-        mgr,
+        backend,
         user,
         current_db,
         session_id,
@@ -301,7 +313,12 @@ impl NativeSession {
         &self,
         stream: &mut S,
     ) -> Result<()> {
-        match self.mgr.dump_database_tempfile(&self.current_db).await {
+        match self
+            .backend
+            .local_manager()
+            .dump_database_tempfile(&self.current_db)
+            .await
+        {
             Ok(tmp) => {
                 let mut file = match tokio::fs::File::open(tmp.path()).await {
                     Ok(f) => f,
@@ -333,7 +350,9 @@ impl NativeSession {
             .await;
         }
         if self.current_db != target_db
-            && self.mgr.is_session_in_tx(&self.current_db, self.session_id)
+            && self
+                .backend
+                .is_session_in_tx(&self.current_db, self.session_id)
         {
             return send_error(
                 stream,
@@ -345,7 +364,7 @@ impl NativeSession {
             )
             .await;
         }
-        match self.mgr.get_db(&target_db) {
+        match self.backend.local_manager().get_db(&target_db) {
             Ok(_) => {
                 if self.current_db != target_db {
                     self.prepared.clear();
@@ -402,7 +421,12 @@ impl NativeSession {
         if let SqlAccess::Forbidden(reason) = classify_sql_access(&sql) {
             return send_error(stream, &RustSqlError::Permission(reason), self.allow_zstd).await;
         }
-        match self.mgr.prepare_param_count(&self.current_db, &sql).await {
+        match self
+            .backend
+            .local_manager()
+            .prepare_param_count(&self.current_db, &sql)
+            .await
+        {
             Ok(param_count) => {
                 let mut stmt_id = self.next_stmt_id;
                 while self.prepared.contains_key(&stmt_id) {
@@ -488,10 +512,23 @@ impl NativeSession {
                     .await;
                 }
             }
+            SqlAccess::AdminCluster => {
+                if !self.user.role.is_admin() {
+                    return send_error(
+                        stream,
+                        &RustSqlError::Permission(format!(
+                            "user '{}' requires admin privilege for cluster operations",
+                            self.user.username
+                        )),
+                        self.allow_zstd,
+                    )
+                    .await;
+                }
+            }
         }
 
         match self
-            .mgr
+            .backend
             .execute(&self.current_db, self.session_id, sql, params, hint)
             .await
         {

@@ -1,3 +1,4 @@
+mod cluster_exec;
 mod exec;
 mod loop_runner;
 
@@ -8,7 +9,18 @@ use flume::Sender;
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use rustsql_common::{QueryParams, QueryResult, Result, RustSqlError, SqlValue, SqliteConfig};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+/// A SQL write command carrying deterministic wall-clock time and PRNG seed
+/// captured on the cluster Leader so every Raft node executes identically.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeterministicSqlItem {
+    pub sql: String,
+    pub params: QueryParams,
+    pub wall_time_ms: i64,
+    pub rng_seed: u64,
+}
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,6 +73,11 @@ pub(super) enum WriterCmd {
         params: QueryParams,
         reply: oneshot::Sender<Result<QueryResult>>,
     },
+    ExecDeterministic {
+        session_id: u64,
+        item: DeterministicSqlItem,
+        reply: oneshot::Sender<Result<QueryResult>>,
+    },
     Optimize {
         table: Option<String>,
         reply: oneshot::Sender<Result<()>>,
@@ -68,8 +85,24 @@ pub(super) enum WriterCmd {
 }
 
 pub(super) enum CtrlCmd {
-    SessionClosed { session_id: u64 },
-    Shutdown { reply: oneshot::Sender<()> },
+    SessionClosed {
+        session_id: u64,
+    },
+    ForceRollbackTx {
+        session_id: u64,
+        reply: oneshot::Sender<()>,
+    },
+    ApplyDeterministicBatch {
+        items: Vec<DeterministicSqlItem>,
+        reply: oneshot::Sender<Vec<Result<QueryResult>>>,
+    },
+    ApplyDeterministicTx {
+        steps: Vec<DeterministicSqlItem>,
+        reply: oneshot::Sender<Result<QueryResult>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 pub struct WriterStats {
@@ -176,6 +209,78 @@ impl WriterHandle {
         reply_rx
             .await
             .map_err(|_| RustSqlError::Internal("writer dropped reply".to_string()))?
+    }
+
+    /// Execute a single statement (e.g., inside a cluster Leader preview transaction)
+    /// bound to deterministic time and RNG seed.
+    pub async fn exec_deterministic(
+        &self,
+        session_id: u64,
+        item: DeterministicSqlItem,
+    ) -> Result<QueryResult> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send_async(WriterCmd::ExecDeterministic {
+                session_id,
+                item,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RustSqlError::Internal("writer channel closed".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| RustSqlError::Internal("writer dropped reply".to_string()))?
+    }
+
+    /// Cleanly roll back an open preview transaction for `session_id` without marking
+    /// the session as timed out (used right before submitting an `ExecTx` to Raft).
+    pub async fn force_rollback_tx(&self, session_id: u64) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(CtrlCmd::ForceRollbackTx {
+                session_id,
+                reply: reply_tx,
+            })
+            .map_err(|_| RustSqlError::Internal("writer control channel closed".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| RustSqlError::Internal("writer dropped rollback reply".to_string()))
+    }
+
+    /// Apply a batch of Raft-committed deterministic SQL writes atomically (using Group Commit
+    /// for contiguous DML items), preempting any stale local preview transaction.
+    pub async fn apply_deterministic_batch(
+        &self,
+        items: Vec<DeterministicSqlItem>,
+    ) -> Result<Vec<Result<QueryResult>>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(CtrlCmd::ApplyDeterministicBatch {
+                items,
+                reply: reply_tx,
+            })
+            .map_err(|_| RustSqlError::Internal("writer control channel closed".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| RustSqlError::Internal("writer dropped batch reply".to_string()))
+    }
+
+    /// Apply a Raft-committed multi-step explicit transaction atomically on this node,
+    /// preempting any stale local preview transaction.
+    pub async fn apply_deterministic_tx(
+        &self,
+        steps: Vec<DeterministicSqlItem>,
+    ) -> Result<QueryResult> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(CtrlCmd::ApplyDeterministicTx {
+                steps,
+                reply: reply_tx,
+            })
+            .map_err(|_| RustSqlError::Internal("writer control channel closed".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| RustSqlError::Internal("writer dropped tx reply".to_string()))?
     }
 
     pub fn session_closed(&self, session_id: u64) {

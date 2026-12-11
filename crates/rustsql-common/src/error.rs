@@ -1,8 +1,9 @@
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, RustSqlError>;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error, Serialize, Deserialize)]
 pub enum RustSqlError {
     #[error("SQLite error ({code}): {message}")]
     Sqlite { code: i32, message: String },
@@ -31,6 +32,9 @@ pub enum RustSqlError {
     #[error("I/O error: {0}")]
     Io(String),
 
+    #[error("Cluster error: {0}")]
+    Cluster(String),
+
     #[error("Internal error: {0}")]
     Internal(String),
 }
@@ -47,6 +51,7 @@ impl RustSqlError {
             Self::Config(_) => 1007,
             Self::Timeout(_) => 1008,
             Self::Io(_) => 1009,
+            Self::Cluster(_) => 1010,
             Self::Internal(_) => 1999,
         }
     }

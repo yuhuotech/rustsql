@@ -76,6 +76,21 @@ public final class RustSqlJdbcTest {
             check(false, "JAVA2-06 empty ca_pem must fail");
         } catch (SQLException ignored) {}
 
+        // Multi-host failover DSN parsing (IPv4 + default port + IPv6)
+        WireProtocol.DsnConfig mhCfg = WireProtocol.parseDsn(
+                "jdbc:rustsql://alice:pw123@10.0.0.1:6330,10.0.0.2,[::1]:6332/analytics?timeout_ms=3000", null);
+        check(mhCfg.endpoints.size() == 3, "expected 3 multi-host endpoints, got " + mhCfg.endpoints.size());
+        check("10.0.0.1".equals(mhCfg.endpoints.get(0).host) && mhCfg.endpoints.get(0).port == 6330, "mh ep0 mismatch");
+        check("10.0.0.2".equals(mhCfg.endpoints.get(1).host) && mhCfg.endpoints.get(1).port == 6330, "mh ep1 mismatch");
+        check("::1".equals(mhCfg.endpoints.get(2).host) && mhCfg.endpoints.get(2).port == 6332, "mh ep2 mismatch");
+        check("alice".equals(mhCfg.username) && "pw123".equals(mhCfg.password) && "analytics".equals(mhCfg.database), "mh creds mismatch");
+        try {
+            WireProtocol.parseDsn("jdbc:rustsql://alice:topsecret@10.0.0.1:6330,,10.0.0.2:6330/default", null);
+            check(false, "empty multi-host endpoint must fail");
+        } catch (SQLException e) {
+            check(!e.getMessage().contains("topsecret"), "multi-host DSN error must redact password");
+        }
+
         String dsn = System.getenv("RUSTSQL_TEST_DSN");
         if (dsn == null || dsn.isEmpty()) {
             System.out.println("RUSTSQL_TEST_DSN not set, skipping Java JDBC live tests.");

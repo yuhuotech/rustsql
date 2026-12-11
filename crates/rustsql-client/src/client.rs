@@ -1,6 +1,6 @@
 use crate::row::{FromSqlValue, Row};
 use crate::transport::{
-    ClientStream, build_tls_config_from_ca_pem, connect_stream, map_server_error,
+    ClientStream, build_tls_config_from_ca_pem, connect_endpoint, map_server_error,
 };
 use crate::tx::{Transaction, escape_ident};
 use rustls::ClientConfig;
@@ -74,7 +74,38 @@ impl Client {
         tls_config: Option<Arc<ClientConfig>>,
     ) -> Result<Self> {
         let timeout = Duration::from_millis(dsn.timeout_ms.max(100));
-        let mut stream = connect_stream(&dsn, tls_config, timeout).await?;
+        let endpoints = dsn.effective_endpoints();
+        let mut last_err: Option<RustSqlError> = None;
+
+        for ep in &endpoints {
+            match Self::connect_single_endpoint(ep, &dsn, tls_config.clone(), timeout).await {
+                Ok(client) => return Ok(client),
+                Err(e) => {
+                    // Fail fast on deterministic credential/config/permission/database errors;
+                    // fail over to the next endpoint on network/timeout/cluster unavailability.
+                    if matches!(
+                        e,
+                        RustSqlError::Auth(_)
+                            | RustSqlError::Permission(_)
+                            | RustSqlError::Config(_)
+                            | RustSqlError::DatabaseNotFound(_)
+                    ) {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| RustSqlError::Config("DSN has no endpoints".to_string())))
+    }
+
+    async fn connect_single_endpoint(
+        endpoint: &rustsql_proto::DsnEndpoint,
+        dsn: &Dsn,
+        tls_config: Option<Arc<ClientConfig>>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let mut stream = connect_endpoint(endpoint, dsn, tls_config, timeout).await?;
 
         // 1-4. Handshake within timeout (capped frame length, no Zstd before AuthOk)
         let (session_id, database, server_caps) = tokio::time::timeout(timeout, async {
@@ -143,7 +174,7 @@ impl Client {
         let allow_zstd = (server_caps & CAP_ZSTD) != 0;
         Ok(Self {
             stream,
-            dsn,
+            dsn: dsn.clone(),
             session_id,
             database,
             allow_zstd,

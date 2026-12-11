@@ -13,7 +13,7 @@ use bytes::{BufMut, BytesMut};
 use rustsql_common::{
     ColumnMeta, EngineHint, QueryParams, QueryResult, Result, RustSqlError, UserConfig,
 };
-use rustsql_engine::DatabaseManager;
+use rustsql_engine::QueryBackend;
 use rustsql_engine::manager::sanitize_db_name;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ struct PreparedStmt {
 }
 
 pub(super) struct MysqlSession {
-    mgr: Arc<DatabaseManager>,
+    backend: Arc<dyn QueryBackend>,
     user: UserConfig,
     current_db: String,
     session_id: u64,
@@ -49,14 +49,14 @@ pub(super) struct MysqlSession {
 
 impl MysqlSession {
     pub(super) fn new(
-        mgr: Arc<DatabaseManager>,
+        backend: Arc<dyn QueryBackend>,
         user: UserConfig,
         current_db: String,
         session_id: u64,
         deprecate_eof: bool,
     ) -> Self {
         Self {
-            mgr,
+            backend,
             user,
             current_db,
             session_id,
@@ -89,7 +89,7 @@ impl MysqlSession {
             }
             let cmd = pkt[0];
             let payload = &pkt[1..];
-            let cur_status = status_flags_for(&self.mgr, &self.current_db, self.session_id);
+            let cur_status = status_flags_for(&*self.backend, &self.current_db, self.session_id);
 
             match cmd {
                 COM_QUIT => break,
@@ -143,7 +143,7 @@ impl MysqlSession {
             ))
             .await?;
         } else if self.current_db != db_name
-            && self.mgr.is_session_in_tx(&self.current_db, self.session_id)
+            && self.backend.is_session_in_tx(&self.current_db, self.session_id)
         {
             ps.write_packet(&build_err_packet(
                 1192,
@@ -151,13 +151,13 @@ impl MysqlSession {
                 "Cannot switch database while a transaction is active; commit or rollback first",
             ))
             .await?;
-        } else if self.mgr.get_db(&db_name).is_ok() {
+        } else if self.backend.local_manager().get_db(&db_name).is_ok() {
             if self.current_db != db_name {
                 self.stmts.clear();
                 self.stmts_sql_bytes = 0;
             }
             self.current_db = db_name;
-            let new_status = status_flags_for(&self.mgr, &self.current_db, self.session_id);
+            let new_status = status_flags_for(&*self.backend, &self.current_db, self.session_id);
             ps.write_packet(&build_ok_packet(0, 0, new_status, 0))
                 .await?;
         } else {
@@ -184,7 +184,7 @@ impl MysqlSession {
             .trim()
             .to_string();
         let res = show_columns_for_table(
-            &self.mgr,
+            self.backend.local_manager(),
             &self.current_db,
             &self.user,
             &tbl,
@@ -239,7 +239,7 @@ impl MysqlSession {
                     self.stmts.clear();
                     self.stmts_sql_bytes = 0;
                 }
-                let st = status_flags_for(&self.mgr, &self.current_db, self.session_id);
+                let st = status_flags_for(&*self.backend, &self.current_db, self.session_id);
                 send_text_result(ps, &self.current_db, res, self.deprecate_eof, st).await?;
             }
             Err(e) => {
@@ -275,7 +275,12 @@ impl MysqlSession {
                 .await?;
             return ps.flush().await;
         }
-        match self.mgr.prepare_stmt_info(&self.current_db, &sql).await {
+        match self
+            .backend
+            .local_manager()
+            .prepare_stmt_info(&self.current_db, &sql)
+            .await
+        {
             Ok((param_count, col_metas)) => {
                 if param_count > u16::MAX as u32 || col_metas.len() > u16::MAX as usize {
                     ps.write_packet(&build_err_packet(
@@ -418,7 +423,7 @@ impl MysqlSession {
                             self.stmts.clear();
                             self.stmts_sql_bytes = 0;
                         }
-                        let st = status_flags_for(&self.mgr, &self.current_db, self.session_id);
+                        let st = status_flags_for(&*self.backend, &self.current_db, self.session_id);
                         send_binary_result(ps, &self.current_db, res, self.deprecate_eof, st)
                             .await?;
                     }
@@ -481,7 +486,7 @@ impl MysqlSession {
 
     async fn execute_mysql_sql(&mut self, sql: &str, params: QueryParams) -> Result<QueryResult> {
         match intercept_mysql_compat(
-            &self.mgr,
+            self.backend.local_manager(),
             &self.current_db,
             &self.user,
             self.session_id,
@@ -499,14 +504,16 @@ impl MysqlSession {
                     )));
                 }
                 if self.current_db != target
-                    && self.mgr.is_session_in_tx(&self.current_db, self.session_id)
+                    && self
+                        .backend
+                        .is_session_in_tx(&self.current_db, self.session_id)
                 {
                     return Err(RustSqlError::Protocol(
                         "cannot switch database while a transaction is active; commit or rollback first"
                             .to_string(),
                     ));
                 }
-                self.mgr.get_db(&target)?;
+                self.backend.local_manager().get_db(&target)?;
                 self.current_db = target;
                 Ok(QueryResult::Exec {
                     rows_affected: 0,
@@ -519,7 +526,7 @@ impl MysqlSession {
                 check_sql_permission(&self.user, &rewritten)?;
                 let start = Instant::now();
                 let res = self
-                    .mgr
+                    .backend
                     .execute(
                         &self.current_db,
                         self.session_id,
@@ -528,7 +535,7 @@ impl MysqlSession {
                         EngineHint::Auto,
                     )
                     .await?;
-                let slow_ms = self.mgr.config().server.slow_query_ms;
+                let slow_ms = self.backend.local_manager().config().server.slow_query_ms;
                 let elapsed_us = start.elapsed().as_micros() as u64;
                 if slow_ms > 0 && elapsed_us >= slow_ms.saturating_mul(1000) {
                     warn!(
@@ -678,14 +685,15 @@ mod tests {
         let _cleanup = Cleanup(dir_path.clone());
         let mut cfg = Config::default();
         cfg.server.data_dir = dir_path;
-        let mgr = DatabaseManager::open(cfg).unwrap();
+        let mgr = rustsql_engine::DatabaseManager::open(cfg).unwrap();
+        let backend: Arc<dyn QueryBackend> = rustsql_engine::StandaloneBackend::new(mgr);
         let user = UserConfig {
             username: "root".into(),
             password_hash: String::new(),
             role: UserRole::Admin,
             databases: vec!["*".into()],
         };
-        let mut sess = MysqlSession::new(mgr, user, "default".into(), 1, false);
+        let mut sess = MysqlSession::new(backend, user, "default".into(), 1, false);
         sess.stmts.insert(
             1,
             PreparedStmt {

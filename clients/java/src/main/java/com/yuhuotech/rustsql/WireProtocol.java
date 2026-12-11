@@ -55,9 +55,20 @@ final class WireProtocol implements AutoCloseable {
     static final byte MSG_DUMP_DB = 0x43;
     static final byte MSG_DUMP_CHUNK = 0x44;
 
+    static final class DsnEndpoint {
+        final String host;
+        final int port;
+
+        DsnEndpoint(String host, int port) {
+            this.host = host;
+            this.port = port;
+        }
+    }
+
     static final class DsnConfig {
         final String host;
         final int port;
+        final List<DsnEndpoint> endpoints;
         final String username;
         final String password;
         final String database;
@@ -68,8 +79,15 @@ final class WireProtocol implements AutoCloseable {
 
         DsnConfig(String host, int port, String username, String password, String database,
                   int timeoutMs, byte engineHint, String tlsMode, String caPemPath) {
+            this(host, port, java.util.Collections.singletonList(new DsnEndpoint(host, port)),
+                    username, password, database, timeoutMs, engineHint, tlsMode, caPemPath);
+        }
+
+        DsnConfig(String host, int port, List<DsnEndpoint> endpoints, String username, String password,
+                  String database, int timeoutMs, byte engineHint, String tlsMode, String caPemPath) {
             this.host = host;
             this.port = port;
+            this.endpoints = endpoints;
             this.username = username;
             this.password = password;
             this.database = database;
@@ -190,14 +208,13 @@ final class WireProtocol implements AutoCloseable {
     }
 
     static WireProtocol connect(DsnConfig cfg, SSLContext customSslContext) throws SQLException {
-        Socket sock = null;
-        try {
-            boolean useTls = customSslContext != null || !"off".equals(cfg.tlsMode);
-            boolean preferFallback = customSslContext == null && "prefer".equals(cfg.tlsMode);
+        boolean useTls = customSslContext != null || !"off".equals(cfg.tlsMode);
+        boolean preferFallback = customSslContext == null && "prefer".equals(cfg.tlsMode);
 
-            // Build/validate SSLContext & CA PEM up front so invalid CA configuration always fails fast.
-            SSLContext sslCtx = null;
-            if (useTls) {
+        // Build/validate SSLContext & CA PEM up front so invalid CA configuration always fails fast.
+        SSLContext sslCtx = null;
+        if (useTls) {
+            try {
                 sslCtx = customSslContext;
                 if (sslCtx == null) {
                     if ("insecure".equals(cfg.tlsMode)) {
@@ -208,46 +225,71 @@ final class WireProtocol implements AutoCloseable {
                         sslCtx = SSLContext.getDefault();
                     }
                 }
+            } catch (SQLException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new SQLNonTransientConnectionException("RustSQL TLS setup failed: " + e.getMessage(), "08001", e);
             }
-
-            Socket rawSock = new Socket();
-            rawSock.connect(new InetSocketAddress(cfg.host, cfg.port), cfg.timeoutMs);
-            rawSock.setTcpNoDelay(true);
-            rawSock.setSoTimeout(cfg.timeoutMs);
-            sock = rawSock;
-
-            if (useTls) {
-                try {
-                    SSLSocketFactory factory = sslCtx.getSocketFactory();
-                    SSLSocket tlsSock = (SSLSocket) factory.createSocket(rawSock, cfg.host, cfg.port, true);
-                    tlsSock.setSoTimeout(cfg.timeoutMs);
-                    boolean verifyHost = customSslContext != null || !"insecure".equals(cfg.tlsMode);
-                    WireCodec.configureTlsSocket(tlsSock, verifyHost);
-                    tlsSock.startHandshake();
-                    sock = tlsSock;
-                } catch (Exception tlsErr) {
-                    if (!preferFallback
-                            || tlsErr instanceof java.net.SocketTimeoutException
-                            || isTlsCertVerifyFailure(tlsErr)) {
-                        throw tlsErr;
-                    }
-                    closeQuietly(sock);
-                    Socket plainSock = new Socket();
-                    plainSock.connect(new InetSocketAddress(cfg.host, cfg.port), cfg.timeoutMs);
-                    plainSock.setTcpNoDelay(true);
-                    plainSock.setSoTimeout(cfg.timeoutMs);
-                    sock = plainSock;
-                }
-            }
-
-            return new WireProtocol(sock, cfg);
-        } catch (SQLException e) {
-            closeQuietly(sock);
-            throw e;
-        } catch (Exception e) {
-            closeQuietly(sock);
-            throw new SQLNonTransientConnectionException("RustSQL connect failed: " + e.getMessage(), "08001", e);
         }
+
+        List<DsnEndpoint> targets = (cfg.endpoints != null && !cfg.endpoints.isEmpty())
+                ? cfg.endpoints
+                : java.util.Collections.singletonList(new DsnEndpoint(cfg.host, cfg.port));
+
+        SQLException lastSqlErr = null;
+        for (DsnEndpoint ep : targets) {
+            Socket sock = null;
+            try {
+                Socket rawSock = new Socket();
+                rawSock.connect(new InetSocketAddress(ep.host, ep.port), cfg.timeoutMs);
+                rawSock.setTcpNoDelay(true);
+                rawSock.setSoTimeout(cfg.timeoutMs);
+                sock = rawSock;
+
+                if (useTls) {
+                    try {
+                        SSLSocketFactory factory = sslCtx.getSocketFactory();
+                        SSLSocket tlsSock = (SSLSocket) factory.createSocket(rawSock, ep.host, ep.port, true);
+                        tlsSock.setSoTimeout(cfg.timeoutMs);
+                        boolean verifyHost = customSslContext != null || !"insecure".equals(cfg.tlsMode);
+                        WireCodec.configureTlsSocket(tlsSock, verifyHost);
+                        tlsSock.startHandshake();
+                        sock = tlsSock;
+                    } catch (Exception tlsErr) {
+                        if (!preferFallback
+                                || tlsErr instanceof java.net.SocketTimeoutException
+                                || isTlsCertVerifyFailure(tlsErr)) {
+                            throw tlsErr;
+                        }
+                        closeQuietly(sock);
+                        Socket plainSock = new Socket();
+                        plainSock.connect(new InetSocketAddress(ep.host, ep.port), cfg.timeoutMs);
+                        plainSock.setTcpNoDelay(true);
+                        plainSock.setSoTimeout(cfg.timeoutMs);
+                        sock = plainSock;
+                    }
+                }
+
+                return new WireProtocol(sock, cfg);
+            } catch (SQLException e) {
+                closeQuietly(sock);
+                int ec = e.getErrorCode();
+                if (ec == 1004 || ec == 1005 || ec == 1006 || ec == 1007) {
+                    throw e;
+                }
+                lastSqlErr = e;
+            } catch (Exception e) {
+                closeQuietly(sock);
+                if (isTlsCertVerifyFailure(e)) {
+                    throw new SQLNonTransientConnectionException("RustSQL TLS verification failed: " + e.getMessage(), "08001", e);
+                }
+                lastSqlErr = new SQLNonTransientConnectionException("RustSQL connect failed: " + e.getMessage(), "08001", e);
+            }
+        }
+        if (lastSqlErr != null) {
+            throw lastSqlErr;
+        }
+        throw new SQLNonTransientConnectionException("No endpoints configured in RustSQL URL", "08001");
     }
 
     private WireProtocol(Socket sock, DsnConfig cfg) throws SQLException, IOException {

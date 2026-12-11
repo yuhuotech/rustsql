@@ -14,7 +14,7 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 
 impl WriterRuntime<'_> {
-    fn persist_meta_for_changes(&mut self, changes: &[RowChange], seq: u64) -> Result<()> {
+    pub(super) fn persist_meta_for_changes(&mut self, changes: &[RowChange], seq: u64) -> Result<()> {
         let before = self.conn.total_changes();
         let res = persist_committed_seq(self.conn, changes, seq);
         self.meta_changes = self
@@ -23,7 +23,7 @@ impl WriterRuntime<'_> {
         res
     }
 
-    fn persist_meta_for_tables(&mut self, tables: &[String], seq: u64) -> Result<()> {
+    pub(super) fn persist_meta_for_tables(&mut self, tables: &[String], seq: u64) -> Result<()> {
         let before = self.conn.total_changes();
         let res = persist_committed_seq_tables(self.conn, tables, seq);
         self.meta_changes = self
@@ -280,7 +280,7 @@ impl WriterRuntime<'_> {
 
     /// Execute a single DML inside an already-opened `BEGIN IMMEDIATE` transaction so row writes
     /// and `_rustsql_meta` commit atomically.
-    fn execute_wrapped_atomic_dml(
+    pub(super) fn execute_wrapped_atomic_dml(
         &mut self,
         sql: &str,
         params: &QueryParams,
@@ -486,7 +486,7 @@ impl WriterRuntime<'_> {
         let _ = reply.send(res);
     }
 
-    fn sync_schema_if_changed(&mut self) -> bool {
+    pub(super) fn sync_schema_if_changed(&mut self) -> bool {
         if let Ok(ver) = get_schema_version(self.conn)
             && ver != self.last_schema_ver
         {
@@ -576,7 +576,7 @@ fn lex_sql_tokens(sql: &str) -> Vec<String> {
     tokens
 }
 
-fn record_ddl_table_targets(sql: &str, targets: &mut HashSet<String>) {
+pub(super) fn record_ddl_table_targets(sql: &str, targets: &mut HashSet<String>) {
     for part in split_sql_statements(sql) {
         let toks = lex_sql_tokens(part);
         if toks.len() < 3 {
@@ -669,7 +669,7 @@ fn is_top_level_release_sql(sql: &str, marks: &[(String, usize)]) -> bool {
     marks.first().is_some_and(|(n, _)| n == name)
 }
 
-fn update_savepoint_marks(
+pub(super) fn update_savepoint_marks(
     sql: &str,
     pre_exec_mark: usize,
     staged: &Arc<Mutex<Vec<RowChange>>>,

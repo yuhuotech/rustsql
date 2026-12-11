@@ -51,6 +51,7 @@ MSG_DUMP_CHUNK = 0x44
 class _ParsedDsn:
     host: str
     port: int
+    endpoints: Tuple[Tuple[str, int], ...]
     username: str
     password: str
     database: str
@@ -62,8 +63,76 @@ class _ParsedDsn:
     ca_pem: Optional[str]
 
 
+def _parse_single_endpoint(ep: str) -> Tuple[str, int]:
+    if ep.startswith("["):
+        rbr = ep.find("]")
+        if rbr < 0:
+            raise ProgrammingError(f"Unclosed IPv6 bracket in RustSQL DSN endpoint: {ep!r}")
+        h = ep[1:rbr]
+        if not h:
+            raise ProgrammingError("Missing IPv6 host in RustSQL DSN")
+        rem = ep[rbr + 1 :]
+        if not rem:
+            return h, 6330
+        if not rem.startswith(":"):
+            raise ProgrammingError(f"Invalid IPv6 endpoint in RustSQL DSN: {ep!r}")
+        p_str = rem[1:]
+        try:
+            p = int(p_str)
+        except ValueError as exc:
+            raise ProgrammingError(f"Invalid port in RustSQL DSN: {p_str!r}") from exc
+        if not (1 <= p <= 65535):
+            raise ProgrammingError(f"Invalid port in RustSQL DSN: {p}")
+        return h, p
+    if ":" in ep:
+        h, p_str = ep.rsplit(":", 1)
+        if not h or ":" in h:
+            raise ProgrammingError(f"Invalid host endpoint in RustSQL DSN: {ep!r}")
+        try:
+            p = int(p_str)
+        except ValueError as exc:
+            raise ProgrammingError(f"Invalid port in RustSQL DSN: {p_str!r}") from exc
+        if not (1 <= p <= 65535):
+            raise ProgrammingError(f"Invalid port in RustSQL DSN: {p}")
+        return h, p
+    return ep, 6330
+
+
+def _split_multi_host_dsn(dsn: str) -> Tuple[str, Tuple[Tuple[str, int], ...]]:
+    if not dsn.lower().startswith("rustsql://"):
+        return dsn, ()
+    rest = dsn[10:]
+    auth_end = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if 0 <= idx < auth_end:
+            auth_end = idx
+    authority = rest[:auth_end]
+    suffix = rest[auth_end:]
+    at = authority.rfind("@")
+    if at >= 0:
+        userinfo = authority[: at + 1]
+        hosts_part = authority[at + 1 :]
+    else:
+        userinfo = ""
+        hosts_part = authority
+    if "," not in hosts_part:
+        return dsn, ()
+    endpoints = []
+    first_raw = ""
+    for raw_ep in hosts_part.split(","):
+        ep = raw_ep.strip()
+        if not ep:
+            raise ProgrammingError("Empty host entry in multi-host RustSQL DSN")
+        endpoints.append(_parse_single_endpoint(ep))
+        if not first_raw:
+            first_raw = ep
+    return f"rustsql://{userinfo}{first_raw}{suffix}", tuple(endpoints)
+
+
 def _parse_dsn(dsn: str, default_timeout: float) -> _ParsedDsn:
-    u = urlparse(dsn)
+    normalized, multi_endpoints = _split_multi_host_dsn(dsn)
+    u = urlparse(normalized)
     if u.scheme.lower() != "rustsql":
         raise ProgrammingError(f"Unsupported DSN scheme: {u.scheme!r}")
     if not u.hostname:
@@ -138,9 +207,11 @@ def _parse_dsn(dsn: str, default_timeout: float) -> _ParsedDsn:
         if not tls_explicit:
             use_tls = True
 
+    endpoints = multi_endpoints if multi_endpoints else ((host, port),)
     return _ParsedDsn(
         host=host,
         port=port,
+        endpoints=endpoints,
         username=username,
         password=password,
         database=database,

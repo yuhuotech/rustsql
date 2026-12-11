@@ -65,9 +65,18 @@ typedef struct {
     char *decl_type;
 } rs_col_def;
 
+#define RS_MAX_DSN_ENDPOINTS 16
+
 typedef struct {
     char host[256];
     char port[16];
+} rs_dsn_endpoint;
+
+typedef struct {
+    char host[256];
+    char port[16];
+    rs_dsn_endpoint endpoints[RS_MAX_DSN_ENDPOINTS];
+    size_t endpoint_count;
     char user[128];
     char pass[256];
     char db[128];

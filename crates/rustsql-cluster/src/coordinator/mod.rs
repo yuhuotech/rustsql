@@ -1,0 +1,583 @@
+mod forward;
+mod leader;
+
+use crate::log_store::SqliteLogStore;
+use crate::network::ClusterNetworkFactory;
+use crate::rpc::{
+    ClusterForwardHandler, ClusterRpcClient, ClusterRpcRequest, ForwardExecReply, ReadIndexReply,
+    resolve_node_addr, spawn_cluster_rpc_server,
+};
+use crate::state_machine::RustSqlStateMachine;
+use crate::types::{ClusterNodeMeta, RustSqlRaft};
+use async_trait::async_trait;
+use openraft::async_runtime::WatchReceiver;
+use openraft::errors::RaftError;
+use openraft::{ReadPolicy, SnapshotPolicy};
+use parking_lot::Mutex;
+use rustsql_common::{
+    ClusterConfig, ClusterRole, ColumnMeta, Config, EngineHint, EngineKind, QueryParams,
+    QueryResult, Result, RustSqlError, SqlValue,
+};
+use rustsql_engine::router::{
+    AdminCommand, RouteDecision, parse_cluster_admin_sql, parse_db_admin_sql, route_sql,
+};
+use rustsql_engine::{DatabaseManager, QueryBackend};
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{RwLock as AsyncRwLock, watch};
+use tracing::info;
+
+pub(super) struct ActiveLeaderTx {
+    pub(super) db: String,
+    pub(super) steps: Vec<rustsql_engine::DeterministicSqlItem>,
+    pub(super) has_mutations: bool,
+    pub(super) started_by_begin: bool,
+    pub(super) savepoint_names: Vec<String>,
+    pub(super) _gate_guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+pub(super) struct ForwardedTxInfo {
+    pub(super) leader_addr: String,
+}
+
+/// OpenRaft-backed cluster coordinator implementing `QueryBackend`.
+/// Manages Raft lifecycle, transparent follower-to-leader write forwarding,
+/// interactive explicit transactions, read consistency (`session`/`local`/`linearizable`),
+/// and 2+1 voting-only node leadership handoff.
+pub struct ClusterCoordinator {
+    pub(super) mgr: Arc<DatabaseManager>,
+    pub(super) cfg: ClusterConfig,
+    pub(super) raft: RustSqlRaft,
+    pub(super) rpc_client: ClusterRpcClient,
+    cluster_addr: SocketAddr,
+    pub(super) static_peers: Vec<(u64, ClusterNodeMeta)>,
+    pub(super) db_tx_gates: Mutex<HashMap<String, Arc<AsyncRwLock<()>>>>,
+    pub(super) leader_txs: Mutex<HashMap<u64, ActiveLeaderTx>>,
+    pub(super) forwarded_txs: Mutex<HashMap<u64, ForwardedTxInfo>>,
+    pub(super) session_write_lsn: Mutex<HashMap<u64, u64>>,
+    shutdown_tx: watch::Sender<bool>,
+    bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl ClusterCoordinator {
+    /// Start an OpenRaft cluster node wrapping `mgr` according to `full_cfg.cluster`.
+    pub async fn start(mgr: Arc<DatabaseManager>, full_cfg: &Config) -> Result<Arc<Self>> {
+        let cfg = full_cfg.cluster.clone();
+        cfg.validate()?;
+
+        let cluster_dir = full_cfg.server.data_dir.join(".cluster");
+        std::fs::create_dir_all(&cluster_dir)?;
+
+        let log_store = SqliteLogStore::open(cluster_dir.join("raft_log.db"))?;
+        let state_machine = RustSqlStateMachine::open(Arc::clone(&mgr), cluster_dir.clone())?;
+        let snapshots_dir = state_machine.snapshots_dir().to_path_buf();
+
+        let (min_e, max_e) = cfg.effective_election_timeouts_ms();
+        let raft_cfg = openraft::Config {
+            cluster_name: "rustsql-cluster".to_string(),
+            heartbeat_interval: cfg.heartbeat_interval_ms,
+            election_timeout_min: min_e,
+            election_timeout_max: max_e,
+            snapshot_policy: SnapshotPolicy::LogsSinceLast(cfg.snapshot_logs_since_last.max(10)),
+            max_in_snapshot_log_to_keep: cfg.max_in_snapshot_log_to_keep,
+            enable_elect: true,
+            enable_heartbeat: true,
+            ..Default::default()
+        };
+        let raft_cfg = Arc::new(
+            raft_cfg
+                .validate()
+                .map_err(|e| RustSqlError::Config(format!("invalid OpenRaft config: {e}")))?,
+        );
+
+        let network = ClusterNetworkFactory::new(cfg.node_id, cfg.auth_secret.clone());
+        let raft = openraft::Raft::build(cfg.node_id, raft_cfg, network, log_store, state_machine)
+            .await
+            .map_err(|e| RustSqlError::Cluster(format!("failed to build OpenRaft node: {e}")))?;
+
+        let static_peers: Vec<(u64, ClusterNodeMeta)> = cfg
+            .peers
+            .iter()
+            .map(|p| (p.id, ClusterNodeMeta::new(p.addr.clone(), p.role)))
+            .collect();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let listener = tokio::net::TcpListener::bind(&cfg.listen)
+            .await
+            .map_err(|e| {
+                RustSqlError::Io(format!(
+                    "failed to bind cluster RPC listener {}: {e}",
+                    cfg.listen
+                ))
+            })?;
+        let bound_addr = listener.local_addr()?;
+
+        let coord = Arc::new(Self {
+            mgr,
+            cfg: cfg.clone(),
+            raft: raft.clone(),
+            rpc_client: ClusterRpcClient::new(cfg.auth_secret.clone()),
+            cluster_addr: bound_addr,
+            static_peers,
+            db_tx_gates: Mutex::new(HashMap::new()),
+            leader_txs: Mutex::new(HashMap::new()),
+            forwarded_txs: Mutex::new(HashMap::new()),
+            session_write_lsn: Mutex::new(HashMap::new()),
+            shutdown_tx,
+            bg_tasks: Mutex::new(Vec::new()),
+        });
+
+        let rpc_handle = spawn_cluster_rpc_server(
+            listener,
+            cfg.auth_secret.clone(),
+            raft.clone(),
+            snapshots_dir,
+            Arc::clone(&coord) as Arc<dyn ClusterForwardHandler>,
+            shutdown_rx.clone(),
+        );
+        coord.bg_tasks.lock().push(rpc_handle);
+
+        raft.run();
+
+        // Leadership-loss watchdog: abort any local preview TX immediately upon step-down.
+        {
+            let c_watch = Arc::clone(&coord);
+            let mut stop_rx = shutdown_rx.clone();
+            let h = tokio::spawn(async move {
+                let mut metrics_rx = c_watch.raft.metrics();
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() { break; }
+                        }
+                        res = metrics_rx.changed() => {
+                            if res.is_err() { break; }
+                            let is_leader = metrics_rx.borrow_watched().current_leader
+                                == Some(c_watch.cfg.node_id);
+                            if !is_leader {
+                                c_watch.abort_all_leader_txs().await;
+                            }
+                        }
+                    }
+                }
+            });
+            coord.bg_tasks.lock().push(h);
+        }
+
+        // 2+1 voting-only node watchdog: yield leadership back to any caught-up healthy Data node.
+        if cfg.role == ClusterRole::Voter {
+            let c_voter = Arc::clone(&coord);
+            let mut stop_rx = shutdown_rx.clone();
+            let h = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(800));
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() { break; }
+                        }
+                        _ = ticker.tick() => {
+                            c_voter.maybe_yield_voter_leadership().await;
+                        }
+                    }
+                }
+            });
+            coord.bg_tasks.lock().push(h);
+        }
+
+        coord.maybe_bootstrap().await?;
+
+        info!(
+            node_id = cfg.node_id,
+            role = cfg.role.as_str(),
+            cluster_listen = %bound_addr,
+            advertise = %cfg.advertise_addr,
+            "RustSQL OpenRaft cluster node started"
+        );
+        Ok(coord)
+    }
+
+    pub fn cluster_addr(&self) -> SocketAddr {
+        self.cluster_addr
+    }
+
+    pub fn raft(&self) -> &RustSqlRaft {
+        &self.raft
+    }
+
+    pub fn node_id(&self) -> u64 {
+        self.cfg.node_id
+    }
+
+    pub fn role(&self) -> ClusterRole {
+        self.cfg.role
+    }
+
+    pub(super) fn make_global_session_id(&self, local_sid: u64) -> u64 {
+        ((self.cfg.node_id & 0xFFFF) << 48) | (local_sid & 0x0000_FFFF_FFFF_FFFF)
+    }
+
+    pub(super) fn db_gate(&self, db: &str) -> Arc<AsyncRwLock<()>> {
+        let key = db.to_ascii_lowercase();
+        let mut guard = self.db_tx_gates.lock();
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(AsyncRwLock::new(()))),
+        )
+    }
+
+    pub(super) fn is_local_leader(&self) -> bool {
+        self.raft.metrics().borrow_watched().current_leader == Some(self.cfg.node_id)
+    }
+
+    pub(super) fn current_leader_info(&self) -> Option<(u64, String)> {
+        let m = self.raft.metrics().borrow_watched().clone();
+        let leader_id = m.current_leader?;
+        let addr = resolve_node_addr(&m, leader_id, &self.static_peers)?;
+        Some((leader_id, addr))
+    }
+
+    pub(super) fn record_session_lsn(&self, local_sid: u64, log_index: u64) {
+        let mut guard = self.session_write_lsn.lock();
+        guard
+            .entry(local_sid)
+            .and_modify(|v| *v = (*v).max(log_index))
+            .or_insert(log_index);
+    }
+
+    async fn maybe_bootstrap(&self) -> Result<()> {
+        let initialized = self
+            .raft
+            .is_initialized()
+            .await
+            .map_err(|e| RustSqlError::Cluster(format!("is_initialized failed: {e}")))?;
+        if initialized {
+            return Ok(());
+        }
+
+        let mut members: BTreeMap<u64, ClusterNodeMeta> = BTreeMap::new();
+        for (id, meta) in &self.static_peers {
+            members.insert(*id, meta.clone());
+        }
+        members
+            .entry(self.cfg.node_id)
+            .or_insert_with(|| ClusterNodeMeta::new(self.cfg.advertise_addr.clone(), self.cfg.role));
+
+        let min_id = members.keys().copied().min().unwrap_or(self.cfg.node_id);
+        let should_bootstrap = self.cfg.bootstrap || self.cfg.node_id == min_id;
+        if should_bootstrap {
+            match self.raft.initialize(members).await {
+                Ok(()) => {
+                    info!(
+                        node_id = self.cfg.node_id,
+                        "bootstrapped fresh OpenRaft cluster membership"
+                    );
+                }
+                Err(RaftError::APIError(openraft::errors::InitializeError::NotAllowed(_))) => {}
+                Err(e) => {
+                    return Err(RustSqlError::Cluster(format!(
+                        "cluster bootstrap initialize failed: {e}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn maybe_yield_voter_leadership(&self) {
+        let m = self.raft.metrics().borrow_watched().clone();
+        if m.current_leader != Some(self.cfg.node_id) {
+            return;
+        }
+        let my_last = m.last_log_index.unwrap_or(0);
+        let Some(repl) = &m.replication else {
+            return;
+        };
+        for (peer_id, node_meta) in m.membership_config.membership().nodes() {
+            if *peer_id == self.cfg.node_id || node_meta.role != ClusterRole::Data {
+                continue;
+            }
+            if !m
+                .membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == *peer_id)
+            {
+                continue;
+            }
+            let peer_matched = repl
+                .get(peer_id)
+                .and_then(|opt| *opt)
+                .map(|id| id.index)
+                .unwrap_or(0);
+            if peer_matched.saturating_add(16) >= my_last {
+                info!(
+                    voter_id = self.cfg.node_id,
+                    target_data_node = *peer_id,
+                    "voter node transferring leadership back to healthy data node"
+                );
+                let _ = self.raft.trigger().transfer_leader(*peer_id).await;
+                return;
+            }
+        }
+    }
+
+    async fn abort_all_leader_txs(&self) {
+        let drained: Vec<(u64, ActiveLeaderTx)> = {
+            let mut guard = self.leader_txs.lock();
+            guard.drain().collect()
+        };
+        for (sid, tx) in drained {
+            if let Ok(db) = self.mgr.get_db(&tx.db) {
+                let _ = db.writer.force_rollback_tx(sid).await;
+            }
+        }
+    }
+
+    fn build_cluster_status_result(&self, start: Instant) -> QueryResult {
+        let m = self.raft.metrics().borrow_watched().clone();
+        let leader_addr = m
+            .current_leader
+            .and_then(|id| resolve_node_addr(&m, id, &self.static_peers))
+            .unwrap_or_default();
+        let voters: Vec<String> = m
+            .membership_config
+            .membership()
+            .voter_ids()
+            .map(|id| match m.membership_config.membership().get_node(&id) {
+                Some(n) => format!("{id}:{}({})", n.addr, n.role.as_str()),
+                None => id.to_string(),
+            })
+            .collect();
+        let last_log = m.last_log_index.unwrap_or(0);
+        let last_applied = m.last_applied.map(|id| id.index).unwrap_or(0);
+        let rows = vec![
+            vec![
+                SqlValue::Text("mode".into()),
+                SqlValue::Text("cluster".into()),
+            ],
+            vec![
+                SqlValue::Text("node_id".into()),
+                SqlValue::Integer(self.cfg.node_id as i64),
+            ],
+            vec![
+                SqlValue::Text("role".into()),
+                SqlValue::Text(self.cfg.role.as_str().into()),
+            ],
+            vec![
+                SqlValue::Text("state".into()),
+                SqlValue::Text(format!("{:?}", m.state)),
+            ],
+            vec![
+                SqlValue::Text("current_term".into()),
+                SqlValue::Integer(m.current_term as i64),
+            ],
+            vec![
+                SqlValue::Text("current_leader".into()),
+                match m.current_leader {
+                    Some(id) => SqlValue::Integer(id as i64),
+                    None => SqlValue::Null,
+                },
+            ],
+            vec![
+                SqlValue::Text("leader_addr".into()),
+                SqlValue::Text(leader_addr),
+            ],
+            vec![
+                SqlValue::Text("advertise_addr".into()),
+                SqlValue::Text(self.cfg.advertise_addr.clone()),
+            ],
+            vec![
+                SqlValue::Text("read_consistency".into()),
+                SqlValue::Text(self.cfg.read_consistency.as_str().into()),
+            ],
+            vec![
+                SqlValue::Text("last_log_index".into()),
+                SqlValue::Integer(last_log as i64),
+            ],
+            vec![
+                SqlValue::Text("last_applied_index".into()),
+                SqlValue::Integer(last_applied as i64),
+            ],
+            vec![
+                SqlValue::Text("apply_lag".into()),
+                SqlValue::Integer(last_log.saturating_sub(last_applied) as i64),
+            ],
+            vec![
+                SqlValue::Text("voters".into()),
+                SqlValue::Text(voters.join(", ")),
+            ],
+        ];
+        QueryResult::Rows {
+            columns: vec![
+                ColumnMeta::new("metric", "TEXT"),
+                ColumnMeta::new("value", "TEXT"),
+            ],
+            rows,
+            engine: EngineKind::Sqlite,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        }
+    }
+}
+
+#[async_trait]
+impl ClusterForwardHandler for ClusterCoordinator {
+    async fn handle_forward_exec(
+        &self,
+        db: String,
+        global_session_id: u64,
+        sql: String,
+        params: QueryParams,
+        hint: EngineHint,
+    ) -> ForwardExecReply {
+        self.execute_write_on_leader(&db, global_session_id, &sql, params, hint)
+            .await
+    }
+
+    async fn handle_forward_session_closed(&self, global_session_id: u64) {
+        let removed = self.leader_txs.lock().remove(&global_session_id);
+        if let Some(tx) = removed
+            && let Ok(db) = self.mgr.get_db(&tx.db)
+        {
+            let _ = db.writer.force_rollback_tx(global_session_id).await;
+        }
+    }
+
+    async fn handle_read_index(&self) -> ReadIndexReply {
+        match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
+            Ok(read_log_id) => ReadIndexReply {
+                read_index: read_log_id.log_id().index,
+                forward_to_leader: None,
+                error: None,
+            },
+            Err(e) => ReadIndexReply {
+                read_index: 0,
+                forward_to_leader: self.current_leader_info(),
+                error: Some(format!("ReadIndex failed on node {}: {e}", self.cfg.node_id)),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl QueryBackend for ClusterCoordinator {
+    fn local_manager(&self) -> &Arc<DatabaseManager> {
+        &self.mgr
+    }
+
+    async fn execute(
+        &self,
+        db_name: &str,
+        session_id: u64,
+        sql: &str,
+        params: QueryParams,
+        hint: EngineHint,
+    ) -> Result<QueryResult> {
+        let start = Instant::now();
+
+        if let Ok(db) = self.mgr.get_db(db_name)
+            && matches!(
+                route_sql(sql, &params, hint, false, &db.columnar, 0),
+                RouteDecision::Admin(AdminCommand::ShowRustSqlCluster)
+            )
+        {
+            return Ok(self.build_cluster_status_result(start));
+        }
+
+        if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
+            return self
+                .dispatch_write(db_name, session_id, sql, params, hint)
+                .await;
+        }
+
+        let global_sid = self.make_global_session_id(session_id);
+        if self.leader_txs.lock().contains_key(&global_sid) {
+            let reply = self
+                .execute_write_on_leader(db_name, global_sid, sql, params, hint)
+                .await;
+            if reply.committed_log_index > 0 {
+                self.record_session_lsn(session_id, reply.committed_log_index);
+            }
+            return reply.result;
+        }
+        if self.forwarded_txs.lock().contains_key(&session_id) {
+            return self
+                .forward_write_to_leader(db_name, session_id, sql, params, hint)
+                .await;
+        }
+
+        let db = self.mgr.get_db(db_name)?;
+        let decision = route_sql(
+            sql,
+            &params,
+            hint,
+            false,
+            &db.columnar,
+            db.olap.min_rows_for_olap(),
+        );
+        match decision {
+            RouteDecision::SqliteReader
+            | RouteDecision::Olap { .. }
+            | RouteDecision::Admin(AdminCommand::ShowRustSqlStatus)
+            | RouteDecision::Admin(AdminCommand::ShowRustSqlTables) => {
+                self.ensure_read_consistency(session_id, sql).await?;
+                self.mgr.execute(db_name, session_id, sql, params, hint).await
+            }
+            RouteDecision::Admin(AdminCommand::ShowRustSqlCluster) => {
+                Ok(self.build_cluster_status_result(start))
+            }
+            RouteDecision::Admin(AdminCommand::OptimizeTable(_)) => {
+                self.mgr.execute(db_name, session_id, sql, params, hint).await
+            }
+            RouteDecision::Writer => {
+                self.dispatch_write(db_name, session_id, sql, params, hint)
+                    .await
+            }
+        }
+    }
+
+    fn is_session_in_tx(&self, _db_name: &str, session_id: u64) -> bool {
+        let global_sid = self.make_global_session_id(session_id);
+        self.leader_txs.lock().contains_key(&global_sid)
+            || self.forwarded_txs.lock().contains_key(&session_id)
+    }
+
+    fn session_closed(&self, session_id: u64) {
+        self.session_write_lsn.lock().remove(&session_id);
+        let global_sid = self.make_global_session_id(session_id);
+
+        if let Some(tx) = self.leader_txs.lock().remove(&global_sid)
+            && let Ok(db) = self.mgr.get_db(&tx.db)
+        {
+            db.writer.session_closed(global_sid);
+        }
+
+        if let Some(fwd) = self.forwarded_txs.lock().remove(&session_id) {
+            let client = self.rpc_client.clone();
+            tokio::spawn(async move {
+                let _ = client
+                    .call(
+                        &fwd.leader_addr,
+                        &ClusterRpcRequest::ForwardSessionClosed {
+                            global_session_id: global_sid,
+                        },
+                        Duration::from_secs(3),
+                    )
+                    .await;
+            });
+        }
+    }
+
+    async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.abort_all_leader_txs().await;
+        let _ = self.raft.shutdown().await;
+        let tasks: Vec<tokio::task::JoinHandle<()>> = self.bg_tasks.lock().drain(..).collect();
+        for h in tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+        self.mgr.shutdown().await;
+    }
+}

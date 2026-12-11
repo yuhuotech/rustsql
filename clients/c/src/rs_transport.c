@@ -94,6 +94,64 @@ static int rs_parse_dsn_query(const char *qmark, const char *dsn_end, rs_dsn *d,
     return 1;
 }
 
+static int rs_parse_single_endpoint(const char *start, const char *end, rs_dsn_endpoint *ep,
+                                    char *errbuf, size_t errbuf_len) {
+    while (start < end && (*start == ' ' || *start == '\t')) start++;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    if (start >= end) {
+        rs_write_errbuf(errbuf, errbuf_len, "missing host in RustSQL DSN");
+        return 0;
+    }
+    snprintf(ep->port, sizeof(ep->port), "6330");
+    if (*start == '[') {
+        const char *rbr = memchr(start + 1, ']', (size_t)(end - start - 1));
+        if (!rbr) {
+            rs_write_errbuf(errbuf, errbuf_len, "unterminated IPv6 host in RustSQL DSN");
+            return 0;
+        }
+        size_t hlen = (size_t)(rbr - (start + 1));
+        if (hlen == 0 || hlen >= sizeof(ep->host)) {
+            rs_write_errbuf(errbuf, errbuf_len, "invalid IPv6 host length in RustSQL DSN");
+            return 0;
+        }
+        memcpy(ep->host, start + 1, hlen);
+        ep->host[hlen] = '\0';
+        const char *after = rbr + 1;
+        if (after < end) {
+            if (*after != ':') {
+                rs_write_errbuf(errbuf, errbuf_len, "unexpected characters after IPv6 host in RustSQL DSN");
+                return 0;
+            }
+            size_t plen = (size_t)(end - (after + 1));
+            if (!rs_validate_port(after + 1, plen) || plen >= sizeof(ep->port)) {
+                rs_write_errbuf(errbuf, errbuf_len, "invalid port in RustSQL DSN (must be 1..65535)");
+                return 0;
+            }
+            memcpy(ep->port, after + 1, plen);
+            ep->port[plen] = '\0';
+        }
+    } else {
+        const char *colon = memchr(start, ':', (size_t)(end - start));
+        size_t hlen = colon ? (size_t)(colon - start) : (size_t)(end - start);
+        if (hlen == 0 || hlen >= sizeof(ep->host)) {
+            rs_write_errbuf(errbuf, errbuf_len, "invalid host in RustSQL DSN");
+            return 0;
+        }
+        memcpy(ep->host, start, hlen);
+        ep->host[hlen] = '\0';
+        if (colon) {
+            size_t plen = (size_t)(end - colon - 1);
+            if (!rs_validate_port(colon + 1, plen) || plen >= sizeof(ep->port)) {
+                rs_write_errbuf(errbuf, errbuf_len, "invalid port in RustSQL DSN (must be 1..65535)");
+                return 0;
+            }
+            memcpy(ep->port, colon + 1, plen);
+            ep->port[plen] = '\0';
+        }
+    }
+    return 1;
+}
+
 static int rs_parse_dsn(const char *raw, rs_dsn *d, char *errbuf, size_t errbuf_len) {
     memset(d, 0, sizeof(*d));
     snprintf(d->port, sizeof(d->port), "6330");
@@ -144,52 +202,24 @@ static int rs_parse_dsn(const char *raw, rs_dsn *d, char *errbuf, size_t errbuf_
         rs_write_errbuf(errbuf, errbuf_len, "missing host in RustSQL DSN");
         return 0;
     }
-    if (*host_start == '[') {
-        const char *rbr = memchr(host_start + 1, ']', (size_t)(hostport_end - host_start - 1));
-        if (!rbr) {
-            rs_write_errbuf(errbuf, errbuf_len, "unterminated IPv6 host in RustSQL DSN");
+
+    const char *ep_cur = host_start;
+    while (1) {
+        const char *comma = memchr(ep_cur, ',', (size_t)(hostport_end - ep_cur));
+        const char *ep_end = comma ? comma : hostport_end;
+        if (d->endpoint_count >= RS_MAX_DSN_ENDPOINTS) {
+            rs_write_errbuf(errbuf, errbuf_len, "too many endpoints in RustSQL DSN (max 16)");
             return 0;
         }
-        size_t hlen = (size_t)(rbr - (host_start + 1));
-        if (hlen == 0 || hlen >= sizeof(d->host)) {
-            rs_write_errbuf(errbuf, errbuf_len, "invalid IPv6 host length in RustSQL DSN");
+        if (!rs_parse_single_endpoint(ep_cur, ep_end, &d->endpoints[d->endpoint_count], errbuf, errbuf_len)) {
             return 0;
         }
-        memcpy(d->host, host_start + 1, hlen);
-        d->host[hlen] = '\0';
-        const char *after = rbr + 1;
-        if (after < hostport_end) {
-            if (*after != ':') {
-                rs_write_errbuf(errbuf, errbuf_len, "unexpected characters after IPv6 host in RustSQL DSN");
-                return 0;
-            }
-            size_t plen = (size_t)(hostport_end - (after + 1));
-            if (!rs_validate_port(after + 1, plen) || plen >= sizeof(d->port)) {
-                rs_write_errbuf(errbuf, errbuf_len, "invalid port in RustSQL DSN (must be 1..65535)");
-                return 0;
-            }
-            memcpy(d->port, after + 1, plen);
-            d->port[plen] = '\0';
-        }
-    } else {
-        const char *colon = memchr(host_start, ':', (size_t)(hostport_end - host_start));
-        size_t hlen = colon ? (size_t)(colon - host_start) : (size_t)(hostport_end - host_start);
-        if (hlen == 0 || hlen >= sizeof(d->host)) {
-            rs_write_errbuf(errbuf, errbuf_len, "invalid host in RustSQL DSN");
-            return 0;
-        }
-        memcpy(d->host, host_start, hlen);
-        d->host[hlen] = '\0';
-        if (colon) {
-            size_t plen = (size_t)(hostport_end - colon - 1);
-            if (!rs_validate_port(colon + 1, plen) || plen >= sizeof(d->port)) {
-                rs_write_errbuf(errbuf, errbuf_len, "invalid port in RustSQL DSN (must be 1..65535)");
-                return 0;
-            }
-            memcpy(d->port, colon + 1, plen);
-            d->port[plen] = '\0';
-        }
+        d->endpoint_count++;
+        if (!comma) break;
+        ep_cur = comma + 1;
     }
+    snprintf(d->host, sizeof(d->host), "%s", d->endpoints[0].host);
+    snprintf(d->port, sizeof(d->port), "%s", d->endpoints[0].port);
 
     if (slash && slash + 1 < authority_end) {
         const char *db_start = slash + 1;
@@ -426,7 +456,7 @@ static void rs_reset_tls_state(rustsql_conn *c) {
 #endif
 }
 
-static int rs_auth_handshake(rustsql_conn *c, rs_dsn *d, char *errbuf, size_t errbuf_len) {
+static int rs_auth_handshake(rustsql_conn *c, const rs_dsn *d, char *errbuf, size_t errbuf_len) {
     /* 1. AuthHello (client_caps = 0 -> uncompressed pure stdlib) */
     rs_buf hello = {0};
     if (!rs_buf_u16(&hello, RS_PROTO_VERSION) ||
@@ -468,7 +498,6 @@ static int rs_auth_handshake(rustsql_conn *c, rs_dsn *d, char *errbuf, size_t er
     rs_sha256((const uint8_t *)d->pass, strlen(d->pass), key);
     rs_hmac_sha256(key, 32, nonce, 32, mac);
     rs_secure_zero(key, sizeof(key));
-    rs_secure_zero(d->pass, sizeof(d->pass));
     if (!rs_write_frame(c, RS_MSG_AUTH_RESPONSE, 0, mac, 32)) {
         rs_write_errbuf(errbuf, errbuf_len, c->errmsg[0] ? c->errmsg : "failed sending AuthResponse");
         rs_secure_zero(mac, sizeof(mac));
@@ -522,6 +551,68 @@ int rustsql_open_tls(const char *dsn_str, const char *ca_pem_path, int verify_pe
     return rustsql_open_tls_ex(dsn_str, ca_pem_path, verify_peer, out_conn, NULL, 0);
 }
 
+static int rs_open_single_endpoint(rs_dsn *d, const char *ca_pem_path, int verify_peer,
+                                   rustsql_conn **out_conn, char *errbuf, size_t errbuf_len,
+                                   int *out_fatal) {
+    *out_fatal = 0;
+    int fd = -1;
+    int rc = rs_tcp_connect(d, &fd, errbuf, errbuf_len);
+    if (rc != RUSTSQL_OK) {
+        return rc;
+    }
+
+    rustsql_conn *c = (rustsql_conn *)calloc(1, sizeof(rustsql_conn));
+    if (!c) {
+        close(fd);
+        rs_write_errbuf(errbuf, errbuf_len, "out of memory");
+        *out_fatal = 1;
+        return RUSTSQL_NOMEM;
+    }
+    c->fd = fd;
+    c->default_hint = d->engine_hint;
+    snprintf(c->last_engine, sizeof(c->last_engine), "SQLITE");
+
+    const char *effective_ca = (ca_pem_path && *ca_pem_path) ? ca_pem_path : (d->ca_pem[0] ? d->ca_pem : NULL);
+    int want_tls = (d->tls_mode != 0) || (ca_pem_path && *ca_pem_path) || (verify_peer >= 0);
+    int prefer_fallback = (d->tls_mode == 3) && !(ca_pem_path && *ca_pem_path) && (verify_peer < 0);
+    if (want_tls) {
+        int allow_fallback = 0;
+        rc = rs_tls_handshake(c, d, effective_ca, verify_peer, &allow_fallback, errbuf, errbuf_len);
+        if (rc != RUSTSQL_OK) {
+            if (prefer_fallback && allow_fallback) {
+                rs_reset_tls_state(c);
+                if (c->fd >= 0) {
+                    close(c->fd);
+                    c->fd = -1;
+                }
+                if (errbuf && errbuf_len > 0) errbuf[0] = '\0';
+                int plain_fd = -1;
+                rc = rs_tcp_connect(d, &plain_fd, errbuf, errbuf_len);
+                if (rc != RUSTSQL_OK) {
+                    rustsql_close(c);
+                    return rc;
+                }
+                c->fd = plain_fd;
+            } else {
+                if (!allow_fallback) *out_fatal = 1;
+                rustsql_close(c);
+                return rc;
+            }
+        }
+    }
+
+    rc = rs_auth_handshake(c, d, errbuf, errbuf_len);
+    if (rc != RUSTSQL_OK) {
+        /* Auth(1004), Permission(1005), DatabaseNotFound(1006), Config(1007) fail fast without failover. */
+        if (rc == 1004 || rc == 1005 || rc == 1006 || rc == 1007) *out_fatal = 1;
+        rustsql_close(c);
+        return rc;
+    }
+
+    *out_conn = c;
+    return RUSTSQL_OK;
+}
+
 int rustsql_open_tls_ex(const char *dsn_str, const char *ca_pem_path, int verify_peer,
                         rustsql_conn **out_conn, char *errbuf, size_t errbuf_len) {
     if (errbuf && errbuf_len > 0) errbuf[0] = '\0';
@@ -537,63 +628,22 @@ int rustsql_open_tls_ex(const char *dsn_str, const char *ca_pem_path, int verify
         return RUSTSQL_ERROR;
     }
 
-    int fd = -1;
-    int rc = rs_tcp_connect(&d, &fd, errbuf, errbuf_len);
-    if (rc != RUSTSQL_OK) {
-        rs_secure_zero(&d, sizeof(d));
-        return rc;
-    }
-
-    rustsql_conn *c = (rustsql_conn *)calloc(1, sizeof(rustsql_conn));
-    if (!c) {
-        close(fd);
-        rs_write_errbuf(errbuf, errbuf_len, "out of memory");
-        rs_secure_zero(&d, sizeof(d));
-        return RUSTSQL_NOMEM;
-    }
-    c->fd = fd;
-    c->default_hint = d.engine_hint;
-    snprintf(c->last_engine, sizeof(c->last_engine), "SQLITE");
-
-    const char *effective_ca = (ca_pem_path && *ca_pem_path) ? ca_pem_path : (d.ca_pem[0] ? d.ca_pem : NULL);
-    int want_tls = (d.tls_mode != 0) || (ca_pem_path && *ca_pem_path) || (verify_peer >= 0);
-    int prefer_fallback = (d.tls_mode == 3) && !(ca_pem_path && *ca_pem_path) && (verify_peer < 0);
-    if (want_tls) {
-        int allow_fallback = 0;
-        rc = rs_tls_handshake(c, &d, effective_ca, verify_peer, &allow_fallback, errbuf, errbuf_len);
-        if (rc != RUSTSQL_OK) {
-            if (prefer_fallback && allow_fallback) {
-                rs_reset_tls_state(c);
-                if (c->fd >= 0) {
-                    close(c->fd);
-                    c->fd = -1;
-                }
-                if (errbuf && errbuf_len > 0) errbuf[0] = '\0';
-                int plain_fd = -1;
-                rc = rs_tcp_connect(&d, &plain_fd, errbuf, errbuf_len);
-                if (rc != RUSTSQL_OK) {
-                    rustsql_close(c);
-                    rs_secure_zero(&d, sizeof(d));
-                    return rc;
-                }
-                c->fd = plain_fd;
-            } else {
-                rustsql_close(c);
-                rs_secure_zero(&d, sizeof(d));
-                return rc;
-            }
+    int last_rc = RUSTSQL_ERROR;
+    size_t count = d.endpoint_count > 0 ? d.endpoint_count : 1;
+    for (size_t i = 0; i < count; ++i) {
+        if (d.endpoint_count > 0) {
+            snprintf(d.host, sizeof(d.host), "%s", d.endpoints[i].host);
+            snprintf(d.port, sizeof(d.port), "%s", d.endpoints[i].port);
+        }
+        if (errbuf && errbuf_len > 0) errbuf[0] = '\0';
+        int fatal = 0;
+        last_rc = rs_open_single_endpoint(&d, ca_pem_path, verify_peer, out_conn, errbuf, errbuf_len, &fatal);
+        if (last_rc == RUSTSQL_OK || fatal) {
+            break;
         }
     }
-
-    rc = rs_auth_handshake(c, &d, errbuf, errbuf_len);
     rs_secure_zero(&d, sizeof(d));
-    if (rc != RUSTSQL_OK) {
-        rustsql_close(c);
-        return rc;
-    }
-
-    *out_conn = c;
-    return RUSTSQL_OK;
+    return last_rc;
 }
 
 int rustsql_close(rustsql_conn *c) {

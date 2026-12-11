@@ -1,0 +1,72 @@
+# RustSQL 2+1 Cluster Template - Node 2 (High-spec Data Machine B)
+
+[server]
+data_dir = "/var/lib/rustsql/node2"
+native_listen = "0.0.0.0:6330"
+mysql_listen = "0.0.0.0:3307"
+max_connections = 2000
+slow_query_ms = 200
+default_database = "default"
+
+[tls]
+enabled = false
+cert_path = ""
+key_path = ""
+
+[sqlite]
+read_pool_size = 16
+synchronous = "NORMAL"
+mmap_size_mb = 2048
+cache_size_kb = 65536
+group_commit_max_batch = 128
+group_commit_max_wait_us = 2000
+tx_timeout_ms = 30000
+
+[columnar]
+enabled = true
+flush_max_rows = 65536
+flush_interval_ms = 2000
+compression = "zstd"
+compact_min_segments = 8
+compact_delete_ratio = 0.20
+cache_memory_mb = 2048
+
+[olap]
+worker_threads = 0
+memory_limit_mb = 4096
+spill_dir = "/var/lib/rustsql/node2/.spill"
+min_rows_for_olap = 5000
+
+[cluster]
+enabled = true
+node_id = 2
+role = "data"
+listen = "0.0.0.0:6331"
+advertise_addr = "10.0.0.2:6331"
+bootstrap = false
+auth_secret = "change-me-cluster-secret"
+read_consistency = "session"
+heartbeat_interval_ms = 120
+snapshot_logs_since_last = 2000
+max_in_snapshot_log_to_keep = 500
+
+[[cluster.peers]]
+id = 1
+addr = "10.0.0.1:6331"
+role = "data"
+
+[[cluster.peers]]
+id = 2
+addr = "10.0.0.2:6331"
+role = "data"
+
+[[cluster.peers]]
+id = 3
+addr = "10.0.0.3:6331"
+role = "voter"
+
+[[users]]
+username = "root"
+password_hash = "plain:root"
+role = "admin"
+databases = ["*"]

@@ -11,7 +11,7 @@ final class DsnParser
 {
     /**
      * @param array<string, mixed> $options
-     * @return array{connectHost: string, peerName: string, port: int, user: string, pass: string, db: string, timeoutSec: float, engineHint: int, tlsMode: string, caFile: string}
+     * @return array{connectHost: string, peerName: string, port: int, endpoints: array<int, array{connectHost: string, peerName: string, port: int}>, user: string, pass: string, db: string, timeoutSec: float, engineHint: int, tlsMode: string, caFile: string}
      */
     public static function parse(string $dsn, ?string $username = null, ?string $password = null, array $options = []): array
     {
@@ -21,6 +21,33 @@ final class DsnParser
         } elseif (stripos($normalized, 'rustsql://') === 0) {
             $normalized = 'rustsql://' . substr($normalized, 10);
         }
+
+        $multiEndpoints = null;
+        if (str_starts_with($normalized, 'rustsql://')) {
+            $rest = substr($normalized, 10);
+            $authEnd = strcspn($rest, '/?#');
+            $authority = substr($rest, 0, $authEnd);
+            $suffix = substr($rest, $authEnd);
+            $atPos = strrpos($authority, '@');
+            $userinfo = $atPos === false ? '' : substr($authority, 0, $atPos + 1);
+            $hostsPart = $atPos === false ? $authority : substr($authority, $atPos + 1);
+            if (str_contains($hostsPart, ',')) {
+                $multiEndpoints = [];
+                $firstRaw = '';
+                foreach (explode(',', $hostsPart) as $rawEp) {
+                    $ep = trim($rawEp);
+                    if ($ep === '') {
+                        throw new Exception('Empty host entry in multi-host RustSQL DSN: ' . self::redactDsn($dsn));
+                    }
+                    $multiEndpoints[] = self::parseSingleEndpoint($ep, $dsn);
+                    if ($firstRaw === '') {
+                        $firstRaw = $ep;
+                    }
+                }
+                $normalized = 'rustsql://' . $userinfo . $firstRaw . $suffix;
+            }
+        }
+
         $parts = parse_url($normalized);
         if (!is_array($parts) || strtolower((string)($parts['scheme'] ?? '')) !== 'rustsql') {
             throw new Exception('Invalid RustSQL DSN: ' . self::redactDsn($dsn));
@@ -124,10 +151,15 @@ final class DsnParser
             $tlsMode = 'require';
         }
 
+        $endpoints = ($multiEndpoints !== null && $multiEndpoints !== [])
+            ? $multiEndpoints
+            : [['connectHost' => $connectHost, 'peerName' => $peerName, 'port' => $port]];
+
         return [
             'connectHost' => $connectHost,
             'peerName' => $peerName,
             'port' => $port,
+            'endpoints' => $endpoints,
             'user' => $user,
             'pass' => $pass,
             'db' => $db,
@@ -136,6 +168,53 @@ final class DsnParser
             'tlsMode' => $tlsMode,
             'caFile' => $caFile,
         ];
+    }
+
+    /**
+     * @return array{connectHost: string, peerName: string, port: int}
+     */
+    private static function parseSingleEndpoint(string $ep, string $rawDsn): array
+    {
+        $peerName = '';
+        $port = 6330;
+        if (str_starts_with($ep, '[')) {
+            $rbr = strpos($ep, ']');
+            if ($rbr === false) {
+                throw new Exception('Unclosed IPv6 host in RustSQL DSN: ' . self::redactDsn($rawDsn));
+            }
+            $peerName = substr($ep, 1, $rbr - 1);
+            if ($peerName === '') {
+                throw new Exception('Missing IPv6 host in RustSQL DSN: ' . self::redactDsn($rawDsn));
+            }
+            $rem = substr($ep, $rbr + 1);
+            if ($rem !== '') {
+                if (!str_starts_with($rem, ':')) {
+                    throw new Exception('Invalid IPv6 endpoint in RustSQL DSN: ' . self::redactDsn($rawDsn));
+                }
+                $pStr = substr($rem, 1);
+                if (!ctype_digit($pStr) || (int)$pStr < 1 || (int)$pStr > 65535) {
+                    throw new Exception("Invalid RustSQL port: {$pStr}");
+                }
+                $port = (int)$pStr;
+            }
+        } else {
+            $colon = strrpos($ep, ':');
+            if ($colon !== false) {
+                $peerName = substr($ep, 0, $colon);
+                $pStr = substr($ep, $colon + 1);
+                if ($peerName === '' || str_contains($peerName, ':')) {
+                    throw new Exception('Invalid host endpoint in RustSQL DSN: ' . self::redactDsn($rawDsn));
+                }
+                if (!ctype_digit($pStr) || (int)$pStr < 1 || (int)$pStr > 65535) {
+                    throw new Exception("Invalid RustSQL port: {$pStr}");
+                }
+                $port = (int)$pStr;
+            } else {
+                $peerName = $ep;
+            }
+        }
+        $connectHost = str_contains($peerName, ':') ? "[{$peerName}]" : $peerName;
+        return ['connectHost' => $connectHost, 'peerName' => $peerName, 'port' => $port];
     }
 
     /**

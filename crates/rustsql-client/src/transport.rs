@@ -2,7 +2,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use rustsql_common::{Result, RustSqlError};
-use rustsql_proto::{Dsn, TlsMode};
+use rustsql_proto::{Dsn, DsnEndpoint, TlsMode};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -152,7 +152,8 @@ fn is_tls_cert_verification_error(err: &std::io::Error) -> bool {
     false
 }
 
-pub(crate) async fn connect_stream(
+pub(crate) async fn connect_endpoint(
+    endpoint: &DsnEndpoint,
     dsn: &Dsn,
     tls_config: Option<Arc<ClientConfig>>,
     timeout: Duration,
@@ -181,15 +182,16 @@ pub(crate) async fn connect_stream(
         }
     };
 
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect(dsn.addr()))
+    let addr = endpoint.addr();
+    let tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
         .await
-        .map_err(|_| RustSqlError::Timeout(format!("connect timeout to {}", dsn.addr())))??;
+        .map_err(|_| RustSqlError::Timeout(format!("connect timeout to {addr}")))??;
     let _ = tcp.set_nodelay(true);
 
     if let Some(cfg) = effective_tls {
-        let server_name_str = dsn.tls_server_name().to_string();
+        let server_name_str = endpoint.tls_server_name().to_string();
         let server_name = ServerName::try_from(server_name_str).map_err(|e| {
-            RustSqlError::Config(format!("invalid TLS server name '{}': {e}", dsn.host))
+            RustSqlError::Config(format!("invalid TLS server name '{}': {e}", endpoint.host))
         })?;
         let connector = TlsConnector::from(cfg);
         match tokio::time::timeout(timeout, connector.connect(server_name, tcp)).await {
@@ -199,11 +201,9 @@ pub(crate) async fn connect_stream(
                     && !explicit_tls_cfg
                     && !is_tls_cert_verification_error(&e) =>
             {
-                let plain_tcp = tokio::time::timeout(timeout, TcpStream::connect(dsn.addr()))
+                let plain_tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
                     .await
-                    .map_err(|_| {
-                        RustSqlError::Timeout(format!("connect timeout to {}", dsn.addr()))
-                    })??;
+                    .map_err(|_| RustSqlError::Timeout(format!("connect timeout to {addr}")))??;
                 let _ = plain_tcp.set_nodelay(true);
                 Ok(ClientStream::Plain(plain_tcp))
             }
@@ -229,6 +229,7 @@ pub(crate) fn map_server_error(code: u32, sqlite_code: i32, message: String) -> 
         1007 => RustSqlError::Config(message),
         1008 => RustSqlError::Timeout(message),
         1009 => RustSqlError::Io(message),
+        1010 => RustSqlError::Cluster(message),
         _ => RustSqlError::Internal(message),
     }
 }

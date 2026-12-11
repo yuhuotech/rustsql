@@ -2,7 +2,8 @@ mod access;
 mod rewrite;
 
 pub use access::{
-    DbAdminCommand, SqlAccess, classify_sql_access, is_read_only_pragma, parse_db_admin_sql,
+    ClusterAdminCommand, DbAdminCommand, SqlAccess, classify_sql_access, is_read_only_pragma,
+    parse_cluster_admin_sql, parse_db_admin_sql,
 };
 
 use crate::columnar::ColumnarStore;
@@ -10,7 +11,7 @@ use crate::sqlite_util::{has_multiple_statements, strip_leading_comments};
 use datafusion::sql::sqlparser::ast::Statement;
 use datafusion::sql::sqlparser::dialect::SQLiteDialect;
 use datafusion::sql::sqlparser::parser::Parser;
-use rustsql_common::{EngineHint, QueryParams};
+use rustsql_common::{EngineHint, QueryParams, ReadConsistency};
 
 #[derive(Debug, Clone)]
 pub enum RouteDecision {
@@ -29,15 +30,17 @@ pub enum RouteDecision {
 pub enum AdminCommand {
     ShowRustSqlStatus,
     ShowRustSqlTables,
+    ShowRustSqlCluster,
     OptimizeTable(Option<String>),
 }
 
-/// Extract optional `/*+ ENGINE(OLAP) */` or `/*+ ENGINE(SQLITE) */` SQL hint.
+/// Extract optional `/*+ ENGINE(OLAP) */` or `/*+ ENGINE(SQLITE) */` SQL hint across leading hint blocks.
 pub fn parse_engine_hint(sql: &str, default_hint: EngineHint) -> EngineHint {
-    let trimmed = sql.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("/*+")
-        && let Some((inside, _)) = rest.split_once("*/")
-    {
+    let mut rest = sql.trim_start();
+    while let Some(after) = rest.strip_prefix("/*+") {
+        let Some((inside, tail)) = after.split_once("*/") else {
+            break;
+        };
         let upper = inside.to_ascii_uppercase();
         if upper.contains("ENGINE(OLAP)") {
             return EngineHint::Olap;
@@ -45,8 +48,31 @@ pub fn parse_engine_hint(sql: &str, default_hint: EngineHint) -> EngineHint {
         if upper.contains("ENGINE(SQLITE)") {
             return EngineHint::Sqlite;
         }
+        rest = tail.trim_start();
     }
     default_hint
+}
+
+/// Extract optional `/*+ CONSISTENCY(LOCAL|SESSION|STRONG|LINEARIZABLE) */` SQL hint.
+pub fn parse_consistency_hint(sql: &str) -> Option<ReadConsistency> {
+    let mut rest = sql.trim_start();
+    while let Some(after) = rest.strip_prefix("/*+") {
+        let Some((inside, tail)) = after.split_once("*/") else {
+            break;
+        };
+        let upper = inside.to_ascii_uppercase();
+        if upper.contains("CONSISTENCY(LOCAL)") {
+            return Some(ReadConsistency::Local);
+        }
+        if upper.contains("CONSISTENCY(SESSION)") {
+            return Some(ReadConsistency::Session);
+        }
+        if upper.contains("CONSISTENCY(STRONG)") || upper.contains("CONSISTENCY(LINEARIZABLE)") {
+            return Some(ReadConsistency::Linearizable);
+        }
+        rest = tail.trim_start();
+    }
+    None
 }
 
 /// Decide whether a statement should execute on Admin, Writer, SQLite ReaderPool, or DataFusion OLAP.
@@ -130,6 +156,9 @@ pub(super) fn parse_admin_command(sql: &str) -> Option<AdminCommand> {
     }
     if tokens.as_slice() == ["SHOW", "RUSTSQL", "TABLES"] {
         return Some(AdminCommand::ShowRustSqlTables);
+    }
+    if tokens.as_slice() == ["SHOW", "RUSTSQL", "CLUSTER"] {
+        return Some(AdminCommand::ShowRustSqlCluster);
     }
     if tokens.len() >= 2 && tokens[0] == "OPTIMIZE" && tokens[1] == "TABLE" {
         if tokens.len() == 2 {
