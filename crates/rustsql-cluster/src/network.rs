@@ -75,8 +75,15 @@ impl ClusterNetwork {
                     self.conn = Some(stream);
                     return Ok(resp);
                 }
-                _ => {
-                    // Connection was closed/reset or timed out; drop it and reconnect once below.
+                Err(_) => {
+                    // Do not redial on timeout; drop the stalled stream and report timeout immediately.
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("cluster RPC timeout to {}", self.target_addr),
+                    ));
+                }
+                Ok(Err(_)) => {
+                    // Cached connection was closed/reset by peer; drop it and reconnect once below.
                 }
             }
         }
@@ -96,13 +103,18 @@ impl ClusterNetwork {
         Ok(resp)
     }
 
-    fn map_io_err(&self, err: io::Error, rpc_type: RPCTypes) -> RPCError<TypeConfig> {
+    fn map_io_err(
+        &self,
+        err: io::Error,
+        rpc_type: RPCTypes,
+        timeout: Duration,
+    ) -> RPCError<TypeConfig> {
         match err.kind() {
             io::ErrorKind::TimedOut => RPCError::Timeout(Timeout {
                 action: rpc_type,
                 id: self.self_id,
                 target: self.target,
-                timeout: Duration::from_millis(500),
+                timeout,
             }),
             io::ErrorKind::ConnectionRefused
             | io::ErrorKind::ConnectionReset
@@ -126,7 +138,7 @@ impl RaftNetworkV2<TypeConfig> for ClusterNetwork {
         let resp = self
             .call_persistent(&ClusterRpcRequest::AppendEntries(rpc), timeout)
             .await
-            .map_err(|e| self.map_io_err(e, RPCTypes::AppendEntries))?;
+            .map_err(|e| self.map_io_err(e, RPCTypes::AppendEntries, timeout))?;
         match resp {
             ClusterRpcResponse::AppendEntries(r) => Ok(r.map_err(Into::into)),
             ClusterRpcResponse::Error(msg) => {
@@ -147,7 +159,7 @@ impl RaftNetworkV2<TypeConfig> for ClusterNetwork {
         let resp = self
             .call_persistent(&ClusterRpcRequest::Vote(rpc), timeout)
             .await
-            .map_err(|e| self.map_io_err(e, RPCTypes::Vote))?;
+            .map_err(|e| self.map_io_err(e, RPCTypes::Vote, timeout))?;
         match resp {
             ClusterRpcResponse::Vote(r) => Ok(r),
             ClusterRpcResponse::Error(msg) => {
@@ -168,7 +180,7 @@ impl RaftNetworkV2<TypeConfig> for ClusterNetwork {
         let resp = self
             .call_persistent(&ClusterRpcRequest::PreVote(rpc), timeout)
             .await
-            .map_err(|e| self.map_io_err(e, RPCTypes::Vote))?;
+            .map_err(|e| self.map_io_err(e, RPCTypes::Vote, timeout))?;
         match resp {
             ClusterRpcResponse::PreVote(r) => Ok(r),
             ClusterRpcResponse::Error(msg) => {
@@ -189,7 +201,7 @@ impl RaftNetworkV2<TypeConfig> for ClusterNetwork {
         let resp = self
             .call_persistent(&ClusterRpcRequest::TransferLeader(req), timeout)
             .await
-            .map_err(|e| self.map_io_err(e, RPCTypes::TransferLeader))?;
+            .map_err(|e| self.map_io_err(e, RPCTypes::TransferLeader, timeout))?;
         match resp {
             ClusterRpcResponse::TransferLeader(r) => Ok(r),
             ClusterRpcResponse::Error(msg) => {
@@ -214,7 +226,7 @@ impl RaftNetworkV2<TypeConfig> for ClusterNetwork {
         let mut stream = tokio::select! {
             closed = &mut cancel => return Err(StreamingError::Closed(closed)),
             res = self.client.connect_authed(&self.target_addr, chunk_timeout) => {
-                res.map_err(|e| StreamingError::from(self.map_io_err(e, RPCTypes::InstallSnapshot)))?
+                res.map_err(|e| StreamingError::from(self.map_io_err(e, RPCTypes::InstallSnapshot, chunk_timeout)))?
             }
         };
 
@@ -265,7 +277,7 @@ impl RaftNetworkV2<TypeConfig> for ClusterNetwork {
             }) => {
                 match res {
                     Ok(Ok(r)) => r,
-                    Ok(Err(e)) => return Err(StreamingError::from(self.map_io_err(e, RPCTypes::InstallSnapshot))),
+                    Ok(Err(e)) => return Err(StreamingError::from(self.map_io_err(e, RPCTypes::InstallSnapshot, finish_timeout))),
                     Err(_) => return Err(StreamingError::Timeout(Timeout {
                         action: RPCTypes::InstallSnapshot,
                         id: self.self_id,
@@ -306,7 +318,7 @@ where
         }) => {
             match res {
                 Ok(Ok(r)) => r,
-                Ok(Err(e)) => return Err(StreamingError::from(net.map_io_err(e, RPCTypes::InstallSnapshot))),
+                Ok(Err(e)) => return Err(StreamingError::from(net.map_io_err(e, RPCTypes::InstallSnapshot, timeout))),
                 Err(_) => return Err(StreamingError::Timeout(Timeout {
                     action: RPCTypes::InstallSnapshot,
                     id: net.self_id,
@@ -324,5 +336,66 @@ where
         other => Err(StreamingError::Network(NetworkError::new(&AnyError::error(
             format!("unexpected snapshot chunk response: {other:?}"),
         )))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::server_handshake;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn call_persistent_does_not_redial_on_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let secret = "net-timeout-secret".to_string();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let secret_srv = secret.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let sec = secret_srv.clone();
+                tokio::spawn(async move {
+                    if server_handshake(&mut s, &sec).await.is_ok() {
+                        let _ = read_rpc_frame::<ClusterRpcRequest>(&mut s).await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        });
+
+        let client = ClusterRpcClient::new(secret);
+        let stream = client
+            .connect_authed(&addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut net = ClusterNetwork {
+            self_id: 1,
+            target: 2,
+            target_addr: addr,
+            client,
+            conn: Some(stream),
+        };
+
+        let err = net
+            .call_persistent(&ClusterRpcRequest::ReadIndex, Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "call_persistent must NOT redial a second connection on RPC timeout"
+        );
+        srv.abort();
     }
 }

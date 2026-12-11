@@ -7,14 +7,16 @@ use openraft::raft::{
 };
 use openraft::type_config::alias::{SnapshotMetaOf, VoteOf};
 use openraft::Snapshot;
+use parking_lot::Mutex;
 use rand::RngCore;
 use rustsql_common::{EngineHint, QueryParams, QueryResult, Result};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
@@ -26,6 +28,8 @@ const MAX_RPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLUSTER_RPC_CONNS: usize = 512;
+const MAX_IDLE_STREAMS_PER_PEER: usize = 16;
+const IDLE_STREAM_TTL: Duration = Duration::from_secs(60);
 const CLIENT_MAC_DOMAIN: &[u8] = b"rustsql-cluster-v1:client:";
 const SERVER_MAC_DOMAIN: &[u8] = b"rustsql-cluster-v1:server:";
 
@@ -87,6 +91,12 @@ pub enum ClusterRpcRequest {
     ReadIndex,
 }
 
+impl ClusterRpcRequest {
+    fn is_idempotent(&self) -> bool {
+        matches!(self, Self::ReadIndex | Self::ForwardSessionClosed { .. })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClusterRpcResponse {
     AppendEntries(StreamAppendResult<TypeConfig>),
@@ -119,15 +129,25 @@ pub trait ClusterForwardHandler: Send + Sync + 'static {
     async fn handle_read_index(&self) -> ReadIndexReply;
 }
 
-/// Low-level framed authenticated client for talking to a peer's `cluster.listen` endpoint.
+struct PooledRpcStream {
+    stream: TcpStream,
+    idle_since: Instant,
+}
+
+/// Low-level framed authenticated client for talking to a peer's `cluster.listen` endpoint,
+/// with a bounded per-peer idle connection pool to avoid per-RPC TCP/HMAC handshakes on the hot path.
 #[derive(Clone)]
 pub struct ClusterRpcClient {
     auth_secret: String,
+    pool: Arc<Mutex<HashMap<String, Vec<PooledRpcStream>>>>,
 }
 
 impl ClusterRpcClient {
     pub fn new(auth_secret: String) -> Self {
-        Self { auth_secret }
+        Self {
+            auth_secret,
+            pool: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     pub async fn connect_authed(&self, addr: &str, timeout: Duration) -> io::Result<TcpStream> {
@@ -141,19 +161,90 @@ impl ClusterRpcClient {
         Ok(stream)
     }
 
+    fn pop_healthy_stream(&self, addr: &str) -> Option<TcpStream> {
+        let mut probe = [0u8; 1];
+        loop {
+            let candidate = {
+                let mut map = self.pool.lock();
+                let list = map.get_mut(addr)?;
+                let item = list.pop();
+                if list.is_empty() {
+                    map.remove(addr);
+                }
+                item?
+            };
+            if candidate.idle_since.elapsed() >= IDLE_STREAM_TTL {
+                continue;
+            }
+            // Non-blocking liveness probe: an idle RPC stream must have neither EOF nor unread bytes.
+            match candidate.stream.try_read(&mut probe) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Some(candidate.stream),
+                _ => continue,
+            }
+        }
+    }
+
+    fn put_idle_stream(&self, addr: &str, stream: TcpStream) {
+        let mut map = self.pool.lock();
+        let list = map.entry(addr.to_string()).or_default();
+        list.retain(|entry| entry.idle_since.elapsed() < IDLE_STREAM_TTL);
+        if list.len() < MAX_IDLE_STREAMS_PER_PEER {
+            list.push(PooledRpcStream {
+                stream,
+                idle_since: Instant::now(),
+            });
+        }
+    }
+
     pub async fn call(
         &self,
         addr: &str,
         req: &ClusterRpcRequest,
         timeout: Duration,
     ) -> io::Result<ClusterRpcResponse> {
+        if let Some(mut stream) = self.pop_healthy_stream(addr) {
+            let res = tokio::time::timeout(timeout, async {
+                write_rpc_frame(&mut stream, req).await?;
+                read_rpc_frame(&mut stream).await
+            })
+            .await;
+            match res {
+                Ok(Ok(resp)) => {
+                    self.put_idle_stream(addr, stream);
+                    return Ok(resp);
+                }
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("cluster RPC timeout to {addr}"),
+                    ));
+                }
+                Ok(Err(e)) => {
+                    // Only redial transparently on a stale pooled socket for idempotent requests,
+                    // never risking duplicate execution of non-idempotent writes like ForwardExec.
+                    let retryable_stale = req.is_idempotent()
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::UnexpectedEof
+                        );
+                    if !retryable_stale {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
         let mut stream = self.connect_authed(addr, timeout).await?;
-        tokio::time::timeout(timeout, async {
+        let resp = tokio::time::timeout(timeout, async {
             write_rpc_frame(&mut stream, req).await?;
             read_rpc_frame(&mut stream).await
         })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("cluster RPC timeout to {addr}")))?
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("cluster RPC timeout to {addr}")))??;
+        self.put_idle_stream(addr, stream);
+        Ok(resp)
     }
 }
 
@@ -759,5 +850,70 @@ mod tests {
             leaked.is_empty(),
             "interrupted snapshot temp files leaked after malformed frame: {leaked:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_client_reuses_pooled_connections_and_discards_closed_idle_sockets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let secret = "pool-test-secret".to_string();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let secret_srv = secret.clone();
+
+        // Server accepts connections: conn #1 serves 3 requests then closes; conn #2 serves indefinitely.
+        let srv = tokio::spawn(async move {
+            for conn_idx in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                server_handshake(&mut s, &secret_srv).await.unwrap();
+                let max_reqs = if conn_idx == 0 { 3 } else { 2 };
+                for _ in 0..max_reqs {
+                    let _req: ClusterRpcRequest = read_rpc_frame(&mut s).await.unwrap();
+                    write_rpc_frame(&mut s, &ClusterRpcResponse::Ack)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let client = ClusterRpcClient::new(secret);
+        let req = ClusterRpcRequest::ForwardSessionClosed {
+            session: GlobalSessionKey {
+                origin_node_id: 1,
+                session_id: 7,
+            },
+        };
+
+        for _ in 0..3 {
+            let resp = client
+                .call(&addr, &req, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(resp, ClusterRpcResponse::Ack));
+        }
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "3 sequential RPC calls should reuse 1 pooled TCP connection"
+        );
+
+        // Server closed conn #1 after its 3rd reply; give FIN a moment to arrive, then send 2 more calls.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..2 {
+            let resp = client
+                .call(&addr, &req, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(resp, ClusterRpcResponse::Ack));
+        }
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "closed idle socket should be discarded and replaced by 1 fresh pooled connection"
+        );
+        srv.await.unwrap();
     }
 }
