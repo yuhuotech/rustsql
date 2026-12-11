@@ -279,13 +279,13 @@ func (c *Conn) Ping(ctx context.Context) error {
 	if c.closed || c.bad {
 		return driver.ErrBadConn
 	}
-	return c.withContext(ctx, func() error {
+	err := c.withContext(ctx, func() error {
 		if err := c.writeFrame(msgPing, 0, nil); err != nil {
-			return driver.ErrBadConn
+			return err
 		}
 		mt, _, payload, err := c.readFrame()
 		if err != nil {
-			return driver.ErrBadConn
+			return err
 		}
 		if mt == msgError {
 			return c.decodeError(payload)
@@ -296,6 +296,18 @@ func (c *Conn) Ping(ctx context.Context) error {
 		}
 		return nil
 	})
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var rsErr *Error
+	if errors.As(err, &rsErr) {
+		return err
+	}
+	c.bad = true
+	return driver.ErrBadConn
 }
 
 // UseDatabase switches the active database on this session.

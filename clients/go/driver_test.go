@@ -3,7 +3,6 @@ package rustsql_test
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -297,17 +296,8 @@ func TestRustSQLGoDriverExhaustive(t *testing.T) {
 		t.Fatalf("GO2-04 roTx.Rollback: %v", err)
 	}
 
-	// GO2-05: port 0 rejected; WithTLSConfig clones external tls.Config
+	// GO2-05: port 0 rejected (WithTLSConfig clone isolation is verified directly in dsn_test.go)
 	if _, err := rustsql.OpenConnector("rustsql://root:root@127.0.0.1:0/default"); err == nil {
 		t.Fatalf("GO2-05 expected error for port 0")
-	}
-	origTLS := &tls.Config{ServerName: "orig.example"}
-	c1, err := rustsql.OpenConnector("rustsql://root:root@127.0.0.1:6330/default")
-	if err != nil {
-		t.Fatalf("OpenConnector: %v", err)
-	}
-	_ = c1.WithTLSConfig(origTLS)
-	if origTLS.ServerName != "orig.example" {
-		t.Fatalf("GO2-05 WithTLSConfig mutated caller tls.Config")
 	}
 }
