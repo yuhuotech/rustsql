@@ -59,6 +59,7 @@ class BaseDatabase {
     this._explicitTx = false;
     this._savepoints = [];
     this._isOpen = false;
+    this._openGeneration = 0;
     this._worker = null;
     this._port = null;
     this._signal = null;
@@ -105,19 +106,32 @@ class BaseDatabase {
       this._worker.unref();
       this._port.unref();
       this._isOpen = true;
+      this._openGeneration++;
+      let connectWaitTimeout = this._timeout || 5000;
       try {
-        const info = this._rpc({ op: "connect", dsn: this.name, timeout: this._timeout });
+        const dsnTimeout = Number(new URL(this.name).searchParams.get("timeout_ms"));
+        if (Number.isInteger(dsnTimeout) && dsnTimeout > 0) {
+          connectWaitTimeout = Math.max(connectWaitTimeout, dsnTimeout);
+        }
+      } catch (_) {}
+      try {
+        const info = this._rpc({
+          op: "connect",
+          dsn: this.name,
+          timeout: this._timeout,
+          waitTimeout: connectWaitTimeout,
+        });
         this.sessionId = info.sessionId;
         this.database = info.database;
         if (info.timeoutMs && info.timeoutMs > 0) {
           this._timeout = info.timeoutMs;
         }
+        if (this._options.enableForeignKeyConstraints === false && !this.readonly) {
+          this.exec("PRAGMA foreign_keys = OFF");
+        }
       } catch (err) {
         this._abortWorker();
         throw err;
-      }
-      if (this._options.enableForeignKeyConstraints === false && !this.readonly) {
-        this.exec("PRAGMA foreign_keys = OFF");
       }
     } else {
       if (this._options.fileMustExist && !this.memory && !fs.existsSync(this.name)) {
@@ -139,6 +153,7 @@ class BaseDatabase {
       };
       this._local = new sqlite.DatabaseSync(this.name, localOpts);
       this._isOpen = true;
+      this._openGeneration++;
     }
   }
 
@@ -204,7 +219,7 @@ class BaseDatabase {
     if (req.op === "close") {
       waitMs = 2000;
     } else if (req.op === "connect") {
-      waitMs = Math.max((req.timeout || this._timeout || 5000) + 2000, 3000);
+      waitMs = Math.max((req.waitTimeout || req.timeout || this._timeout || 5000) * 2 + 2000, 5000);
     } else {
       waitMs = Math.max((this._timeout || 5000) + 1000, 1500);
     }
@@ -250,6 +265,7 @@ class BaseDatabase {
 
   _abortWorker() {
     this._isOpen = false;
+    this._openGeneration++;
     if (this._port) {
       try { this._port.close(); } catch (_) {}
       this._port = null;
@@ -654,6 +670,7 @@ class BaseDatabase {
       this._abortWorker();
     } else {
       this._isOpen = false;
+      this._openGeneration++;
       this._local.close();
       this._local = null;
     }

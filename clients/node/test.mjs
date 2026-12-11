@@ -433,6 +433,49 @@ await runExhaustiveSuite(":memory:", false);
   txDb.close();
 }
 
+// FIX-12 Node.js local regressions: defaultSafeIntegers(false), busy guard on all/get/run, SQLTagStore reopen
+{
+  // 1. defaultSafeIntegers(false) must override initial { readBigInts: true } on local DB
+  const bigDb = new Database(":memory:", { readBigInts: true });
+  assert.equal(typeof bigDb.prepare("SELECT 42").pluck().get(), "bigint");
+  bigDb.defaultSafeIntegers(false);
+  assert.equal(
+    typeof bigDb.prepare("SELECT 42").pluck().get(),
+    "number",
+    "FIX-12: defaultSafeIntegers(false) must disable BigInt on newly prepared local statements"
+  );
+
+  // 2. Statement.busy must block all(), get(), run() while iterating
+  bigDb.exec("CREATE TABLE busy_t (id INTEGER); INSERT INTO busy_t VALUES (1), (2);");
+  const bs = bigDb.prepare("SELECT id FROM busy_t ORDER BY id");
+  const it = bs.iterate();
+  assert.deepEqual(it.next().value, { id: 1 });
+  assert.throws(() => bs.all(), TypeError, "FIX-12: all() must reject while statement is busy");
+  assert.throws(() => bs.get(), TypeError, "FIX-12: get() must reject while statement is busy");
+  assert.throws(() => bs.run(), TypeError, "FIX-12: run() must reject while statement is busy");
+  it.return();
+  bigDb.close();
+
+  // 3. SQLTagStore must invalidate cached statements when DatabaseSync is closed and reopened
+  const reopenPath = path.join(os.tmpdir(), `rustsql_tag_reopen_${process.pid}.db`);
+  try {
+    const ds = new DatabaseSync(reopenPath);
+    ds.exec("CREATE TABLE tag_reopen (id INTEGER); INSERT INTO tag_reopen VALUES (7);");
+    const tag = ds.createTagStore(8);
+    assert.deepEqual(tag.get`SELECT id FROM tag_reopen WHERE id = ${7}`, { id: 7 });
+    ds.close();
+    ds.open();
+    assert.deepEqual(
+      tag.get`SELECT id FROM tag_reopen WHERE id = ${7}`,
+      { id: 7 },
+      "FIX-12: SQLTagStore must work cleanly after DatabaseSync close() + open()"
+    );
+    ds.close();
+  } finally {
+    fs.rmSync(reopenPath, { force: true });
+  }
+}
+
 console.log("Exhaustive Node.js suite (local SQLite) PASSED!");
 
 if (!dsn) {
@@ -466,10 +509,20 @@ const concurrent = await Promise.all(
 for (let i = 0; i < 10; i++) {
   assert.deepEqual(concurrent[i].rows, [[i + 100]]);
 }
-const asyncImg = await client.serialize();
-assert.ok(Buffer.isBuffer(asyncImg));
-assert.equal(asyncImg.subarray(0, 16).toString("utf8"), "SQLite format 3\0");
-await client.close();
+  const asyncImg = await client.serialize();
+  assert.ok(Buffer.isBuffer(asyncImg));
+  assert.equal(asyncImg.subarray(0, 16).toString("utf8"), "SQLite format 3\0");
+
+  // FIX-12: async PreparedStatement & useDatabase coverage
+  const prepStmt = await client.prepare("SELECT id, channel FROM full_orders WHERE id = ?");
+  assert.equal(prepStmt.paramCount, 1);
+  const prepRes = await prepStmt.execute([1]);
+  assert.deepEqual(prepRes.rows, [[1, "ios"]]);
+  await prepStmt.close();
+  await assert.rejects(() => prepStmt.execute([1]), /closed/);
+  await client.useDatabase(client.database);
+  await client.close();
+  await assert.rejects(() => client.ping(), /closed/i);
 
 // 4. Regression checks: nested tx rollback preserves outer inTransaction (NODE-02),
 //    rejects async tx fn, remote BLOB is Buffer, unknown tls rejected, local returnArrays + expand
@@ -520,8 +573,14 @@ if (dsn) {
   const it = busyStmt.iterate();
   it.next();
   assert.throws(() => busyStmt.bind(1), TypeError);
+  assert.throws(() => busyStmt.all(), TypeError);
+  assert.throws(() => busyStmt.get(), TypeError);
+  assert.throws(() => busyStmt.run(), TypeError);
   assert.throws(() => busyStmt.iterate().next(), TypeError);
   it.return();
+  // FIX-12: remote columns() probe must tolerate trailing -- line comments
+  const commentCols = r2Db.prepare("SELECT id, channel FROM full_orders -- trailing comment").columns();
+  assert.deepEqual(commentCols.map((c) => c.name), ["id", "channel"]);
   r2Db.prepare("BEGIN").run();
   assert.equal(r2Db.inTransaction, true);
   r2Db.prepare("ROLLBACK").run();

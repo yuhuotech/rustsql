@@ -39,8 +39,8 @@ export class Statement {
       if (typeof this._localStmt.setReturnArrays === "function") {
         this._localStmt.setReturnArrays(true);
       }
-      if (this._safeIntegers && typeof this._localStmt.setReadBigInts === "function") {
-        this._localStmt.setReadBigInts(true);
+      if (typeof this._localStmt.setReadBigInts === "function") {
+        this._localStmt.setReadBigInts(Boolean(this._safeIntegers));
       }
       if (typeof this._localStmt.setAllowBareNamedParameters === "function") {
         this._localStmt.setAllowBareNamedParameters(this._allowBareNamed);
@@ -183,7 +183,7 @@ export class Statement {
     if (rawArgs.length === 1 && isPlainObject(rawArgs[0])) {
       const cleaned = {};
       for (const [k, v] of Object.entries(rawArgs[0])) {
-        cleaned[k] = normalizeLocalBindVal(v);
+        defineProp(cleaned, k, normalizeLocalBindVal(v));
       }
       return [cleaned];
     }
@@ -217,6 +217,9 @@ export class Statement {
   }
 
   all(...args) {
+    if (this.busy) {
+      throw new TypeError("This statement is busy executing a query");
+    }
     if (this.database.isRemote) {
       const res = this._execRemote(args);
       return formatRows(res.columns, res.rows, this._mode, inferPrimaryTable(this.source));
@@ -226,6 +229,9 @@ export class Statement {
   }
 
   get(...args) {
+    if (this.busy) {
+      throw new TypeError("This statement is busy executing a query");
+    }
     if (this.database.isRemote) {
       const res = this._execRemote(args);
       if (res.rows.length === 0) return undefined;
@@ -236,6 +242,9 @@ export class Statement {
   }
 
   run(...args) {
+    if (this.busy) {
+      throw new TypeError("This statement is busy executing a query");
+    }
     if (this.database.isRemote) {
       const res = this._execRemote(args);
       return { changes: res.changes, lastInsertRowid: res.lastInsertRowid };
@@ -260,7 +269,8 @@ export class Statement {
     this.busy = true;
     try {
       if (this.database.isRemote) {
-        const rows = this.all(...args);
+        const res = this._execRemote(args);
+        const rows = formatRows(res.columns, res.rows, this._mode, inferPrimaryTable(this.source));
         for (const r of rows) {
           yield r;
         }
@@ -275,6 +285,9 @@ export class Statement {
   }
 
   _allTagged(values) {
+    if (this.busy) {
+      throw new TypeError("This statement is busy executing a query");
+    }
     if (this.database.isRemote) {
       const res = this._execRemote(values, true);
       return formatRows(res.columns, res.rows, this._mode, inferPrimaryTable(this.source));
@@ -284,6 +297,9 @@ export class Statement {
   }
 
   _getTagged(values) {
+    if (this.busy) {
+      throw new TypeError("This statement is busy executing a query");
+    }
     if (this.database.isRemote) {
       const res = this._execRemote(values, true);
       if (res.rows.length === 0) return undefined;
@@ -294,6 +310,9 @@ export class Statement {
   }
 
   _runTagged(values) {
+    if (this.busy) {
+      throw new TypeError("This statement is busy executing a query");
+    }
     if (this.database.isRemote) {
       const res = this._execRemote(values, true);
       return { changes: res.changes, lastInsertRowid: res.lastInsertRowid };
@@ -312,7 +331,9 @@ export class Statement {
     this.busy = true;
     try {
       if (this.database.isRemote) {
-        for (const r of this._allTagged(values)) yield r;
+        const res = this._execRemote(values, true);
+        const rows = formatRows(res.columns, res.rows, this._mode, inferPrimaryTable(this.source));
+        for (const r of rows) yield r;
       } else {
         for (const r of this._localStmt.iterate(...this._prepareLocalArgs(values, true))) {
           yield this._formatLocalRow(r);
@@ -342,7 +363,7 @@ export class Statement {
       try {
         const probe = this.database._rpc({
           op: "query",
-          sql: `SELECT * FROM (${clean}) LIMIT 0`,
+          sql: `SELECT * FROM (${clean}\n) LIMIT 0`,
           params: null,
           safeIntegers: false,
         });
@@ -380,6 +401,7 @@ export class SQLTagStore {
     this._db = db;
     this._capacity = Math.max(1, Number(maxSize) || 1000);
     this._cache = new Map();
+    this._dbGeneration = db._openGeneration;
   }
 
   get db() { return this._db; }
@@ -391,6 +413,11 @@ export class SQLTagStore {
   }
 
   _getStmt(sql) {
+    this._db._ensureOpen();
+    if (this._dbGeneration !== this._db._openGeneration) {
+      this._cache.clear();
+      this._dbGeneration = this._db._openGeneration;
+    }
     let stmt = this._cache.get(sql);
     if (stmt) {
       this._cache.delete(sql);

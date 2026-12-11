@@ -63,6 +63,7 @@ export class PreparedStatement {
   async close() {
     if (this._closed) return;
     this._closed = true;
+    if (this._client._closed) return;
     return this._client._serialized(async () => {
       const p = Buffer.allocUnsafe(4);
       p.writeUInt32BE(this.stmtId, 0);
@@ -79,6 +80,7 @@ export class RustSqlClient {
     this.database = database;
     this._defaultHint = defaultHint;
     this._timeoutMs = timeoutMs;
+    this._closed = false;
     this._queue = Promise.resolve();
   }
 
@@ -128,10 +130,13 @@ export class RustSqlClient {
   }
 
   _serialized(fn) {
-    const run = this._queue.then(
-      () => this._withTimeout(fn()),
-      () => this._withTimeout(fn())
-    );
+    const exec = () => {
+      if (this._closed) {
+        return Promise.reject(new RustSqlError("Client is closed"));
+      }
+      return this._withTimeout(fn());
+    };
+    const run = this._queue.then(exec, exec);
     this._queue = run.catch(() => {});
     return run;
   }
@@ -219,6 +224,9 @@ export class RustSqlClient {
   }
 
   async close() {
+    if (this._closed) return;
+    this._closed = true;
+    this._reader._failAll(new RustSqlError("Client is closed"));
     this._socket.end();
     this._socket.destroy();
   }
