@@ -66,6 +66,14 @@ pub struct ReaderPool {
     dump_sem: Arc<Semaphore>,
 }
 
+fn is_pragma_sql(sql: &str) -> bool {
+    let trimmed = crate::sqlite_util::strip_leading_comments(sql).trim_start();
+    trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("PRAGMA"))
+}
+
 impl ReaderPool {
     pub fn open(db_path: &Path, cfg: &SqliteConfig) -> Result<Arc<Self>> {
         let size = cfg.read_pool_size.max(1);
@@ -96,7 +104,17 @@ impl ReaderPool {
             .map_err(|_| RustSqlError::Internal("reader pool closed".to_string()))?;
         let guard = PooledConn::new(conn, self.tx.clone());
 
-        tokio::task::spawn_blocking(move || execute_on_conn(guard.as_ref(), &sql, &params))
+        tokio::task::spawn_blocking(move || {
+            // SQLite compiles introspection PRAGMAs (index_list, foreign_key_list, etc.)
+            // against the connection's cached in-memory schema without checking the WAL
+            // schema_cookie first; probe sqlite_master to trigger a reload after Writer DDL.
+            if is_pragma_sql(&sql) {
+                let _ = guard
+                    .as_ref()
+                    .execute_batch("SELECT 1 FROM sqlite_master LIMIT 0");
+            }
+            execute_on_conn(guard.as_ref(), &sql, &params)
+        })
             .await
             .map_err(|e| RustSqlError::Internal(format!("reader task join error: {e}")))?
     }
@@ -113,12 +131,9 @@ impl ReaderPool {
         self: &Arc<Self>,
         sql: String,
     ) -> Result<(u32, Vec<ColumnMeta>)> {
-        let trimmed = crate::sqlite_util::strip_leading_comments(&sql).trim();
+        let is_pragma = is_pragma_sql(&sql);
         let is_write_pragma = !crate::sqlite_util::has_multiple_statements(&sql)
-            && trimmed
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .next()
-                .is_some_and(|w| w.eq_ignore_ascii_case("PRAGMA"))
+            && is_pragma
             && !matches!(
                 crate::router::classify_sql_access(&sql),
                 crate::router::SqlAccess::ReadOnly
@@ -155,6 +170,11 @@ impl ReaderPool {
         let guard = PooledConn::new(conn, self.tx.clone());
 
         tokio::task::spawn_blocking(move || {
+            if is_pragma {
+                let _ = guard
+                    .as_ref()
+                    .execute_batch("SELECT 1 FROM sqlite_master LIMIT 0");
+            }
             let stmt = guard
                 .as_ref()
                 .prepare(&sql)

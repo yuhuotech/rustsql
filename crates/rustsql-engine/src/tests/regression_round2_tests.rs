@@ -316,5 +316,46 @@ async fn regression_round2_engine_olap_writer_and_security() {
     );
     mgr.execute("default", 77, "ROLLBACK", QueryParams::None, EngineHint::Auto).await.unwrap();
 
+    // 11. ReaderPool PRAGMA introspection must refresh SQLite schema cache after DDL
+    for _ in 0..8 {
+        let _ = mgr
+            .execute("default", 2, "SELECT name FROM sqlite_master", QueryParams::None, EngineHint::Sqlite)
+            .await
+            .unwrap();
+    }
+    mgr.execute("default", 1, "CREATE TABLE fk_parent (id INTEGER PRIMARY KEY)", QueryParams::None, EngineHint::Sqlite)
+        .await
+        .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE fk_child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_parent(id))",
+        QueryParams::None,
+        EngineHint::Sqlite,
+    )
+    .await
+    .unwrap();
+    mgr.execute("default", 1, "CREATE INDEX idx_fk_child_pid ON fk_child(pid)", QueryParams::None, EngineHint::Sqlite)
+        .await
+        .unwrap();
+    let (_, idx_rows) = extract_rows(
+        mgr.execute("default", 2, "PRAGMA index_list(\"fk_child\")", QueryParams::None, EngineHint::Sqlite)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        idx_rows.iter().any(|r| r.get(1) == Some(&SqlValue::Text("idx_fk_child_pid".into()))),
+        "PRAGMA index_list must see newly created index on pooled readers, got {idx_rows:?}"
+    );
+    let (_, fk_rows) = extract_rows(
+        mgr.execute("default", 2, "PRAGMA foreign_key_list(\"fk_child\")", QueryParams::None, EngineHint::Sqlite)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        fk_rows.iter().any(|r| r.get(2) == Some(&SqlValue::Text("fk_parent".into()))),
+        "PRAGMA foreign_key_list must see newly created FK on pooled readers, got {fk_rows:?}"
+    );
+
     mgr.shutdown().await;
 }
