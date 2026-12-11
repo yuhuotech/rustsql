@@ -9,16 +9,20 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   test:
     name: Test workspace
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -27,6 +31,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -45,22 +51,37 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+
+      - name: Install Windows build dependencies (NASM)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install -y nasm --no-progress
+          }
+          if (Test-Path "$env:ProgramFiles\NASM") {
+            "$env:ProgramFiles\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -73,23 +94,30 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build release binaries
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --release --locked --target ${{ matrix.target }} --bin rustsql --bin rustsql-cli
 
-      - name: Package release archive
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME:-dev}"
           PKG="rustsql-${TAG}-${{ matrix.target }}"
           STAGE="dist/${PKG}"
-          mkdir -p "${STAGE}"
+          mkdir -p "${STAGE}/config"
 
           BIN_DIR="target/${{ matrix.target }}/release"
           cp "${BIN_DIR}/rustsql" "${STAGE}/rustsql"
           cp "${BIN_DIR}/rustsql-cli" "${STAGE}/rustsql-cli"
+          chmod +x "${STAGE}/rustsql" "${STAGE}/rustsql-cli"
           strip "${STAGE}/rustsql" "${STAGE}/rustsql-cli" || true
 
-          cp config/rustsql.example.toml "${STAGE}/rustsql.example.toml"
+          "${STAGE}/rustsql" --version
+          "${STAGE}/rustsql-cli" --version
+
+          cp config/*.example.toml "${STAGE}/config/"
           cp README.md "${STAGE}/README.md"
           cp LICENSE "${STAGE}/LICENSE"
 
@@ -103,36 +131,76 @@ jobs:
           fi
           ls -lh artifacts/
 
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $target = "${{ matrix.target }}"
+          $pkg = "rustsql-$tag-$target"
+          $stage = Join-Path "dist" $pkg
+          $cfgDir = Join-Path $stage "config"
+          New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+
+          $binDir = Join-Path "target" "$target\release"
+          Copy-Item (Join-Path $binDir "rustsql.exe") (Join-Path $stage "rustsql.exe")
+          Copy-Item (Join-Path $binDir "rustsql-cli.exe") (Join-Path $stage "rustsql-cli.exe")
+
+          & (Join-Path $stage "rustsql.exe") --version
+          & (Join-Path $stage "rustsql-cli.exe") --version
+
+          Copy-Item "config\*.example.toml" $cfgDir
+          Copy-Item "README.md" (Join-Path $stage "README.md")
+          Copy-Item "LICENSE" (Join-Path $stage "LICENSE")
+
+          New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
+          $zipName = "$pkg.zip"
+          $zipPath = Join-Path "artifacts" $zipName
+          Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaFile = (Resolve-Path "artifacts").Path + "\$zipName.sha256"
+          [System.IO.File]::WriteAllText($shaFile, "$hash  $zipName`n")
+          Get-ChildItem "artifacts"
+
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: artifacts/*
+          if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-files
           merge-multiple: true
 
-      - name: Generate combined checksums
+      - name: Generate and verify combined checksums
         working-directory: release-files
         run: |
-          cat *.sha256 > checksums.txt
+          set -euo pipefail
+          LC_ALL=C sort -k2 *.sha256 > checksums.txt
+          sha256sum -c checksums.txt
+          cat checksums.txt
           ls -lh
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
           files: |
             release-files/*.tar.gz
+            release-files/*.zip
             release-files/checksums.txt
