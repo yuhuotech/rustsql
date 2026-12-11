@@ -16,7 +16,7 @@ pub const DET_VFS_NAME: &str = "rustsql_det";
 /// `2440587.5 * 86_400 * 1000 = 210_866_760_000_000`.
 const UNIX_EPOCH_IN_JULIAN_MS: i64 = 210_866_760_000_000;
 const MS_PER_DAY: f64 = 86_400_000.0;
-const MAX_RANDOMBLOB_BYTES: usize = 1_000_000_000;
+const MAX_RANDOMBLOB_BYTES: usize = crate::sqlite_util::MAX_SQLITE_VALUE_BYTES;
 
 thread_local! {
     /// When `Some(unix_ms)`, SQLite `xCurrentTimeInt64` / `xCurrentTime` return this exact timestamp.
@@ -93,12 +93,12 @@ pub fn install_deterministic_rng_functions(conn: &Connection) -> Result<()> {
 
     conn.create_scalar_function("randomblob", 1, flags, |ctx| {
         let raw_n = ctx.get::<i64>(0).unwrap_or(1);
-        let n = if raw_n < 1 { 1usize } else { raw_n as usize };
-        if n > MAX_RANDOMBLOB_BYTES {
+        if raw_n > MAX_RANDOMBLOB_BYTES as i64 {
             return Err(rusqlite::Error::UserFunctionError(
                 "string or blob too big".into(),
             ));
         }
+        let n = if raw_n < 1 { 1usize } else { raw_n as usize };
         let mut buf = vec![0u8; n];
         let mut i = 0;
         while i < n {
@@ -467,5 +467,58 @@ mod tests {
         assert_eq!(row_a.2, 1_765_432_100);
         assert_eq!(row_a.4.len(), 32);
         assert_eq!(row_a.5, "2025-12-11 05:48:20");
+    }
+
+    #[test]
+    fn rejects_oversized_randomblob_and_zeroblob_above_64mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SqliteConfig::default();
+        let rw = open_sqlite_conn(&dir.path().join("cap.db"), &cfg, false).unwrap();
+        let ro = open_sqlite_conn(&dir.path().join("cap.db"), &cfg, true).unwrap();
+
+        let over_limit = 64 * 1024 * 1024 + 1;
+        assert!(
+            rw.query_row(
+                &format!("SELECT length(randomblob({over_limit}))"),
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .is_err(),
+            "randomblob above 64 MiB must be rejected"
+        );
+        assert!(
+            rw.query_row(
+                &format!("SELECT length(zeroblob({over_limit}))"),
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .is_err(),
+            "zeroblob above 64 MiB must be rejected on rw connection"
+        );
+        assert!(
+            ro.query_row(
+                &format!("SELECT length(zeroblob({over_limit}))"),
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .is_err(),
+            "zeroblob above 64 MiB must be rejected on ro connection"
+        );
+        let mut strict_mem = Connection::open_in_memory().unwrap();
+        crate::sqlite_util::install_strict_readonly_authorizer(&mut strict_mem).unwrap();
+        assert!(
+            strict_mem
+                .query_row(
+                    &format!("SELECT length(zeroblob({over_limit}))"),
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .is_err(),
+            "zeroblob above 64 MiB must be rejected on strict-readonly connection"
+        );
+        let ok_len: i64 = rw
+            .query_row("SELECT length(randomblob(1048576))", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok_len, 1_048_576);
     }
 }

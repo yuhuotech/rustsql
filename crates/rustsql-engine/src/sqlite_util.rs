@@ -9,6 +9,10 @@ use std::cell::Cell;
 use std::path::Path;
 use std::time::Instant;
 
+/// Maximum SQLite string/blob allocation size (64 MiB, aligned with wire protocol `MAX_PAYLOAD_LEN`)
+/// to prevent single-query OOM DoS via `zeroblob()`/`randomblob()`/`printf()` on compact nodes.
+pub(crate) const MAX_SQLITE_VALUE_BYTES: usize = 64 * 1024 * 1024;
+
 thread_local! {
     /// Internal guard allowing engine-owned maintenance code to create/update `_rustsql_meta`.
     static ALLOW_INTERNAL_META: Cell<bool> = const { Cell::new(false) };
@@ -220,6 +224,8 @@ fn action_targets_internal_meta(action: &AuthAction<'_>) -> bool {
 pub fn harden_sqlite_conn(conn: &mut Connection, read_only: bool) -> Result<()> {
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
         .map_err(map_sqlite_err)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQLITE_VALUE_BYTES as i32)
+        .map_err(map_sqlite_err)?;
     conn.authorizer(Some(move |ctx: AuthContext<'_>| {
         if action_targets_internal_meta(&ctx.action) {
             // Only top-level engine SQL (never user triggers/views) may touch `_rustsql_*`.
@@ -282,6 +288,8 @@ pub fn install_strict_readonly_authorizer(conn: &mut Connection) -> Result<()> {
     conn.execute_batch("PRAGMA query_only = ON;")
         .map_err(map_sqlite_err)?;
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
+        .map_err(map_sqlite_err)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQLITE_VALUE_BYTES as i32)
         .map_err(map_sqlite_err)?;
     conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
         AuthAction::Select
