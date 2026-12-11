@@ -114,7 +114,7 @@ async fn regression_round2_server_mysql_and_client() {
     // 5. SRV2-02 & SRV2-03: MySQL compat Chinese comment (no UTF-8 panic) + information_schema ATTACH blocked
     let reader_user = server.mgr.config().find_user("reader").unwrap().clone();
     let cn_res = rustsql_mysql::compat::intercept_mysql_compat(
-        &server.mgr,
+        &server.backend,
         "default",
         &reader_user,
         99,
@@ -129,7 +129,7 @@ async fn regression_round2_server_mysql_and_client() {
     ));
 
     let attach_attempt = rustsql_mysql::compat::intercept_mysql_compat(
-        &server.mgr,
+        &server.backend,
         "default",
         &reader_user,
         99,
@@ -144,7 +144,7 @@ async fn regression_round2_server_mysql_and_client() {
     ));
 
     let is_write = rustsql_mysql::compat::intercept_mysql_compat(
-        &server.mgr,
+        &server.backend,
         "default",
         &reader_user,
         99,
@@ -175,7 +175,7 @@ async fn regression_round2_server_mysql_and_client() {
 
     // Word boundary: my_information_schema.foo must NOT trigger virtual information_schema
     let non_is = rustsql_mysql::compat::intercept_mysql_compat(
-        &server.mgr,
+        &server.backend,
         "default",
         &reader_user,
         99,
@@ -191,7 +191,7 @@ async fn regression_round2_server_mysql_and_client() {
 
     // String literal preservation: 'information_schema.TABLES' must stay intact
     let lit_res = rustsql_mysql::compat::intercept_mysql_compat(
-        &server.mgr,
+        &server.backend,
         "default",
         &reader_user,
         99,
@@ -214,7 +214,7 @@ async fn regression_round2_server_mysql_and_client() {
 
     // STATISTICS must list idx_is_t_val
     let stats_res = rustsql_mysql::compat::intercept_mysql_compat(
-        &server.mgr,
+        &server.backend,
         "default",
         &reader_user,
         99,
@@ -239,7 +239,7 @@ async fn regression_round2_server_mysql_and_client() {
 
     // VIEWS must list v_is_t
     let views_res = rustsql_mysql::compat::intercept_mysql_compat(
-        &server.mgr,
+        &server.backend,
         "default",
         &reader_user,
         99,
@@ -275,7 +275,7 @@ async fn regression_round2_server_mysql_and_client() {
             .unwrap();
         let root_user = nocol_srv.mgr.config().find_user("root").unwrap().clone();
         let status = rustsql_mysql::compat::intercept_mysql_compat(
-            &nocol_srv.mgr,
+            &nocol_srv.backend,
             "default",
             &root_user,
             1,

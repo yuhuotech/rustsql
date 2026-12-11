@@ -279,6 +279,16 @@ impl ClusterCoordinator {
     }
 
     pub(super) async fn ensure_read_consistency(&self, local_sid: u64, sql: &str) -> Result<()> {
+        self.ensure_read_consistency_with_hint(local_sid, sql, None)
+            .await
+    }
+
+    async fn ensure_read_consistency_with_hint(
+        &self,
+        local_sid: u64,
+        sql: &str,
+        initial_hint: Option<(u64, String)>,
+    ) -> Result<()> {
         let consistency = parse_consistency_hint(sql).unwrap_or(self.cfg.read_consistency);
         let wait_timeout = Duration::from_millis(self.cfg.sync_read_timeout_ms.max(500));
 
@@ -299,53 +309,215 @@ impl ClusterCoordinator {
                 Ok(())
             }
             ReadConsistency::Linearizable => {
-                if self.is_local_leader() {
-                    self.raft
-                        .ensure_linearizable(ReadPolicy::ReadIndex)
+                let deadline = tokio::time::Instant::now() + wait_timeout;
+                let mut hinted_target = initial_hint;
+                let mut last_err =
+                    "no leader available for linearizable read".to_string();
+
+                for attempt in 0..MAX_FORWARD_RETRIES {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(RustSqlError::Timeout(format!(
+                            "linearizable read timed out: {last_err}"
+                        )));
+                    }
+
+                    let (target_id, target_addr, is_local) =
+                        if let Some((id, addr)) = hinted_target.take() {
+                            (id, addr, id == self.cfg.node_id)
+                        } else if self.is_local_leader() {
+                            (self.cfg.node_id, self.cfg.advertise_addr.clone(), true)
+                        } else {
+                            let wait_slice = remaining.min(Duration::from_millis(1500));
+                            match self.wait_for_leader_info(wait_slice).await {
+                                Some((id, addr)) => (id, addr, id == self.cfg.node_id),
+                                None => {
+                                    last_err =
+                                        "no leader available for linearizable read".to_string();
+                                    if attempt + 1 >= MAX_FORWARD_RETRIES {
+                                        break;
+                                    }
+                                    let sleep_d = remaining.min(Duration::from_millis(100));
+                                    if !sleep_d.is_zero() {
+                                        tokio::time::sleep(sleep_d).await;
+                                    }
+                                    continue;
+                                }
+                            }
+                        };
+
+                    if is_local {
+                        match tokio::time::timeout(
+                            remaining,
+                            self.raft.ensure_linearizable(ReadPolicy::ReadIndex),
+                        )
                         .await
-                        .map_err(|e| {
-                            RustSqlError::Cluster(format!("linearizable read barrier failed: {e}"))
-                        })?;
-                    return Ok(());
-                }
-                let Some((id, addr)) = self.wait_for_leader_info(Duration::from_millis(2000)).await
-                else {
-                    return Err(RustSqlError::Cluster(
-                        "no leader available for linearizable read".to_string(),
-                    ));
-                };
-                if id == self.cfg.node_id {
-                    self.raft
-                        .ensure_linearizable(ReadPolicy::ReadIndex)
-                        .await
-                        .map_err(|e| {
-                            RustSqlError::Cluster(format!("linearizable read barrier failed: {e}"))
-                        })?;
-                    return Ok(());
-                }
-                let resp = self
-                    .rpc_client
-                    .call(&addr, &ClusterRpcRequest::ReadIndex, wait_timeout)
-                    .await
-                    .map_err(|e| RustSqlError::Cluster(format!("ReadIndex RPC failed: {e}")))?;
-                match resp {
-                    ClusterRpcResponse::ReadIndex(r) => {
-                        if let Some(err) = r.error {
-                            return Err(RustSqlError::Cluster(err));
+                        {
+                            Ok(Ok(_)) => return Ok(()),
+                            Ok(Err(e)) => {
+                                last_err = format!("linearizable read barrier failed: {e}");
+                                if attempt + 1 >= MAX_FORWARD_RETRIES {
+                                    break;
+                                }
+                                let sleep_d = deadline
+                                    .saturating_duration_since(tokio::time::Instant::now())
+                                    .min(Duration::from_millis(100));
+                                if sleep_d.is_zero() {
+                                    return Err(RustSqlError::Timeout(format!(
+                                        "linearizable read timed out: {last_err}"
+                                    )));
+                                }
+                                tokio::time::sleep(sleep_d).await;
+                                continue;
+                            }
+                            Err(_) => {
+                                return Err(RustSqlError::Timeout(
+                                    "linearizable read barrier timed out on leader".to_string(),
+                                ));
+                            }
                         }
-                        if !self.wait_for_applied_index(r.read_index, wait_timeout).await {
-                            return Err(RustSqlError::Timeout(format!(
-                                "follower timed out waiting for ReadIndex {}",
-                                r.read_index
+                    }
+
+                    match self
+                        .rpc_client
+                        .call(&target_addr, &ClusterRpcRequest::ReadIndex, remaining)
+                        .await
+                    {
+                        Ok(ClusterRpcResponse::ReadIndex(r)) => {
+                            if let Some(err) = r.error {
+                                last_err = err;
+                                if attempt + 1 >= MAX_FORWARD_RETRIES {
+                                    break;
+                                }
+                                match r.forward_to_leader {
+                                    Some((new_id, new_addr)) if new_id != target_id => {
+                                        hinted_target = Some((new_id, new_addr));
+                                    }
+                                    _ => {
+                                        let sleep_d = deadline
+                                            .saturating_duration_since(tokio::time::Instant::now())
+                                            .min(Duration::from_millis(100));
+                                        if sleep_d.is_zero() {
+                                            return Err(RustSqlError::Timeout(format!(
+                                                "linearizable read timed out: {last_err}"
+                                            )));
+                                        }
+                                        tokio::time::sleep(sleep_d).await;
+                                    }
+                                }
+                                continue;
+                            }
+                            let apply_rem =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if !self.wait_for_applied_index(r.read_index, apply_rem).await {
+                                return Err(RustSqlError::Timeout(format!(
+                                    "follower timed out waiting for ReadIndex {}",
+                                    r.read_index
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        Ok(other) => {
+                            return Err(RustSqlError::Cluster(format!(
+                                "unexpected ReadIndex response: {other:?}"
                             )));
                         }
-                        Ok(())
+                        Err(e) => {
+                            last_err = format!("ReadIndex RPC failed to {target_addr}: {e}");
+                            if attempt + 1 >= MAX_FORWARD_RETRIES {
+                                break;
+                            }
+                            let sleep_d = deadline
+                                .saturating_duration_since(tokio::time::Instant::now())
+                                .min(Duration::from_millis(120));
+                            if sleep_d.is_zero() {
+                                return Err(RustSqlError::Timeout(format!(
+                                    "linearizable read timed out: {last_err}"
+                                )));
+                            }
+                            tokio::time::sleep(sleep_d).await;
+                            continue;
+                        }
                     }
-                    other => Err(RustSqlError::Cluster(format!(
-                        "unexpected ReadIndex response: {other:?}"
-                    ))),
                 }
+
+                Err(RustSqlError::Cluster(last_err))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::{ReadIndexReply, read_rpc_frame, server_handshake, write_rpc_frame};
+    use rustsql_common::config::{ClusterPeerConfig, ClusterRole, Config};
+    use rustsql_engine::{DatabaseManager, QueryBackend};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn read_index_follows_forward_to_leader_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = "read-index-redirect-secret";
+        let mut cfg = Config::default();
+        cfg.server.data_dir = tmp.path().to_path_buf();
+        cfg.cluster.enabled = true;
+        cfg.cluster.node_id = 1;
+        cfg.cluster.role = ClusterRole::Data;
+        cfg.cluster.listen = "127.0.0.1:0".to_string();
+        cfg.cluster.advertise_addr = "127.0.0.1:1".to_string();
+        cfg.cluster.bootstrap = true;
+        cfg.cluster.auth_secret = secret.to_string();
+        cfg.cluster.sync_read_timeout_ms = 3000;
+        cfg.cluster.peers = vec![ClusterPeerConfig {
+            id: 1,
+            addr: "127.0.0.1:1".to_string(),
+            role: ClusterRole::Data,
+        }];
+
+        let mgr = DatabaseManager::open(cfg.clone()).unwrap();
+        let coord = ClusterCoordinator::start(Arc::clone(&mgr), &cfg)
+            .await
+            .unwrap();
+        // Wait for single-node cluster to elect itself as leader.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !coord.is_local_leader() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "single-node cluster did not elect leader"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let real_leader_addr = coord.cluster_addr().to_string();
+
+        // Spawn a mock stale peer (node 999) that responds to ReadIndex with a redirect hint to node 1.
+        let stale_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stale_addr = stale_listener.local_addr().unwrap().to_string();
+        let secret_s = secret.to_string();
+        let redirect_target = real_leader_addr.clone();
+        let stale_task = tokio::spawn(async move {
+            let (mut s, _) = stale_listener.accept().await.unwrap();
+            server_handshake(&mut s, &secret_s).await.unwrap();
+            let req: ClusterRpcRequest = read_rpc_frame(&mut s).await.unwrap();
+            assert!(matches!(req, ClusterRpcRequest::ReadIndex));
+            let resp = ClusterRpcResponse::ReadIndex(ReadIndexReply {
+                read_index: 0,
+                forward_to_leader: Some((1, redirect_target)),
+                error: Some("not leader on stale peer 999".to_string()),
+            });
+            write_rpc_frame(&mut s, &resp).await.unwrap();
+        });
+
+        let res = coord
+            .ensure_read_consistency_with_hint(
+                0,
+                "/*+ CONSISTENCY(STRONG) */ SELECT 1",
+                Some((999, stale_addr)),
+            )
+            .await;
+        stale_task.await.unwrap();
+        coord.shutdown().await;
+        res.expect("ReadIndex must follow forward_to_leader hint and succeed");
     }
 }

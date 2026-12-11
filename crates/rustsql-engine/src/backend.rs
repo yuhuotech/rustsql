@@ -24,6 +24,13 @@ pub trait QueryBackend: Send + Sync + 'static {
         hint: EngineHint,
     ) -> Result<QueryResult>;
 
+    /// Enforce configured read consistency (and any `/*+ CONSISTENCY(...) */` SQL hint)
+    /// before reading directly from `local_manager()` (e.g. `PREPARE`, `DumpDb`, `USE`,
+    /// or MySQL metadata introspection). No-op in standalone mode.
+    async fn sync_read(&self, _session_id: u64, _sql: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether `session_id` currently owns an open explicit transaction on `db_name`
     /// (locally on this node or proxied to the cluster Leader).
     fn is_session_in_tx(&self, db_name: &str, session_id: u64) -> bool;

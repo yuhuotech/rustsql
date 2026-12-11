@@ -242,7 +242,7 @@ fn verify_hmac(
     mac.verify_slice(tag).is_ok()
 }
 
-async fn server_handshake(stream: &mut TcpStream, secret: &str) -> io::Result<()> {
+pub(crate) async fn server_handshake(stream: &mut TcpStream, secret: &str) -> io::Result<()> {
     let mut server_nonce = [0u8; 32];
     rand::rng().fill_bytes(&mut server_nonce);
     let auth_required: u8 = if secret.is_empty() { 0 } else { 1 };

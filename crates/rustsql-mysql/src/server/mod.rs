@@ -316,14 +316,17 @@ async fn authenticate_session<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(None);
     }
     if mgr.get_db(&current_db).is_err() {
-        send_auth_err(
-            ps,
-            1049,
-            b"42000",
-            &format!("Unknown database '{current_db}'"),
-        )
-        .await?;
-        return Ok(None);
+        let _ = backend.sync_read(session_id, "").await;
+        if mgr.get_db(&current_db).is_err() {
+            send_auth_err(
+                ps,
+                1049,
+                b"42000",
+                &format!("Unknown database '{current_db}'"),
+            )
+            .await?;
+            return Ok(None);
+        }
     }
 
     let ok = build_ok_packet(0, 0, SERVER_STATUS_AUTOCOMMIT, 0);

@@ -669,6 +669,10 @@ impl QueryBackend for ClusterCoordinator {
             || self.forwarded_txs.lock().contains_key(&session_id)
     }
 
+    async fn sync_read(&self, session_id: u64, sql: &str) -> Result<()> {
+        self.ensure_read_consistency(session_id, sql).await
+    }
+
     fn session_closed(&self, session_id: u64) {
         self.session_write_lsn.lock().remove(&session_id);
         let session_key = self.local_session_key(session_id);

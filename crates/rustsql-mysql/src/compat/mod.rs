@@ -5,7 +5,7 @@ use info_schema::{query_virtual_information_schema, references_information_schem
 use rustsql_common::{
     ColumnMeta, EngineKind, QueryParams, QueryResult, Result, RustSqlError, SqlValue, UserConfig,
 };
-use rustsql_engine::DatabaseManager;
+use rustsql_engine::QueryBackend;
 use rustsql_engine::router::{SqlAccess, classify_sql_access};
 use rustsql_engine::sqlite_util::{has_multiple_statements, strip_leading_comments};
 use show::handle_show_command;
@@ -23,13 +23,14 @@ pub enum CompatOutcome {
 /// Intercept MySQL administrative / metadata / session-probe statements so Navicat, DBeaver,
 /// DataGrip, `mysql` CLI, and BI tools manage RustSQL smoothly while business SQLite SQL passes through.
 pub async fn intercept_mysql_compat(
-    mgr: &Arc<DatabaseManager>,
+    backend: &Arc<dyn QueryBackend>,
     current_db: &str,
     user: &UserConfig,
     session_id: u64,
     raw_sql: &str,
     params: &QueryParams,
 ) -> Result<CompatOutcome> {
+    let mgr = backend.local_manager();
     let start = Instant::now();
     let trimmed = raw_sql.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
@@ -62,6 +63,7 @@ pub async fn intercept_mysql_compat(
     if references_information_schema_outside_literals(clean)
         && classify_sql_access(clean) == SqlAccess::ReadOnly
     {
+        backend.sync_read(session_id, raw_sql).await?;
         let mgr_c = Arc::clone(mgr);
         let user_c = user.clone();
         let sql_owned = clean.to_string();
@@ -118,11 +120,13 @@ pub async fn intercept_mysql_compat(
         if upper.starts_with("SHOW RUSTSQL") {
             return Ok(CompatOutcome::PassThrough(raw_sql.to_string()));
         }
+        backend.sync_read(session_id, raw_sql).await?;
         return handle_show_command(mgr, current_db, user, clean, &upper, start).await;
     }
 
     // 6. DESCRIBE / DESC [db.]<table>
     if upper.starts_with("DESCRIBE ") || upper.starts_with("DESC ") {
+        backend.sync_read(session_id, raw_sql).await?;
         let target = clean.split_whitespace().nth(1).unwrap_or("");
         let (tbl, target_db) = parse_qualified_table(target, current_db);
         let res = show_columns_for_table(mgr, &target_db, user, &tbl, false, start).await?;

@@ -1294,3 +1294,255 @@ async fn cluster_idle_preview_tx_expires_and_releases_db_write_gate() {
     n2.shutdown().await;
     n1.shutdown().await;
 }
+
+async fn mysql_connect_authed(addr: std::net::SocketAddr) -> TcpStream {
+    use sha1::{Digest, Sha1};
+
+    let mut s = TcpStream::connect(addr).await.expect("connect mysql");
+    let mut hdr = [0u8; 4];
+    s.read_exact(&mut hdr).await.unwrap();
+    let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+    let mut pkt = vec![0u8; len];
+    s.read_exact(&mut pkt).await.unwrap();
+
+    let mut pos = 1;
+    while pkt[pos] != 0 {
+        pos += 1;
+    }
+    pos += 1 + 4;
+    let mut scramble = [0u8; 20];
+    scramble[0..8].copy_from_slice(&pkt[pos..pos + 8]);
+    pos += 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+    scramble[8..20].copy_from_slice(&pkt[pos..pos + 12]);
+
+    let stage1 = Sha1::digest(b"root");
+    let stage2 = Sha1::digest(stage1);
+    let mut h = Sha1::new();
+    h.update(scramble);
+    h.update(stage2);
+    let mask = h.finalize();
+    let mut token = [0u8; 20];
+    for i in 0..20 {
+        token[i] = stage1[i] ^ mask[i];
+    }
+
+    let caps: u32 = 0x0000_0001 | 0x0000_0008 | 0x0000_0200 | 0x0000_8000 | 0x0008_0000;
+    let mut body = Vec::new();
+    body.extend_from_slice(&caps.to_le_bytes());
+    body.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+    body.push(45);
+    body.extend_from_slice(&[0u8; 23]);
+    body.extend_from_slice(b"root\0");
+    body.push(20);
+    body.extend_from_slice(&token);
+    body.extend_from_slice(b"default\0");
+    body.extend_from_slice(b"mysql_native_password\0");
+
+    let mut out = Vec::new();
+    let blen = body.len();
+    out.push((blen & 0xff) as u8);
+    out.push(((blen >> 8) & 0xff) as u8);
+    out.push(((blen >> 16) & 0xff) as u8);
+    out.push(1);
+    out.extend_from_slice(&body);
+    s.write_all(&out).await.unwrap();
+
+    s.read_exact(&mut hdr).await.unwrap();
+    let rlen = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+    let mut rpkt = vec![0u8; rlen];
+    s.read_exact(&mut rpkt).await.unwrap();
+    assert_eq!(
+        rpkt[0],
+        0x00,
+        "MySQL auth failed: {:?}",
+        String::from_utf8_lossy(&rpkt)
+    );
+    s
+}
+
+/// Send a MySQL command packet (`cmd_byte` + `payload`) and return `true` iff the first response
+/// packet is a MySQL ERR packet (`0xff`).
+async fn mysql_command_returns_err(s: &mut TcpStream, cmd_byte: u8, payload: &[u8]) -> bool {
+    let len = 1 + payload.len();
+    let mut out = vec![
+        (len & 0xff) as u8,
+        ((len >> 8) & 0xff) as u8,
+        ((len >> 16) & 0xff) as u8,
+        0,
+        cmd_byte,
+    ];
+    out.extend_from_slice(payload);
+    s.write_all(&out).await.unwrap();
+
+    let mut hdr = [0u8; 4];
+    s.read_exact(&mut hdr).await.unwrap();
+    let rlen = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+    let mut first = vec![0u8; rlen];
+    s.read_exact(&mut first).await.unwrap();
+    first[0] == 0xff
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_linearizable_consistency_enforced_on_prepare_dump_use_and_mysql_metadata() {
+    let _cluster_guard = CLUSTER_TEST_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let p1 = reserve_free_port();
+    let p2 = reserve_free_port();
+    let p3 = reserve_free_port();
+    let peers = vec![
+        ClusterPeerConfig {
+            id: 1,
+            addr: format!("127.0.0.1:{p1}"),
+            role: ClusterRole::Data,
+        },
+        ClusterPeerConfig {
+            id: 2,
+            addr: format!("127.0.0.1:{p2}"),
+            role: ClusterRole::Data,
+        },
+        ClusterPeerConfig {
+            id: 3,
+            addr: format!("127.0.0.1:{p3}"),
+            role: ClusterRole::Voter,
+        },
+    ];
+    let secret = "linearizable-meta-secret";
+    let mut cfg1 = build_node_config(NodeSpec {
+        data_dir: &tmp.path().join("n1"),
+        node_id: 1,
+        role: ClusterRole::Data,
+        cluster_port: p1,
+        peers: peers.clone(),
+        bootstrap: true,
+        secret,
+        snapshot_logs: 2000,
+    });
+    let mut cfg2 = build_node_config(NodeSpec {
+        data_dir: &tmp.path().join("n2"),
+        node_id: 2,
+        role: ClusterRole::Data,
+        cluster_port: p2,
+        peers: peers.clone(),
+        bootstrap: false,
+        secret,
+        snapshot_logs: 2000,
+    });
+    let mut cfg3 = build_node_config(NodeSpec {
+        data_dir: &tmp.path().join("n3"),
+        node_id: 3,
+        role: ClusterRole::Voter,
+        cluster_port: p3,
+        peers: peers.clone(),
+        bootstrap: false,
+        secret,
+        snapshot_logs: 2000,
+    });
+    for c in [&mut cfg1, &mut cfg2, &mut cfg3] {
+        c.cluster.read_consistency = rustsql_common::ReadConsistency::Linearizable;
+        c.cluster.sync_read_timeout_ms = 600;
+    }
+
+    let n1 = start_server(cfg1).await.unwrap();
+    let n2 = start_server(cfg2).await.unwrap();
+    let n3 = start_server(cfg3).await.unwrap();
+
+    let leader_id = wait_for_leader(&[&n1, &n2, &n3], Duration::from_secs(10)).await;
+    let (leader_node, follower_node) = if leader_id == 1 {
+        (n1, n2)
+    } else {
+        (n2, n1)
+    };
+
+    let mut leader_client = Client::connect(&format!(
+        "rustsql://root:root@{}/default",
+        leader_node.native_addr.unwrap()
+    ))
+    .await
+    .unwrap();
+    leader_client
+        .execute("CREATE TABLE meta_sync_t (id INTEGER PRIMARY KEY, v TEXT)", QueryParams::None)
+        .await
+        .unwrap();
+    drop(leader_client);
+
+    let mut follower_client = Client::connect(&format!(
+        "rustsql://root:root@{}/default",
+        follower_node.native_addr.unwrap()
+    ))
+    .await
+    .unwrap();
+    let follower_mysql_addr = follower_node.mysql_addr.unwrap();
+
+    // While quorum is healthy, PREPARE, DumpDb (serialize), USE, and MySQL metadata all succeed.
+    let stmt = follower_client
+        .prepare("SELECT v FROM meta_sync_t WHERE id = ?")
+        .await
+        .unwrap();
+    follower_client.close_prepared(stmt).await.unwrap();
+    assert!(!follower_client.serialize().await.unwrap().is_empty());
+    follower_client.use_database("default").await.unwrap();
+    let tables = mysql_exec_single_query(follower_mysql_addr, "SHOW TABLES").await;
+    assert!(tables.iter().any(|r| r.first().map(|s| s.as_str()) == Some("meta_sync_t")));
+
+    // Keep open MySQL connections before quorum loss so we test session handlers directly.
+    let mut mysql_show = mysql_connect_authed(follower_mysql_addr).await;
+    let mut mysql_desc = mysql_connect_authed(follower_mysql_addr).await;
+    let mut mysql_is = mysql_connect_authed(follower_mysql_addr).await;
+    let mut mysql_prep = mysql_connect_authed(follower_mysql_addr).await;
+    let mut mysql_initdb = mysql_connect_authed(follower_mysql_addr).await;
+
+    // Shut down Leader and Voter so Follower loses quorum completely.
+    leader_node.shutdown().await;
+    n3.shutdown().await;
+
+    // Under Linearizable consistency without quorum, NO read/metadata/prepare/dump path may serve stale local state!
+    assert!(
+        follower_client
+            .prepare("SELECT v FROM meta_sync_t WHERE id = ?")
+            .await
+            .is_err(),
+        "Native PREPARE bypassed Linearizable sync_read on partitioned follower"
+    );
+    assert!(
+        follower_client.serialize().await.is_err(),
+        "Native DumpDb bypassed Linearizable sync_read on partitioned follower"
+    );
+    assert!(
+        follower_client.use_database("default").await.is_err(),
+        "Native USE bypassed Linearizable sync_read on partitioned follower"
+    );
+    assert!(
+        mysql_command_returns_err(&mut mysql_show, 0x03, b"SHOW TABLES").await,
+        "MySQL SHOW TABLES bypassed Linearizable sync_read on partitioned follower"
+    );
+    assert!(
+        mysql_command_returns_err(&mut mysql_desc, 0x03, b"DESCRIBE meta_sync_t").await,
+        "MySQL DESCRIBE bypassed Linearizable sync_read on partitioned follower"
+    );
+    assert!(
+        mysql_command_returns_err(
+            &mut mysql_is,
+            0x03,
+            b"SELECT table_name FROM information_schema.tables"
+        )
+        .await,
+        "MySQL information_schema bypassed Linearizable sync_read on partitioned follower"
+    );
+    assert!(
+        mysql_command_returns_err(&mut mysql_prep, 0x16, b"SELECT v FROM meta_sync_t WHERE id = ?")
+            .await,
+        "MySQL COM_STMT_PREPARE bypassed Linearizable sync_read on partitioned follower"
+    );
+    assert!(
+        mysql_command_returns_err(&mut mysql_initdb, 0x02, b"default").await,
+        "MySQL COM_INIT_DB bypassed Linearizable sync_read on partitioned follower"
+    );
+
+    drop(follower_client);
+    drop(mysql_show);
+    drop(mysql_desc);
+    drop(mysql_is);
+    drop(mysql_prep);
+    drop(mysql_initdb);
+    follower_node.shutdown().await;
+}

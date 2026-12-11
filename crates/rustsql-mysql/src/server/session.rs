@@ -151,6 +151,9 @@ impl MysqlSession {
                 "Cannot switch database while a transaction is active; commit or rollback first",
             ))
             .await?;
+        } else if let Err(e) = self.backend.sync_read(self.session_id, "").await {
+            ps.write_packet(&build_err_packet(1105, b"HY000", &e.to_string()))
+                .await?;
         } else if self.backend.local_manager().get_db(&db_name).is_ok() {
             if self.current_db != db_name {
                 self.stmts.clear();
@@ -183,6 +186,11 @@ impl MysqlSession {
             .unwrap_or("")
             .trim()
             .to_string();
+        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
+            ps.write_packet(&build_err_packet(1105, b"HY000", &e.to_string()))
+                .await?;
+            return ps.flush().await;
+        }
         let res = show_columns_for_table(
             self.backend.local_manager(),
             &self.current_db,
@@ -272,6 +280,11 @@ impl MysqlSession {
         }
         if let Err(e) = check_sql_permission(&self.user, &sql) {
             ps.write_packet(&build_err_packet(1142, b"42000", &e.to_string()))
+                .await?;
+            return ps.flush().await;
+        }
+        if let Err(e) = self.backend.sync_read(self.session_id, &sql).await {
+            ps.write_packet(&build_err_packet(1105, b"HY000", &e.to_string()))
                 .await?;
             return ps.flush().await;
         }
@@ -486,7 +499,7 @@ impl MysqlSession {
 
     async fn execute_mysql_sql(&mut self, sql: &str, params: QueryParams) -> Result<QueryResult> {
         match intercept_mysql_compat(
-            self.backend.local_manager(),
+            &self.backend,
             &self.current_db,
             &self.user,
             self.session_id,
@@ -513,6 +526,7 @@ impl MysqlSession {
                             .to_string(),
                     ));
                 }
+                self.backend.sync_read(self.session_id, "").await?;
                 self.backend.local_manager().get_db(&target)?;
                 self.current_db = target;
                 Ok(QueryResult::Exec {

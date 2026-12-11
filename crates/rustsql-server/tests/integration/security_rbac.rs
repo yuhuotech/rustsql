@@ -150,7 +150,7 @@ async fn security_rbac_session_guard_and_mysql_isolation() {
     // 4. MySQL compat DB isolation: reader only sees `default`, never `secret_db` (SRV-05)
     let reader_user = server.mgr.config().find_user("reader").unwrap().clone();
     let show_dbs = rustsql_mysql::compat::intercept_mysql_compat(
-        &server.mgr,
+        &server.backend,
         "default",
         &reader_user,
         42,
@@ -166,7 +166,7 @@ async fn security_rbac_session_guard_and_mysql_isolation() {
         _ => panic!("expected SHOW DATABASES rows"),
     }
     let denied_show = rustsql_mysql::compat::intercept_mysql_compat(
-        &server.mgr,
+        &server.backend,
         "default",
         &reader_user,
         42,
@@ -177,7 +177,7 @@ async fn security_rbac_session_guard_and_mysql_isolation() {
     assert!(matches!(denied_show, Err(RustSqlError::Permission(_))));
 
     let info_schema = rustsql_mysql::compat::intercept_mysql_compat(
-        &server.mgr,
+        &server.backend,
         "default",
         &reader_user,
         42,

@@ -83,7 +83,7 @@ pub async fn handle_native_connection_with_backend<S: AsyncRead + AsyncWrite + U
 
     let auth_fut = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        perform_native_auth(&mut stream, mgr, session_id),
+        perform_native_auth(&mut stream, &backend, session_id),
     );
     let auth_outcome = tokio::select! {
         biased;
@@ -114,9 +114,10 @@ pub async fn handle_native_connection_with_backend<S: AsyncRead + AsyncWrite + U
 
 async fn perform_native_auth<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    mgr: &DatabaseManager,
+    backend: &Arc<dyn QueryBackend>,
     session_id: u64,
 ) -> Result<Option<(UserConfig, String, bool)>> {
+    let mgr = backend.local_manager();
     let Some(hello) = read_message_limited(stream, MAX_HANDSHAKE_PAYLOAD_LEN, false).await? else {
         return Ok(None);
     };
@@ -232,9 +233,12 @@ async fn perform_native_auth<S: AsyncRead + AsyncWrite + Unpin>(
         .await?;
         return Ok(None);
     }
-    if let Err(e) = mgr.get_db(&current_db) {
-        send_error(stream, &e, false).await?;
-        return Ok(None);
+    if mgr.get_db(&current_db).is_err() {
+        let _ = backend.sync_read(session_id, "").await;
+        if let Err(e) = mgr.get_db(&current_db) {
+            send_error(stream, &e, false).await?;
+            return Ok(None);
+        }
     }
 
     write_message(
@@ -313,6 +317,9 @@ impl NativeSession {
         &self,
         stream: &mut S,
     ) -> Result<()> {
+        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
+            return send_error(stream, &e, self.allow_zstd).await;
+        }
         match self
             .backend
             .local_manager()
@@ -363,6 +370,9 @@ impl NativeSession {
                 self.allow_zstd,
             )
             .await;
+        }
+        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
+            return send_error(stream, &e, self.allow_zstd).await;
         }
         match self.backend.local_manager().get_db(&target_db) {
             Ok(_) => {
@@ -420,6 +430,9 @@ impl NativeSession {
         }
         if let SqlAccess::Forbidden(reason) = classify_sql_access(&sql) {
             return send_error(stream, &RustSqlError::Permission(reason), self.allow_zstd).await;
+        }
+        if let Err(e) = self.backend.sync_read(self.session_id, &sql).await {
+            return send_error(stream, &e, self.allow_zstd).await;
         }
         match self
             .backend
