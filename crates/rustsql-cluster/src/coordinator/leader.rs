@@ -302,6 +302,19 @@ impl ClusterCoordinator {
         let in_tx = db.writer.is_session_in_tx(writer_sid);
 
         if in_tx {
+            if !self.is_local_leader() {
+                let _ = db.writer.force_rollback_tx(writer_sid).await;
+                drop(gate_guard);
+                return ForwardExecReply {
+                    result: Err(RustSqlError::Cluster(
+                        "lost leadership while starting explicit transaction".to_string(),
+                    )),
+                    committed_log_index: 0,
+                    in_tx: false,
+                    forward_to_leader: self.current_leader_info(),
+                    retryable_not_leader: true,
+                };
+            }
             let started_by_begin = leading_kw(sql) != "SAVEPOINT";
             let mut savepoint_names = Vec::new();
             let mut steps = Vec::new();
@@ -335,6 +348,26 @@ impl ClusterCoordinator {
         }
     }
 
+    /// Re-park an active preview transaction if this node is still the Leader; otherwise roll it
+    /// back immediately before dropping `_gate_guard` so a stepped-down node never retains a TX.
+    async fn reinsert_or_abort_preview_tx(
+        &self,
+        session: GlobalSessionKey,
+        db: &rustsql_engine::Database,
+        tx: ActiveLeaderTx,
+    ) -> bool {
+        if !self.is_local_leader() {
+            if session.origin_node_id == self.cfg.node_id {
+                self.aborted_tx_sessions.lock().insert(session);
+            }
+            let _ = db.writer.force_rollback_tx(tx.writer_sid).await;
+            drop(tx);
+            return false;
+        }
+        self.leader_txs.lock().insert(session, tx);
+        true
+    }
+
     async fn step_leader_preview_tx(
         &self,
         session: GlobalSessionKey,
@@ -348,7 +381,7 @@ impl ClusterCoordinator {
                     result: Err(aborted_tx_err()),
                     committed_log_index: 0,
                     in_tx: false,
-                    forward_to_leader: self.current_leader_info(),
+                    forward_to_leader: None,
                     retryable_not_leader: false,
                 };
             }
@@ -381,11 +414,11 @@ impl ClusterCoordinator {
                 if let Some(cur_tx) = tx_opt.take() {
                     if parse_cluster_admin_sql(part).is_some() || parse_db_admin_sql(part).is_some()
                     {
-                        self.leader_txs.lock().insert(session, cur_tx);
+                        let still = self.reinsert_or_abort_preview_tx(session, &db, cur_tx).await;
                         return ForwardExecReply {
-                            result: Err(admin_in_tx_err()),
+                            result: Err(if still { admin_in_tx_err() } else { aborted_tx_err() }),
                             committed_log_index: last_committed_index,
-                            in_tx: true,
+                            in_tx: still,
                             forward_to_leader: None,
                             retryable_not_leader: false,
                         };
@@ -408,11 +441,13 @@ impl ClusterCoordinator {
                             tx_opt = Some(next_tx);
                         }
                         PreviewStepOutcome::StayedInTx(next_tx, Err(e)) => {
-                            self.leader_txs.lock().insert(session, next_tx);
+                            let still = self
+                                .reinsert_or_abort_preview_tx(session, &db, next_tx)
+                                .await;
                             return ForwardExecReply {
                                 result: Err(e),
                                 committed_log_index: last_committed_index,
-                                in_tx: true,
+                                in_tx: still,
                                 forward_to_leader: None,
                                 retryable_not_leader: false,
                             };
@@ -485,8 +520,7 @@ impl ClusterCoordinator {
                         }
                         Err(e) => {
                             let still = if let Some(cur_tx) = tx_opt.take() {
-                                self.leader_txs.lock().insert(session, cur_tx);
-                                true
+                                self.reinsert_or_abort_preview_tx(session, &db, cur_tx).await
                             } else {
                                 false
                             };
@@ -503,7 +537,15 @@ impl ClusterCoordinator {
             }
 
             let in_tx = if let Some(cur_tx) = tx_opt {
-                self.leader_txs.lock().insert(session, cur_tx);
+                if !self.reinsert_or_abort_preview_tx(session, &db, cur_tx).await {
+                    return ForwardExecReply {
+                        result: Err(aborted_tx_err()),
+                        committed_log_index: last_committed_index,
+                        in_tx: false,
+                        forward_to_leader: None,
+                        retryable_not_leader: false,
+                    };
+                }
                 true
             } else {
                 false
@@ -524,11 +566,11 @@ impl ClusterCoordinator {
 
         match self.step_single_preview_stmt(&db, tx, sql, params).await {
             PreviewStepOutcome::StayedInTx(cur_tx, res) => {
-                self.leader_txs.lock().insert(session, cur_tx);
+                let still = self.reinsert_or_abort_preview_tx(session, &db, cur_tx).await;
                 ForwardExecReply {
-                    result: res,
+                    result: if still { res } else { Err(aborted_tx_err()) },
                     committed_log_index: 0,
-                    in_tx: true,
+                    in_tx: still,
                     forward_to_leader: None,
                     retryable_not_leader: false,
                 }

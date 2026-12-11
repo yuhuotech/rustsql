@@ -242,7 +242,7 @@ impl RaftSnapshotBuilder<TypeConfig> for RustSqlStateMachine {
         let sm = self.clone();
         let meta_for_save = meta.clone();
         let file_name_save = file_name.clone();
-        let (adopted, prev_file_name) = tokio::task::spawn_blocking(move || {
+        let persist_res = tokio::task::spawn_blocking(move || {
             sm.update_and_persist_meta(|m| {
                 let should_replace = m.current_snapshot.as_ref().is_none_or(|cur| {
                     meta_for_save.last_log_id >= cur.meta.last_log_id
@@ -259,7 +259,18 @@ impl RaftSnapshotBuilder<TypeConfig> for RustSqlStateMachine {
             })
         })
         .await
-        .map_err(io_err)??;
+        .map_err(io_err);
+        let (adopted, prev_file_name) = match persist_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                self.snapshot_registry.retire(dest_path);
+                return Err(e);
+            }
+            Err(e) => {
+                self.snapshot_registry.retire(dest_path);
+                return Err(e);
+            }
+        };
 
         if adopted {
             self.snapshot_registry.register_current(&dest_path);
