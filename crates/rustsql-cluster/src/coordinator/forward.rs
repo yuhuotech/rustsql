@@ -108,6 +108,7 @@ impl ClusterCoordinator {
             .lock()
             .get(&local_sid)
             .map(|info| info.leader_addr.clone());
+        let expect_in_tx = pinned_leader.is_some();
 
         let mut hinted_target: Option<(u64, String)> = None;
 
@@ -136,8 +137,15 @@ impl ClusterCoordinator {
             };
 
             let reply = if is_local {
-                self.execute_write_on_leader(db_name, global_sid, sql, params.clone(), hint)
-                    .await
+                self.execute_write_on_leader(
+                    db_name,
+                    global_sid,
+                    sql,
+                    params.clone(),
+                    hint,
+                    expect_in_tx,
+                )
+                .await
             } else {
                 let req = ClusterRpcRequest::ForwardExec {
                     db: db_name.to_string(),
@@ -145,6 +153,7 @@ impl ClusterCoordinator {
                     sql: sql.to_string(),
                     params: params.clone(),
                     hint,
+                    expect_in_tx,
                 };
                 match self.rpc_client.call(&target_addr, &req, timeout).await {
                     Ok(ClusterRpcResponse::ForwardExec(r)) => r,

@@ -77,12 +77,24 @@ fn build_node_config(spec: NodeSpec<'_>) -> Config {
 async fn wait_for_leader(nodes: &[&RunningServer], timeout: Duration) -> u64 {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
+        let mut agreed: Option<u64> = None;
+        let mut all_ready = !nodes.is_empty();
         for n in nodes {
-            if let Some(c) = &n.cluster
-                && let Some(leader_id) = c.raft().metrics().borrow_watched().current_leader
-            {
-                return leader_id;
+            let cur = n
+                .cluster
+                .as_ref()
+                .and_then(|c| c.raft().metrics().borrow_watched().current_leader);
+            match (agreed, cur) {
+                (None, Some(id)) => agreed = Some(id),
+                (Some(prev), Some(id)) if prev == id => {}
+                _ => {
+                    all_ready = false;
+                    break;
+                }
             }
+        }
+        if all_ready && let Some(leader_id) = agreed {
+            return leader_id;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -878,6 +890,256 @@ async fn cluster_snapshot_install_dynamic_join_and_voter_yields_leadership() {
     drop(c4);
     drop(client);
     n4.shutdown().await;
+    n3.shutdown().await;
+    n2.shutdown().await;
+    n1.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_explicit_tx_multi_stmt_savepoint_and_admin_isolation() {
+    let _cluster_guard = CLUSTER_TEST_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let p1 = reserve_free_port();
+    let p2 = reserve_free_port();
+    let p3 = reserve_free_port();
+    let secret = "tx-edge-secret";
+
+    let peers = vec![
+        ClusterPeerConfig {
+            id: 1,
+            addr: format!("127.0.0.1:{p1}"),
+            role: ClusterRole::Data,
+        },
+        ClusterPeerConfig {
+            id: 2,
+            addr: format!("127.0.0.1:{p2}"),
+            role: ClusterRole::Data,
+        },
+        ClusterPeerConfig {
+            id: 3,
+            addr: format!("127.0.0.1:{p3}"),
+            role: ClusterRole::Voter,
+        },
+    ];
+
+    let n1 = start_server(build_node_config(NodeSpec {
+        data_dir: &tmp.path().join("n1"),
+        node_id: 1,
+        role: ClusterRole::Data,
+        cluster_port: p1,
+        peers: peers.clone(),
+        bootstrap: true,
+        secret,
+        snapshot_logs: 2000,
+    }))
+    .await
+    .unwrap();
+    let n2 = start_server(build_node_config(NodeSpec {
+        data_dir: &tmp.path().join("n2"),
+        node_id: 2,
+        role: ClusterRole::Data,
+        cluster_port: p2,
+        peers: peers.clone(),
+        bootstrap: false,
+        secret,
+        snapshot_logs: 2000,
+    }))
+    .await
+    .unwrap();
+    let n3 = start_server(build_node_config(NodeSpec {
+        data_dir: &tmp.path().join("n3"),
+        node_id: 3,
+        role: ClusterRole::Voter,
+        cluster_port: p3,
+        peers: peers.clone(),
+        bootstrap: false,
+        secret,
+        snapshot_logs: 2000,
+    }))
+    .await
+    .unwrap();
+
+    let leader_id = wait_for_leader(&[&n1, &n2, &n3], Duration::from_secs(10)).await;
+    let (leader_node, follower_node) = if leader_id == 1 {
+        (&n1, &n2)
+    } else {
+        (&n2, &n1)
+    };
+
+    let mut l_client = Client::connect(&format!(
+        "rustsql://root:root@{}/default",
+        leader_node.native_addr.unwrap()
+    ))
+    .await
+    .unwrap();
+    let mut f_client = Client::connect(&format!(
+        "rustsql://root:root@{}/default",
+        follower_node.native_addr.unwrap()
+    ))
+    .await
+    .unwrap();
+
+    l_client
+        .execute("CREATE TABLE tx_t (k TEXT PRIMARY KEY)", QueryParams::None)
+        .await
+        .unwrap();
+
+    // 1. Multi-statement COMMIT inside active preview TX must replicate via Raft (never commit locally only)
+    l_client.execute("BEGIN", QueryParams::None).await.unwrap();
+    l_client
+        .execute(
+            "INSERT INTO tx_t VALUES ('multi_commit'); COMMIT;",
+            QueryParams::None,
+        )
+        .await
+        .unwrap();
+
+    // 2. Multi-statement SAVEPOINT + INSERT inside active preview TX must mark has_mutations=true and replicate
+    l_client.execute("BEGIN", QueryParams::None).await.unwrap();
+    l_client
+        .execute(
+            "SAVEPOINT sp_lead; INSERT INTO tx_t VALUES ('sp_lead_insert');",
+            QueryParams::None,
+        )
+        .await
+        .unwrap();
+    l_client.execute("COMMIT", QueryParams::None).await.unwrap();
+
+    // 3. Duplicate savepoint names: inner RELEASE must keep outer savepoint tx open until outer RELEASE
+    f_client
+        .execute("SAVEPOINT dup", QueryParams::None)
+        .await
+        .unwrap();
+    f_client
+        .execute("INSERT INTO tx_t VALUES ('dup_outer')", QueryParams::None)
+        .await
+        .unwrap();
+    f_client
+        .execute("SAVEPOINT dup", QueryParams::None)
+        .await
+        .unwrap();
+    f_client
+        .execute("INSERT INTO tx_t VALUES ('dup_inner')", QueryParams::None)
+        .await
+        .unwrap();
+    f_client
+        .execute("RELEASE dup", QueryParams::None)
+        .await
+        .unwrap();
+    // Outer `dup` is still active; rolling back to it must undo both rows!
+    f_client
+        .execute("ROLLBACK TO dup", QueryParams::None)
+        .await
+        .unwrap();
+    f_client
+        .execute("RELEASE dup", QueryParams::None)
+        .await
+        .unwrap();
+
+    // 4. DB/Cluster admin DDL inside an active TX must be rejected without dropping tx tracking
+    f_client.execute("BEGIN", QueryParams::None).await.unwrap();
+    f_client
+        .execute("INSERT INTO tx_t VALUES ('admin_guard')", QueryParams::None)
+        .await
+        .unwrap();
+    assert!(
+        f_client
+            .execute("CREATE DATABASE forbidden_in_tx", QueryParams::None)
+            .await
+            .is_err(),
+        "CREATE DATABASE inside an active transaction must fail"
+    );
+    f_client.execute("ROLLBACK", QueryParams::None).await.unwrap();
+
+    // 5. Aborted explicit TX after leadership bounce must NEVER silently autocommit follow-up writes!
+    l_client.execute("BEGIN", QueryParams::None).await.unwrap();
+    l_client
+        .execute("INSERT INTO tx_t VALUES ('lost_in_bounce')", QueryParams::None)
+        .await
+        .unwrap();
+
+    // Transfer leadership to the other Data node, then transfer back to the original Leader
+    let other_data_id = if leader_id == 1 { 2 } else { 1 };
+    let mut admin_client = Client::connect(&format!(
+        "rustsql://root:root@{}/default",
+        leader_node.native_addr.unwrap()
+    ))
+    .await
+    .unwrap();
+    admin_client
+        .execute(
+            &format!("ALTER CLUSTER TRANSFER LEADER TO {other_data_id}"),
+            QueryParams::None,
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if wait_for_leader(&[&n1, &n2, &n3], Duration::from_secs(5)).await == other_data_id {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    admin_client
+        .execute(
+            &format!("ALTER CLUSTER TRANSFER LEADER TO {leader_id}"),
+            QueryParams::None,
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if wait_for_leader(&[&n1, &n2, &n3], Duration::from_secs(5)).await == leader_id {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(admin_client);
+
+    // Now l_client's follow-up statement MUST fail (not silently autocommit!)
+    assert!(
+        l_client
+            .execute(
+                "INSERT INTO tx_t VALUES ('must_not_autocommit')",
+                QueryParams::None,
+            )
+            .await
+            .is_err(),
+        "statement after aborted preview TX must fail instead of autocommitting"
+    );
+    // ROLLBACK clears the aborted-TX state cleanly
+    l_client.execute("ROLLBACK", QueryParams::None).await.unwrap();
+
+    // Wait for follower & voter to apply up to leader's last log index
+    let leader_idx = leader_node
+        .cluster
+        .as_ref()
+        .unwrap()
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0);
+    wait_all_applied_at_least(&[&n1, &n2, &n3], leader_idx, Duration::from_secs(5)).await;
+
+    // Follower MUST have BOTH `multi_commit` and `sp_lead_insert`, and NONE of `dup_*`, `admin_guard`,
+    // `lost_in_bounce`, or `must_not_autocommit`!
+    let f_keys: Vec<String> = f_client
+        .query_map("SELECT k FROM tx_t ORDER BY k", QueryParams::None, |r| {
+            r.get(0)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f_keys,
+        vec!["multi_commit".to_string(), "sp_lead_insert".to_string()],
+        "follower diverged from leader after multi-stmt/savepoint/bounced explicit transactions"
+    );
+
+    drop(f_client);
+    drop(l_client);
     n3.shutdown().await;
     n2.shutdown().await;
     n1.shutdown().await;

@@ -666,7 +666,7 @@ fn is_top_level_release_sql(sql: &str, marks: &[(String, usize)]) -> bool {
     } else {
         return false;
     };
-    marks.first().is_some_and(|(n, _)| n == name)
+    marks.iter().rposition(|(n, _)| n == name) == Some(0)
 }
 
 pub(super) fn update_savepoint_marks(

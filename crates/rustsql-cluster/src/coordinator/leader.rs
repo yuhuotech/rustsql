@@ -15,7 +15,53 @@ use rustsql_engine::sqlite_util::{has_multiple_statements, split_sql_statements}
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+enum PreviewStepOutcome {
+    StayedInTx(ActiveLeaderTx, Result<QueryResult>),
+    ExitedTx(ForwardExecReply),
+}
+
+fn aborted_tx_err() -> RustSqlError {
+    RustSqlError::Cluster(
+        "explicit transaction was aborted (leader change or timeout); issue ROLLBACK or BEGIN to continue"
+            .to_string(),
+    )
+}
+
+fn admin_in_tx_err() -> RustSqlError {
+    RustSqlError::Protocol(
+        "cannot execute CREATE/DROP DATABASE or ALTER CLUSTER inside an active transaction; COMMIT or ROLLBACK first"
+            .to_string(),
+    )
+}
+
+fn is_plain_rollback_single(sql: &str) -> bool {
+    !has_multiple_statements(sql) && leading_kw(sql) == "ROLLBACK" && !is_rollback_to_savepoint(sql)
+}
+
 impl ClusterCoordinator {
+    /// Handle a local session whose preview TX was previously aborted (leadership loss or timeout).
+    /// Returns `Some(res)` if handled immediately, or `None` if the session issued `BEGIN` to start fresh.
+    pub(super) fn handle_aborted_local_tx(
+        &self,
+        global_sid: u64,
+        sql: &str,
+    ) -> Option<Result<QueryResult>> {
+        if is_plain_rollback_single(sql) {
+            self.aborted_tx_sessions.lock().remove(&global_sid);
+            return Some(Ok(QueryResult::Exec {
+                rows_affected: 0,
+                last_insert_rowid: 0,
+                engine: EngineKind::Sqlite,
+                elapsed_us: 0,
+            }));
+        }
+        if !has_multiple_statements(sql) && leading_kw(sql) == "BEGIN" {
+            self.aborted_tx_sessions.lock().remove(&global_sid);
+            return None;
+        }
+        Some(Err(aborted_tx_err()))
+    }
+
     pub(super) async fn propose_command(
         &self,
         cmd: ClusterCommand,
@@ -54,7 +100,56 @@ impl ClusterCoordinator {
         sql: &str,
         params: QueryParams,
         hint: EngineHint,
+        expect_in_tx: bool,
     ) -> ForwardExecReply {
+        let in_leader_tx = self.leader_txs.lock().contains_key(&global_sid);
+        if in_leader_tx {
+            if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
+                return ForwardExecReply {
+                    result: Err(admin_in_tx_err()),
+                    committed_log_index: 0,
+                    in_tx: true,
+                    forward_to_leader: None,
+                    retryable_not_leader: false,
+                };
+            }
+            return self.step_leader_preview_tx(global_sid, sql, params).await;
+        }
+
+        // Prevent a statement meant for a dead/aborted explicit transaction from silently autocommitting!
+        let was_aborted = self.aborted_tx_sessions.lock().contains(&global_sid);
+        if expect_in_tx || was_aborted {
+            if is_plain_rollback_single(sql) {
+                self.aborted_tx_sessions.lock().remove(&global_sid);
+                return ForwardExecReply {
+                    result: Ok(QueryResult::Exec {
+                        rows_affected: 0,
+                        last_insert_rowid: 0,
+                        engine: EngineKind::Sqlite,
+                        elapsed_us: 0,
+                    }),
+                    committed_log_index: 0,
+                    in_tx: false,
+                    forward_to_leader: None,
+                    retryable_not_leader: false,
+                };
+            }
+            if !expect_in_tx && !has_multiple_statements(sql) && leading_kw(sql) == "BEGIN" {
+                self.aborted_tx_sessions.lock().remove(&global_sid);
+            } else {
+                if expect_in_tx {
+                    self.aborted_tx_sessions.lock().remove(&global_sid);
+                }
+                return ForwardExecReply {
+                    result: Err(aborted_tx_err()),
+                    committed_log_index: 0,
+                    in_tx: false,
+                    forward_to_leader: None,
+                    retryable_not_leader: false,
+                };
+            }
+        }
+
         if let Some(cluster_cmd) = parse_cluster_admin_sql(sql) {
             return self.exec_cluster_admin_on_leader(cluster_cmd).await;
         }
@@ -93,10 +188,6 @@ impl ClusterCoordinator {
             };
         }
 
-        if self.leader_txs.lock().contains_key(&global_sid) {
-            return self.step_leader_preview_tx(global_sid, sql, params).await;
-        }
-
         if is_tx_start_sql(sql) {
             return self
                 .start_leader_preview_tx(db_name, global_sid, sql, params)
@@ -119,6 +210,15 @@ impl ClusterCoordinator {
             };
         }
 
+        self.propose_autocommit_sql(db_name, sql, params).await
+    }
+
+    async fn propose_autocommit_sql(
+        &self,
+        db_name: &str,
+        sql: &str,
+        params: QueryParams,
+    ) -> ForwardExecReply {
         let gate = self.db_gate(db_name);
         let _shared = gate.read().await;
         let cmd = ClusterCommand::exec_sql(
@@ -237,13 +337,11 @@ impl ClusterCoordinator {
         sql: &str,
         params: QueryParams,
     ) -> ForwardExecReply {
-        let mut tx = match self.leader_txs.lock().remove(&global_sid) {
+        let tx = match self.leader_txs.lock().remove(&global_sid) {
             Some(t) => t,
             None => {
                 return ForwardExecReply {
-                    result: Err(RustSqlError::Cluster(
-                        "explicit transaction lost due to leadership change; retry".to_string(),
-                    )),
+                    result: Err(aborted_tx_err()),
                     committed_log_index: 0,
                     in_tx: false,
                     forward_to_leader: self.current_leader_info(),
@@ -252,7 +350,8 @@ impl ClusterCoordinator {
             }
         };
 
-        let db = match self.mgr.get_db(&tx.db) {
+        let db_name = tx.db.clone();
+        let db = match self.mgr.get_db(&db_name) {
             Ok(d) => d,
             Err(e) => {
                 return ForwardExecReply {
@@ -265,9 +364,188 @@ impl ClusterCoordinator {
             }
         };
 
+        // Multi-statement scripts inside an active preview TX must be stepped statement-by-statement
+        // so embedded COMMIT/RELEASE/ROLLBACK always flow through Raft and SAVEPOINT+DML marks mutations.
+        if params.is_empty() && has_multiple_statements(sql) {
+            let start = Instant::now();
+            let mut tx_opt = Some(tx);
+            let mut last_committed_index = 0u64;
+            let mut total_rows_affected = 0u64;
+            let mut last_insert_rowid = 0i64;
+
+            for part in split_sql_statements(sql) {
+                if let Some(cur_tx) = tx_opt.take() {
+                    if parse_cluster_admin_sql(part).is_some() || parse_db_admin_sql(part).is_some()
+                    {
+                        self.leader_txs.lock().insert(global_sid, cur_tx);
+                        return ForwardExecReply {
+                            result: Err(admin_in_tx_err()),
+                            committed_log_index: last_committed_index,
+                            in_tx: true,
+                            forward_to_leader: None,
+                            retryable_not_leader: false,
+                        };
+                    }
+                    match self
+                        .step_single_preview_stmt(&db, global_sid, cur_tx, part, QueryParams::None)
+                        .await
+                    {
+                        PreviewStepOutcome::StayedInTx(next_tx, Ok(qr)) => {
+                            if let QueryResult::Exec {
+                                rows_affected,
+                                last_insert_rowid: lid,
+                                ..
+                            } = qr
+                            {
+                                total_rows_affected =
+                                    total_rows_affected.saturating_add(rows_affected);
+                                last_insert_rowid = lid;
+                            }
+                            tx_opt = Some(next_tx);
+                        }
+                        PreviewStepOutcome::StayedInTx(next_tx, Err(e)) => {
+                            self.leader_txs.lock().insert(global_sid, next_tx);
+                            return ForwardExecReply {
+                                result: Err(e),
+                                committed_log_index: last_committed_index,
+                                in_tx: true,
+                                forward_to_leader: None,
+                                retryable_not_leader: false,
+                            };
+                        }
+                        PreviewStepOutcome::ExitedTx(reply) => {
+                            last_committed_index =
+                                last_committed_index.max(reply.committed_log_index);
+                            match reply.result {
+                                Ok(qr) => {
+                                    if let QueryResult::Exec {
+                                        rows_affected,
+                                        last_insert_rowid: lid,
+                                        ..
+                                    } = qr
+                                    {
+                                        total_rows_affected =
+                                            total_rows_affected.saturating_add(rows_affected);
+                                        last_insert_rowid = lid;
+                                    }
+                                }
+                                Err(e) => {
+                                    return ForwardExecReply {
+                                        result: Err(e),
+                                        committed_log_index: last_committed_index,
+                                        in_tx: false,
+                                        forward_to_leader: reply.forward_to_leader,
+                                        retryable_not_leader: reply.retryable_not_leader,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Transaction ended mid-script (e.g., `INSERT ...; COMMIT; INSERT ...;`).
+                    let reply = if is_tx_start_sql(part) {
+                        self.start_leader_preview_tx(&db_name, global_sid, part, QueryParams::None)
+                            .await
+                    } else if classify_sql_access(part) == SqlAccess::ReadOnly {
+                        let res = self
+                            .mgr
+                            .execute(&db_name, global_sid, part, QueryParams::None, EngineHint::Sqlite)
+                            .await;
+                        ForwardExecReply {
+                            result: res,
+                            committed_log_index: 0,
+                            in_tx: false,
+                            forward_to_leader: None,
+                            retryable_not_leader: false,
+                        }
+                    } else {
+                        self.propose_autocommit_sql(&db_name, part, QueryParams::None)
+                            .await
+                    };
+                    last_committed_index = last_committed_index.max(reply.committed_log_index);
+                    if reply.in_tx {
+                        tx_opt = self.leader_txs.lock().remove(&global_sid);
+                    }
+                    match reply.result {
+                        Ok(qr) => {
+                            if let QueryResult::Exec {
+                                rows_affected,
+                                last_insert_rowid: lid,
+                                ..
+                            } = qr
+                            {
+                                total_rows_affected =
+                                    total_rows_affected.saturating_add(rows_affected);
+                                last_insert_rowid = lid;
+                            }
+                        }
+                        Err(e) => {
+                            let still = if let Some(cur_tx) = tx_opt.take() {
+                                self.leader_txs.lock().insert(global_sid, cur_tx);
+                                true
+                            } else {
+                                false
+                            };
+                            return ForwardExecReply {
+                                result: Err(e),
+                                committed_log_index: last_committed_index,
+                                in_tx: still,
+                                forward_to_leader: reply.forward_to_leader,
+                                retryable_not_leader: reply.retryable_not_leader,
+                            };
+                        }
+                    }
+                }
+            }
+
+            let in_tx = if let Some(cur_tx) = tx_opt {
+                self.leader_txs.lock().insert(global_sid, cur_tx);
+                true
+            } else {
+                false
+            };
+            return ForwardExecReply {
+                result: Ok(QueryResult::Exec {
+                    rows_affected: total_rows_affected,
+                    last_insert_rowid,
+                    engine: EngineKind::Sqlite,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                }),
+                committed_log_index: last_committed_index,
+                in_tx,
+                forward_to_leader: None,
+                retryable_not_leader: false,
+            };
+        }
+
+        match self
+            .step_single_preview_stmt(&db, global_sid, tx, sql, params)
+            .await
+        {
+            PreviewStepOutcome::StayedInTx(cur_tx, res) => {
+                self.leader_txs.lock().insert(global_sid, cur_tx);
+                ForwardExecReply {
+                    result: res,
+                    committed_log_index: 0,
+                    in_tx: true,
+                    forward_to_leader: None,
+                    retryable_not_leader: false,
+                }
+            }
+            PreviewStepOutcome::ExitedTx(reply) => reply,
+        }
+    }
+
+    async fn step_single_preview_stmt(
+        &self,
+        db: &rustsql_engine::Database,
+        global_sid: u64,
+        mut tx: ActiveLeaderTx,
+        sql: &str,
+        params: QueryParams,
+    ) -> PreviewStepOutcome {
         let kw = leading_kw(sql);
-        let is_plain_rollback =
-            !has_multiple_statements(sql) && kw == "ROLLBACK" && !is_rollback_to_savepoint(sql);
+        let is_plain_rollback = is_plain_rollback_single(sql);
         let is_commit_end = !has_multiple_statements(sql)
             && (kw == "COMMIT"
                 || kw == "END"
@@ -281,13 +559,13 @@ impl ClusterCoordinator {
                 rng_seed: generate_rng_seed(),
             };
             let res = db.writer.exec_deterministic(global_sid, item).await;
-            return ForwardExecReply {
+            return PreviewStepOutcome::ExitedTx(ForwardExecReply {
                 result: res,
                 committed_log_index: 0,
                 in_tx: false,
                 forward_to_leader: None,
                 retryable_not_leader: false,
-            };
+            });
         }
 
         if is_commit_end {
@@ -299,13 +577,13 @@ impl ClusterCoordinator {
                     rng_seed: generate_rng_seed(),
                 };
                 let res = db.writer.exec_deterministic(global_sid, item).await;
-                return ForwardExecReply {
+                return PreviewStepOutcome::ExitedTx(ForwardExecReply {
                     result: res,
                     committed_log_index: 0,
                     in_tx: false,
                     forward_to_leader: None,
                     retryable_not_leader: false,
-                };
+                });
             }
             let _ = db.writer.force_rollback_tx(global_sid).await;
             let cmd = ClusterCommand::ExecTx {
@@ -314,7 +592,7 @@ impl ClusterCoordinator {
             };
             let outcome = self.propose_command(cmd).await;
             drop(tx._gate_guard);
-            return match outcome {
+            return PreviewStepOutcome::ExitedTx(match outcome {
                 Ok((res, idx)) => ForwardExecReply {
                     result: res,
                     committed_log_index: idx,
@@ -329,7 +607,7 @@ impl ClusterCoordinator {
                     forward_to_leader: fwd,
                     retryable_not_leader: retryable,
                 },
-            };
+            });
         }
 
         let item = DeterministicSqlItem {
@@ -350,15 +628,15 @@ impl ClusterCoordinator {
         }
 
         if still_in_tx {
-            self.leader_txs.lock().insert(global_sid, tx);
-        }
-
-        ForwardExecReply {
-            result: res,
-            committed_log_index: 0,
-            in_tx: still_in_tx,
-            forward_to_leader: None,
-            retryable_not_leader: false,
+            PreviewStepOutcome::StayedInTx(tx, res)
+        } else {
+            PreviewStepOutcome::ExitedTx(ForwardExecReply {
+                result: res,
+                committed_log_index: 0,
+                in_tx: false,
+                forward_to_leader: None,
+                retryable_not_leader: false,
+            })
         }
     }
 
@@ -594,7 +872,7 @@ fn is_top_level_release(sql: &str, savepoints: &[String]) -> bool {
         &toks[1]
     };
     let lower = name.to_ascii_lowercase();
-    savepoints.first().is_some_and(|first| first == &lower)
+    savepoints.iter().rposition(|n| n == &lower) == Some(0)
 }
 
 fn update_tx_savepoints(sql: &str, savepoints: &mut Vec<String>) {
@@ -662,5 +940,13 @@ mod tests {
         update_tx_savepoints("ROLLBACK /* keep */ TO sp1", &mut sps);
         assert_eq!(sps, vec!["sp1".to_string()]);
         assert!(is_top_level_release("RELEASE /* done */ SAVEPOINT sp1", &sps));
+
+        // Duplicate nested savepoint name: releasing `sp1` must release only the inner one,
+        // NOT treat it as a top-level commit!
+        let dup_sps = vec!["sp1".to_string(), "sp1".to_string()];
+        assert!(
+            !is_top_level_release("RELEASE sp1", &dup_sps),
+            "releasing inner duplicate savepoint must not commit outer savepoint tx"
+        );
     }
 }

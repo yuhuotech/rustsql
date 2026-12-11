@@ -66,6 +66,8 @@ pub enum ClusterRpcRequest {
         sql: String,
         params: QueryParams,
         hint: EngineHint,
+        #[serde(default)]
+        expect_in_tx: bool,
     },
     ForwardSessionClosed {
         global_session_id: u64,
@@ -98,6 +100,7 @@ pub trait ClusterForwardHandler: Send + Sync + 'static {
         sql: String,
         params: QueryParams,
         hint: EngineHint,
+        expect_in_tx: bool,
     ) -> ForwardExecReply;
 
     async fn handle_forward_session_closed(&self, global_session_id: u64);
@@ -463,9 +466,10 @@ async fn handle_cluster_conn(
                 sql,
                 params,
                 hint,
+                expect_in_tx,
             } => {
                 let reply = fwd
-                    .handle_forward_exec(db, global_session_id, sql, params, hint)
+                    .handle_forward_exec(db, global_session_id, sql, params, hint, expect_in_tx)
                     .await;
                 ClusterRpcResponse::ForwardExec(reply)
             }

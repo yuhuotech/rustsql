@@ -22,7 +22,7 @@ use rustsql_engine::router::{
     AdminCommand, RouteDecision, parse_cluster_admin_sql, parse_db_admin_sql, route_sql,
 };
 use rustsql_engine::{DatabaseManager, QueryBackend};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,6 +55,7 @@ pub struct ClusterCoordinator {
     pub(super) static_peers: Vec<(u64, ClusterNodeMeta)>,
     pub(super) db_tx_gates: Mutex<HashMap<String, Arc<AsyncRwLock<()>>>>,
     pub(super) leader_txs: Mutex<HashMap<u64, ActiveLeaderTx>>,
+    pub(super) aborted_tx_sessions: Mutex<HashSet<u64>>,
     pub(super) forwarded_txs: Mutex<HashMap<u64, ForwardedTxInfo>>,
     pub(super) session_write_lsn: Mutex<HashMap<u64, u64>>,
     shutdown_tx: watch::Sender<bool>,
@@ -123,6 +124,7 @@ impl ClusterCoordinator {
             static_peers,
             db_tx_gates: Mutex::new(HashMap::new()),
             leader_txs: Mutex::new(HashMap::new()),
+            aborted_tx_sessions: Mutex::new(HashSet::new()),
             forwarded_txs: Mutex::new(HashMap::new()),
             session_write_lsn: Mutex::new(HashMap::new()),
             shutdown_tx,
@@ -329,6 +331,12 @@ impl ClusterCoordinator {
             let mut guard = self.leader_txs.lock();
             guard.drain().collect()
         };
+        if !drained.is_empty() {
+            let mut aborted = self.aborted_tx_sessions.lock();
+            for (sid, _) in &drained {
+                aborted.insert(*sid);
+            }
+        }
         for (sid, tx) in drained {
             if let Ok(db) = self.mgr.get_db(&tx.db) {
                 let _ = db.writer.force_rollback_tx(sid).await;
@@ -431,12 +439,14 @@ impl ClusterForwardHandler for ClusterCoordinator {
         sql: String,
         params: QueryParams,
         hint: EngineHint,
+        expect_in_tx: bool,
     ) -> ForwardExecReply {
-        self.execute_write_on_leader(&db, global_session_id, &sql, params, hint)
+        self.execute_write_on_leader(&db, global_session_id, &sql, params, hint, expect_in_tx)
             .await
     }
 
     async fn handle_forward_session_closed(&self, global_session_id: u64) {
+        self.aborted_tx_sessions.lock().remove(&global_session_id);
         let removed = self.leader_txs.lock().remove(&global_session_id);
         if let Some(tx) = removed
             && let Ok(db) = self.mgr.get_db(&tx.db)
@@ -486,23 +496,46 @@ impl QueryBackend for ClusterCoordinator {
             return Ok(self.build_cluster_status_result(start));
         }
 
+        let global_sid = self.make_global_session_id(session_id);
+        let is_in_local_tx = self.leader_txs.lock().contains_key(&global_sid);
+        let is_in_fwd_tx = self.forwarded_txs.lock().contains_key(&session_id);
+        let is_aborted_tx = self.aborted_tx_sessions.lock().contains(&global_sid);
+
         if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
+            if is_in_local_tx || is_in_fwd_tx {
+                return Err(RustSqlError::Protocol(
+                    "cannot execute CREATE/DROP DATABASE or ALTER CLUSTER inside an active transaction; COMMIT or ROLLBACK first"
+                        .to_string(),
+                ));
+            }
+            if is_aborted_tx {
+                return Err(RustSqlError::Cluster(
+                    "explicit transaction was aborted (leader change or timeout); issue ROLLBACK or BEGIN to continue"
+                        .to_string(),
+                ));
+            }
             return self
                 .dispatch_write(db_name, session_id, sql, params, hint)
                 .await;
         }
 
-        let global_sid = self.make_global_session_id(session_id);
-        if self.leader_txs.lock().contains_key(&global_sid) {
+        if is_in_local_tx {
             let reply = self
-                .execute_write_on_leader(db_name, global_sid, sql, params, hint)
+                .execute_write_on_leader(db_name, global_sid, sql, params, hint, true)
                 .await;
             if reply.committed_log_index > 0 {
                 self.record_session_lsn(session_id, reply.committed_log_index);
             }
             return reply.result;
         }
-        if self.forwarded_txs.lock().contains_key(&session_id) {
+        if is_aborted_tx {
+            let reply = self.handle_aborted_local_tx(global_sid, sql);
+            if let Some(res) = reply {
+                return res;
+            }
+            // Session issued `BEGIN` to start a clean transaction after abort; fall through to normal dispatch.
+        }
+        if is_in_fwd_tx {
             return self
                 .forward_write_to_leader(db_name, session_id, sql, params, hint)
                 .await;
@@ -547,6 +580,7 @@ impl QueryBackend for ClusterCoordinator {
     fn session_closed(&self, session_id: u64) {
         self.session_write_lsn.lock().remove(&session_id);
         let global_sid = self.make_global_session_id(session_id);
+        self.aborted_tx_sessions.lock().remove(&global_sid);
 
         if let Some(tx) = self.leader_txs.lock().remove(&global_sid)
             && let Ok(db) = self.mgr.get_db(&tx.db)
