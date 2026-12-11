@@ -1,4 +1,5 @@
 import socket
+import ssl
 import unittest
 from unittest import mock
 
@@ -34,6 +35,45 @@ class TestPythonFailover(unittest.TestCase):
                     "?tls=require&ca_pem=/nonexistent/rustsql_missing_ca.pem"
                 )
         self.assertEqual(len(attempts), 0, "invalid ca_pem must fail before dialing any endpoint")
+
+    def test_tls_prefer_timeout_does_not_downgrade_to_plaintext_and_fails_over(self):
+        dialed = []
+
+        class FakeSock:
+            def setsockopt(self, *args, **kwargs):
+                pass
+
+            def close(self):
+                pass
+
+        class FakeCtx:
+            minimum_version = None
+            check_hostname = True
+            verify_mode = None
+
+            def wrap_socket(self, sock, server_hostname=None):
+                raise socket.timeout("TLS handshake timed out")
+
+        def fake_create_connection(addr, timeout=None):
+            dialed.append(addr)
+            return FakeSock()
+
+        with (
+            mock.patch.object(socket, "create_connection", side_effect=fake_create_connection),
+            mock.patch.object(ssl, "create_default_context", return_value=FakeCtx()),
+        ):
+            with self.assertRaises(TimeoutError):
+                rustsql.connect(
+                    "rustsql://root:root@10.0.0.1:6330,10.0.0.2:6330/default?tls=prefer"
+                )
+
+        # Must dial each endpoint AT MOST ONCE (never downgrade to a 2nd plaintext socket on the same host),
+        # and still fail over from endpoint 1 to endpoint 2.
+        self.assertEqual(
+            dialed,
+            [("10.0.0.1", 6330), ("10.0.0.2", 6330)],
+            f"tls=prefer timeout must neither downgrade to plaintext nor abort failover: {dialed}",
+        )
 
 
 if __name__ == "__main__":

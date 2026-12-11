@@ -210,8 +210,8 @@ class Connection:
             if ssl_ctx is not None:
                 try:
                     sock = ssl_ctx.wrap_socket(sock, server_hostname=ep_host)
-                except ssl.SSLCertVerificationError:
-                    # Never silently downgrade tls=prefer when peer certificate verification fails.
+                except (ssl.SSLCertVerificationError, TimeoutError):
+                    # Never silently downgrade tls=prefer on certificate verification failure or handshake timeout.
                     raise
                 except (ssl.SSLError, OSError):
                     if not cfg.prefer_tls:
