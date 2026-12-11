@@ -1,5 +1,6 @@
 use crate::snapshot::{
-    SnapshotFileHandle, pack_databases_snapshot, unpack_and_verify_snapshot,
+    SnapshotFileHandle, SnapshotRegistry, cleanup_orphan_snapshots, pack_databases_snapshot,
+    unpack_and_verify_snapshot,
 };
 use crate::types::{ClusterCommand, ClusterResponse, TypeConfig};
 use futures::StreamExt;
@@ -74,6 +75,11 @@ pub struct RustSqlStateMachine {
     /// Serializes `sm_meta.json` disk publication between `apply()` and background `build_snapshot()`
     /// so newer `last_applied_log_id` updates are never overwritten out-of-order.
     meta_io_lock: Arc<parking_lot::Mutex<()>>,
+    /// Coordinates point-in-time state machine operations (`apply`, snapshot DB capture, and
+    /// `install_snapshot`) so `build_snapshot` never captures writes past its reported `last_log_id`.
+    sm_op_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Tracks active snapshot handles so retired `.rssnap` files are reclaimed safely.
+    snapshot_registry: Arc<SnapshotRegistry>,
 }
 
 impl RustSqlStateMachine {
@@ -82,6 +88,15 @@ impl RustSqlStateMachine {
         std::fs::create_dir_all(&snapshots_dir)?;
         let meta_path = cluster_dir.join("sm_meta.json");
         let loaded = load_sm_meta(&meta_path)?;
+        let snapshot_registry = SnapshotRegistry::new();
+        let keep_name = loaded.current_snapshot.as_ref().map(|s| s.file_name.as_str());
+        cleanup_orphan_snapshots(&snapshots_dir, keep_name);
+        if let Some(name) = keep_name {
+            let p = snapshots_dir.join(name);
+            if p.exists() {
+                snapshot_registry.register_current(&p);
+            }
+        }
         Ok(Self {
             mgr,
             cluster_dir,
@@ -89,6 +104,8 @@ impl RustSqlStateMachine {
             snapshots_dir,
             meta: Arc::new(RwLock::new(loaded)),
             meta_io_lock: Arc::new(parking_lot::Mutex::new(())),
+            sm_op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_registry,
         })
     }
 
@@ -106,20 +123,25 @@ impl RustSqlStateMachine {
 
     fn update_and_persist_meta<R>(&self, f: impl FnOnce(&mut PersistedSmMeta) -> R) -> io::Result<R> {
         let _io_guard = self.meta_io_lock.lock();
-        let (out, snapshot) = {
-            let mut m = self.meta.write();
-            let out = f(&mut m);
-            (out, m.clone())
-        };
-        save_sm_meta_atomic(&self.meta_path, &snapshot)?;
+        let mut candidate = self.meta.read().clone();
+        let out = f(&mut candidate);
+        save_sm_meta_atomic(&self.meta_path, &candidate)?;
+        *self.meta.write() = candidate;
         Ok(out)
     }
 
-    async fn persist_last_applied_async(&self, last_log_id: LogIdOf<TypeConfig>) -> io::Result<()> {
+    async fn persist_applied_async(
+        &self,
+        last_log_id: LogIdOf<TypeConfig>,
+        new_membership: Option<StoredMembershipOf<TypeConfig>>,
+    ) -> io::Result<()> {
         let sm = self.clone();
         tokio::task::spawn_blocking(move || {
             sm.update_and_persist_meta(|m| {
                 m.last_applied_log_id = Some(last_log_id);
+                if let Some(mem) = new_membership {
+                    m.last_membership = mem;
+                }
             })
         })
         .await
@@ -146,17 +168,20 @@ impl RustSqlStateMachine {
             responders.push((log_id.index, resp));
         }
 
-        let results: Vec<rustsql_common::Result<QueryResult>> = match self.mgr.get_db(db_name) {
-            Ok(db) => db
-                .writer
-                .apply_deterministic_batch(items)
-                .await
-                .map_err(io_err)?,
-            Err(e) => (0..responders.len()).map(|_| Err(e.clone())).collect(),
+        let results: Vec<rustsql_common::Result<QueryResult>> = {
+            let _op = self.sm_op_lock.lock().await;
+            let res: Vec<rustsql_common::Result<QueryResult>> = match self.mgr.get_db(db_name) {
+                Ok(db) => db
+                    .writer
+                    .apply_deterministic_batch(items)
+                    .await
+                    .map_err(io_err)?,
+                Err(e) => (0..responders.len()).map(|_| Err(e.clone())).collect(),
+            };
+            // Persist last_applied_log_id durably BEFORE releasing sm_op_lock or sending client responses.
+            self.persist_applied_async(last_log_id, None).await?;
+            res
         };
-
-        // Persist last_applied_log_id durably BEFORE sending client-visible responses.
-        self.persist_last_applied_async(last_log_id).await?;
 
         for ((log_index, resp_opt), res) in responders.into_iter().zip(results) {
             if let Some(resp) = resp_opt {
@@ -174,27 +199,33 @@ impl RaftSnapshotBuilder<TypeConfig> for RustSqlStateMachine {
     type SnapshotData = SnapshotFileHandle;
 
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<TypeConfig, Self::SnapshotData>, io::Error> {
-        let (last_applied_log, last_membership) = {
-            let m = self.meta.read();
-            (m.last_applied_log_id, m.last_membership.clone())
+        // Hold `sm_op_lock` only while capturing the exact `(meta, SQLite dumps)` point-in-time view;
+        // release it immediately before zstd compression & SHA-256 hashing so writes continue concurrently.
+        let (meta, dumps) = {
+            let _op = self.sm_op_lock.lock().await;
+            let (last_applied_log, last_membership) = {
+                let m = self.meta.read();
+                (m.last_applied_log_id, m.last_membership.clone())
+            };
+            let meta: SnapshotMetaOf<TypeConfig> = SnapshotMeta {
+                last_log_id: last_applied_log,
+                last_membership,
+            };
+            let dumps = self
+                .mgr
+                .export_all_databases_for_snapshot()
+                .await
+                .map_err(io_err)?;
+            (meta, dumps)
         };
+
         let snap_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let snap_id = format!(
             "{}-{}-{}",
-            last_applied_log.map(|id| id.leader_id.term).unwrap_or(0),
-            last_applied_log.map(|id| id.index).unwrap_or(0),
+            meta.last_log_id.map(|id| id.leader_id.term).unwrap_or(0),
+            meta.last_log_id.map(|id| id.index).unwrap_or(0),
             snap_seq
         );
-        let meta: SnapshotMetaOf<TypeConfig> = SnapshotMeta {
-            last_log_id: last_applied_log,
-            last_membership,
-        };
-
-        let dumps = self
-            .mgr
-            .export_all_databases_for_snapshot()
-            .await
-            .map_err(io_err)?;
         let file_name = format!("snap_{snap_id}.rssnap");
         let dest_path = self.snapshots_dir.join(&file_name);
 
@@ -206,19 +237,42 @@ impl RaftSnapshotBuilder<TypeConfig> for RustSqlStateMachine {
         .await
         .map_err(io_err)??;
 
+        let handle = self.snapshot_registry.acquire_handle(dest_path.clone());
+
         let sm = self.clone();
         let meta_for_save = meta.clone();
         let file_name_save = file_name.clone();
-        tokio::task::spawn_blocking(move || {
+        let (adopted, prev_file_name) = tokio::task::spawn_blocking(move || {
             sm.update_and_persist_meta(|m| {
-                m.current_snapshot = Some(PersistedSnapshotRef {
-                    meta: meta_for_save,
-                    file_name: file_name_save,
+                let should_replace = m.current_snapshot.as_ref().is_none_or(|cur| {
+                    meta_for_save.last_log_id >= cur.meta.last_log_id
                 });
+                if should_replace {
+                    let prev = m.current_snapshot.replace(PersistedSnapshotRef {
+                        meta: meta_for_save,
+                        file_name: file_name_save,
+                    });
+                    (true, prev.map(|p| p.file_name))
+                } else {
+                    (false, None)
+                }
             })
         })
         .await
         .map_err(io_err)??;
+
+        if adopted {
+            self.snapshot_registry.register_current(&dest_path);
+            if let Some(prev_name) = prev_file_name
+                && prev_name != file_name
+            {
+                self.snapshot_registry
+                    .retire(self.snapshots_dir.join(prev_name));
+            }
+        } else {
+            // A newer snapshot was already published while this one was compressing.
+            self.snapshot_registry.retire(dest_path);
+        }
 
         info!(
             snapshot_id = %snap_id,
@@ -227,7 +281,7 @@ impl RaftSnapshotBuilder<TypeConfig> for RustSqlStateMachine {
         );
         Ok(Snapshot {
             meta,
-            snapshot: SnapshotFileHandle::new(dest_path),
+            snapshot: handle,
         })
     }
 }
@@ -281,17 +335,20 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
                         self.flush_sql_run(&prev_db, batch).await?;
                     }
 
-                    let response_res: Option<rustsql_common::Result<QueryResult>> =
-                        match other_payload {
+                    let response_res: Option<rustsql_common::Result<QueryResult>> = {
+                        let _op = self.sm_op_lock.lock().await;
+                        let mut new_membership: Option<StoredMembershipOf<TypeConfig>> = None;
+                        let res: Option<rustsql_common::Result<QueryResult>> = match other_payload {
                             EntryPayload::Blank => None,
                             EntryPayload::Membership(mem) => {
-                                let mut m = self.meta.write();
-                                m.last_membership = StoredMembership::new(Some(log_id), mem);
+                                new_membership = Some(StoredMembership::new(Some(log_id), mem));
                                 None
                             }
                             EntryPayload::Normal(ClusterCommand::ExecTx { db, steps }) => {
                                 let res = match self.mgr.get_db(&db) {
-                                    Ok(database) => database.writer.apply_deterministic_tx(steps).await,
+                                    Ok(database) => {
+                                        database.writer.apply_deterministic_tx(steps).await
+                                    }
                                     Err(e) => Err(e),
                                 };
                                 Some(res)
@@ -337,16 +394,20 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
                                 };
                                 Some(res)
                             }
-                            EntryPayload::Normal(ClusterCommand::Noop) => Some(Ok(QueryResult::Exec {
-                                rows_affected: 0,
-                                last_insert_rowid: 0,
-                                engine: EngineKind::Sqlite,
-                                elapsed_us: 0,
-                            })),
+                            EntryPayload::Normal(ClusterCommand::Noop) => Some(Ok(
+                                QueryResult::Exec {
+                                    rows_affected: 0,
+                                    last_insert_rowid: 0,
+                                    engine: EngineKind::Sqlite,
+                                    elapsed_us: 0,
+                                },
+                            )),
                             EntryPayload::Normal(ClusterCommand::ExecSql { .. }) => unreachable!(),
                         };
 
-                    self.persist_last_applied_async(log_id).await?;
+                        self.persist_applied_async(log_id, new_membership).await?;
+                        res
+                    };
 
                     if let Some(resp) = responder {
                         let result = response_res.unwrap_or(Ok(QueryResult::Exec {
@@ -391,17 +452,21 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
         .await
         .map_err(io_err)??;
 
-        if archive_meta.last_log_id != meta.last_log_id {
+        if archive_meta.last_log_id != meta.last_log_id
+            || archive_meta.last_membership != meta.last_membership
+        {
             warn!(
-                expected = ?meta.last_log_id,
-                actual = ?archive_meta.last_log_id,
-                "snapshot metadata last_log_id mismatch; rejecting snapshot"
+                expected_log = ?meta.last_log_id,
+                actual_log = ?archive_meta.last_log_id,
+                "snapshot metadata mismatch; rejecting snapshot"
             );
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "snapshot metadata mismatch",
             ));
         }
+
+        let _op = self.sm_op_lock.lock().await;
 
         self.mgr
             .replace_all_databases_from_snapshot(extracted_dbs)
@@ -419,25 +484,41 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
         let persisted_path = self.snapshots_dir.join(&file_name);
         if snapshot.path != persisted_path {
             let tmp_copy = persisted_path.with_extension(format!("install.{snap_seq}.tmp"));
-            tokio::fs::copy(&snapshot.path, &tmp_copy).await?;
-            tokio::fs::rename(&tmp_copy, &persisted_path).await?;
+            if let Err(e) = tokio::fs::copy(&snapshot.path, &tmp_copy).await {
+                let _ = tokio::fs::remove_file(&tmp_copy).await;
+                return Err(e);
+            }
+            if let Err(e) = tokio::fs::rename(&tmp_copy, &persisted_path).await {
+                let _ = tokio::fs::remove_file(&tmp_copy).await;
+                return Err(e);
+            }
         }
 
         let sm = self.clone();
         let meta_save = meta.clone();
         let file_name_save = file_name.clone();
-        tokio::task::spawn_blocking(move || {
+        let prev_file_name = tokio::task::spawn_blocking(move || {
             sm.update_and_persist_meta(|m| {
                 m.last_applied_log_id = meta_save.last_log_id;
                 m.last_membership = meta_save.last_membership.clone();
-                m.current_snapshot = Some(PersistedSnapshotRef {
-                    meta: meta_save,
-                    file_name: file_name_save,
-                });
+                m.current_snapshot
+                    .replace(PersistedSnapshotRef {
+                        meta: meta_save,
+                        file_name: file_name_save,
+                    })
+                    .map(|p| p.file_name)
             })
         })
         .await
         .map_err(io_err)??;
+
+        self.snapshot_registry.register_current(&persisted_path);
+        if let Some(prev_name) = prev_file_name
+            && prev_name != file_name
+        {
+            self.snapshot_registry
+                .retire(self.snapshots_dir.join(prev_name));
+        }
 
         info!(
             last_log = ?meta.last_log_id,
@@ -449,17 +530,134 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<TypeConfig, Self::SnapshotData>>, io::Error> {
-        let snap_ref = self.meta.read().current_snapshot.clone();
-        let Some(sr) = snap_ref else {
-            return Ok(None);
+        let (meta, handle) = {
+            let guard = self.meta.read();
+            let Some(sr) = guard.current_snapshot.as_ref() else {
+                return Ok(None);
+            };
+            let path = self.snapshots_dir.join(&sr.file_name);
+            if !path.exists() {
+                return Ok(None);
+            }
+            (sr.meta.clone(), self.snapshot_registry.acquire_handle(path))
         };
-        let path = self.snapshots_dir.join(&sr.file_name);
-        if !path.exists() {
-            return Ok(None);
-        }
         Ok(Some(Snapshot {
-            meta: sr.meta,
-            snapshot: SnapshotFileHandle::new(path),
+            meta,
+            snapshot: handle,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::impls::leader_id_adv::LeaderId;
+    use openraft::vote::RaftLeaderId;
+    use openraft::{Entry, LogId};
+    use rustsql_common::{Config, QueryParams};
+
+    fn make_entry(index: u64, sql: &str) -> EntryResponder<TypeConfig> {
+        let lid = LeaderId::new(1, 1);
+        let entry = Entry {
+            log_id: LogId::new(lid, index),
+            payload: EntryPayload::Normal(ClusterCommand::exec_sql(
+                "default".to_string(),
+                sql.to_string(),
+                QueryParams::None,
+                1_700_000_000_000 + index as i64,
+                index,
+            )),
+        };
+        (entry, None)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn snapshot_matches_exact_last_log_id_under_concurrent_apply_and_prunes_old_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.columnar.enabled = false;
+        cfg.sqlite.read_pool_size = 2;
+
+        let mgr = DatabaseManager::open(cfg).unwrap();
+        let cluster_dir = dir.path().join(".cluster");
+        let mut sm = RustSqlStateMachine::open(Arc::clone(&mgr), cluster_dir.clone()).unwrap();
+
+        // Log 1: CREATE TABLE; Log 2: INSERT initial value 0
+        let init_entries = vec![
+            Ok(make_entry(1, "CREATE TABLE ctr (v INTEGER NOT NULL)")),
+            Ok(make_entry(2, "INSERT INTO ctr VALUES (0)")),
+        ];
+        sm.apply(futures::stream::iter(init_entries)).await.unwrap();
+
+        // Concurrently apply 60 single-log increments while repeatedly building snapshots.
+        // Every snapshot MUST contain the exact counter value matching `meta.last_log_id.index - 2`.
+        let mut sm_writer = sm.clone();
+        let writer_task = tokio::spawn(async move {
+            for idx in 3..=62u64 {
+                let strm = futures::stream::iter(vec![Ok(make_entry(
+                    idx,
+                    "UPDATE ctr SET v = v + 1",
+                ))]);
+                sm_writer.apply(strm).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut built_count = 0usize;
+        for _ in 0..8 {
+            let mut builder = sm.get_snapshot_builder().await;
+            let snap = builder.build_snapshot().await.unwrap();
+            let snap_idx = snap.meta.last_log_id.map(|id| id.index).unwrap_or(0);
+            let expected_val = snap_idx.saturating_sub(2) as i64;
+
+            let extract_dir = tempfile::tempdir().unwrap();
+            let (_meta, dbs) =
+                unpack_and_verify_snapshot(&snap.snapshot.path, extract_dir.path()).unwrap();
+            let (_, db_path) = dbs.iter().find(|(n, _)| n == "default").unwrap();
+            let conn = rusqlite::Connection::open(db_path).unwrap();
+            let actual_val: i64 = conn
+                .query_row("SELECT v FROM ctr", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                actual_val, expected_val,
+                "snapshot DB state (ctr={actual_val}) diverged from snapshot meta last_log_id={snap_idx} (expected ctr={expected_val})"
+            );
+            built_count += 1;
+            drop(snap);
+        }
+
+        writer_task.await.unwrap();
+        assert!(built_count >= 8);
+
+        // Verify a held SnapshotFileHandle keeps its retired file alive until dropped, then cleans up.
+        let held = sm.get_current_snapshot().await.unwrap().expect("current snapshot");
+        let held_path = held.snapshot.path.clone();
+        let mut builder = sm.get_snapshot_builder().await;
+        let newer = builder.build_snapshot().await.unwrap();
+        assert_ne!(held_path, newer.snapshot.path);
+        assert!(held_path.exists(), "held retired snapshot must remain readable while leased");
+        drop(held);
+        assert!(!held_path.exists(), "retired snapshot must be deleted once last handle drops");
+        drop(newer);
+
+        // After all older SnapshotFileHandles are dropped, only the single current snapshot should remain on disk.
+        let remaining_snaps: Vec<_> = std::fs::read_dir(sm.snapshots_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .ends_with(".rssnap")
+            })
+            .collect();
+        assert_eq!(
+            remaining_snaps.len(),
+            1,
+            "expected retired snapshot files to be pruned, found {}",
+            remaining_snaps.len()
+        );
+
+        mgr.shutdown().await;
     }
 }

@@ -602,15 +602,25 @@ impl DatabaseManager {
                 let db_dir = data_dir_clean.join(&name);
                 std::fs::create_dir_all(&db_dir)?;
                 let main_path = db_dir.join("main.db");
+                let tmp_path = db_dir.join("main.db.snap.tmp");
+                let _ = std::fs::remove_file(&tmp_path);
                 let _ = std::fs::remove_file(db_dir.join("main.db-wal"));
                 let _ = std::fs::remove_file(db_dir.join("main.db-shm"));
                 let columnar_dir = db_dir.join("columnar");
                 if columnar_dir.exists() {
                     let _ = std::fs::remove_dir_all(&columnar_dir);
                 }
-                std::fs::copy(&src_path, &main_path)?;
-                let f = std::fs::File::open(&main_path)?;
-                let _ = f.sync_all();
+                if let Err(e) = std::fs::copy(&src_path, &tmp_path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                let f = std::fs::File::open(&tmp_path)?;
+                f.sync_all()?;
+                drop(f);
+                if let Err(e) = std::fs::rename(&tmp_path, &main_path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
             }
             Ok(())
         })

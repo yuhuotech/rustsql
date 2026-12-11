@@ -1,25 +1,158 @@
 use crate::types::TypeConfig;
 use openraft::type_config::alias::SnapshotMetaOf;
+use parking_lot::Mutex;
 use rustsql_engine::reader_pool::TempDumpFile;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"RSSNAP01";
 const MAX_SNAPSHOT_DB_COUNT: u32 = 10_000;
+
+struct SnapshotEntryState {
+    active_handles: usize,
+    retired: bool,
+}
+
+/// Tracks managed snapshot files in `.cluster/snapshots/` so retired snapshots are
+/// unlinked immediately once no outgoing replication stream or handle references them.
+#[derive(Default)]
+pub struct SnapshotRegistry {
+    state: Mutex<HashMap<PathBuf, SnapshotEntryState>>,
+}
+
+impl SnapshotRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn register_current(self: &Arc<Self>, path: &Path) {
+        let mut guard = self.state.lock();
+        let entry = guard
+            .entry(path.to_path_buf())
+            .or_insert(SnapshotEntryState {
+                active_handles: 0,
+                retired: false,
+            });
+        entry.retired = false;
+    }
+
+    pub fn acquire_handle(self: &Arc<Self>, path: PathBuf) -> SnapshotFileHandle {
+        {
+            let mut guard = self.state.lock();
+            let entry = guard.entry(path.clone()).or_insert(SnapshotEntryState {
+                active_handles: 0,
+                retired: false,
+            });
+            entry.active_handles += 1;
+        }
+        SnapshotFileHandle {
+            path: path.clone(),
+            _lease: Some(Arc::new(SnapshotLease {
+                path,
+                registry: Arc::clone(self),
+            })),
+        }
+    }
+
+    /// Mark `path` as retired; delete immediately if no live handles exist, otherwise
+    /// the last `SnapshotLease::drop` will unlink it.
+    pub fn retire(self: &Arc<Self>, path: PathBuf) {
+        let delete_now = {
+            let mut guard = self.state.lock();
+            match guard.get_mut(&path) {
+                Some(entry) if entry.active_handles > 0 => {
+                    entry.retired = true;
+                    false
+                }
+                _ => {
+                    guard.remove(&path);
+                    true
+                }
+            }
+        };
+        if delete_now {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    fn release_handle(&self, path: &Path) {
+        let delete_now = {
+            let mut guard = self.state.lock();
+            if let Some(entry) = guard.get_mut(path) {
+                entry.active_handles = entry.active_handles.saturating_sub(1);
+                if entry.active_handles == 0 && entry.retired {
+                    guard.remove(path);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if delete_now {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+struct SnapshotLease {
+    path: PathBuf,
+    registry: Arc<SnapshotRegistry>,
+}
+
+impl std::fmt::Debug for SnapshotLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotLease")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl Drop for SnapshotLease {
+    fn drop(&mut self) {
+        self.registry.release_handle(&self.path);
+    }
+}
 
 /// Opaque snapshot file handle passed between `RaftStateMachine`, `RaftSnapshotBuilder`,
 /// and `RaftNetworkV2::full_snapshot`.
 #[derive(Debug, Clone)]
 pub struct SnapshotFileHandle {
     pub path: PathBuf,
+    _lease: Option<Arc<SnapshotLease>>,
 }
 
 impl SnapshotFileHandle {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { path, _lease: None }
+    }
+}
+
+/// Remove any stale temp files or unreferenced `.rssnap` archives in `snapshots_dir` at startup.
+pub fn cleanup_orphan_snapshots(snapshots_dir: &Path, keep_file_name: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(snapshots_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if keep_file_name.is_some_and(|k| k == name) {
+            continue;
+        }
+        if name.ends_with(".tmp") || (name.starts_with("snap_") && name.ends_with(".rssnap")) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -29,6 +162,26 @@ struct SnapshotArchiveHeader {
     db_names: Vec<String>,
 }
 
+struct TempPathGuard(Option<PathBuf>);
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp path present")
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Pack consistent SQLite database dump tempfiles into a single zstd-compressed,
 /// SHA-256 checksummed snapshot file atomically placed at `dest_path`.
 pub fn pack_databases_snapshot(
@@ -36,9 +189,8 @@ pub fn pack_databases_snapshot(
     dumps: Vec<(String, TempDumpFile)>,
     dest_path: &Path,
 ) -> io::Result<()> {
-    if let Some(parent) = dest_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
 
     let db_names: Vec<String> = dumps.iter().map(|(n, _)| n.clone()).collect();
     let header = SnapshotArchiveHeader {
@@ -47,10 +199,14 @@ pub fn pack_databases_snapshot(
     };
     let header_json = serde_json::to_vec(&header).map_err(io::Error::other)?;
 
-    // Build zstd-compressed payload into a temp file while computing SHA-256.
-    let tmp_compressed = dest_path.with_extension("zst.tmp");
+    // Build zstd-compressed payload into an auto-cleaned temp file while computing SHA-256.
+    let tmp_compressed = tempfile::Builder::new()
+        .prefix("rs_snap_zst_")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    let tmp_compressed_path = tmp_compressed.path().to_path_buf();
     let compressed_hash = {
-        let raw_out = File::create(&tmp_compressed)?;
+        let raw_out = tmp_compressed.reopen()?;
         let mut encoder = zstd::Encoder::new(raw_out, 3)?;
 
         encoder.write_all(&(header_json.len() as u32).to_be_bytes())?;
@@ -87,7 +243,7 @@ pub fn pack_databases_snapshot(
 
         // Compute SHA-256 of the compressed payload
         let mut hasher = Sha256::new();
-        let mut f = File::open(&tmp_compressed)?;
+        let mut f = File::open(&tmp_compressed_path)?;
         loop {
             let n = f.read(&mut buf)?;
             if n == 0 {
@@ -100,17 +256,25 @@ pub fn pack_databases_snapshot(
     };
 
     // Assemble final file: [MAGIC 8B][SHA256 32B][COMPRESSED_PAYLOAD] and rename atomically
-    let tmp_final = dest_path.with_extension("snap.tmp");
-    {
-        let mut out = File::create(&tmp_final)?;
-        out.write_all(SNAPSHOT_MAGIC)?;
-        out.write_all(&compressed_hash)?;
-        let mut src = File::open(&tmp_compressed)?;
-        io::copy(&mut src, &mut out)?;
-        out.sync_all()?;
-    }
-    let _ = std::fs::remove_file(&tmp_compressed);
-    std::fs::rename(&tmp_final, dest_path)?;
+    let tmp_final_file = tempfile::Builder::new()
+        .prefix("rs_snap_final_")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    let (mut out, tmp_final_path) = tmp_final_file
+        .keep()
+        .map_err(|e| e.error)?;
+    let mut final_guard = TempPathGuard::new(tmp_final_path);
+    out.write_all(SNAPSHOT_MAGIC)?;
+    out.write_all(&compressed_hash)?;
+    let mut src = File::open(&tmp_compressed_path)?;
+    io::copy(&mut src, &mut out)?;
+    out.sync_all()?;
+    drop(out);
+    drop(src);
+    drop(tmp_compressed);
+
+    std::fs::rename(final_guard.path(), dest_path)?;
+    final_guard.disarm();
     Ok(())
 }
 
@@ -183,6 +347,17 @@ pub fn unpack_and_verify_snapshot(
         ));
     }
 
+    if header.db_names.len() != db_count as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "snapshot header db_names count ({}) does not match db_count ({db_count})",
+                header.db_names.len()
+            ),
+        ));
+    }
+
+    let mut seen_dbs = HashSet::with_capacity(db_count as usize);
     let mut extracted = Vec::with_capacity(db_count as usize);
     let mut buf = vec![0u8; 64 * 1024];
     for _ in 0..db_count {
@@ -199,6 +374,12 @@ pub fn unpack_and_verify_snapshot(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let name = rustsql_engine::manager::sanitize_db_name(&raw_name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        if !seen_dbs.insert(name.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate database '{name}' in snapshot archive"),
+            ));
+        }
 
         let db_len = read_u64_be(&mut decoder)?;
         let out_path = extract_dir.join(format!("{name}.db"));
