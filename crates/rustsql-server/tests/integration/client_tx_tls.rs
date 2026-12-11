@@ -396,7 +396,12 @@ async fn verify_mysql_ssl_upgrade(mysql_tls_addr: std::net::SocketAddr, ca_cert:
     for cert in rustls_pemfile::certs(&mut ca_reader) {
         root_store.add(cert.unwrap()).unwrap();
     }
-    let client_cfg = rustls::ClientConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(root_store)
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));

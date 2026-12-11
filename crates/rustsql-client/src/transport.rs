@@ -59,6 +59,12 @@ impl AsyncWrite for ClientStream {
     }
 }
 
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+}
+
 /// Load one or more PEM-encoded CA certificates and construct a `rustls::ClientConfig`.
 pub fn build_tls_config_from_ca_pem(ca_pem_path: impl AsRef<Path>) -> Result<Arc<ClientConfig>> {
     let file = File::open(ca_pem_path.as_ref())
@@ -78,7 +84,9 @@ pub fn build_tls_config_from_ca_pem(ca_pem_path: impl AsRef<Path>) -> Result<Arc
             .add(cert)
             .map_err(|e| RustSqlError::Config(format!("failed to add CA cert to store: {e}")))?;
     }
-    let cfg = ClientConfig::builder()
+    let cfg = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| RustSqlError::Config(format!("rustls ClientConfig error: {e}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(cfg))
@@ -135,7 +143,9 @@ fn build_insecure_tls_config() -> Arc<ClientConfig> {
         }
     }
 
-    let cfg = ClientConfig::builder()
+    let cfg = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("rustls default protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(InsecureServerVerifier))
         .with_no_client_auth();
