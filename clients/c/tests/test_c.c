@@ -208,6 +208,27 @@ int main(void) {
         CHECK(rustsql_finalize(sel) == RUSTSQL_OK);
         CHECK(rustsql_changes(conn) == 1 && rustsql_last_insert_rowid(conn) == 1000);
         CHECK(rustsql_exec(conn, "DELETE FROM c_metrics WHERE id = 1000", NULL, NULL) == RUSTSQL_OK);
+
+        /* FIX-15: reject mixing positional & named bindings, deduplicate bare/prefixed named params, scan $ns::var */
+        rustsql_stmt *mix = NULL;
+        CHECK(rustsql_prepare(conn, "SELECT :a + :b", &mix) == RUSTSQL_OK);
+        CHECK(rustsql_bind_int64(mix, 1, 10) == RUSTSQL_OK);
+        CHECK(rustsql_bind_named_int64(mix, ":b", 20) == RUSTSQL_MISUSE);
+        CHECK(rustsql_clear_bindings(mix) == RUSTSQL_OK);
+        CHECK(rustsql_bind_named_int64(mix, ":a", 10) == RUSTSQL_OK);
+        CHECK(rustsql_bind_int64(mix, 2, 20) == RUSTSQL_MISUSE);
+        CHECK(rustsql_bind_named_int64(mix, "a", 15) == RUSTSQL_OK);
+        CHECK(rustsql_bind_named_int64(mix, ":b", 27) == RUSTSQL_OK);
+        CHECK(rustsql_step(mix) == RUSTSQL_ROW);
+        CHECK(rustsql_column_int64(mix, 0) == 42);
+        CHECK(rustsql_finalize(mix) == RUSTSQL_OK);
+
+        rustsql_stmt *tcl = NULL;
+        CHECK(rustsql_prepare(conn, "SELECT $ns::var", &tcl) == RUSTSQL_OK);
+        CHECK(rustsql_bind_parameter_index(tcl, "$ns::var") == 1);
+        const char *tcl_name = rustsql_bind_parameter_name(tcl, 1);
+        CHECK(tcl_name != NULL && strcmp(tcl_name, "$ns::var") == 0);
+        CHECK(rustsql_finalize(tcl) == RUSTSQL_OK);
     }
 
     /* Online serialize() & backup() */

@@ -74,7 +74,7 @@ typedef struct {
     char ca_pem[512];
     int  timeout_ms;
     int  engine_hint;
-    int  tls_mode; /* 0=off, 1=require, 2=insecure */
+    int  tls_mode; /* 0=off, 1=require, 2=insecure, 3=prefer */
 } rs_dsn;
 
 struct rustsql_conn {
@@ -119,6 +119,7 @@ struct rustsql_stmt {
     rs_val         *pos_params;
     size_t          pos_count;
     size_t          pos_cap;
+    int             pos_bound;
     /* Named bindings */
     rs_named_param *named_params;
     size_t          named_count;
@@ -159,6 +160,8 @@ void     rs_mark_broken(rustsql_conn *c);
 char    *rs_strdup_n(const char *s, size_t n);
 int      rs_url_decode(const char *src, size_t len, char *dst, size_t dst_sz);
 void     rs_write_errbuf(char *errbuf, size_t errbuf_len, const char *msg);
+void     rs_strerror_r(int errnum, char *buf, size_t sz);
+double   rs_strtod_c(const char *s);
 
 #ifdef RUSTSQL_ENABLE_TLS
 void     rs_format_tls_err(const char *prefix, int ssl_err, char *out, size_t out_sz);

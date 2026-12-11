@@ -110,6 +110,7 @@ static void run_sqlite3_dropin_suite(const char *target, int expect_remote) {
         err = NULL;
         CHECK(sqlite3_exec(db, "SELECT 1 AS id, 'x' AS label", abort_cb, NULL, &err) == SQLITE_ABORT);
         CHECK(err != NULL && strstr(err, "abort") != NULL);
+        CHECK(sqlite3_errcode(db) == SQLITE_ABORT);
         sqlite3_free(err);
 
         /* C2-06: bind_parameter_index/name, stmt_readonly, total_changes, sql */
@@ -137,10 +138,14 @@ static void run_sqlite3_dropin_suite(const char *target, int expect_remote) {
         CHECK(sqlite3_exec(ro, "SELECT 1", NULL, NULL, &ro_err) == SQLITE_OK);
         CHECK(sqlite3_exec(ro, "INSERT INTO dropin_t VALUES (9999, 'ro', 1.0)", NULL, NULL, &ro_err) == SQLITE_READONLY);
         CHECK(ro_err != NULL);
+        CHECK(sqlite3_errcode(ro) == SQLITE_READONLY);
+        CHECK(strstr(sqlite3_errmsg(ro), "readonly") != NULL);
         sqlite3_free(ro_err);
         sqlite3_stmt *ro_stmt = NULL;
         CHECK(sqlite3_prepare_v2(ro, "DELETE FROM dropin_t WHERE id = 9999", -1, &ro_stmt, NULL) == SQLITE_OK);
         CHECK(sqlite3_step(ro_stmt) == SQLITE_READONLY);
+        CHECK(sqlite3_errcode(ro) == SQLITE_READONLY);
+        CHECK(strstr(sqlite3_errmsg(ro), "readonly") != NULL);
         CHECK(sqlite3_finalize(ro_stmt) == SQLITE_OK);
         CHECK(sqlite3_close(ro) == SQLITE_OK);
     }

@@ -433,10 +433,15 @@ void rs_collect_stmt_params(rustsql_stmt *s) {
         } else if ((ch == ':' || ch == '@' || ch == '$') && i + 1u < len &&
                    (isalnum((unsigned char)sql[i + 1u]) || sql[i + 1u] == '_' || (unsigned char)sql[i + 1u] >= 0x80u)) {
             size_t start = i++;
-            while (i < len && (isalnum((unsigned char)sql[i]) || sql[i] == '_' || sql[i] == '$' ||
-                               (ch == '$' && sql[i] == ':' && i + 1u < len && sql[i + 1u] == ':') ||
-                               (unsigned char)sql[i] >= 0x80u)) {
-                i++;
+            while (i < len) {
+                if (ch == '$' && sql[i] == ':' && i + 1u < len && sql[i + 1u] == ':') {
+                    i += 2u;
+                } else if (isalnum((unsigned char)sql[i]) || sql[i] == '_' || sql[i] == '$' ||
+                           (unsigned char)sql[i] >= 0x80u) {
+                    i++;
+                } else {
+                    break;
+                }
             }
             size_t tlen = i - start;
             int found = 0;

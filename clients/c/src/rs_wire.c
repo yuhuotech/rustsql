@@ -4,10 +4,14 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <locale.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -115,6 +119,10 @@ void rs_val_format_num(rs_val *v) {
         int n = snprintf(v->num_text, sizeof(v->num_text), "%.15g", v->f64);
         if (n > 0) {
             size_t len = (size_t)n < sizeof(v->num_text) ? (size_t)n : sizeof(v->num_text) - 1u;
+            /* Normalize locale decimal comma (e.g. de_DE/fr_FR) to canonical SQLite '.' */
+            for (size_t k = 0; k < len; ++k) {
+                if (v->num_text[k] == ',') v->num_text[k] = '.';
+            }
             if (isfinite(v->f64) && !strchr(v->num_text, '.') && !strchr(v->num_text, 'e') && !strchr(v->num_text, 'E')) {
                 if (len + 2u < sizeof(v->num_text)) {
                     v->num_text[len++] = '.';
@@ -142,6 +150,25 @@ void rs_write_errbuf(char *errbuf, size_t errbuf_len, const char *msg) {
     if (errbuf && errbuf_len > 0) {
         snprintf(errbuf, errbuf_len, "%s", msg ? msg : "unknown error");
     }
+}
+
+void rs_strerror_r(int errnum, char *buf, size_t sz) {
+    if (!buf || sz == 0) return;
+    buf[0] = '\0';
+    if (strerror_r(errnum, buf, sz) != 0 || buf[0] == '\0') {
+        snprintf(buf, sz, "errno %d", errnum);
+    }
+}
+
+double rs_strtod_c(const char *s) {
+    if (!s) return 0.0;
+    locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (!c_loc) return strtod(s, NULL);
+    locale_t prev = uselocale(c_loc);
+    double val = strtod(s, NULL);
+    uselocale(prev);
+    freelocale(c_loc);
+    return val;
 }
 
 void rs_mark_broken(rustsql_conn *c) {
@@ -296,7 +323,9 @@ void rs_format_tls_err(const char *prefix, int ssl_err, char *out, size_t out_sz
     } else if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
         snprintf(out, out_sz, "%s: timed out", prefix);
     } else if (ssl_err == SSL_ERROR_SYSCALL && errno != 0) {
-        snprintf(out, out_sz, "%s: %s", prefix, strerror(errno));
+        char ebuf[128];
+        rs_strerror_r(errno, ebuf, sizeof(ebuf));
+        snprintf(out, out_sz, "%s: %s", prefix, ebuf);
     } else {
         snprintf(out, out_sz, "%s", prefix);
     }
@@ -428,7 +457,14 @@ int rs_write_frame(rustsql_conn *c, uint8_t msg_type, uint8_t flags, const uint8
     hdr[5] = (uint8_t)((ulen >> 16) & 0xFFu);
     hdr[6] = (uint8_t)((ulen >> 8) & 0xFFu);
     hdr[7] = (uint8_t)(ulen & 0xFFu);
-    if (!rs_write_all(c, hdr, 8)) return 0;
+    /* Coalesce header + small payload into a single TCP/TLS write */
+    if (len > 0 && len <= 4088u) {
+        uint8_t stack_buf[4096];
+        memcpy(stack_buf, hdr, 8u);
+        memcpy(stack_buf + 8u, payload, len);
+        return rs_write_all(c, stack_buf, 8u + len);
+    }
+    if (!rs_write_all(c, hdr, 8u)) return 0;
     if (len > 0 && !rs_write_all(c, payload, len)) return 0;
     return 1;
 }

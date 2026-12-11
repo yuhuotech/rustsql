@@ -302,8 +302,10 @@ static int rs_tcp_connect(const rs_dsn *d, int *out_fd, char *errbuf, size_t err
     freeaddrinfo(res);
     if (fd < 0) {
         if (errbuf && errbuf_len > 0) {
+            char ebuf[128];
+            if (last_errno) rs_strerror_r(last_errno, ebuf, sizeof(ebuf));
             snprintf(errbuf, errbuf_len, "TCP connect to %s:%s failed: %s",
-                     d->host, d->port, last_errno ? strerror(last_errno) : "unreachable");
+                     d->host, d->port, last_errno ? ebuf : "unreachable");
         }
         return RUSTSQL_ERROR;
     }

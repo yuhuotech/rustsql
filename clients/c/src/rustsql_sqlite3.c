@@ -114,6 +114,7 @@ int rsqlite3_exec(rsqlite3 *db, const char *sql, rsqlite3_callback callback, voi
         return rc;
     }
     if (db->readonly && !rustsql_is_readonly_sql(sql)) {
+        rs_set_err(db->remote, SQLITE_READONLY, "attempt to write a readonly database");
         if (errmsg) *errmsg = rs_dup_errmsg("attempt to write a readonly database");
         return SQLITE_READONLY;
     }
@@ -185,6 +186,7 @@ int rsqlite3_exec(rsqlite3 *db, const char *sql, rsqlite3_callback callback, voi
             free(cols);
             if (cb_rc != 0) {
                 rustsql_finalize(stmt);
+                rs_set_err(db->remote, SQLITE_ABORT, "query aborted");
                 if (errmsg) *errmsg = rs_dup_errmsg("query aborted");
                 return SQLITE_ABORT;
             }
@@ -208,7 +210,8 @@ int rsqlite3_prepare_v2(rsqlite3 *db, const char *zSql, int nByte, rsqlite3_stmt
         rsqlite3_stmt *s = (rsqlite3_stmt *)calloc(1, sizeof(rsqlite3_stmt));
         if (!s) return SQLITE_NOMEM;
         s->is_remote = 0;
-        int rc = sqlite3_prepare_v2(db->local, zSql, nByte, &s->local, pzTail);
+        int clamped = (nByte < 0) ? -1 : (int)strnlen(zSql, (size_t)nByte);
+        int rc = sqlite3_prepare_v2(db->local, zSql, clamped, &s->local, pzTail);
         if (rc != SQLITE_OK || !s->local) {
             free(s);
             return rc;
@@ -255,7 +258,8 @@ int rsqlite3_prepare_v3(rsqlite3 *db, const char *zSql, int nByte, unsigned int 
         rsqlite3_stmt *s = (rsqlite3_stmt *)calloc(1, sizeof(rsqlite3_stmt));
         if (!s) return SQLITE_NOMEM;
         s->is_remote = 0;
-        int rc = sqlite3_prepare_v3(db->local, zSql, nByte, prepFlags, &s->local, pzTail);
+        int clamped = (nByte < 0) ? -1 : (int)strnlen(zSql, (size_t)nByte);
+        int rc = sqlite3_prepare_v3(db->local, zSql, clamped, prepFlags, &s->local, pzTail);
         if (rc != SQLITE_OK || !s->local) {
             free(s);
             return rc;
@@ -337,6 +341,7 @@ int rsqlite3_step(rsqlite3_stmt *s) {
     if (!s) return SQLITE_MISUSE;
     if (s->is_remote) {
         if (s->readonly_db && !rustsql_stmt_readonly(s->remote)) {
+            rs_set_err(rustsql_stmt_conn(s->remote), SQLITE_READONLY, "attempt to write a readonly database");
             return SQLITE_READONLY;
         }
         return rustsql_step(s->remote);

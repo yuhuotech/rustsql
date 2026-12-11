@@ -361,12 +361,30 @@ int rustsql_clear_bindings(rustsql_stmt *s) {
     free(s->named_params);
     s->named_params = NULL;
     s->named_count = 0;
+    s->pos_bound = 0;
     s->use_named = 0;
     return RUSTSQL_OK;
 }
 
+static int rs_is_param_prefix(char ch) {
+    return ch == ':' || ch == '@' || ch == '$';
+}
+
+static int rs_named_keys_match(const char *existing, const char *incoming) {
+    if (strcmp(existing, incoming) == 0) return 1;
+    int e_pref = rs_is_param_prefix(existing[0]);
+    int i_pref = rs_is_param_prefix(incoming[0]);
+    if (e_pref && !i_pref) return strcmp(existing + 1, incoming) == 0;
+    if (!e_pref && i_pref) return strcmp(existing, incoming + 1) == 0;
+    return 0;
+}
+
 static int rs_ensure_pos_slot(rustsql_stmt *s, int idx, rs_val **out) {
     if (!s || idx < 1) return RUSTSQL_MISUSE;
+    if (s->use_named && s->named_count > 0) {
+        if (s->conn) rs_set_err(s->conn, RUSTSQL_MISUSE, "cannot mix positional and named parameter bindings");
+        return RUSTSQL_MISUSE;
+    }
     size_t i = (size_t)(idx - 1);
     if (i >= s->pos_cap) {
         if (i == SIZE_MAX || (i + 1u) > SIZE_MAX / sizeof(rs_val)) {
@@ -392,6 +410,7 @@ static int rs_ensure_pos_slot(rustsql_stmt *s, int idx, rs_val **out) {
         }
         s->pos_count = i + 1u;
     }
+    s->pos_bound = 1;
     s->use_named = 0;
     rs_val_clear(&s->pos_params[i]);
     *out = &s->pos_params[i];
@@ -400,8 +419,22 @@ static int rs_ensure_pos_slot(rustsql_stmt *s, int idx, rs_val **out) {
 
 static int rs_ensure_named_slot(rustsql_stmt *s, const char *name, rs_val **out) {
     if (!s || !name || !*name) return RUSTSQL_MISUSE;
+    if (s->pos_bound) {
+        if (s->conn) rs_set_err(s->conn, RUSTSQL_MISUSE, "cannot mix positional and named parameter bindings");
+        return RUSTSQL_MISUSE;
+    }
     for (size_t i = 0; i < s->named_count; ++i) {
-        if (strcmp(s->named_params[i].name, name) == 0) {
+        if (rs_named_keys_match(s->named_params[i].name, name)) {
+            /* Prefer explicit prefix if the existing key was bare and incoming has a prefix */
+            if (!rs_is_param_prefix(s->named_params[i].name[0]) && rs_is_param_prefix(name[0])) {
+                char *pref_dup = rs_strdup_n(name, strlen(name));
+                if (!pref_dup) {
+                    if (s->conn) rs_set_err(s->conn, RUSTSQL_NOMEM, "out of memory");
+                    return RUSTSQL_NOMEM;
+                }
+                free(s->named_params[i].name);
+                s->named_params[i].name = pref_dup;
+            }
             s->use_named = 1;
             rs_val_clear(&s->named_params[i].val);
             *out = &s->named_params[i].val;
@@ -694,7 +727,7 @@ int64_t rustsql_column_int64(const rustsql_stmt *s, int col) {
         errno = 0;
         long long iv = strtoll((const char *)v->bytes, &endp, 10);
         if (endp && (*endp == '.' || *endp == 'e' || *endp == 'E')) {
-            return rs_double_to_i64_safe(strtod((const char *)v->bytes, NULL));
+            return rs_double_to_i64_safe(rs_strtod_c((const char *)v->bytes));
         }
         return (int64_t)iv;
     }
@@ -707,7 +740,7 @@ double rustsql_column_double(const rustsql_stmt *s, int col) {
     if (v->type == RUSTSQL_FLOAT) return v->f64;
     if (v->type == RUSTSQL_INTEGER) return (double)v->i64;
     if ((v->type == RUSTSQL_TEXT || v->type == RUSTSQL_BLOB) && v->bytes) {
-        return strtod((const char *)v->bytes, NULL);
+        return rs_strtod_c((const char *)v->bytes);
     }
     return 0.0;
 }
