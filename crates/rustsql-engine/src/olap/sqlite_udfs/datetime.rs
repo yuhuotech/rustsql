@@ -102,6 +102,14 @@ fn parse_sqlite_datetime(input: &str, modifiers: &[&str]) -> DfResult<Option<Nai
         dt
     } else if let Ok(r) = chrono::DateTime::parse_from_rfc3339(trimmed) {
         r.naive_utc()
+    } else if let Ok(r) = chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f%#z") {
+        r.naive_utc()
+    } else if let Ok(r) = chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f%#z") {
+        r.naive_utc()
+    } else if let Ok(r) = chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M%#z") {
+        r.naive_utc()
+    } else if let Ok(r) = chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M%#z") {
+        r.naive_utc()
     } else if trimmed.parse::<f64>().is_ok() {
         return Err(DataFusionError::Execution(
             "numeric datetime without 'unixepoch' routed to SQLite".to_string(),

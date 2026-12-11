@@ -67,7 +67,11 @@ impl Database {
         let readers = ReaderPool::open(&db_path, &cfg.sqlite)?;
 
         let mut olap_cfg = cfg.olap.clone();
-        olap_cfg.spill_dir = db_dir.join(".spill");
+        if olap_cfg.spill_dir.as_os_str().is_empty() {
+            olap_cfg.spill_dir = db_dir.join(".spill");
+        } else {
+            olap_cfg.spill_dir = olap_cfg.spill_dir.join(&name);
+        }
         let olap = Arc::new(OlapEngine::new(olap_cfg)?);
 
         let stop_signal = Arc::new((std::sync::Mutex::new(false), Condvar::new()));

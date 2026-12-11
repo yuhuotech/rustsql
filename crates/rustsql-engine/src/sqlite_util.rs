@@ -336,7 +336,7 @@ pub fn is_read_setting_pragma_name(lower: &str) -> bool {
 
 pub fn apply_pragmas(conn: &Connection, cfg: &SqliteConfig, read_only: bool) -> Result<()> {
     let mmap_bytes = cfg.mmap_size_mb.saturating_mul(1024 * 1024);
-    let cache_kb = -cfg.cache_size_kb.abs();
+    let cache_kb = -cfg.cache_size_kb.saturating_abs();
 
     conn.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(map_sqlite_err)?;

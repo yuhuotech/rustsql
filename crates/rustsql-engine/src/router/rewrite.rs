@@ -657,6 +657,13 @@ pub(super) fn analyze_and_rewrite_for_olap(
         return None;
     }
 
+    // Reject excess unused positional parameters so SQLite reports SQLITE_RANGE consistently.
+    if let QueryParams::Positional(vals) = params
+        && visitor.next_pos_idx < vals.len()
+    {
+        return None;
+    }
+
     if visitor.referenced_tables.is_empty() {
         return if forced_olap {
             Some((query.to_string(), vec![], expected_col_names))

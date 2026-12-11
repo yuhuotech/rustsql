@@ -409,8 +409,16 @@ impl ScalarUDFImpl for SqliteScalarExtremumUdf {
             Ok(DataType::Int64)
         } else if non_null.iter().all(|dt| is_int_dt(dt) || is_float_dt(dt)) {
             Ok(DataType::Float64)
-        } else {
+        } else if non_null
+            .iter()
+            .all(|dt| matches!(dt, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View))
+        {
             Ok(DataType::Utf8)
+        } else {
+            Err(DataFusionError::Plan(format!(
+                "mixed or binary types in {} routed to SQLite",
+                self.func_name
+            )))
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {

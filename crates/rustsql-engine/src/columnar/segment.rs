@@ -375,6 +375,39 @@ impl SegmentEntry {
         }
         needed_file_indices.sort_unstable();
 
+        // Fast-path when no Parquet columns need decoding from disk (e.g. cold `SELECT COUNT(*)`
+        // or selecting only newly added NULL columns with no deletes).
+        if needed_file_indices.is_empty() && !has_deletes {
+            let live = self.live_rows() as usize;
+            if live == 0 {
+                return Ok(Vec::new());
+            }
+            if projection.is_empty() {
+                let options = datafusion::arrow::array::RecordBatchOptions::new()
+                    .with_row_count(Some(live));
+                let batch = RecordBatch::try_new_with_options(
+                    Arc::new(Schema::empty()),
+                    vec![],
+                    &options,
+                )
+                .map_err(|e| {
+                    RustSqlError::Olap(format!("empty-projection RecordBatch error: {e}"))
+                })?;
+                return Ok(vec![batch]);
+            }
+            let out_fields: Vec<_> = projection
+                .iter()
+                .map(|&idx| target_user_schema.field(idx).clone())
+                .collect();
+            let out_cols: Vec<ArrayRef> = out_fields
+                .iter()
+                .map(|f| new_null_array(f.data_type(), live))
+                .collect();
+            let batch = RecordBatch::try_new(Arc::new(Schema::new(out_fields)), out_cols)
+                .map_err(|e| RustSqlError::Olap(format!("null-projection RecordBatch error: {e}")))?;
+            return Ok(vec![batch]);
+        }
+
         let mask = datafusion::parquet::arrow::ProjectionMask::roots(
             parquet_schema,
             needed_file_indices,

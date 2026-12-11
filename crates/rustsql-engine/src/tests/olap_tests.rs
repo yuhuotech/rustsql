@@ -364,3 +364,177 @@ async fn olap_strong_consistency_udfs_ddl_dirty_fallback_and_recovery() {
 
     mgr3.shutdown().await;
 }
+
+#[tokio::test]
+async fn olap_fix11_spill_dir_udfs_excess_params_and_cold_count() {
+    let dir = tempdir().unwrap();
+    let custom_spill = dir.path().join("custom_spill_root");
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().join("data");
+    cfg.olap.spill_dir = custom_spill.clone();
+    cfg.olap.min_rows_for_olap = 1;
+    cfg.columnar.cache_memory_mb = 0; // force cold projected Parquet scan
+
+    let mgr = DatabaseManager::open(cfg).unwrap();
+    assert!(
+        custom_spill.join("default").exists(),
+        "FIX-11: configured olap.spill_dir must be respected instead of hardcoded db_dir/.spill"
+    );
+
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, raw BLOB)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "INSERT INTO items VALUES (1, '20', X'7B2261223A317D'), (2, '30', X'7B2261223A327D')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute("default", 1, "OPTIMIZE TABLE items", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+
+    // 1. Mixed scalar MIN(100, label): forced OLAP refuses silent wrong coercion; Auto falls back to SQLite accurately
+    assert!(
+        mgr.execute(
+            "default",
+            1,
+            "SELECT MIN(100, label) FROM items WHERE id = 1",
+            QueryParams::None,
+            EngineHint::Olap,
+        )
+        .await
+        .is_err(),
+        "FIX-11: forced OLAP must reject mixed-type scalar MIN instead of returning wrong TEXT result"
+    );
+    let (_, auto_min) = extract_rows(
+        mgr.execute(
+            "default",
+            1,
+            "SELECT MIN(100, label), COUNT(*) FROM items GROUP BY label ORDER BY label",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    let (_, sql_min) = extract_rows(
+        mgr.execute(
+            "default",
+            1,
+            "SELECT MIN(100, label), COUNT(*) FROM items GROUP BY label ORDER BY label",
+            QueryParams::None,
+            EngineHint::Sqlite,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(auto_min, sql_min, "FIX-11: Auto fallback for mixed scalar MIN must match SQLite");
+
+    // 2. datetime() with space + timezone offset without seconds
+    let (eng_dt, olap_dt) = extract_rows(
+        mgr.execute(
+            "default",
+            1,
+            "SELECT datetime('2026-06-15 12:00+08:00'), datetime('2026-06-15T12:00Z') FROM items WHERE id = 1",
+            QueryParams::None,
+            EngineHint::Olap,
+        )
+        .await
+        .unwrap(),
+    );
+    let (_, sql_dt) = extract_rows(
+        mgr.execute(
+            "default",
+            1,
+            "SELECT datetime('2026-06-15 12:00+08:00'), datetime('2026-06-15T12:00Z') FROM items WHERE id = 1",
+            QueryParams::None,
+            EngineHint::Sqlite,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(eng_dt, EngineKind::Olap);
+    assert_eq!(olap_dt, sql_dt, "FIX-11: datetime without seconds + tz must match SQLite");
+
+    // 3. json_extract on BLOB column: forced OLAP refuses silent NULL; Auto falls back to SQLite accurately
+    assert!(
+        mgr.execute(
+            "default",
+            1,
+            "SELECT json_extract(raw, '$.a') FROM items WHERE id = 1",
+            QueryParams::None,
+            EngineHint::Olap,
+        )
+        .await
+        .is_err(),
+        "FIX-11: forced OLAP must reject json_extract on BLOB instead of returning silent NULL"
+    );
+    let (_, auto_jb) = extract_rows(
+        mgr.execute(
+            "default",
+            1,
+            "SELECT json_extract(raw, '$.a'), COUNT(*) FROM items GROUP BY id ORDER BY id",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    let (_, sql_jb) = extract_rows(
+        mgr.execute(
+            "default",
+            1,
+            "SELECT json_extract(raw, '$.a'), COUNT(*) FROM items GROUP BY id ORDER BY id",
+            QueryParams::None,
+            EngineHint::Sqlite,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        auto_jb, sql_jb,
+        "FIX-11: Auto fallback for json_extract on BLOB must match SQLite"
+    );
+
+    // 4. Excess positional parameters must fail (matching SQLite), not silently succeed in OLAP
+    let excess_res = mgr
+        .execute(
+            "default",
+            1,
+            "SELECT COUNT(*) FROM items",
+            QueryParams::Positional(vec![SqlValue::Integer(99)]),
+            EngineHint::Olap,
+        )
+        .await;
+    assert!(
+        excess_res.is_err(),
+        "FIX-11: excess positional parameter must return error, got {excess_res:?}"
+    );
+
+    // 5. Cold Parquet COUNT(*) with cache_memory_mb = 0
+    let (eng_cnt, rows_cnt) = extract_rows(
+        mgr.execute(
+            "default",
+            1,
+            "SELECT COUNT(*) FROM items",
+            QueryParams::None,
+            EngineHint::Olap,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(eng_cnt, EngineKind::Olap);
+    assert_eq!(rows_cnt, vec![vec![SqlValue::Integer(2)]]);
+
+    mgr.shutdown().await;
+}

@@ -249,7 +249,7 @@ impl Default for OlapConfig {
         Self {
             worker_threads: 0,
             memory_limit_mb: 4096,
-            spill_dir: PathBuf::from("./data/.spill"),
+            spill_dir: PathBuf::new(),
             min_rows_for_olap: 5000,
         }
     }

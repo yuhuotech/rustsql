@@ -1,4 +1,4 @@
-use super::{to_arrays, value_as_string};
+use super::{is_binary_dt, to_arrays, value_as_string};
 use datafusion::arrow::array::{Int64Array, StringBuilder};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result as DfResult};
@@ -103,7 +103,12 @@ impl ScalarUDFImpl for JsonExtractUdf {
     fn signature(&self) -> &Signature {
         &self.sig
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> DfResult<DataType> {
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        if arg_types.first().is_some_and(is_binary_dt) {
+            return Err(DataFusionError::Plan(
+                "json_extract on BLOB routed to SQLite".to_string(),
+            ));
+        }
         Ok(DataType::Utf8)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
@@ -150,7 +155,12 @@ impl ScalarUDFImpl for JsonTypeUdf {
     fn signature(&self) -> &Signature {
         &self.sig
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> DfResult<DataType> {
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        if arg_types.first().is_some_and(is_binary_dt) {
+            return Err(DataFusionError::Plan(
+                "json_extract on BLOB routed to SQLite".to_string(),
+            ));
+        }
         Ok(DataType::Utf8)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
@@ -219,7 +229,12 @@ impl ScalarUDFImpl for JsonArrayLengthUdf {
     fn signature(&self) -> &Signature {
         &self.sig
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> DfResult<DataType> {
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        if arg_types.first().is_some_and(is_binary_dt) {
+            return Err(DataFusionError::Plan(
+                "json function on BLOB routed to SQLite".to_string(),
+            ));
+        }
         Ok(DataType::Int64)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
@@ -272,7 +287,12 @@ impl ScalarUDFImpl for JsonValidUdf {
     fn signature(&self) -> &Signature {
         &self.sig
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> DfResult<DataType> {
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        if arg_types.first().is_some_and(is_binary_dt) {
+            return Err(DataFusionError::Plan(
+                "json function on BLOB routed to SQLite".to_string(),
+            ));
+        }
         Ok(DataType::Int64)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {

@@ -85,7 +85,7 @@ pub async fn handle_native_connection_with_shutdown<S: AsyncRead + AsyncWrite + 
         return Ok(());
     };
 
-    let slow_us = mgr.config().server.slow_query_ms * 1000;
+    let slow_us = mgr.config().server.slow_query_ms.saturating_mul(1000);
     let mut session = NativeSession {
         mgr,
         user,
