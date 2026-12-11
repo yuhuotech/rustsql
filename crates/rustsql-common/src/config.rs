@@ -440,6 +440,12 @@ impl ClusterConfig {
                 "cluster.heartbeat_interval_ms must be >= 20".to_string(),
             ));
         }
+        if (self.election_timeout_min_ms > 0) != (self.election_timeout_max_ms > 0) {
+            return Err(RustSqlError::Config(
+                "cluster.election_timeout_min_ms and cluster.election_timeout_max_ms must both be set or both be 0 (auto)"
+                    .to_string(),
+            ));
+        }
         let (min_e, max_e) = self.effective_election_timeouts_ms();
         if min_e <= self.heartbeat_interval_ms || max_e <= min_e {
             return Err(RustSqlError::Config(format!(
@@ -466,7 +472,90 @@ impl ClusterConfig {
                     p.id
                 )));
             }
+            if p.id == self.node_id {
+                if p.role != self.role {
+                    return Err(RustSqlError::Config(format!(
+                        "cluster.peers entry for local node_id {} has role '{}', conflicting with cluster.role '{}'",
+                        self.node_id,
+                        p.role.as_str(),
+                        self.role.as_str()
+                    )));
+                }
+                if p.addr.trim() != self.advertise_addr.trim() {
+                    return Err(RustSqlError::Config(format!(
+                        "cluster.peers entry for local node_id {} has addr '{}', conflicting with cluster.advertise_addr '{}'",
+                        self.node_id,
+                        p.addr.trim(),
+                        self.advertise_addr.trim()
+                    )));
+                }
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_config_rejects_half_configured_election_timeout_and_mismatched_self_peer() {
+        let mut cfg = ClusterConfig {
+            enabled: true,
+            node_id: 1,
+            role: ClusterRole::Data,
+            listen: "127.0.0.1:6331".to_string(),
+            advertise_addr: "127.0.0.1:6331".to_string(),
+            ..Default::default()
+        };
+
+        // Half-configured election timeout (min set, max = 0) must be rejected instead of silently falling back.
+        cfg.election_timeout_min_ms = 500;
+        cfg.election_timeout_max_ms = 0;
+        assert!(
+            cfg.validate().is_err(),
+            "half-configured election_timeout_min_ms without max must fail validation"
+        );
+
+        cfg.election_timeout_min_ms = 0;
+        cfg.election_timeout_max_ms = 900;
+        assert!(
+            cfg.validate().is_err(),
+            "half-configured election_timeout_max_ms without min must fail validation"
+        );
+
+        cfg.election_timeout_min_ms = 0;
+        cfg.election_timeout_max_ms = 0;
+
+        // Self entry in peers with mismatched role must fail validation.
+        cfg.peers = vec![ClusterPeerConfig {
+            id: 1,
+            addr: "127.0.0.1:6331".to_string(),
+            role: ClusterRole::Voter,
+        }];
+        assert!(
+            cfg.validate().is_err(),
+            "peers entry for self node_id with mismatched role must fail validation"
+        );
+
+        // Self entry in peers with mismatched advertise_addr must fail validation.
+        cfg.peers = vec![ClusterPeerConfig {
+            id: 1,
+            addr: "127.0.0.1:9999".to_string(),
+            role: ClusterRole::Data,
+        }];
+        assert!(
+            cfg.validate().is_err(),
+            "peers entry for self node_id with mismatched advertise_addr must fail validation"
+        );
+
+        // Matching self entry succeeds.
+        cfg.peers = vec![ClusterPeerConfig {
+            id: 1,
+            addr: "127.0.0.1:6331".to_string(),
+            role: ClusterRole::Data,
+        }];
+        cfg.validate().unwrap();
     }
 }

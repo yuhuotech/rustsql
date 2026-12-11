@@ -225,7 +225,15 @@ impl ClusterCoordinator {
             coord.bg_tasks.lock().push(h);
         }
 
-        coord.maybe_bootstrap().await?;
+        if let Err(e) = coord.maybe_bootstrap().await {
+            let _ = coord.shutdown_tx.send(true);
+            let _ = coord.raft.shutdown().await;
+            let tasks: Vec<tokio::task::JoinHandle<()>> = coord.bg_tasks.lock().drain(..).collect();
+            for h in tasks {
+                let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+            }
+            return Err(e);
+        }
 
         info!(
             node_id = cfg.node_id,

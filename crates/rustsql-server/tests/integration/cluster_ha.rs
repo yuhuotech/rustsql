@@ -1546,3 +1546,108 @@ async fn cluster_linearizable_consistency_enforced_on_prepare_dump_use_and_mysql
     drop(mysql_initdb);
     follower_node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_admin_validation_and_startup_bind_failure_cleanup() {
+    let _cluster_guard = CLUSTER_TEST_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Part A: If native_listen fails to bind, start_server MUST NOT leak the cluster RPC port.
+    let occupied_native = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let busy_native_addr = occupied_native.local_addr().unwrap();
+    let cluster_port = reserve_free_port();
+    let mut bad_cfg = build_node_config(NodeSpec {
+        data_dir: &tmp.path().join("bind_fail"),
+        node_id: 1,
+        role: ClusterRole::Data,
+        cluster_port,
+        peers: vec![ClusterPeerConfig {
+            id: 1,
+            addr: format!("127.0.0.1:{cluster_port}"),
+            role: ClusterRole::Data,
+        }],
+        bootstrap: true,
+        secret: "bind-fail-secret",
+        snapshot_logs: 2000,
+    });
+    bad_cfg.server.native_listen = busy_native_addr.to_string();
+
+    assert!(
+        start_server(bad_cfg).await.is_err(),
+        "start_server must fail when native_listen is already in use"
+    );
+    // The cluster RPC port must remain completely free (not leaked by an orphaned ClusterCoordinator).
+    let rebind = tokio::net::TcpListener::bind(format!("127.0.0.1:{cluster_port}")).await;
+    assert!(
+        rebind.is_ok(),
+        "cluster RPC port {cluster_port} was leaked after start_server bind failure: {:?}",
+        rebind.err()
+    );
+    drop(rebind);
+    drop(occupied_native);
+
+    // Part B: ALTER CLUSTER TRANSFER LEADER / REMOVE NODE validation on a live cluster.
+    let p1 = reserve_free_port();
+    let cfg = build_node_config(NodeSpec {
+        data_dir: &tmp.path().join("admin_node"),
+        node_id: 1,
+        role: ClusterRole::Data,
+        cluster_port: p1,
+        peers: vec![ClusterPeerConfig {
+            id: 1,
+            addr: format!("127.0.0.1:{p1}"),
+            role: ClusterRole::Data,
+        }],
+        bootstrap: true,
+        secret: "admin-val-secret",
+        snapshot_logs: 2000,
+    });
+    let n1 = start_server(cfg).await.unwrap();
+    let leader_id = wait_for_leader(&[&n1], Duration::from_secs(10)).await;
+    assert_eq!(leader_id, 1);
+
+    let mut client = Client::connect(&format!(
+        "rustsql://root:root@{}/default",
+        n1.native_addr.unwrap()
+    ))
+    .await
+    .unwrap();
+
+    // Transferring leadership to a non-existent/non-voter node MUST fail without stalling proposals.
+    assert!(
+        client
+            .execute("ALTER CLUSTER TRANSFER LEADER TO 999", QueryParams::None)
+            .await
+            .is_err(),
+        "ALTER CLUSTER TRANSFER LEADER TO non-voter 999 must be rejected"
+    );
+    // Removing an unknown node MUST fail instead of silently succeeding.
+    assert!(
+        client
+            .execute("ALTER CLUSTER REMOVE NODE 999", QueryParams::None)
+            .await
+            .is_err(),
+        "ALTER CLUSTER REMOVE NODE for unknown node 999 must be rejected"
+    );
+    // Removing the last remaining voter MUST fail.
+    assert!(
+        client
+            .execute("ALTER CLUSTER REMOVE NODE 1", QueryParams::None)
+            .await
+            .is_err(),
+        "ALTER CLUSTER REMOVE NODE for the last remaining voter must be rejected"
+    );
+    // Transferring leadership to self must be a clean no-op (rows_affected == 0) without stalling writes.
+    let (affected, _) = client
+        .execute("ALTER CLUSTER TRANSFER LEADER TO 1", QueryParams::None)
+        .await
+        .unwrap();
+    assert_eq!(affected, 0);
+    client
+        .execute("CREATE TABLE after_self_transfer (id INTEGER PRIMARY KEY)", QueryParams::None)
+        .await
+        .unwrap();
+
+    drop(client);
+    n1.shutdown().await;
+}

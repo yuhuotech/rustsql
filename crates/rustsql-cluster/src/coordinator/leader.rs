@@ -643,93 +643,165 @@ impl ClusterCoordinator {
 
     async fn exec_cluster_admin_on_leader(&self, cmd: ClusterAdminCommand) -> ForwardExecReply {
         let start = Instant::now();
+        let mut committed_log_index = 0u64;
         let res: Result<QueryResult> = match cmd {
             ClusterAdminCommand::AddNode { id, addr, role } => {
-                let meta = ClusterNodeMeta::new(addr, role);
-                match self.raft.add_learner(id, meta, true).await {
-                    Ok(_) => {
-                        let mut add = BTreeSet::new();
-                        add.insert(id);
-                        match self
-                            .raft
-                            .change_membership(ChangeMembers::AddVoterIds(add), false)
-                            .await
-                        {
-                            Ok(_) => Ok(QueryResult::Exec {
+                if id == 0 || addr.trim().is_empty() {
+                    Err(RustSqlError::Cluster(
+                        "ALTER CLUSTER ADD NODE requires node_id >= 1 and non-empty addr"
+                            .to_string(),
+                    ))
+                } else {
+                    let meta = ClusterNodeMeta::new(addr, role);
+                    match self.raft.add_learner(id, meta, true).await {
+                        Ok(_) => {
+                            let mut add = BTreeSet::new();
+                            add.insert(id);
+                            match self
+                                .raft
+                                .change_membership(ChangeMembers::AddVoterIds(add), false)
+                                .await
+                            {
+                                Ok(resp) => {
+                                    committed_log_index = resp.log_id.index;
+                                    Ok(QueryResult::Exec {
+                                        rows_affected: 1,
+                                        last_insert_rowid: id as i64,
+                                        engine: EngineKind::Sqlite,
+                                        elapsed_us: start.elapsed().as_micros() as u64,
+                                    })
+                                }
+                                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
+                                    return ForwardExecReply {
+                                        result: Err(RustSqlError::Cluster(
+                                            "not leader".to_string(),
+                                        )),
+                                        committed_log_index: 0,
+                                        in_tx: false,
+                                        forward_to_leader: self.current_leader_info(),
+                                        retryable_not_leader: true,
+                                    };
+                                }
+                                Err(e) => Err(RustSqlError::Cluster(format!(
+                                    "promote learner {id} to voter failed: {e}"
+                                ))),
+                            }
+                        }
+                        Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
+                            return ForwardExecReply {
+                                result: Err(RustSqlError::Cluster("not leader".to_string())),
+                                committed_log_index: 0,
+                                in_tx: false,
+                                forward_to_leader: self.current_leader_info(),
+                                retryable_not_leader: true,
+                            };
+                        }
+                        Err(e) => {
+                            Err(RustSqlError::Cluster(format!("add_learner {id} failed: {e}")))
+                        }
+                    }
+                }
+            }
+            ClusterAdminCommand::RemoveNode { id } => {
+                if !self.is_local_leader() {
+                    return ForwardExecReply {
+                        result: Err(RustSqlError::Cluster("not leader".to_string())),
+                        committed_log_index: 0,
+                        in_tx: false,
+                        forward_to_leader: self.current_leader_info(),
+                        retryable_not_leader: true,
+                    };
+                }
+                let metrics = self.raft.metrics().borrow_watched().clone();
+                let membership = metrics.membership_config.membership();
+                let is_voter = membership.voter_ids().any(|v| v == id);
+                let is_member = is_voter || membership.get_node(&id).is_some();
+                if !is_member {
+                    Err(RustSqlError::Cluster(format!(
+                        "cannot remove node {id}: node is not a member of the cluster"
+                    )))
+                } else if is_voter && membership.voter_ids().count() <= 1 {
+                    Err(RustSqlError::Cluster(
+                        "cannot remove the last remaining voter from the cluster".to_string(),
+                    ))
+                } else {
+                    let mut rem = BTreeSet::new();
+                    rem.insert(id);
+                    let change = if is_voter {
+                        ChangeMembers::RemoveVoters(rem)
+                    } else {
+                        ChangeMembers::RemoveNodes(rem)
+                    };
+                    match self.raft.change_membership(change, false).await {
+                        Ok(resp) => {
+                            committed_log_index = resp.log_id.index;
+                            Ok(QueryResult::Exec {
                                 rows_affected: 1,
                                 last_insert_rowid: id as i64,
                                 engine: EngineKind::Sqlite,
                                 elapsed_us: start.elapsed().as_micros() as u64,
-                            }),
-                            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
-                                return ForwardExecReply {
-                                    result: Err(RustSqlError::Cluster("not leader".to_string())),
-                                    committed_log_index: 0,
-                                    in_tx: false,
-                                    forward_to_leader: self.current_leader_info(),
-                                    retryable_not_leader: true,
-                                };
-                            }
-                            Err(e) => Err(RustSqlError::Cluster(format!(
-                                "promote learner {id} to voter failed: {e}"
-                            ))),
+                            })
+                        }
+                        Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
+                            return ForwardExecReply {
+                                result: Err(RustSqlError::Cluster("not leader".to_string())),
+                                committed_log_index: 0,
+                                in_tx: false,
+                                forward_to_leader: self.current_leader_info(),
+                                retryable_not_leader: true,
+                            };
+                        }
+                        Err(e) => {
+                            Err(RustSqlError::Cluster(format!("remove node {id} failed: {e}")))
                         }
                     }
-                    Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
-                        return ForwardExecReply {
-                            result: Err(RustSqlError::Cluster("not leader".to_string())),
-                            committed_log_index: 0,
-                            in_tx: false,
-                            forward_to_leader: self.current_leader_info(),
-                            retryable_not_leader: true,
-                        };
-                    }
-                    Err(e) => Err(RustSqlError::Cluster(format!("add_learner {id} failed: {e}"))),
-                }
-            }
-            ClusterAdminCommand::RemoveNode { id } => {
-                let mut rem = BTreeSet::new();
-                rem.insert(id);
-                match self
-                    .raft
-                    .change_membership(ChangeMembers::RemoveVoters(rem), false)
-                    .await
-                {
-                    Ok(_) => Ok(QueryResult::Exec {
-                        rows_affected: 1,
-                        last_insert_rowid: id as i64,
-                        engine: EngineKind::Sqlite,
-                        elapsed_us: start.elapsed().as_micros() as u64,
-                    }),
-                    Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
-                        return ForwardExecReply {
-                            result: Err(RustSqlError::Cluster("not leader".to_string())),
-                            committed_log_index: 0,
-                            in_tx: false,
-                            forward_to_leader: self.current_leader_info(),
-                            retryable_not_leader: true,
-                        };
-                    }
-                    Err(e) => Err(RustSqlError::Cluster(format!("remove node {id} failed: {e}"))),
                 }
             }
             ClusterAdminCommand::TransferLeader { target_id } => {
-                match self.raft.trigger().transfer_leader(target_id).await {
-                    Ok(()) => Ok(QueryResult::Exec {
-                        rows_affected: 1,
+                if !self.is_local_leader() {
+                    return ForwardExecReply {
+                        result: Err(RustSqlError::Cluster("not leader".to_string())),
+                        committed_log_index: 0,
+                        in_tx: false,
+                        forward_to_leader: self.current_leader_info(),
+                        retryable_not_leader: true,
+                    };
+                }
+                let metrics = self.raft.metrics().borrow_watched().clone();
+                let is_voter = metrics
+                    .membership_config
+                    .membership()
+                    .voter_ids()
+                    .any(|v| v == target_id);
+                if !is_voter {
+                    Err(RustSqlError::Cluster(format!(
+                        "cannot transfer leadership to node {target_id}: not an active voter"
+                    )))
+                } else if target_id == self.cfg.node_id {
+                    Ok(QueryResult::Exec {
+                        rows_affected: 0,
                         last_insert_rowid: target_id as i64,
                         engine: EngineKind::Sqlite,
                         elapsed_us: start.elapsed().as_micros() as u64,
-                    }),
-                    Err(e) => Err(RustSqlError::Cluster(format!(
-                        "transfer_leader to {target_id} failed: {e}"
-                    ))),
+                    })
+                } else {
+                    match self.raft.trigger().transfer_leader(target_id).await {
+                        Ok(()) => Ok(QueryResult::Exec {
+                            rows_affected: 1,
+                            last_insert_rowid: target_id as i64,
+                            engine: EngineKind::Sqlite,
+                            elapsed_us: start.elapsed().as_micros() as u64,
+                        }),
+                        Err(e) => Err(RustSqlError::Cluster(format!(
+                            "transfer_leader to {target_id} failed: {e}"
+                        ))),
+                    }
                 }
             }
         };
         ForwardExecReply {
             result: res,
-            committed_log_index: 0,
+            committed_log_index,
             in_tx: false,
             forward_to_leader: None,
             retryable_not_leader: false,

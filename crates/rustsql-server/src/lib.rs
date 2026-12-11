@@ -66,6 +66,39 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
     cfg.validate()?;
     let cfg = cfg.effective_runtime_config();
     let tls_acceptor = tls::build_tls_acceptor(&cfg.tls)?;
+
+    // Bind protocol listeners BEFORE opening DB threads or starting OpenRaft so bind errors
+    // fail fast without leaking writer threads or the internal cluster RPC port.
+    let native_listener = if !cfg.server.native_listen.is_empty() {
+        let listener = TcpListener::bind(&cfg.server.native_listen)
+            .await
+            .map_err(|e| {
+                RustSqlError::Io(format!(
+                    "failed to bind native listener {}: {e}",
+                    cfg.server.native_listen
+                ))
+            })?;
+        let local_addr = listener.local_addr()?;
+        Some((listener, local_addr))
+    } else {
+        None
+    };
+
+    let mysql_listener = if !cfg.server.mysql_listen.is_empty() {
+        let listener = TcpListener::bind(&cfg.server.mysql_listen)
+            .await
+            .map_err(|e| {
+                RustSqlError::Io(format!(
+                    "failed to bind MySQL listener {}: {e}",
+                    cfg.server.mysql_listen
+                ))
+            })?;
+        let local_addr = listener.local_addr()?;
+        Some((listener, local_addr))
+    } else {
+        None
+    };
+
     let mgr = DatabaseManager::open(cfg.clone())?;
 
     let (backend, cluster, cluster_addr): (
@@ -73,7 +106,13 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
         Option<Arc<ClusterCoordinator>>,
         Option<SocketAddr>,
     ) = if cfg.cluster.enabled {
-        let coord = ClusterCoordinator::start(Arc::clone(&mgr), &cfg).await?;
+        let coord = match ClusterCoordinator::start(Arc::clone(&mgr), &cfg).await {
+            Ok(c) => c,
+            Err(e) => {
+                mgr.shutdown().await;
+                return Err(e);
+            }
+        };
         let addr = coord.cluster_addr();
         (
             Arc::clone(&coord) as Arc<dyn QueryBackend>,
@@ -91,16 +130,7 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
     let mut join_handles = Vec::new();
 
     // 1. Native `rustsql://` protocol listener
-    let native_addr = if !cfg.server.native_listen.is_empty() {
-        let listener = TcpListener::bind(&cfg.server.native_listen)
-            .await
-            .map_err(|e| {
-                RustSqlError::Io(format!(
-                    "failed to bind native listener {}: {e}",
-                    cfg.server.native_listen
-                ))
-            })?;
-        let local_addr = listener.local_addr()?;
+    let native_addr = if let Some((listener, local_addr)) = native_listener {
         info!(
             "RustSQL native protocol listening on rustsql://{local_addr} (tls={})",
             tls_acceptor.is_some()
@@ -199,16 +229,7 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
     };
 
     // 2. MySQL Wire Protocol compatibility listener
-    let mysql_addr = if !cfg.server.mysql_listen.is_empty() {
-        let listener = TcpListener::bind(&cfg.server.mysql_listen)
-            .await
-            .map_err(|e| {
-                RustSqlError::Io(format!(
-                    "failed to bind MySQL listener {}: {e}",
-                    cfg.server.mysql_listen
-                ))
-            })?;
-        let local_addr = listener.local_addr()?;
+    let mysql_addr = if let Some((listener, local_addr)) = mysql_listener {
         info!(
             "RustSQL MySQL protocol listening on {local_addr} (tls={})",
             tls_acceptor.is_some()
