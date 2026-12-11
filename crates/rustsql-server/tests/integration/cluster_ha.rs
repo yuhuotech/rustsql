@@ -1144,3 +1144,153 @@ async fn cluster_explicit_tx_multi_stmt_savepoint_and_admin_isolation() {
     n2.shutdown().await;
     n1.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_idle_preview_tx_expires_and_releases_db_write_gate() {
+    let _cluster_guard = CLUSTER_TEST_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let p1 = reserve_free_port();
+    let p2 = reserve_free_port();
+    let p3 = reserve_free_port();
+    let secret = "tx-timeout-reaper-secret";
+
+    // Use node IDs that share the same low 16 bits (1 vs 65537) to verify no global session ID collision!
+    let node_id_a: u64 = 1;
+    let node_id_b: u64 = 65_537;
+    let node_id_v: u64 = 3;
+
+    let peers = vec![
+        ClusterPeerConfig {
+            id: node_id_a,
+            addr: format!("127.0.0.1:{p1}"),
+            role: ClusterRole::Data,
+        },
+        ClusterPeerConfig {
+            id: node_id_b,
+            addr: format!("127.0.0.1:{p2}"),
+            role: ClusterRole::Data,
+        },
+        ClusterPeerConfig {
+            id: node_id_v,
+            addr: format!("127.0.0.1:{p3}"),
+            role: ClusterRole::Voter,
+        },
+    ];
+
+    let mut cfg1 = build_node_config(NodeSpec {
+        data_dir: &tmp.path().join("n1"),
+        node_id: node_id_a,
+        role: ClusterRole::Data,
+        cluster_port: p1,
+        peers: peers.clone(),
+        bootstrap: true,
+        secret,
+        snapshot_logs: 2000,
+    });
+    let mut cfg2 = build_node_config(NodeSpec {
+        data_dir: &tmp.path().join("n2"),
+        node_id: node_id_b,
+        role: ClusterRole::Data,
+        cluster_port: p2,
+        peers: peers.clone(),
+        bootstrap: false,
+        secret,
+        snapshot_logs: 2000,
+    });
+    let mut cfg3 = build_node_config(NodeSpec {
+        data_dir: &tmp.path().join("n3"),
+        node_id: node_id_v,
+        role: ClusterRole::Voter,
+        cluster_port: p3,
+        peers: peers.clone(),
+        bootstrap: false,
+        secret,
+        snapshot_logs: 2000,
+    });
+    cfg1.sqlite.tx_timeout_ms = 1000;
+    cfg2.sqlite.tx_timeout_ms = 1000;
+    cfg3.sqlite.tx_timeout_ms = 1000;
+
+    let n1 = start_server(cfg1).await.unwrap();
+    let n2 = start_server(cfg2).await.unwrap();
+    let n3 = start_server(cfg3).await.unwrap();
+
+    let leader_id = wait_for_leader(&[&n1, &n2, &n3], Duration::from_secs(10)).await;
+    let (leader_node, follower_node) = if leader_id == node_id_a {
+        (&n1, &n2)
+    } else {
+        (&n2, &n1)
+    };
+
+    let mut idle_client = Client::connect(&format!(
+        "rustsql://root:root@{}/default",
+        follower_node.native_addr.unwrap()
+    ))
+    .await
+    .unwrap();
+    let mut other_client = Client::connect(&format!(
+        "rustsql://root:root@{}/default",
+        leader_node.native_addr.unwrap()
+    ))
+    .await
+    .unwrap();
+
+    other_client
+        .execute("CREATE TABLE gate_t (id INTEGER PRIMARY KEY)", QueryParams::None)
+        .await
+        .unwrap();
+
+    // Idle client opens a preview TX via Follower and goes silent (without disconnecting).
+    idle_client.execute("BEGIN", QueryParams::None).await.unwrap();
+    idle_client
+        .execute("INSERT INTO gate_t VALUES (1)", QueryParams::None)
+        .await
+        .unwrap();
+
+    // Wait past tx_timeout_ms (1000ms); Leader's TX reaper MUST release db_tx_gates so other_client does not deadlock!
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+
+    let write_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        other_client.execute("INSERT INTO gate_t VALUES (2)", QueryParams::None),
+    )
+    .await
+    .expect("write from another client deadlocked because idle preview TX never released db_tx_gates");
+    write_res.unwrap();
+
+    // Idle client's subsequent writes must fail explicitly (aborted by timeout) rather than autocommitting.
+    assert!(
+        idle_client
+            .execute("INSERT INTO gate_t VALUES (3)", QueryParams::None)
+            .await
+            .is_err(),
+        "timed-out preview TX client must get an error on next write"
+    );
+    assert!(
+        idle_client
+            .execute("INSERT INTO gate_t VALUES (30)", QueryParams::None)
+            .await
+            .is_err(),
+        "second write before ROLLBACK must still fail instead of autocommitting"
+    );
+    idle_client.execute("ROLLBACK", QueryParams::None).await.unwrap();
+    // After ROLLBACK, the session can resume normal autocommit writes cleanly.
+    idle_client
+        .execute("INSERT INTO gate_t VALUES (4)", QueryParams::None)
+        .await
+        .unwrap();
+
+    let rows: Vec<i64> = other_client
+        .query_map("SELECT id FROM gate_t ORDER BY id", QueryParams::None, |r| {
+            r.get(0)
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![2, 4]);
+
+    drop(idle_client);
+    drop(other_client);
+    n3.shutdown().await;
+    n2.shutdown().await;
+    n1.shutdown().await;
+}

@@ -1,5 +1,5 @@
 use super::{ActiveLeaderTx, ClusterCoordinator};
-use crate::rpc::{ForwardExecReply, resolve_node_addr};
+use crate::rpc::{ForwardExecReply, GlobalSessionKey, resolve_node_addr};
 use crate::types::{ClusterCommand, ClusterNodeMeta};
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{ClientWriteError, RaftError};
@@ -34,8 +34,12 @@ fn admin_in_tx_err() -> RustSqlError {
     )
 }
 
-fn is_plain_rollback_single(sql: &str) -> bool {
+pub(super) fn is_plain_rollback_single(sql: &str) -> bool {
     !has_multiple_statements(sql) && leading_kw(sql) == "ROLLBACK" && !is_rollback_to_savepoint(sql)
+}
+
+pub(super) fn is_plain_commit_single(sql: &str) -> bool {
+    !has_multiple_statements(sql) && matches!(leading_kw(sql).as_str(), "COMMIT" | "END")
 }
 
 impl ClusterCoordinator {
@@ -43,11 +47,11 @@ impl ClusterCoordinator {
     /// Returns `Some(res)` if handled immediately, or `None` if the session issued `BEGIN` to start fresh.
     pub(super) fn handle_aborted_local_tx(
         &self,
-        global_sid: u64,
+        session: GlobalSessionKey,
         sql: &str,
     ) -> Option<Result<QueryResult>> {
         if is_plain_rollback_single(sql) {
-            self.aborted_tx_sessions.lock().remove(&global_sid);
+            self.aborted_tx_sessions.lock().remove(&session);
             return Some(Ok(QueryResult::Exec {
                 rows_affected: 0,
                 last_insert_rowid: 0,
@@ -56,7 +60,7 @@ impl ClusterCoordinator {
             }));
         }
         if !has_multiple_statements(sql) && leading_kw(sql) == "BEGIN" {
-            self.aborted_tx_sessions.lock().remove(&global_sid);
+            self.aborted_tx_sessions.lock().remove(&session);
             return None;
         }
         Some(Err(aborted_tx_err()))
@@ -96,13 +100,13 @@ impl ClusterCoordinator {
     pub(super) async fn execute_write_on_leader(
         &self,
         db_name: &str,
-        global_sid: u64,
+        session: GlobalSessionKey,
         sql: &str,
         params: QueryParams,
         hint: EngineHint,
         expect_in_tx: bool,
     ) -> ForwardExecReply {
-        let in_leader_tx = self.leader_txs.lock().contains_key(&global_sid);
+        let in_leader_tx = self.leader_txs.lock().contains_key(&session);
         if in_leader_tx {
             if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
                 return ForwardExecReply {
@@ -113,14 +117,14 @@ impl ClusterCoordinator {
                     retryable_not_leader: false,
                 };
             }
-            return self.step_leader_preview_tx(global_sid, sql, params).await;
+            return self.step_leader_preview_tx(session, sql, params).await;
         }
 
         // Prevent a statement meant for a dead/aborted explicit transaction from silently autocommitting!
-        let was_aborted = self.aborted_tx_sessions.lock().contains(&global_sid);
+        let was_aborted = self.aborted_tx_sessions.lock().contains(&session);
         if expect_in_tx || was_aborted {
             if is_plain_rollback_single(sql) {
-                self.aborted_tx_sessions.lock().remove(&global_sid);
+                self.aborted_tx_sessions.lock().remove(&session);
                 return ForwardExecReply {
                     result: Ok(QueryResult::Exec {
                         rows_affected: 0,
@@ -135,11 +139,8 @@ impl ClusterCoordinator {
                 };
             }
             if !expect_in_tx && !has_multiple_statements(sql) && leading_kw(sql) == "BEGIN" {
-                self.aborted_tx_sessions.lock().remove(&global_sid);
+                self.aborted_tx_sessions.lock().remove(&session);
             } else {
-                if expect_in_tx {
-                    self.aborted_tx_sessions.lock().remove(&global_sid);
-                }
                 return ForwardExecReply {
                     result: Err(aborted_tx_err()),
                     committed_log_index: 0,
@@ -190,7 +191,7 @@ impl ClusterCoordinator {
 
         if is_tx_start_sql(sql) {
             return self
-                .start_leader_preview_tx(db_name, global_sid, sql, params)
+                .start_leader_preview_tx(db_name, session, sql, params)
                 .await;
         }
 
@@ -200,7 +201,7 @@ impl ClusterCoordinator {
                 RouteDecision::Admin(AdminCommand::OptimizeTable(_))
             )
         {
-            let res = self.mgr.execute(db_name, global_sid, sql, params, hint).await;
+            let res = self.mgr.execute(db_name, 0, sql, params, hint).await;
             return ForwardExecReply {
                 result: res,
                 committed_log_index: 0,
@@ -249,7 +250,7 @@ impl ClusterCoordinator {
     async fn start_leader_preview_tx(
         &self,
         db_name: &str,
-        global_sid: u64,
+        session: GlobalSessionKey,
         sql: &str,
         params: QueryParams,
     ) -> ForwardExecReply {
@@ -290,14 +291,15 @@ impl ClusterCoordinator {
             };
         }
 
+        let writer_sid = self.alloc_writer_sid();
         let item = DeterministicSqlItem {
             sql: sql.to_string(),
             params,
             wall_time_ms: current_wall_time_ms(),
             rng_seed: generate_rng_seed(),
         };
-        let res = db.writer.exec_deterministic(global_sid, item.clone()).await;
-        let in_tx = db.writer.is_session_in_tx(global_sid);
+        let res = db.writer.exec_deterministic(writer_sid, item.clone()).await;
+        let in_tx = db.writer.is_session_in_tx(writer_sid);
 
         if in_tx {
             let started_by_begin = leading_kw(sql) != "SAVEPOINT";
@@ -310,9 +312,11 @@ impl ClusterCoordinator {
                 steps.push(item);
             }
             self.leader_txs.lock().insert(
-                global_sid,
+                session,
                 ActiveLeaderTx {
                     db: db_name.to_string(),
+                    writer_sid,
+                    started_at: Instant::now(),
                     steps,
                     has_mutations: false,
                     started_by_begin,
@@ -333,11 +337,11 @@ impl ClusterCoordinator {
 
     async fn step_leader_preview_tx(
         &self,
-        global_sid: u64,
+        session: GlobalSessionKey,
         sql: &str,
         params: QueryParams,
     ) -> ForwardExecReply {
-        let tx = match self.leader_txs.lock().remove(&global_sid) {
+        let tx = match self.leader_txs.lock().remove(&session) {
             Some(t) => t,
             None => {
                 return ForwardExecReply {
@@ -377,7 +381,7 @@ impl ClusterCoordinator {
                 if let Some(cur_tx) = tx_opt.take() {
                     if parse_cluster_admin_sql(part).is_some() || parse_db_admin_sql(part).is_some()
                     {
-                        self.leader_txs.lock().insert(global_sid, cur_tx);
+                        self.leader_txs.lock().insert(session, cur_tx);
                         return ForwardExecReply {
                             result: Err(admin_in_tx_err()),
                             committed_log_index: last_committed_index,
@@ -387,7 +391,7 @@ impl ClusterCoordinator {
                         };
                     }
                     match self
-                        .step_single_preview_stmt(&db, global_sid, cur_tx, part, QueryParams::None)
+                        .step_single_preview_stmt(&db, cur_tx, part, QueryParams::None)
                         .await
                     {
                         PreviewStepOutcome::StayedInTx(next_tx, Ok(qr)) => {
@@ -404,7 +408,7 @@ impl ClusterCoordinator {
                             tx_opt = Some(next_tx);
                         }
                         PreviewStepOutcome::StayedInTx(next_tx, Err(e)) => {
-                            self.leader_txs.lock().insert(global_sid, next_tx);
+                            self.leader_txs.lock().insert(session, next_tx);
                             return ForwardExecReply {
                                 result: Err(e),
                                 committed_log_index: last_committed_index,
@@ -444,12 +448,12 @@ impl ClusterCoordinator {
                 } else {
                     // Transaction ended mid-script (e.g., `INSERT ...; COMMIT; INSERT ...;`).
                     let reply = if is_tx_start_sql(part) {
-                        self.start_leader_preview_tx(&db_name, global_sid, part, QueryParams::None)
+                        self.start_leader_preview_tx(&db_name, session, part, QueryParams::None)
                             .await
                     } else if classify_sql_access(part) == SqlAccess::ReadOnly {
                         let res = self
                             .mgr
-                            .execute(&db_name, global_sid, part, QueryParams::None, EngineHint::Sqlite)
+                            .execute(&db_name, 0, part, QueryParams::None, EngineHint::Sqlite)
                             .await;
                         ForwardExecReply {
                             result: res,
@@ -464,7 +468,7 @@ impl ClusterCoordinator {
                     };
                     last_committed_index = last_committed_index.max(reply.committed_log_index);
                     if reply.in_tx {
-                        tx_opt = self.leader_txs.lock().remove(&global_sid);
+                        tx_opt = self.leader_txs.lock().remove(&session);
                     }
                     match reply.result {
                         Ok(qr) => {
@@ -481,7 +485,7 @@ impl ClusterCoordinator {
                         }
                         Err(e) => {
                             let still = if let Some(cur_tx) = tx_opt.take() {
-                                self.leader_txs.lock().insert(global_sid, cur_tx);
+                                self.leader_txs.lock().insert(session, cur_tx);
                                 true
                             } else {
                                 false
@@ -499,7 +503,7 @@ impl ClusterCoordinator {
             }
 
             let in_tx = if let Some(cur_tx) = tx_opt {
-                self.leader_txs.lock().insert(global_sid, cur_tx);
+                self.leader_txs.lock().insert(session, cur_tx);
                 true
             } else {
                 false
@@ -518,12 +522,9 @@ impl ClusterCoordinator {
             };
         }
 
-        match self
-            .step_single_preview_stmt(&db, global_sid, tx, sql, params)
-            .await
-        {
+        match self.step_single_preview_stmt(&db, tx, sql, params).await {
             PreviewStepOutcome::StayedInTx(cur_tx, res) => {
-                self.leader_txs.lock().insert(global_sid, cur_tx);
+                self.leader_txs.lock().insert(session, cur_tx);
                 ForwardExecReply {
                     result: res,
                     committed_log_index: 0,
@@ -539,11 +540,11 @@ impl ClusterCoordinator {
     async fn step_single_preview_stmt(
         &self,
         db: &rustsql_engine::Database,
-        global_sid: u64,
         mut tx: ActiveLeaderTx,
         sql: &str,
         params: QueryParams,
     ) -> PreviewStepOutcome {
+        let writer_sid = tx.writer_sid;
         let kw = leading_kw(sql);
         let is_plain_rollback = is_plain_rollback_single(sql);
         let is_commit_end = !has_multiple_statements(sql)
@@ -558,7 +559,7 @@ impl ClusterCoordinator {
                 wall_time_ms: current_wall_time_ms(),
                 rng_seed: generate_rng_seed(),
             };
-            let res = db.writer.exec_deterministic(global_sid, item).await;
+            let res = db.writer.exec_deterministic(writer_sid, item).await;
             return PreviewStepOutcome::ExitedTx(ForwardExecReply {
                 result: res,
                 committed_log_index: 0,
@@ -576,7 +577,7 @@ impl ClusterCoordinator {
                     wall_time_ms: current_wall_time_ms(),
                     rng_seed: generate_rng_seed(),
                 };
-                let res = db.writer.exec_deterministic(global_sid, item).await;
+                let res = db.writer.exec_deterministic(writer_sid, item).await;
                 return PreviewStepOutcome::ExitedTx(ForwardExecReply {
                     result: res,
                     committed_log_index: 0,
@@ -585,7 +586,7 @@ impl ClusterCoordinator {
                     retryable_not_leader: false,
                 });
             }
-            let _ = db.writer.force_rollback_tx(global_sid).await;
+            let _ = db.writer.force_rollback_tx(writer_sid).await;
             let cmd = ClusterCommand::ExecTx {
                 db: tx.db.clone(),
                 steps: tx.steps,
@@ -616,8 +617,8 @@ impl ClusterCoordinator {
             wall_time_ms: current_wall_time_ms(),
             rng_seed: generate_rng_seed(),
         };
-        let res = db.writer.exec_deterministic(global_sid, item.clone()).await;
-        let still_in_tx = db.writer.is_session_in_tx(global_sid);
+        let res = db.writer.exec_deterministic(writer_sid, item.clone()).await;
+        let still_in_tx = db.writer.is_session_in_tx(writer_sid);
 
         if res.is_ok() && classify_sql_access(sql) != SqlAccess::ReadOnly {
             update_tx_savepoints(sql, &mut tx.savepoint_names);

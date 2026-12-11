@@ -27,6 +27,13 @@ const AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Lossless cluster-wide client session identifier (supports arbitrary `u64` node IDs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GlobalSessionKey {
+    pub origin_node_id: u64,
+    pub session_id: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForwardExecReply {
     pub result: Result<QueryResult>,
@@ -62,7 +69,7 @@ pub enum ClusterRpcRequest {
     /// Transparent follower-to-leader execution & session lifecycle forwarding.
     ForwardExec {
         db: String,
-        global_session_id: u64,
+        session: GlobalSessionKey,
         sql: String,
         params: QueryParams,
         hint: EngineHint,
@@ -70,7 +77,7 @@ pub enum ClusterRpcRequest {
         expect_in_tx: bool,
     },
     ForwardSessionClosed {
-        global_session_id: u64,
+        session: GlobalSessionKey,
     },
     /// Quorum-confirmed ReadIndex request for linearizable follower reads.
     ReadIndex,
@@ -96,14 +103,14 @@ pub trait ClusterForwardHandler: Send + Sync + 'static {
     async fn handle_forward_exec(
         &self,
         db: String,
-        global_session_id: u64,
+        session: GlobalSessionKey,
         sql: String,
         params: QueryParams,
         hint: EngineHint,
         expect_in_tx: bool,
     ) -> ForwardExecReply;
 
-    async fn handle_forward_session_closed(&self, global_session_id: u64);
+    async fn handle_forward_session_closed(&self, session: GlobalSessionKey);
 
     async fn handle_read_index(&self) -> ReadIndexReply;
 }
@@ -462,19 +469,19 @@ async fn handle_cluster_conn(
             },
             ClusterRpcRequest::ForwardExec {
                 db,
-                global_session_id,
+                session,
                 sql,
                 params,
                 hint,
                 expect_in_tx,
             } => {
                 let reply = fwd
-                    .handle_forward_exec(db, global_session_id, sql, params, hint, expect_in_tx)
+                    .handle_forward_exec(db, session, sql, params, hint, expect_in_tx)
                     .await;
                 ClusterRpcResponse::ForwardExec(reply)
             }
-            ClusterRpcRequest::ForwardSessionClosed { global_session_id } => {
-                fwd.handle_forward_session_closed(global_session_id).await;
+            ClusterRpcRequest::ForwardSessionClosed { session } => {
+                fwd.handle_forward_session_closed(session).await;
                 ClusterRpcResponse::Ack
             }
             ClusterRpcRequest::ReadIndex => {

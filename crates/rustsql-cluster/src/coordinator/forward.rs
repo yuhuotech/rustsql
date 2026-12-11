@@ -1,8 +1,11 @@
+use super::leader::{is_plain_commit_single, is_plain_rollback_single};
 use super::{ClusterCoordinator, ForwardedTxInfo};
 use crate::rpc::{ClusterRpcRequest, ClusterRpcResponse};
 use openraft::ReadPolicy;
 use openraft::async_runtime::WatchReceiver;
-use rustsql_common::{EngineHint, QueryParams, QueryResult, ReadConsistency, Result, RustSqlError};
+use rustsql_common::{
+    EngineHint, EngineKind, QueryParams, QueryResult, ReadConsistency, Result, RustSqlError,
+};
 use rustsql_engine::router::{parse_consistency_hint, parse_db_admin_sql};
 use std::time::Duration;
 
@@ -100,7 +103,7 @@ impl ClusterCoordinator {
         params: QueryParams,
         hint: EngineHint,
     ) -> Result<QueryResult> {
-        let global_sid = self.make_global_session_id(local_sid);
+        let session_key = self.local_session_key(local_sid);
         let timeout = Duration::from_millis(self.cfg.forward_timeout_ms.max(1000));
 
         let pinned_leader = self
@@ -139,7 +142,7 @@ impl ClusterCoordinator {
             let reply = if is_local {
                 self.execute_write_on_leader(
                     db_name,
-                    global_sid,
+                    session_key,
                     sql,
                     params.clone(),
                     hint,
@@ -149,7 +152,7 @@ impl ClusterCoordinator {
             } else {
                 let req = ClusterRpcRequest::ForwardExec {
                     db: db_name.to_string(),
-                    global_session_id: global_sid,
+                    session: session_key,
                     sql: sql.to_string(),
                     params: params.clone(),
                     hint,
@@ -160,6 +163,17 @@ impl ClusterCoordinator {
                     Ok(ClusterRpcResponse::Error(msg)) => {
                         if pinned_leader.is_some() {
                             self.forwarded_txs.lock().remove(&local_sid);
+                            if is_plain_rollback_single(sql) {
+                                return Ok(QueryResult::Exec {
+                                    rows_affected: 0,
+                                    last_insert_rowid: 0,
+                                    engine: EngineKind::Sqlite,
+                                    elapsed_us: 0,
+                                });
+                            }
+                            if !is_plain_commit_single(sql) {
+                                self.aborted_tx_sessions.lock().insert(session_key);
+                            }
                         }
                         return Err(RustSqlError::Cluster(msg));
                     }
@@ -171,6 +185,17 @@ impl ClusterCoordinator {
                     Err(e) => {
                         if pinned_leader.is_some() {
                             self.forwarded_txs.lock().remove(&local_sid);
+                            if is_plain_rollback_single(sql) {
+                                return Ok(QueryResult::Exec {
+                                    rows_affected: 0,
+                                    last_insert_rowid: 0,
+                                    engine: EngineKind::Sqlite,
+                                    elapsed_us: 0,
+                                });
+                            }
+                            if !is_plain_commit_single(sql) {
+                                self.aborted_tx_sessions.lock().insert(session_key);
+                            }
                             return Err(RustSqlError::Cluster(format!(
                                 "leader connection failed mid-transaction: {e}"
                             )));
@@ -189,6 +214,17 @@ impl ClusterCoordinator {
             if reply.retryable_not_leader || reply.forward_to_leader.is_some() {
                 if pinned_leader.is_some() {
                     self.forwarded_txs.lock().remove(&local_sid);
+                    if is_plain_rollback_single(sql) {
+                        return Ok(QueryResult::Exec {
+                            rows_affected: 0,
+                            last_insert_rowid: 0,
+                            engine: EngineKind::Sqlite,
+                            elapsed_us: 0,
+                        });
+                    }
+                    if !is_plain_commit_single(sql) {
+                        self.aborted_tx_sessions.lock().insert(session_key);
+                    }
                     return Err(RustSqlError::Cluster(
                         "leader changed during explicit transaction; transaction rolled back"
                             .to_string(),
@@ -219,6 +255,9 @@ impl ClusterCoordinator {
                     );
                 } else {
                     self.forwarded_txs.lock().remove(&local_sid);
+                    if expect_in_tx && reply.result.is_err() && !is_plain_commit_single(sql) {
+                        self.aborted_tx_sessions.lock().insert(session_key);
+                    }
                 }
             }
 

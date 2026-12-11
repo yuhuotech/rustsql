@@ -4,8 +4,8 @@ mod leader;
 use crate::log_store::SqliteLogStore;
 use crate::network::ClusterNetworkFactory;
 use crate::rpc::{
-    ClusterForwardHandler, ClusterRpcClient, ClusterRpcRequest, ForwardExecReply, ReadIndexReply,
-    resolve_node_addr, spawn_cluster_rpc_server,
+    ClusterForwardHandler, ClusterRpcClient, ClusterRpcRequest, ForwardExecReply, GlobalSessionKey,
+    ReadIndexReply, resolve_node_addr, spawn_cluster_rpc_server,
 };
 use crate::state_machine::RustSqlStateMachine;
 use crate::types::{ClusterNodeMeta, RustSqlRaft};
@@ -25,12 +25,15 @@ use rustsql_engine::{DatabaseManager, QueryBackend};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock as AsyncRwLock, watch};
-use tracing::info;
+use tracing::{info, warn};
 
 pub(super) struct ActiveLeaderTx {
     pub(super) db: String,
+    pub(super) writer_sid: u64,
+    pub(super) started_at: Instant,
     pub(super) steps: Vec<rustsql_engine::DeterministicSqlItem>,
     pub(super) has_mutations: bool,
     pub(super) started_by_begin: bool,
@@ -49,13 +52,15 @@ pub(super) struct ForwardedTxInfo {
 pub struct ClusterCoordinator {
     pub(super) mgr: Arc<DatabaseManager>,
     pub(super) cfg: ClusterConfig,
+    pub(super) tx_timeout: Duration,
     pub(super) raft: RustSqlRaft,
     pub(super) rpc_client: ClusterRpcClient,
     cluster_addr: SocketAddr,
     pub(super) static_peers: Vec<(u64, ClusterNodeMeta)>,
+    pub(super) next_writer_sid: AtomicU64,
     pub(super) db_tx_gates: Mutex<HashMap<String, Arc<AsyncRwLock<()>>>>,
-    pub(super) leader_txs: Mutex<HashMap<u64, ActiveLeaderTx>>,
-    pub(super) aborted_tx_sessions: Mutex<HashSet<u64>>,
+    pub(super) leader_txs: Mutex<HashMap<GlobalSessionKey, ActiveLeaderTx>>,
+    pub(super) aborted_tx_sessions: Mutex<HashSet<GlobalSessionKey>>,
     pub(super) forwarded_txs: Mutex<HashMap<u64, ForwardedTxInfo>>,
     pub(super) session_write_lsn: Mutex<HashMap<u64, u64>>,
     shutdown_tx: watch::Sender<bool>,
@@ -115,13 +120,16 @@ impl ClusterCoordinator {
             })?;
         let bound_addr = listener.local_addr()?;
 
+        let tx_timeout = Duration::from_millis(full_cfg.sqlite.tx_timeout_ms.max(1000));
         let coord = Arc::new(Self {
             mgr,
             cfg: cfg.clone(),
+            tx_timeout,
             raft: raft.clone(),
             rpc_client: ClusterRpcClient::new(cfg.auth_secret.clone()),
             cluster_addr: bound_addr,
             static_peers,
+            next_writer_sid: AtomicU64::new(1),
             db_tx_gates: Mutex::new(HashMap::new()),
             leader_txs: Mutex::new(HashMap::new()),
             aborted_tx_sessions: Mutex::new(HashSet::new()),
@@ -161,6 +169,28 @@ impl ClusterCoordinator {
                             if !is_leader {
                                 c_watch.abort_all_leader_txs().await;
                             }
+                        }
+                    }
+                }
+            });
+            coord.bg_tasks.lock().push(h);
+        }
+
+        // Preview TX timeout reaper: release db_tx_gates & roll back idle/orphaned leader preview
+        // transactions so an idle client or dropped ForwardSessionClosed RPC can never deadlock writes.
+        {
+            let c_reaper = Arc::clone(&coord);
+            let mut stop_rx = shutdown_rx.clone();
+            let tick_ms = (tx_timeout.as_millis() as u64 / 4).clamp(100, 500);
+            let h = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() { break; }
+                        }
+                        _ = ticker.tick() => {
+                            c_reaper.reap_expired_leader_txs().await;
                         }
                     }
                 }
@@ -216,8 +246,20 @@ impl ClusterCoordinator {
         self.cfg.role
     }
 
-    pub(super) fn make_global_session_id(&self, local_sid: u64) -> u64 {
-        ((self.cfg.node_id & 0xFFFF) << 48) | (local_sid & 0x0000_FFFF_FFFF_FFFF)
+    pub(super) fn local_session_key(&self, local_sid: u64) -> GlobalSessionKey {
+        GlobalSessionKey {
+            origin_node_id: self.cfg.node_id,
+            session_id: local_sid,
+        }
+    }
+
+    pub(super) fn alloc_writer_sid(&self) -> u64 {
+        loop {
+            let sid = self.next_writer_sid.fetch_add(1, Ordering::Relaxed);
+            if sid != 0 {
+                return sid;
+            }
+        }
     }
 
     pub(super) fn db_gate(&self, db: &str) -> Arc<AsyncRwLock<()>> {
@@ -327,20 +369,63 @@ impl ClusterCoordinator {
     }
 
     async fn abort_all_leader_txs(&self) {
-        let drained: Vec<(u64, ActiveLeaderTx)> = {
+        let drained: Vec<(GlobalSessionKey, ActiveLeaderTx)> = {
             let mut guard = self.leader_txs.lock();
             guard.drain().collect()
         };
         if !drained.is_empty() {
             let mut aborted = self.aborted_tx_sessions.lock();
-            for (sid, _) in &drained {
-                aborted.insert(*sid);
+            for (skey, _) in &drained {
+                if skey.origin_node_id == self.cfg.node_id {
+                    aborted.insert(*skey);
+                }
             }
         }
-        for (sid, tx) in drained {
+        for (_, tx) in drained {
             if let Ok(db) = self.mgr.get_db(&tx.db) {
-                let _ = db.writer.force_rollback_tx(sid).await;
+                let _ = db.writer.force_rollback_tx(tx.writer_sid).await;
             }
+        }
+    }
+
+    async fn reap_expired_leader_txs(&self) {
+        let expired: Vec<(GlobalSessionKey, ActiveLeaderTx)> = {
+            let mut guard = self.leader_txs.lock();
+            let expired_keys: Vec<GlobalSessionKey> = guard
+                .iter()
+                .filter(|(_, tx)| tx.started_at.elapsed() >= self.tx_timeout)
+                .map(|(k, _)| *k)
+                .collect();
+            let mut out = Vec::with_capacity(expired_keys.len());
+            for k in expired_keys {
+                if let Some(tx) = guard.remove(&k) {
+                    out.push((k, tx));
+                }
+            }
+            out
+        };
+        if expired.is_empty() {
+            return;
+        }
+        {
+            let mut aborted = self.aborted_tx_sessions.lock();
+            for (skey, _) in &expired {
+                if skey.origin_node_id == self.cfg.node_id {
+                    aborted.insert(*skey);
+                }
+            }
+        }
+        for (skey, tx) in expired {
+            warn!(
+                origin_node = skey.origin_node_id,
+                session_id = skey.session_id,
+                db = %tx.db,
+                "cluster preview transaction timed out; rolling back and releasing db write gate"
+            );
+            if let Ok(db) = self.mgr.get_db(&tx.db) {
+                let _ = db.writer.force_rollback_tx(tx.writer_sid).await;
+            }
+            // Dropping `tx` here releases `tx._gate_guard` cleanly after writer rollback completes.
         }
     }
 
@@ -435,23 +520,23 @@ impl ClusterForwardHandler for ClusterCoordinator {
     async fn handle_forward_exec(
         &self,
         db: String,
-        global_session_id: u64,
+        session: GlobalSessionKey,
         sql: String,
         params: QueryParams,
         hint: EngineHint,
         expect_in_tx: bool,
     ) -> ForwardExecReply {
-        self.execute_write_on_leader(&db, global_session_id, &sql, params, hint, expect_in_tx)
+        self.execute_write_on_leader(&db, session, &sql, params, hint, expect_in_tx)
             .await
     }
 
-    async fn handle_forward_session_closed(&self, global_session_id: u64) {
-        self.aborted_tx_sessions.lock().remove(&global_session_id);
-        let removed = self.leader_txs.lock().remove(&global_session_id);
+    async fn handle_forward_session_closed(&self, session: GlobalSessionKey) {
+        self.aborted_tx_sessions.lock().remove(&session);
+        let removed = self.leader_txs.lock().remove(&session);
         if let Some(tx) = removed
             && let Ok(db) = self.mgr.get_db(&tx.db)
         {
-            let _ = db.writer.force_rollback_tx(global_session_id).await;
+            let _ = db.writer.force_rollback_tx(tx.writer_sid).await;
         }
     }
 
@@ -496,10 +581,10 @@ impl QueryBackend for ClusterCoordinator {
             return Ok(self.build_cluster_status_result(start));
         }
 
-        let global_sid = self.make_global_session_id(session_id);
-        let is_in_local_tx = self.leader_txs.lock().contains_key(&global_sid);
+        let session_key = self.local_session_key(session_id);
+        let is_in_local_tx = self.leader_txs.lock().contains_key(&session_key);
         let is_in_fwd_tx = self.forwarded_txs.lock().contains_key(&session_id);
-        let is_aborted_tx = self.aborted_tx_sessions.lock().contains(&global_sid);
+        let is_aborted_tx = self.aborted_tx_sessions.lock().contains(&session_key);
 
         if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
             if is_in_local_tx || is_in_fwd_tx {
@@ -521,7 +606,7 @@ impl QueryBackend for ClusterCoordinator {
 
         if is_in_local_tx {
             let reply = self
-                .execute_write_on_leader(db_name, global_sid, sql, params, hint, true)
+                .execute_write_on_leader(db_name, session_key, sql, params, hint, true)
                 .await;
             if reply.committed_log_index > 0 {
                 self.record_session_lsn(session_id, reply.committed_log_index);
@@ -529,7 +614,7 @@ impl QueryBackend for ClusterCoordinator {
             return reply.result;
         }
         if is_aborted_tx {
-            let reply = self.handle_aborted_local_tx(global_sid, sql);
+            let reply = self.handle_aborted_local_tx(session_key, sql);
             if let Some(res) = reply {
                 return res;
             }
@@ -572,20 +657,24 @@ impl QueryBackend for ClusterCoordinator {
     }
 
     fn is_session_in_tx(&self, _db_name: &str, session_id: u64) -> bool {
-        let global_sid = self.make_global_session_id(session_id);
-        self.leader_txs.lock().contains_key(&global_sid)
+        let session_key = self.local_session_key(session_id);
+        self.leader_txs.lock().contains_key(&session_key)
             || self.forwarded_txs.lock().contains_key(&session_id)
     }
 
     fn session_closed(&self, session_id: u64) {
         self.session_write_lsn.lock().remove(&session_id);
-        let global_sid = self.make_global_session_id(session_id);
-        self.aborted_tx_sessions.lock().remove(&global_sid);
+        let session_key = self.local_session_key(session_id);
+        self.aborted_tx_sessions.lock().remove(&session_key);
 
-        if let Some(tx) = self.leader_txs.lock().remove(&global_sid)
+        if let Some(tx) = self.leader_txs.lock().remove(&session_key)
             && let Ok(db) = self.mgr.get_db(&tx.db)
         {
-            db.writer.session_closed(global_sid);
+            // Keep `_gate_guard` alive until the writer thread finishes rolling back `writer_sid`.
+            tokio::spawn(async move {
+                let _ = db.writer.force_rollback_tx(tx.writer_sid).await;
+                drop(tx);
+            });
         }
 
         if let Some(fwd) = self.forwarded_txs.lock().remove(&session_id) {
@@ -595,7 +684,7 @@ impl QueryBackend for ClusterCoordinator {
                     .call(
                         &fwd.leader_addr,
                         &ClusterRpcRequest::ForwardSessionClosed {
-                            global_session_id: global_sid,
+                            session: session_key,
                         },
                         Duration::from_secs(3),
                     )
