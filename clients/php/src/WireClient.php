@@ -60,6 +60,9 @@ final class WireClient
 
         $useTls = $cfg['tlsMode'] !== 'off';
         $preferFallback = $cfg['tlsMode'] === 'prefer';
+        if ($useTls && $cfg['caFile'] !== '' && !is_readable($cfg['caFile'])) {
+            throw new Exception("Failed reading ca_pem file: {$cfg['caFile']}", 1007);
+        }
         $endpoints = $cfg['endpoints'] ?? [[
             'connectHost' => $cfg['connectHost'],
             'peerName' => $cfg['peerName'],
@@ -147,7 +150,7 @@ final class WireClient
             ];
             if ($caFile !== '') {
                 if (!is_readable($caFile)) {
-                    throw new Exception("Failed reading ca_pem file: {$caFile}");
+                    throw new Exception("Failed reading ca_pem file: {$caFile}", 1007);
                 }
                 $sslOpts['cafile'] = $caFile;
             }

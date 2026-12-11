@@ -86,13 +86,31 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var rootCAs *x509.CertPool
+	if customTLS == nil && (cfg.tlsMode == "require" || cfg.tlsMode == "insecure" || cfg.tlsMode == "prefer") && cfg.caPEMPath != "" {
+		pemBytes, rerr := os.ReadFile(cfg.caPEMPath)
+		if rerr != nil {
+			return nil, fmt.Errorf("rustsql: failed to read ca_pem %q: %w", cfg.caPEMPath, rerr)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("rustsql: invalid CA PEM in %q", cfg.caPEMPath)
+		}
+		rootCAs = pool
+	}
 	endpoints := cfg.endpoints
 	if len(endpoints) == 0 {
 		endpoints = []dsnEndpoint{{addr: cfg.addr, host: cfg.host}}
 	}
 	var lastErr error
 	for _, ep := range endpoints {
-		c, err := connectEndpoint(ctx, cfg, ep, customTLS)
+		if err := ctx.Err(); err != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, err
+		}
+		c, err := connectEndpoint(ctx, cfg, ep, customTLS, rootCAs)
 		if err == nil {
 			return c, nil
 		}
@@ -100,12 +118,15 @@ func connectConfig(ctx context.Context, cfg *dsnConfig, customTLS *tls.Config) (
 		if errors.As(err, &srvErr) && (srvErr.Code == 1004 || srvErr.Code == 1005 || srvErr.Code == 1006 || srvErr.Code == 1007) {
 			return nil, err
 		}
+		if isTLSCertVerifyError(err) || ctx.Err() != nil {
+			return nil, err
+		}
 		lastErr = err
 	}
 	return nil, lastErr
 }
 
-func connectEndpoint(ctx context.Context, cfg *dsnConfig, ep dsnEndpoint, customTLS *tls.Config) (*Conn, error) {
+func connectEndpoint(ctx context.Context, cfg *dsnConfig, ep dsnEndpoint, customTLS *tls.Config, rootCAs *x509.CertPool) (*Conn, error) {
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && cfg.timeout > 0 {
 		ctx, cancel = context.WithTimeout(ctx, cfg.timeout)
@@ -128,17 +149,7 @@ func connectEndpoint(ctx context.Context, cfg *dsnConfig, ep dsnEndpoint, custom
 				ServerName:         ep.host,
 				InsecureSkipVerify: cfg.tlsMode == "insecure",
 				MinVersion:         tls.VersionTLS12,
-			}
-			if cfg.caPEMPath != "" {
-				pemBytes, rerr := os.ReadFile(cfg.caPEMPath)
-				if rerr != nil {
-					return nil, fmt.Errorf("rustsql: failed to read ca_pem %q: %w", cfg.caPEMPath, rerr)
-				}
-				pool := x509.NewCertPool()
-				if !pool.AppendCertsFromPEM(pemBytes) {
-					return nil, fmt.Errorf("rustsql: invalid CA PEM in %q", cfg.caPEMPath)
-				}
-				tlsCfg.RootCAs = pool
+				RootCAs:            rootCAs,
 			}
 		}
 		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}

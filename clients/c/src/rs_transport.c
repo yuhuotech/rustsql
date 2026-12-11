@@ -350,13 +350,15 @@ static int rs_tcp_connect(const rs_dsn *d, int *out_fd, char *errbuf, size_t err
 }
 
 static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effective_ca,
-                            int verify_peer, int *out_allow_fallback,
+                            int verify_peer, int *out_allow_fallback, int *out_fatal_tls,
                             char *errbuf, size_t errbuf_len) {
     if (out_allow_fallback) *out_allow_fallback = 0;
+    if (out_fatal_tls) *out_fatal_tls = 0;
 #ifdef RUSTSQL_ENABLE_TLS
     ERR_clear_error();
     c->ssl_ctx = SSL_CTX_new(TLS_client_method());
     if (!c->ssl_ctx || SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_2_VERSION) != 1) {
+        if (out_fatal_tls) *out_fatal_tls = 1;
         if (errbuf && errbuf_len > 0) rs_format_tls_err("TLS context initialization failed", 0, errbuf, errbuf_len);
         return RUSTSQL_ERROR;
     }
@@ -367,10 +369,12 @@ static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effect
         ERR_clear_error();
         if (effective_ca) {
             if (SSL_CTX_load_verify_locations(c->ssl_ctx, effective_ca, NULL) != 1) {
+                if (out_fatal_tls) *out_fatal_tls = 1;
                 if (errbuf && errbuf_len > 0) rs_format_tls_err("failed loading CA PEM", 0, errbuf, errbuf_len);
                 return RUSTSQL_ERROR;
             }
         } else if (SSL_CTX_set_default_verify_paths(c->ssl_ctx) != 1) {
+            if (out_fatal_tls) *out_fatal_tls = 1;
             if (errbuf && errbuf_len > 0) rs_format_tls_err("failed loading default system CAs", 0, errbuf, errbuf_len);
             return RUSTSQL_ERROR;
         }
@@ -380,6 +384,7 @@ static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effect
 
     c->ssl = SSL_new(c->ssl_ctx);
     if (!c->ssl) {
+        if (out_fatal_tls) *out_fatal_tls = 1;
         if (errbuf && errbuf_len > 0) rs_format_tls_err("SSL_new failed", 0, errbuf, errbuf_len);
         return RUSTSQL_ERROR;
     }
@@ -388,12 +393,14 @@ static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effect
     struct in6_addr ipv6;
     int is_ip = (inet_pton(AF_INET, d->host, &ipv4) == 1) || (inet_pton(AF_INET6, d->host, &ipv6) == 1);
     if (!is_ip && SSL_set_tlsext_host_name(c->ssl, d->host) != 1) {
+        if (out_fatal_tls) *out_fatal_tls = 1;
         if (errbuf && errbuf_len > 0) rs_format_tls_err("TLS SNI setup failed", 0, errbuf, errbuf_len);
         return RUSTSQL_ERROR;
     }
     if (do_verify) {
         X509_VERIFY_PARAM *param = SSL_get0_param(c->ssl);
         if (!param) {
+            if (out_fatal_tls) *out_fatal_tls = 1;
             rs_write_errbuf(errbuf, errbuf_len, "TLS verify param unavailable");
             return RUSTSQL_ERROR;
         }
@@ -401,11 +408,13 @@ static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effect
             ? X509_VERIFY_PARAM_set1_ip_asc(param, d->host)
             : X509_VERIFY_PARAM_set1_host(param, d->host, strlen(d->host));
         if (vok != 1) {
+            if (out_fatal_tls) *out_fatal_tls = 1;
             if (errbuf && errbuf_len > 0) rs_format_tls_err("TLS hostname/IP verify param setup failed", 0, errbuf, errbuf_len);
             return RUSTSQL_ERROR;
         }
     }
     if (!rs_attach_tls_bio(c, errbuf, errbuf_len)) {
+        if (out_fatal_tls) *out_fatal_tls = 1;
         return RUSTSQL_ERROR;
     }
 
@@ -419,8 +428,14 @@ static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effect
         unsigned long oerr = ERR_peek_error();
         int is_cert_err = (vr != X509_V_OK) ||
                           (oerr != 0 && ERR_GET_REASON(oerr) == SSL_R_CERTIFICATE_VERIFY_FAILED);
-        int is_timeout = (ssl_err == SSL_ERROR_SYSCALL &&
+        /* Custom BIO maps SO_RCVTIMEO/SO_SNDTIMEO EAGAIN to BIO_set_retry_{read,write},
+         * producing SSL_ERROR_WANT_READ/WRITE in addition to SSL_ERROR_SYSCALL. */
+        int is_timeout = (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) ||
+                         (ssl_err == SSL_ERROR_SYSCALL &&
                           (saved_errno == ETIMEDOUT || saved_errno == EAGAIN || saved_errno == EWOULDBLOCK));
+        if (out_fatal_tls && is_cert_err) {
+            *out_fatal_tls = 1;
+        }
         if (out_allow_fallback && !is_cert_err && !is_timeout) {
             *out_allow_fallback = 1;
         }
@@ -431,6 +446,7 @@ static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effect
     return RUSTSQL_OK;
 #else
     (void)c; (void)d; (void)effective_ca; (void)verify_peer;
+    if (out_fatal_tls) *out_fatal_tls = 1;
     rs_write_errbuf(errbuf, errbuf_len, "TLS requested but library was built without OpenSSL");
     return RUSTSQL_ERROR;
 #endif
@@ -577,7 +593,8 @@ static int rs_open_single_endpoint(rs_dsn *d, const char *ca_pem_path, int verif
     int prefer_fallback = (d->tls_mode == 3) && !(ca_pem_path && *ca_pem_path) && (verify_peer < 0);
     if (want_tls) {
         int allow_fallback = 0;
-        rc = rs_tls_handshake(c, d, effective_ca, verify_peer, &allow_fallback, errbuf, errbuf_len);
+        int fatal_tls = 0;
+        rc = rs_tls_handshake(c, d, effective_ca, verify_peer, &allow_fallback, &fatal_tls, errbuf, errbuf_len);
         if (rc != RUSTSQL_OK) {
             if (prefer_fallback && allow_fallback) {
                 rs_reset_tls_state(c);
@@ -594,7 +611,7 @@ static int rs_open_single_endpoint(rs_dsn *d, const char *ca_pem_path, int verif
                 }
                 c->fd = plain_fd;
             } else {
-                if (!allow_fallback) *out_fatal = 1;
+                if (fatal_tls) *out_fatal = 1;
                 rustsql_close(c);
                 return rc;
             }

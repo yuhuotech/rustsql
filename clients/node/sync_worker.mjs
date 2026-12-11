@@ -12,14 +12,12 @@ import {
   MSG_PREPARE,
   MSG_PREPARE_OK,
   MSG_QUERY,
-  FrameReader,
   RustSqlError,
+  connectAndAuthenticate,
   decodeError,
-  dialSocket,
   packParams,
   packStr,
   parseDsn,
-  performAuthHandshake,
   readQueryResult,
   writeFrame,
 } from "./wire.mjs";
@@ -72,18 +70,10 @@ async function handleConnect(req) {
   const cfg = parseDsn(req.dsn, req.timeout > 0 ? req.timeout : 10000);
   defaultHint = cfg.defaultHint;
   opTimeoutMs = cfg.timeoutMs;
-  socket = await dialSocket(cfg);
-  reader = new FrameReader(socket);
-  try {
-    const auth = await withOpTimeout(performAuthHandshake(socket, reader, cfg));
-    return { sessionId: auth.sessionId, database: auth.database, timeoutMs: cfg.timeoutMs };
-  } catch (err) {
-    if (socket) {
-      socket.destroy();
-      socket = null;
-    }
-    throw err;
-  }
+  const conn = await connectAndAuthenticate(cfg);
+  socket = conn.socket;
+  reader = conn.reader;
+  return { sessionId: conn.sessionId, database: conn.database, timeoutMs: cfg.timeoutMs };
 }
 
 async function handleBackupFile(req) {

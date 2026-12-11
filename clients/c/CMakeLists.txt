@@ -52,6 +52,11 @@ if(RUSTSQL_BUILD_TESTS)
     target_link_libraries(test_cpp PRIVATE rustsql)
     target_compile_options(test_cpp PRIVATE -Wall -Wextra -Werror)
 
+    find_package(Threads REQUIRED)
+    add_executable(test_failover tests/test_failover.c)
+    target_link_libraries(test_failover PRIVATE rustsql Threads::Threads)
+    target_compile_options(test_failover PRIVATE -Wall -Wextra -Werror)
+
     if(TARGET rustsql_sqlite3)
         add_executable(test_sqlite3_dropin tests/test_sqlite3_dropin.c)
         target_link_libraries(test_sqlite3_dropin PRIVATE rustsql_sqlite3)

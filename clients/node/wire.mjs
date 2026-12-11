@@ -423,6 +423,49 @@ export async function dialSocket(cfg) {
   throw lastErr || new RustSqlError("No endpoints configured in RustSQL DSN");
 }
 
+function isFatalFailoverError(err) {
+  if (isTlsCertVerifyError(err)) return true;
+  if (err instanceof RustSqlError && (err.code === 1004 || err.code === 1005 || err.code === 1006 || err.code === 1007)) {
+    return true;
+  }
+  return false;
+}
+
+export async function connectAndAuthenticate(cfg) {
+  const endpoints = Array.isArray(cfg.endpoints) && cfg.endpoints.length > 0
+    ? cfg.endpoints
+    : [{ host: cfg.host, port: cfg.port }];
+  let lastErr = null;
+  for (const ep of endpoints) {
+    let socket = null;
+    try {
+      socket = await dialSingleEndpoint(cfg, ep.host, ep.port);
+      const reader = new FrameReader(socket);
+      let timer;
+      const auth = await Promise.race([
+        performAuthHandshake(socket, reader, cfg),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new RustSqlError(
+              `Authentication handshake timeout after ${cfg.timeoutMs}ms`,
+              1008,
+              5
+            );
+            reader._failAll(err);
+            reject(err);
+          }, cfg.timeoutMs);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      return { socket, reader, sessionId: auth.sessionId, database: auth.database };
+    } catch (err) {
+      if (socket) socket.destroy();
+      if (isFatalFailoverError(err)) throw err;
+      lastErr = err;
+    }
+  }
+  throw lastErr || new RustSqlError("No endpoints configured in RustSQL DSN");
+}
+
 async function dialSingleEndpoint(cfg, host, port) {
   const dial = (withTls) =>
     new Promise((resolve, reject) => {

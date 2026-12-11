@@ -14,13 +14,12 @@ import {
   MSG_USE_DB,
   FrameReader,
   RustSqlError,
+  connectAndAuthenticate,
   decodeError,
-  dialSocket,
   hintByte,
   packParams,
   packStr,
   parseDsn,
-  performAuthHandshake,
   readQueryResult,
   readStr,
   writeFrame,
@@ -86,32 +85,8 @@ export class RustSqlClient {
 
   static async connect(dsn) {
     const cfg = parseDsn(dsn, 10000);
-    const socket = await dialSocket(cfg);
-    const reader = new FrameReader(socket);
-
-    const withHandshakeTimeout = (promise) => {
-      let timer;
-      return Promise.race([
-        promise,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            const err = new RustSqlError(`Authentication handshake timeout after ${cfg.timeoutMs}ms`);
-            reader._failAll(err);
-            reject(err);
-          }, cfg.timeoutMs);
-        }),
-      ]).finally(() => clearTimeout(timer));
-    };
-
-    try {
-      const { sessionId, database } = await withHandshakeTimeout(
-        performAuthHandshake(socket, reader, cfg)
-      );
-      return new RustSqlClient(socket, reader, sessionId, database, cfg.defaultHint, cfg.timeoutMs);
-    } catch (err) {
-      socket.destroy();
-      throw err;
-    }
+    const { socket, reader, sessionId, database } = await connectAndAuthenticate(cfg);
+    return new RustSqlClient(socket, reader, sessionId, database, cfg.defaultHint, cfg.timeoutMs);
   }
 
   _withTimeout(promise) {

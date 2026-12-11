@@ -166,10 +166,21 @@ class Connection:
     def _connect_remote(self, dsn: str, default_timeout: float) -> None:
         cfg = _parse_dsn(dsn, default_timeout)
         self._engine_hint = cfg.engine_hint
-        last_exc: Optional[BaseException] = None
+        ssl_ctx: Optional[ssl.SSLContext] = None
+        if cfg.use_tls:
+            ssl_ctx = (
+                ssl.create_default_context(cafile=cfg.ca_pem)
+                if cfg.ca_pem
+                else ssl.create_default_context()
+            )
+            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            if cfg.insecure:
+                ssl_ctx.check_hostname = False
+                ssl_ctx.verify_mode = ssl.CERT_NONE
+        last_exc: Optional[Exception] = None
         for ep_host, ep_port in cfg.endpoints:
             try:
-                self._connect_remote_endpoint(cfg, ep_host, ep_port)
+                self._connect_remote_endpoint(cfg, ep_host, ep_port, ssl_ctx)
                 return
             except (ProgrammingError, InterfaceError, ssl.SSLCertVerificationError):
                 raise
@@ -178,30 +189,27 @@ class Connection:
                 if code in (1004, 1005, 1006, 1007):
                     raise
                 last_exc = exc
-            except BaseException as exc:
+            except Exception as exc:
                 last_exc = exc
         self._broken = True
         if last_exc is not None:
             raise last_exc
         raise OperationalError("No endpoints configured in RustSQL DSN")
 
-    def _connect_remote_endpoint(self, cfg: Any, ep_host: str, ep_port: int) -> None:
+    def _connect_remote_endpoint(
+        self,
+        cfg: Any,
+        ep_host: str,
+        ep_port: int,
+        ssl_ctx: Optional[ssl.SSLContext],
+    ) -> None:
         self._broken = False
         sock = socket.create_connection((ep_host, ep_port), timeout=cfg.timeout_sec)
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            if cfg.use_tls:
-                ctx = (
-                    ssl.create_default_context(cafile=cfg.ca_pem)
-                    if cfg.ca_pem
-                    else ssl.create_default_context()
-                )
-                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-                if cfg.insecure:
-                    ctx.check_hostname = False
-                    ctx.verify_mode = ssl.CERT_NONE
+            if ssl_ctx is not None:
                 try:
-                    sock = ctx.wrap_socket(sock, server_hostname=ep_host)
+                    sock = ssl_ctx.wrap_socket(sock, server_hostname=ep_host)
                 except ssl.SSLCertVerificationError:
                     # Never silently downgrade tls=prefer when peer certificate verification fails.
                     raise
