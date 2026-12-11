@@ -72,6 +72,13 @@ impl ClusterCoordinator {
     pub async fn start(mgr: Arc<DatabaseManager>, full_cfg: &Config) -> Result<Arc<Self>> {
         let cfg = full_cfg.cluster.clone();
         cfg.validate()?;
+        if cfg.auth_secret.is_empty() {
+            warn!(
+                node_id = cfg.node_id,
+                listen = %cfg.listen,
+                "cluster.auth_secret is empty; internal cluster RPC port is running WITHOUT authentication"
+            );
+        }
 
         let cluster_dir = full_cfg.server.data_dir.join(".cluster");
         std::fs::create_dir_all(&cluster_dir)?;

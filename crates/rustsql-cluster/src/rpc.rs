@@ -17,13 +17,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tracing::{debug, error, warn};
 
 const RPC_MAGIC: [u8; 2] = [0x52, 0x43]; // "RC" - RustSQL Cluster
 const FLAG_ZSTD: u8 = 0x01;
 const MAX_RPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CLUSTER_RPC_CONNS: usize = 512;
+const CLIENT_MAC_DOMAIN: &[u8] = b"rustsql-cluster-v1:client:";
+const SERVER_MAC_DOMAIN: &[u8] = b"rustsql-cluster-v1:server:";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -209,29 +213,42 @@ pub async fn read_rpc_frame<T: serde::de::DeserializeOwned>(stream: &mut TcpStre
     serde_json::from_slice(&raw).map_err(io::Error::other)
 }
 
-fn compute_hmac(secret: &str, nonce: &[u8; 32]) -> [u8; 32] {
+fn compute_hmac(
+    secret: &str,
+    domain: &[u8],
+    first_nonce: &[u8; 32],
+    second_nonce: &[u8; 32],
+) -> [u8; 32] {
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts arbitrary key size");
-    mac.update(b"rustsql-cluster-v1:");
-    mac.update(nonce);
+    mac.update(domain);
+    mac.update(first_nonce);
+    mac.update(second_nonce);
     mac.finalize().into_bytes().into()
 }
 
-fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+fn verify_hmac(
+    secret: &str,
+    domain: &[u8],
+    first_nonce: &[u8; 32],
+    second_nonce: &[u8; 32],
+    tag: &[u8; 32],
+) -> bool {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts arbitrary key size");
+    mac.update(domain);
+    mac.update(first_nonce);
+    mac.update(second_nonce);
+    mac.verify_slice(tag).is_ok()
 }
 
 async fn server_handshake(stream: &mut TcpStream, secret: &str) -> io::Result<()> {
-    let mut nonce = [0u8; 32];
-    rand::rng().fill_bytes(&mut nonce);
+    let mut server_nonce = [0u8; 32];
+    rand::rng().fill_bytes(&mut server_nonce);
     let auth_required: u8 = if secret.is_empty() { 0 } else { 1 };
     stream.write_all(&RPC_MAGIC).await?;
     stream.write_all(&[auth_required]).await?;
-    stream.write_all(&nonce).await?;
+    stream.write_all(&server_nonce).await?;
     stream.flush().await?;
 
     if auth_required == 0 {
@@ -246,17 +263,28 @@ async fn server_handshake(stream: &mut TcpStream, secret: &str) -> io::Result<()
         return Ok(());
     }
 
+    let mut client_nonce = [0u8; 32];
+    stream.read_exact(&mut client_nonce).await?;
     let mut client_mac = [0u8; 32];
     stream.read_exact(&mut client_mac).await?;
-    let expected = compute_hmac(secret, &nonce);
-    if !ct_eq(&client_mac, &expected) {
+    if !verify_hmac(
+        secret,
+        CLIENT_MAC_DOMAIN,
+        &server_nonce,
+        &client_nonce,
+        &client_mac,
+    ) {
         let _ = stream.write_all(&[0u8]).await;
+        let _ = stream.flush().await;
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "cluster HMAC authentication failed",
         ));
     }
+
+    let server_mac = compute_hmac(secret, SERVER_MAC_DOMAIN, &client_nonce, &server_nonce);
     stream.write_all(&[1u8]).await?;
+    stream.write_all(&server_mac).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -272,8 +300,8 @@ async fn client_handshake(stream: &mut TcpStream, secret: &str) -> io::Result<()
     }
     let mut auth_flag = [0u8; 1];
     stream.read_exact(&mut auth_flag).await?;
-    let mut nonce = [0u8; 32];
-    stream.read_exact(&mut nonce).await?;
+    let mut server_nonce = [0u8; 32];
+    stream.read_exact(&mut server_nonce).await?;
 
     if auth_flag[0] == 0 {
         if !secret.is_empty() {
@@ -287,14 +315,24 @@ async fn client_handshake(stream: &mut TcpStream, secret: &str) -> io::Result<()
         stream.flush().await?;
         return Ok(());
     }
+    if auth_flag[0] != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid cluster auth flag {}", auth_flag[0]),
+        ));
+    }
     if secret.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "remote cluster peer requires auth_secret",
         ));
     }
-    let mac = compute_hmac(secret, &nonce);
-    stream.write_all(&mac).await?;
+
+    let mut client_nonce = [0u8; 32];
+    rand::rng().fill_bytes(&mut client_nonce);
+    let client_mac = compute_hmac(secret, CLIENT_MAC_DOMAIN, &server_nonce, &client_nonce);
+    stream.write_all(&client_nonce).await?;
+    stream.write_all(&client_mac).await?;
     stream.flush().await?;
 
     let mut ok = [0u8; 1];
@@ -303,6 +341,21 @@ async fn client_handshake(stream: &mut TcpStream, secret: &str) -> io::Result<()
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "cluster peer rejected HMAC secret",
+        ));
+    }
+
+    let mut server_mac = [0u8; 32];
+    stream.read_exact(&mut server_mac).await?;
+    if !verify_hmac(
+        secret,
+        SERVER_MAC_DOMAIN,
+        &client_nonce,
+        &server_nonce,
+        &server_mac,
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cluster peer failed mutual HMAC verification",
         ));
     }
     Ok(())
@@ -318,6 +371,7 @@ pub fn spawn_cluster_rpc_server(
     forward_handler: Arc<dyn ClusterForwardHandler>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
+    let conn_sem = Arc::new(Semaphore::new(MAX_CLUSTER_RPC_CONNS));
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -329,6 +383,11 @@ pub fn spawn_cluster_rpc_server(
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, peer)) => {
+                            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                warn!(%peer, limit = MAX_CLUSTER_RPC_CONNS, "cluster RPC connection limit reached; rejecting connection");
+                                drop(stream);
+                                continue;
+                            };
                             let _ = stream.set_nodelay(true);
                             let secret = auth_secret.clone();
                             let raft_c = raft.clone();
@@ -336,6 +395,7 @@ pub fn spawn_cluster_rpc_server(
                             let fwd = Arc::clone(&forward_handler);
                             let mut conn_stop = shutdown_rx.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 if let Err(e) = handle_cluster_conn(
                                     stream,
                                     &secret,
@@ -356,11 +416,28 @@ pub fn spawn_cluster_rpc_server(
     })
 }
 
+/// RAII guard that removes an incoming snapshot staging file on ANY exit path
+/// (normal completion, malformed frame error, write timeout, disconnect, or task abort).
+struct SnapshotTempFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for SnapshotTempFileGuard {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            warn!(path = %self.path.display(), "failed to clean up snapshot recv temp file: {e}");
+        }
+    }
+}
+
 struct IncomingSnapshotState {
     vote: VoteOf<TypeConfig>,
     meta: SnapshotMetaOf<TypeConfig>,
-    tmp_path: PathBuf,
-    file: tokio::fs::File,
+    /// Declared before `_tmp_guard` so the file descriptor closes before the path is unlinked.
+    file: Option<tokio::fs::File>,
+    tmp_guard: SnapshotTempFileGuard,
 }
 
 async fn handle_cluster_conn(
@@ -416,9 +493,8 @@ async fn handle_cluster_conn(
                 Err(e) => ClusterRpcResponse::Error(e.to_string()),
             },
             ClusterRpcRequest::SnapshotStart { vote, meta } => {
-                if let Some(prev) = incoming_snap.take() {
-                    let _ = tokio::fs::remove_file(&prev.tmp_path).await;
-                }
+                // Dropping any previous IncomingSnapshotState automatically closes & removes its temp file.
+                let _ = incoming_snap.take();
                 tokio::fs::create_dir_all(&snapshots_dir).await?;
                 let tmp_name = format!(
                     "recv_{}_{}.tmp",
@@ -431,8 +507,8 @@ async fn handle_cluster_conn(
                         incoming_snap = Some(IncomingSnapshotState {
                             vote,
                             meta,
-                            tmp_path,
-                            file,
+                            file: Some(file),
+                            tmp_guard: SnapshotTempFileGuard { path: tmp_path },
                         });
                         ClusterRpcResponse::SnapshotAck
                     }
@@ -440,25 +516,31 @@ async fn handle_cluster_conn(
                 }
             }
             ClusterRpcRequest::SnapshotChunk { data } => match incoming_snap.as_mut() {
-                Some(state) => match state.file.write_all(&data).await {
-                    Ok(()) => ClusterRpcResponse::SnapshotAck,
-                    Err(e) => ClusterRpcResponse::Error(format!("write snapshot chunk: {e}")),
+                Some(state) => match state.file.as_mut() {
+                    Some(file) => match file.write_all(&data).await {
+                        Ok(()) => ClusterRpcResponse::SnapshotAck,
+                        Err(e) => ClusterRpcResponse::Error(format!("write snapshot chunk: {e}")),
+                    },
+                    None => ClusterRpcResponse::Error("snapshot file already closed".to_string()),
                 },
                 None => ClusterRpcResponse::Error("SnapshotChunk without SnapshotStart".to_string()),
             },
             ClusterRpcRequest::SnapshotFinish => match incoming_snap.take() {
-                Some(state) => {
-                    if let Err(e) = state.file.sync_all().await {
-                        let _ = tokio::fs::remove_file(&state.tmp_path).await;
+                Some(mut state) => {
+                    let sync_res = match state.file.take() {
+                        Some(file) => file.sync_all().await,
+                        None => Err(io::Error::other("snapshot file already closed")),
+                    };
+                    if let Err(e) = sync_res {
                         ClusterRpcResponse::Error(format!("sync snapshot recv file: {e}"))
                     } else {
-                        drop(state.file);
                         let snap = Snapshot {
                             meta: state.meta,
-                            snapshot: SnapshotFileHandle::new(state.tmp_path.clone()),
+                            snapshot: SnapshotFileHandle::new(state.tmp_guard.path.clone()),
                         };
                         let res = raft.install_full_snapshot(state.vote, snap).await;
-                        let _ = tokio::fs::remove_file(&state.tmp_path).await;
+                        // `_tmp_guard` drops right here and cleans up `recv_*.tmp`.
+                        drop(state.tmp_guard);
                         match res {
                             Ok(snap_resp) => ClusterRpcResponse::SnapshotDone(snap_resp),
                             Err(e) => ClusterRpcResponse::Error(format!("install_full_snapshot: {e}")),
@@ -490,12 +572,18 @@ async fn handle_cluster_conn(
             }
         };
 
-        write_rpc_frame(&mut stream, &resp).await?;
+        tokio::time::timeout(RPC_WRITE_TIMEOUT, write_rpc_frame(&mut stream, &resp))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "cluster RPC response write timeout",
+                )
+            })??;
     }
 
     if let Some(leftover) = incoming_snap.take() {
-        warn!(path = %leftover.tmp_path.display(), "cleaning up interrupted snapshot transfer");
-        let _ = tokio::fs::remove_file(&leftover.tmp_path).await;
+        warn!(path = %leftover.tmp_guard.path.display(), "cleaning up interrupted snapshot transfer");
     }
     Ok(())
 }
@@ -513,4 +601,163 @@ pub fn resolve_node_addr(
         .iter()
         .find(|(id, _)| *id == target_id)
         .map(|(_, n)| n.addr.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::ClusterCoordinator;
+    use openraft::storage::SnapshotMeta;
+    use openraft::type_config::alias::LeaderIdOf;
+    use openraft::vote::RaftLeaderId;
+    use openraft::{LogId, Vote};
+    use rustsql_common::config::{ClusterPeerConfig, ClusterRole, Config};
+    use rustsql_engine::{DatabaseManager, QueryBackend};
+
+    #[tokio::test]
+    async fn mutual_auth_rejects_rogue_server_without_secret() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // A rogue server that does not know the shared secret: sends challenge, ignores client MAC,
+        // and immediately replies [1u8] + forged server MAC.
+        let rogue_srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let nonce = [0x42u8; 32];
+            s.write_all(&RPC_MAGIC).await.unwrap();
+            s.write_all(&[1u8]).await.unwrap();
+            s.write_all(&nonce).await.unwrap();
+            s.flush().await.unwrap();
+            // Drain client challenge response (either 32B old or 64B mutual) with short timeout.
+            let mut buf = [0u8; 64];
+            let _ = tokio::time::timeout(Duration::from_millis(150), s.read(&mut buf)).await;
+            // Reply ok=1 with bogus server MAC bytes.
+            let mut reply = [0u8; 33];
+            reply[0] = 1;
+            reply[1..33].fill(0xAA);
+            let _ = s.write_all(&reply).await;
+            let _ = s.flush().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let client = ClusterRpcClient::new("real-cluster-secret".to_string());
+        let res = client
+            .connect_authed(&addr.to_string(), Duration::from_secs(2))
+            .await;
+        rogue_srv.await.unwrap();
+        let err = res.expect_err(
+            "client MUST reject a rogue server that cannot prove knowledge of auth_secret",
+        );
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Verify matching secret succeeds mutually and wrong client secret is rejected by server.
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let (mut s1, _) = srv_listener.accept().await.unwrap();
+            assert!(server_handshake(&mut s1, "shared-secret").await.is_ok());
+            let (mut s2, _) = srv_listener.accept().await.unwrap();
+            let err = server_handshake(&mut s2, "shared-secret")
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        });
+
+        let ok_client = ClusterRpcClient::new("shared-secret".to_string());
+        ok_client
+            .connect_authed(&srv_addr.to_string(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let bad_client = ClusterRpcClient::new("wrong-secret".to_string());
+        let bad_err = bad_client
+            .connect_authed(&srv_addr.to_string(), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert_eq!(bad_err.kind(), io::ErrorKind::PermissionDenied);
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_temp_file_cleaned_up_on_malformed_frame() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = tmp.path().to_path_buf();
+        cfg.cluster.enabled = true;
+        cfg.cluster.node_id = 1;
+        cfg.cluster.role = ClusterRole::Data;
+        cfg.cluster.listen = "127.0.0.1:0".to_string();
+        cfg.cluster.advertise_addr = "127.0.0.1:1".to_string();
+        cfg.cluster.bootstrap = true;
+        cfg.cluster.auth_secret = "snap-test-secret".to_string();
+        cfg.cluster.peers = vec![ClusterPeerConfig {
+            id: 1,
+            addr: "127.0.0.1:1".to_string(),
+            role: ClusterRole::Data,
+        }];
+
+        let mgr = DatabaseManager::open(cfg.clone()).unwrap();
+        let coord = ClusterCoordinator::start(Arc::clone(&mgr), &cfg)
+            .await
+            .unwrap();
+        let addr = coord.cluster_addr();
+
+        let client = ClusterRpcClient::new("snap-test-secret".to_string());
+        let mut stream = client
+            .connect_authed(&addr.to_string(), Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let meta = SnapshotMeta {
+            last_log_id: Some(LogId::new(LeaderIdOf::<TypeConfig>::new(1, 1), 42)),
+            last_membership: Default::default(),
+        };
+        write_rpc_frame(
+            &mut stream,
+            &ClusterRpcRequest::SnapshotStart {
+                vote: Vote::new(1, 1),
+                meta,
+            },
+        )
+        .await
+        .unwrap();
+        let ack: ClusterRpcResponse = read_rpc_frame(&mut stream).await.unwrap();
+        assert!(matches!(ack, ClusterRpcResponse::SnapshotAck));
+
+        write_rpc_frame(
+            &mut stream,
+            &ClusterRpcRequest::SnapshotChunk {
+                data: vec![0x55; 1024],
+            },
+        )
+        .await
+        .unwrap();
+        let ack2: ClusterRpcResponse = read_rpc_frame(&mut stream).await.unwrap();
+        assert!(matches!(ack2, ClusterRpcResponse::SnapshotAck));
+
+        // Corrupt the framing magic so handle_cluster_conn exits via `Err(InvalidData)` instead of EOF.
+        stream
+            .write_all(&[0xDE, 0xAD, 0, 0, 0, 0, 0, 4])
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        drop(stream);
+
+        // Give server task a moment to observe the bad frame and exit.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let snap_dir = tmp.path().join(".cluster").join("snapshots");
+        let leaked: Vec<_> = std::fs::read_dir(&snap_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("recv_") && n.ends_with(".tmp"))
+            .collect();
+
+        coord.shutdown().await;
+
+        assert!(
+            leaked.is_empty(),
+            "interrupted snapshot temp files leaked after malformed frame: {leaked:?}"
+        );
+    }
 }
