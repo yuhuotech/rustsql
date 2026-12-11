@@ -390,6 +390,9 @@ public final class RustSqlConnection implements Connection {
     @Override
     public PreparedStatement prepareStatement(String sql) throws SQLException {
         ensureOpen();
+        if (sql == null) {
+            throw new SQLException("SQL string cannot be null");
+        }
         return new RustSqlPreparedStatement(this, sql);
     }
 

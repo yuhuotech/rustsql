@@ -33,6 +33,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
 import java.util.Calendar;
 import java.util.HashMap;
@@ -184,6 +185,13 @@ final class RustSqlResultSet implements ResultSet {
         } catch (NumberFormatException e) {
             try {
                 BigDecimal bd = new BigDecimal(s);
+                if (bd.signum() == 0) return 0L;
+                // Check order of magnitude in O(1) before setScale() to prevent BigInteger allocation DoS
+                long msd = (long) bd.precision() - (long) bd.scale();
+                if (msd <= 0L) return 0L;
+                if (msd > 20L) {
+                    throw new SQLException("Value out of long range: " + v, "22003");
+                }
                 BigDecimal truncated = bd.setScale(0, RoundingMode.DOWN);
                 if (truncated.compareTo(BD_LONG_MIN) < 0 || truncated.compareTo(BD_LONG_MAX) > 0) {
                     throw new SQLException("Value out of long range: " + v, "22003");
@@ -337,7 +345,7 @@ final class RustSqlResultSet implements ResultSet {
         if (type == Time.class) return type.cast(getTime(columnIndex));
         if (type == Timestamp.class) return type.cast(getTimestamp(columnIndex));
         if (type == LocalDate.class) return type.cast(getDate(columnIndex).toLocalDate());
-        if (type == LocalTime.class) return type.cast(getTime(columnIndex).toLocalTime());
+        if (type == LocalTime.class) return type.cast(parseLocalTime(columnIndex));
         if (type == LocalDateTime.class) return type.cast(getTimestamp(columnIndex).toLocalDateTime());
         if (type == Instant.class) return type.cast(getTimestamp(columnIndex).toInstant());
         if (type.isInstance(v)) return type.cast(v);
@@ -422,6 +430,40 @@ final class RustSqlResultSet implements ResultSet {
 
     @Override public Date getDate(String columnLabel, Calendar cal) throws SQLException { return getDate(findColumn(columnLabel), cal); }
 
+    private LocalTime parseLocalTime(int columnIndex) throws SQLException {
+        Object v = rawGet(columnIndex);
+        if (v == null) return null;
+        if (v instanceof Number) {
+            return Instant.ofEpochMilli(((Number) v).longValue()).atZone(ZoneId.systemDefault()).toLocalTime();
+        }
+        String s = v.toString().trim();
+        try {
+            if (s.length() >= 16 && (s.charAt(10) == 'T' || s.charAt(10) == ' ')) {
+                String iso = s.charAt(10) == ' ' ? s.substring(0, 10) + 'T' + s.substring(11) : s;
+                try {
+                    return OffsetDateTime.parse(iso).toLocalTime();
+                } catch (DateTimeParseException ignored) {
+                    return LocalDateTime.parse(iso).toLocalTime();
+                }
+            }
+            try {
+                return OffsetTime.parse(s).toLocalTime();
+            } catch (DateTimeParseException ignored) {
+            }
+            return LocalTime.parse(s);
+        } catch (IllegalArgumentException | DateTimeException e) {
+            throw new SQLException("Cannot convert value to LocalTime: " + v, "22007", e);
+        }
+    }
+
+    private static Time localTimeToSqlTime(LocalTime lt, Calendar cal) {
+        ZoneId zone = (cal != null && cal.getTimeZone() != null)
+                ? cal.getTimeZone().toZoneId()
+                : ZoneId.systemDefault();
+        long ms = LocalDate.of(1970, 1, 1).atTime(lt).atZone(zone).toInstant().toEpochMilli();
+        return new Time(ms);
+    }
+
     @Override
     public Time getTime(int columnIndex, Calendar cal) throws SQLException {
         Object v = rawGet(columnIndex);
@@ -429,8 +471,8 @@ final class RustSqlResultSet implements ResultSet {
         if (v instanceof Number) return new Time(((Number) v).longValue());
         String s = v.toString().trim();
         try {
-            // Try full ISO-8601 timestamp with timezone offset first (e.g. 2026-06-15T12:30:00+08:00 or ...Z)
-            if (s.length() >= 19 && (s.charAt(10) == 'T' || s.charAt(10) == ' ')) {
+            // Try full ISO-8601 timestamp (including HH:mm without seconds)
+            if (s.length() >= 16 && (s.charAt(10) == 'T' || s.charAt(10) == ' ')) {
                 String iso = s.charAt(10) == ' ' ? s.substring(0, 10) + 'T' + s.substring(11) : s;
                 try {
                     OffsetDateTime odt = OffsetDateTime.parse(iso);
@@ -440,7 +482,7 @@ final class RustSqlResultSet implements ResultSet {
                     if (cal != null && cal.getTimeZone() != null) {
                         return new Time(ldt.atZone(cal.getTimeZone().toZoneId()).toInstant().toEpochMilli());
                     }
-                    return Time.valueOf(ldt.toLocalTime());
+                    return localTimeToSqlTime(ldt.toLocalTime(), null);
                 }
             }
             // Try OffsetTime (e.g. 12:30:00+08:00 or 12:30:00Z)
@@ -450,11 +492,7 @@ final class RustSqlResultSet implements ResultSet {
             } catch (DateTimeParseException ignored) {
             }
             LocalTime lt = LocalTime.parse(s);
-            if (cal != null && cal.getTimeZone() != null) {
-                long ms = LocalDate.of(1970, 1, 1).atTime(lt).atZone(cal.getTimeZone().toZoneId()).toInstant().toEpochMilli();
-                return new Time(ms);
-            }
-            return Time.valueOf(lt);
+            return localTimeToSqlTime(lt, cal);
         } catch (IllegalArgumentException | DateTimeException e) {
             throw new SQLException("Cannot convert value to Time: " + v, "22007", e);
         }

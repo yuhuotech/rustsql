@@ -17,8 +17,7 @@ class RustSqlStatement implements Statement {
     protected final RustSqlConnection conn;
     protected ResultSet currentResultSet;
     protected long currentUpdateCount = -1;
-    protected long lastInsertRowid = 0;
-    protected boolean hasGeneratedKey = false;
+    protected List<Long> generatedKeys = List.of();
     protected boolean closed = false;
     protected int maxRows = 0;
     protected int queryTimeout = 0;
@@ -47,13 +46,13 @@ class RustSqlStatement implements Statement {
             }
             this.currentResultSet = new RustSqlResultSet(this, resp.columns, rows);
             this.currentUpdateCount = -1;
-            this.lastInsertRowid = 0;
-            this.hasGeneratedKey = false;
+            this.generatedKeys = List.of();
         } else {
             this.currentResultSet = null;
             this.currentUpdateCount = resp.rowsAffected;
-            this.lastInsertRowid = resp.lastInsertRowid;
-            this.hasGeneratedKey = resp.rowsAffected > 0 && isInsertLikeSql(sql);
+            this.generatedKeys = (resp.rowsAffected > 0 && isInsertLikeSql(sql))
+                    ? List.of(resp.lastInsertRowid)
+                    : List.of();
         }
     }
 
@@ -81,6 +80,7 @@ class RustSqlStatement implements Statement {
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
         ensureOpen();
+        if (sql == null) throw new SQLException("SQL string cannot be null");
         conn.ensureTransactionIfNeeded(sql);
         WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint, queryTimeout);
         applyResponse(resp, sql);
@@ -98,6 +98,7 @@ class RustSqlStatement implements Statement {
     @Override
     public long executeLargeUpdate(String sql) throws SQLException {
         ensureOpen();
+        if (sql == null) throw new SQLException("SQL string cannot be null");
         conn.ensureTransactionIfNeeded(sql);
         WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint, queryTimeout);
         applyResponse(resp, sql);
@@ -107,6 +108,7 @@ class RustSqlStatement implements Statement {
     @Override
     public boolean execute(String sql) throws SQLException {
         ensureOpen();
+        if (sql == null) throw new SQLException("SQL string cannot be null");
         conn.ensureTransactionIfNeeded(sql);
         WireProtocol.QueryResponse resp = conn.wire().query(sql, null, conn.wire().defaultEngineHint, queryTimeout);
         applyResponse(resp, sql);
@@ -123,6 +125,7 @@ class RustSqlStatement implements Statement {
     @Override
     public void addBatch(String sql) throws SQLException {
         ensureOpen();
+        if (sql == null) throw new SQLException("SQL string cannot be null");
         batchSql.add(sql);
     }
 
@@ -136,6 +139,7 @@ class RustSqlStatement implements Statement {
     public int[] executeBatch() throws SQLException {
         ensureOpen();
         int[] counts = new int[batchSql.size()];
+        List<Long> batchKeys = new ArrayList<>();
         for (int i = 0; i < batchSql.size(); i++) {
             try {
                 String s = batchSql.get(i);
@@ -145,14 +149,17 @@ class RustSqlStatement implements Statement {
                     throw new SQLException("Batch statement cannot return a ResultSet");
                 }
                 applyResponse(resp, s);
+                batchKeys.addAll(this.generatedKeys);
                 counts[i] = (int) Math.max(0L, resp.rowsAffected);
             } catch (SQLException e) {
                 int[] partial = new int[i];
                 System.arraycopy(counts, 0, partial, 0, i);
+                this.generatedKeys = batchKeys;
                 batchSql.clear();
                 throw new BatchUpdateException(e.getMessage(), e.getSQLState(), e.getErrorCode(), partial, e);
             }
         }
+        this.generatedKeys = batchKeys;
         batchSql.clear();
         return counts;
     }
@@ -161,9 +168,10 @@ class RustSqlStatement implements Statement {
     public ResultSet getGeneratedKeys() throws SQLException {
         ensureOpen();
         List<WireProtocol.ColumnDef> cols = List.of(new WireProtocol.ColumnDef("last_insert_rowid()", "INTEGER"));
-        List<Object[]> rows = hasGeneratedKey
-                ? List.<Object[]>of(new Object[]{lastInsertRowid})
-                : List.of();
+        List<Object[]> rows = new ArrayList<>(generatedKeys.size());
+        for (Long key : generatedKeys) {
+            rows.add(new Object[]{key});
+        }
         return new RustSqlResultSet(this, cols, rows);
     }
 

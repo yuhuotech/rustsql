@@ -343,6 +343,102 @@ public final class RustSqlJdbcTest {
             // Must NOT throw "no transaction is active" and must leave connection usable
             conn.rollback();
             conn.setAutoCommit(true);
+
+            // FIX-13: OOM-safe getLong on huge exponents, LocalTime/Time precision,
+            //         setBytes defensive clone, BigInteger, null SQL, batch generated keys, metadata indexes/FKs
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(
+                         "SELECT '1e999999999', '1e-999999999', '12:34:56.789', '2026-06-15 12:30'")) {
+                check(rs.next(), "FIX-13 expected row");
+                boolean caughtHugeExp = false;
+                try {
+                    rs.getLong(1);
+                } catch (SQLException e) {
+                    caughtHugeExp = "22003".equals(e.getSQLState());
+                }
+                check(caughtHugeExp, "FIX-13 getLong('1e999999999') must throw SQLState 22003 without OOM");
+                check(rs.getLong(2) == 0L, "FIX-13 getLong('1e-999999999') must truncate to 0 without OOM");
+                java.time.LocalTime lt = rs.getObject(3, java.time.LocalTime.class);
+                check(lt.getNano() == 789_000_000, "FIX-13 LocalTime must preserve sub-second nanos, got " + lt);
+                java.sql.Time tSub = rs.getTime(3);
+                check(tSub.getTime() % 1000 == 789 || Math.floorMod(tSub.getTime(), 1000) == 789,
+                        "FIX-13 getTime must preserve milliseconds, got " + tSub.getTime());
+                java.sql.Time tNoSec = rs.getTime(4);
+                check(tNoSec.toLocalTime().equals(java.time.LocalTime.of(12, 30)),
+                        "FIX-13 getTime must parse YYYY-MM-DD HH:mm without seconds");
+            }
+
+            // FIX-13: null SQL throws SQLException (not NullPointerException)
+            boolean caughtNullPrep = false;
+            try { conn.prepareStatement(null); } catch (SQLException e) { caughtNullPrep = true; }
+            check(caughtNullPrep, "FIX-13 prepareStatement(null) must throw SQLException");
+
+            // FIX-13: BigInteger lossless binding & setBytes defensive copy across batch + all batch generated keys
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE IF NOT EXISTS java_fix13_parent (id INTEGER PRIMARY KEY)");
+                st.execute("CREATE TABLE IF NOT EXISTS java_fix13_child ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "parent_id INTEGER REFERENCES java_fix13_parent(id), "
+                        + "payload BLOB, big_val INTEGER)");
+                st.execute("CREATE INDEX IF NOT EXISTS idx_fix13_child_parent ON java_fix13_child(parent_id)");
+                st.execute("DELETE FROM java_fix13_child");
+                st.execute("DELETE FROM java_fix13_parent");
+                st.execute("INSERT INTO java_fix13_parent VALUES (1)");
+            }
+            byte[] mutableBuf = new byte[]{0x01, 0x02};
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO java_fix13_child (parent_id, payload, big_val) VALUES (?, ?, ?)")) {
+                ps.setInt(1, 1);
+                ps.setBytes(2, mutableBuf);
+                ps.setObject(3, java.math.BigInteger.valueOf(9007199254740993L));
+                ps.addBatch();
+                mutableBuf[0] = 0x7F; // mutate caller array after addBatch
+                ps.setInt(1, 1);
+                ps.setBytes(2, mutableBuf);
+                ps.setObject(3, java.math.BigInteger.valueOf(9007199254740994L));
+                ps.addBatch();
+                int[] bc = ps.executeBatch();
+                check(bc.length == 2 && bc[0] == 1 && bc[1] == 1, "FIX-13 batch counts");
+                java.util.List<Long> batchKeys = new java.util.ArrayList<>();
+                try (ResultSet gk = ps.getGeneratedKeys()) {
+                    while (gk.next()) batchKeys.add(gk.getLong(1));
+                }
+                check(batchKeys.size() == 2 && batchKeys.get(0) < batchKeys.get(1),
+                        "FIX-13 executeBatch getGeneratedKeys must return all generated keys, got " + batchKeys);
+            }
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(
+                         "SELECT payload, typeof(big_val), big_val FROM java_fix13_child ORDER BY id")) {
+                check(rs.next(), "FIX-13 row 1");
+                check(rs.getBytes(1)[0] == 0x01, "FIX-13 setBytes must defensively clone input array");
+                check("integer".equals(rs.getString(2)) && rs.getLong(3) == 9007199254740993L,
+                        "FIX-13 BigInteger within int64 must bind as INTEGER");
+                check(rs.next(), "FIX-13 row 2");
+                check(rs.getBytes(1)[0] == 0x7F, "FIX-13 row 2 mutated bytes");
+                check("integer".equals(rs.getString(2)) && rs.getLong(3) == 9007199254740994L,
+                        "FIX-13 row 2 BigInteger");
+            }
+            // FIX-13: DatabaseMetaData.getIndexInfo and getImportedKeys return live metadata
+            boolean foundIdx = false;
+            try (ResultSet idxRs = dmd.getIndexInfo(null, null, "java_fix13_child", false, false)) {
+                while (idxRs.next()) {
+                    if ("idx_fix13_child_parent".equals(idxRs.getString("INDEX_NAME"))
+                            && "parent_id".equals(idxRs.getString("COLUMN_NAME"))) {
+                        foundIdx = true;
+                    }
+                }
+            }
+            check(foundIdx, "FIX-13 getIndexInfo must discover idx_fix13_child_parent");
+            boolean foundFk = false;
+            try (ResultSet fkRs = dmd.getImportedKeys(null, null, "java_fix13_child")) {
+                while (fkRs.next()) {
+                    if ("java_fix13_parent".equals(fkRs.getString("PKTABLE_NAME"))
+                            && "parent_id".equals(fkRs.getString("FKCOLUMN_NAME"))) {
+                        foundFk = true;
+                    }
+                }
+            }
+            check(foundFk, "FIX-13 getImportedKeys must discover FK to java_fix13_parent");
         }
 
         // 8. DataSource + Real CA-verified TLS test (if RUSTSQL_TEST_TLS_DSN is provided)

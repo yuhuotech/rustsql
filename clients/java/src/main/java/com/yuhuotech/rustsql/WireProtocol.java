@@ -368,8 +368,13 @@ final class WireProtocol implements AutoCloseable {
                 throw new SQLException("Unexpected UseDb reply");
             }
             ByteBuffer bb = ByteBuffer.wrap(f.payload);
-            bb.getLong(); // sessionId
-            this.database = WireCodec.readStr(bb);
+            try {
+                bb.getLong(); // sessionId
+                this.database = WireCodec.readStr(bb);
+            } catch (SQLException | RuntimeException e) {
+                close();
+                throw e;
+            }
         } catch (IOException e) {
             close();
             throw new SQLNonTransientConnectionException("UseDb failed: " + e.getMessage(), "08006", e);
@@ -496,20 +501,22 @@ final class WireProtocol implements AutoCloseable {
     private QueryResponse readQueryResponse() throws IOException, SQLException {
         List<ColumnDef> columns = null;
         List<Object[]> rows = new ArrayList<>();
-        try {
-            while (true) {
-                Frame f = readFrame();
+        while (true) {
+            Frame f = readFrame();
+            if (f.msgType == MSG_ERROR) {
+                // Server cleanly ended this response with an application/SQL error; framing stays intact.
+                throw WireCodec.decodeError(f.payload);
+            }
+            try {
                 ByteBuffer bb = ByteBuffer.wrap(f.payload);
                 if (f.msgType == MSG_RESULT_HEADER) {
                     if (bb.remaining() < 5) {
-                        close();
                         throw new SQLException("Truncated ResultHeader frame");
                     }
                     byte engByte = bb.get();
                     this.lastEngine = engByte == 1 ? "OLAP" : "SQLITE";
                     int colCount = bb.getInt();
                     if (colCount < 0 || (long) colCount * 8L > bb.remaining()) {
-                        close();
                         throw new SQLException("Invalid ResultHeader column count: " + colCount);
                     }
                     columns = new ArrayList<>(colCount);
@@ -520,25 +527,20 @@ final class WireProtocol implements AutoCloseable {
                     }
                 } else if (f.msgType == MSG_ROW_CHUNK) {
                     if (columns == null) {
-                        close();
                         throw new SQLException("Received RowChunk before ResultHeader");
                     }
                     if (bb.remaining() < 8) {
-                        close();
                         throw new SQLException("Truncated RowChunk frame");
                     }
                     int rowCount = bb.getInt();
                     int colCount = bb.getInt();
                     if (rowCount < 0 || colCount < 0 || (rowCount > 0 && colCount == 0)) {
-                        close();
                         throw new SQLException("Invalid RowChunk dimensions: " + rowCount + "x" + colCount);
                     }
                     if (rowCount > 0 && colCount != columns.size()) {
-                        close();
                         throw new SQLException("RowChunk column count mismatch: " + colCount + " != " + columns.size());
                     }
                     if ((long) rowCount * (long) colCount > bb.remaining()) {
-                        close();
                         throw new SQLException("RowChunk exceeds payload size: " + rowCount + "x" + colCount);
                     }
                     for (int r = 0; r < rowCount; r++) {
@@ -550,7 +552,6 @@ final class WireProtocol implements AutoCloseable {
                     }
                 } else if (f.msgType == MSG_RESULT_END) {
                     if (bb.remaining() < 33) {
-                        close();
                         throw new SQLException("Truncated ResultEnd frame");
                     }
                     byte engByte = bb.get();
@@ -570,16 +571,16 @@ final class WireProtocol implements AutoCloseable {
                             this.lastEngine,
                             elapsedUs
                     );
-                } else if (f.msgType == MSG_ERROR) {
-                    throw WireCodec.decodeError(f.payload);
                 } else {
-                    close();
                     throw new SQLException("Unexpected result message: 0x" + Integer.toHexString(f.msgType & 0xFF));
                 }
+            } catch (BufferUnderflowException e) {
+                close();
+                throw new SQLException("Truncated wire frame payload", "08006", e);
+            } catch (SQLException | RuntimeException e) {
+                close();
+                throw e;
             }
-        } catch (BufferUnderflowException e) {
-            close();
-            throw new SQLException("Truncated wire frame payload", "08006", e);
         }
     }
 

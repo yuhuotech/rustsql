@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.sql.Array;
@@ -132,10 +133,12 @@ final class RustSqlPreparedStatement extends RustSqlStatement implements Prepare
     public int[] executeBatch() throws SQLException {
         ensureOpen();
         if (paramBatches.isEmpty()) {
+            this.generatedKeys = List.of();
             return new int[0];
         }
         conn.ensureTransactionIfNeeded(sql);
         int[] counts = new int[paramBatches.size()];
+        List<Long> batchKeys = new ArrayList<>();
         for (int i = 0; i < paramBatches.size(); i++) {
             try {
                 WireProtocol.QueryResponse resp = conn.wire().executePrepared(
@@ -145,14 +148,17 @@ final class RustSqlPreparedStatement extends RustSqlStatement implements Prepare
                     throw new SQLException("Batch statement cannot return a ResultSet");
                 }
                 applyResponse(resp, sql);
+                batchKeys.addAll(this.generatedKeys);
                 counts[i] = (int) Math.max(0L, resp.rowsAffected);
             } catch (SQLException e) {
                 int[] partial = new int[i];
                 System.arraycopy(counts, 0, partial, 0, i);
+                this.generatedKeys = batchKeys;
                 paramBatches.clear();
                 throw new BatchUpdateException(e.getMessage(), e.getSQLState(), e.getErrorCode(), partial, e);
             }
         }
+        this.generatedKeys = batchKeys;
         paramBatches.clear();
         return counts;
     }
@@ -185,7 +191,7 @@ final class RustSqlPreparedStatement extends RustSqlStatement implements Prepare
     @Override public void setBigDecimal(int i, BigDecimal x) throws SQLException { setParam(i, WireProtocol.convertBigDecimalLossless(x)); }
     @Override public void setString(int i, String x) throws SQLException { setParam(i, x); }
     @Override public void setNString(int i, String x) throws SQLException { setParam(i, x); }
-    @Override public void setBytes(int i, byte[] x) throws SQLException { setParam(i, x); }
+    @Override public void setBytes(int i, byte[] x) throws SQLException { setParam(i, x == null ? null : x.clone()); }
     @Override public void setDate(int i, Date x) throws SQLException { setParam(i, x == null ? null : x.toString()); }
     @Override
     public void setDate(int i, Date x, Calendar cal) throws SQLException {
@@ -231,8 +237,12 @@ final class RustSqlPreparedStatement extends RustSqlStatement implements Prepare
             setParam(i, ((Number) x).doubleValue());
         } else if (x instanceof BigDecimal) {
             setBigDecimal(i, (BigDecimal) x);
-        } else if (x instanceof String || x instanceof byte[]) {
+        } else if (x instanceof BigInteger) {
+            setParam(i, WireCodec.convertBigIntegerLossless((BigInteger) x));
+        } else if (x instanceof String) {
             setParam(i, x);
+        } else if (x instanceof byte[]) {
+            setParam(i, ((byte[]) x).clone());
         } else if (x instanceof Date) {
             setDate(i, (Date) x);
         } else if (x instanceof Time) {

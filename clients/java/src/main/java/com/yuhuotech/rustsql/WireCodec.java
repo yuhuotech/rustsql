@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -32,6 +33,8 @@ import java.util.Locale;
 final class WireCodec {
     private static final BigDecimal BD_LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
     private static final BigDecimal BD_LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
+    private static final BigInteger BI_LONG_MIN = BigInteger.valueOf(Long.MIN_VALUE);
+    private static final BigInteger BI_LONG_MAX = BigInteger.valueOf(Long.MAX_VALUE);
 
     private WireCodec() {}
 
@@ -137,6 +140,9 @@ final class WireCodec {
         } else if (v instanceof BigDecimal) {
             Object lossless = convertBigDecimalLossless((BigDecimal) v);
             writeValue(out, lossless);
+        } else if (v instanceof BigInteger) {
+            Object lossless = convertBigIntegerLossless((BigInteger) v);
+            writeValue(out, lossless);
         } else if (v instanceof Number) {
             out.write(2);
             writeI64(out, Double.doubleToRawLongBits(((Number) v).doubleValue()));
@@ -239,5 +245,13 @@ final class WireCodec {
             return d;
         }
         return x.toPlainString();
+    }
+
+    static Object convertBigIntegerLossless(BigInteger x) {
+        if (x == null) return null;
+        if (x.compareTo(BI_LONG_MIN) >= 0 && x.compareTo(BI_LONG_MAX) <= 0) {
+            return x.longValueExact();
+        }
+        return x.toString();
     }
 }

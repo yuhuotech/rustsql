@@ -48,7 +48,7 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
         }
         String pat = tableNamePattern == null ? "%" : tableNamePattern;
         WireProtocol.QueryResponse resp = conn.wire().query(
-                "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' AND name != '_rustsql_meta' AND name LIKE ? ESCAPE '\\' ORDER BY type, name",
+                "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_rustsql_%' AND name LIKE ? ESCAPE '\\' ORDER BY type, name",
                 List.of(pat),
                 (byte) 2
         );
@@ -103,7 +103,7 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
         String tblPat = tableNamePattern == null ? "%" : tableNamePattern;
         String colPat = columnNamePattern == null ? "%" : columnNamePattern;
         WireProtocol.QueryResponse tbls = conn.wire().query(
-                "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' AND name != '_rustsql_meta' AND name LIKE ? ESCAPE '\\' ORDER BY name",
+                "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_rustsql_%' AND name LIKE ? ESCAPE '\\' ORDER BY name",
                 List.of(tblPat),
                 (byte) 2
         );
@@ -394,10 +394,109 @@ final class RustSqlDatabaseMetaData implements DatabaseMetaData {
     @Override public ResultSet getTablePrivileges(String c, String s, String t) { return emptyRs("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "GRANTOR", "GRANTEE", "PRIVILEGE", "IS_GRANTABLE"); }
     @Override public ResultSet getBestRowIdentifier(String c, String s, String t, int sc, boolean n) { return emptyRs("SCOPE", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS", "PSEUDO_COLUMN"); }
     @Override public ResultSet getVersionColumns(String c, String s, String t) { return emptyRs("SCOPE", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS", "PSEUDO_COLUMN"); }
-    @Override public ResultSet getImportedKeys(String c, String s, String t) { return emptyRs("PKTABLE_CAT", "PKTABLE_SCHEM", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_CAT", "FKTABLE_SCHEM", "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ", "UPDATE_RULE", "DELETE_RULE", "FK_NAME", "PK_NAME", "DEFERRABILITY"); }
+    private static long mapForeignKeyAction(Object raw) {
+        if (raw == null) return importedKeyNoAction;
+        String action = String.valueOf(raw).trim().toUpperCase(Locale.ROOT);
+        switch (action) {
+            case "CASCADE": return importedKeyCascade;
+            case "SET NULL": return importedKeySetNull;
+            case "SET DEFAULT": return importedKeySetDefault;
+            case "RESTRICT": return importedKeyRestrict;
+            default: return importedKeyNoAction;
+        }
+    }
+
+    @Override
+    public ResultSet getImportedKeys(String catalog, String schema, String table) throws SQLException {
+        List<WireProtocol.ColumnDef> cols = List.of(
+                new WireProtocol.ColumnDef("PKTABLE_CAT", "TEXT"),
+                new WireProtocol.ColumnDef("PKTABLE_SCHEM", "TEXT"),
+                new WireProtocol.ColumnDef("PKTABLE_NAME", "TEXT"),
+                new WireProtocol.ColumnDef("PKCOLUMN_NAME", "TEXT"),
+                new WireProtocol.ColumnDef("FKTABLE_CAT", "TEXT"),
+                new WireProtocol.ColumnDef("FKTABLE_SCHEM", "TEXT"),
+                new WireProtocol.ColumnDef("FKTABLE_NAME", "TEXT"),
+                new WireProtocol.ColumnDef("FKCOLUMN_NAME", "TEXT"),
+                new WireProtocol.ColumnDef("KEY_SEQ", "INTEGER"),
+                new WireProtocol.ColumnDef("UPDATE_RULE", "INTEGER"),
+                new WireProtocol.ColumnDef("DELETE_RULE", "INTEGER"),
+                new WireProtocol.ColumnDef("FK_NAME", "TEXT"),
+                new WireProtocol.ColumnDef("PK_NAME", "TEXT"),
+                new WireProtocol.ColumnDef("DEFERRABILITY", "INTEGER")
+        );
+        if (table == null || table.isEmpty()) {
+            return new RustSqlResultSet(null, cols, List.of());
+        }
+        String escaped = table.replace("\"", "\"\"");
+        WireProtocol.QueryResponse fks = conn.wire().query("PRAGMA foreign_key_list(\"" + escaped + "\")", null, (byte) 2);
+        String cat = conn.getCatalog();
+        List<Object[]> out = new ArrayList<>();
+        for (Object[] r : fks.rows) {
+            // PRAGMA foreign_key_list: id, seq, table, from, to, on_update, on_delete, match
+            long fkId = r[0] == null ? 0L : ((Number) r[0]).longValue();
+            long seq = r[1] == null ? 0L : ((Number) r[1]).longValue();
+            String pkTable = r[2] == null ? "" : String.valueOf(r[2]);
+            String fkCol = r[3] == null ? "" : String.valueOf(r[3]);
+            String pkCol = r[4] == null ? null : String.valueOf(r[4]);
+            long onUpdate = mapForeignKeyAction(r[5]);
+            long onDelete = mapForeignKeyAction(r[6]);
+            out.add(new Object[]{
+                    cat, null, pkTable, pkCol,
+                    cat, null, table, fkCol,
+                    seq + 1L, onUpdate, onDelete,
+                    "fk_" + table + "_" + fkId, null, (long) importedKeyNotDeferrable
+            });
+        }
+        return new RustSqlResultSet(null, cols, out);
+    }
+
     @Override public ResultSet getExportedKeys(String c, String s, String t) { return emptyRs("PKTABLE_CAT", "PKTABLE_SCHEM", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_CAT", "FKTABLE_SCHEM", "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ", "UPDATE_RULE", "DELETE_RULE", "FK_NAME", "PK_NAME", "DEFERRABILITY"); }
     @Override public ResultSet getCrossReference(String pc, String ps, String pt, String fc, String fs, String ft) { return emptyRs("PKTABLE_CAT", "PKTABLE_SCHEM", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_CAT", "FKTABLE_SCHEM", "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ", "UPDATE_RULE", "DELETE_RULE", "FK_NAME", "PK_NAME", "DEFERRABILITY"); }
-    @Override public ResultSet getIndexInfo(String c, String s, String t, boolean u, boolean a) { return emptyRs("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "NON_UNIQUE", "INDEX_QUALIFIER", "INDEX_NAME", "TYPE", "ORDINAL_POSITION", "COLUMN_NAME", "ASC_OR_DESC", "CARDINALITY", "PAGES", "FILTER_CONDITION"); }
+
+    @Override
+    public ResultSet getIndexInfo(String catalog, String schema, String table, boolean unique, boolean approximate) throws SQLException {
+        List<WireProtocol.ColumnDef> cols = List.of(
+                new WireProtocol.ColumnDef("TABLE_CAT", "TEXT"),
+                new WireProtocol.ColumnDef("TABLE_SCHEM", "TEXT"),
+                new WireProtocol.ColumnDef("TABLE_NAME", "TEXT"),
+                new WireProtocol.ColumnDef("NON_UNIQUE", "INTEGER"),
+                new WireProtocol.ColumnDef("INDEX_QUALIFIER", "TEXT"),
+                new WireProtocol.ColumnDef("INDEX_NAME", "TEXT"),
+                new WireProtocol.ColumnDef("TYPE", "INTEGER"),
+                new WireProtocol.ColumnDef("ORDINAL_POSITION", "INTEGER"),
+                new WireProtocol.ColumnDef("COLUMN_NAME", "TEXT"),
+                new WireProtocol.ColumnDef("ASC_OR_DESC", "TEXT"),
+                new WireProtocol.ColumnDef("CARDINALITY", "INTEGER"),
+                new WireProtocol.ColumnDef("PAGES", "INTEGER"),
+                new WireProtocol.ColumnDef("FILTER_CONDITION", "TEXT")
+        );
+        if (table == null || table.isEmpty()) {
+            return new RustSqlResultSet(null, cols, List.of());
+        }
+        String escapedTable = table.replace("\"", "\"\"");
+        WireProtocol.QueryResponse idxList = conn.wire().query("PRAGMA index_list(\"" + escapedTable + "\")", null, (byte) 2);
+        String cat = conn.getCatalog();
+        List<Object[]> out = new ArrayList<>();
+        for (Object[] idxRow : idxList.rows) {
+            // PRAGMA index_list: seq, name, unique, origin, partial
+            String idxName = idxRow[1] == null ? "" : String.valueOf(idxRow[1]);
+            boolean isUnique = idxRow[2] != null && ((Number) idxRow[2]).longValue() != 0L;
+            if (unique && !isUnique) continue;
+            String escapedIdx = idxName.replace("\"", "\"\"");
+            WireProtocol.QueryResponse idxCols = conn.wire().query("PRAGMA index_info(\"" + escapedIdx + "\")", null, (byte) 2);
+            for (Object[] colRow : idxCols.rows) {
+                // PRAGMA index_info: seqno, cid, name
+                long seqno = colRow[0] == null ? 0L : ((Number) colRow[0]).longValue();
+                String colName = colRow[2] == null ? null : String.valueOf(colRow[2]);
+                out.add(new Object[]{
+                        cat, null, table, isUnique ? 0L : 1L,
+                        cat, idxName, (long) tableIndexOther, seqno + 1L,
+                        colName, "A", 0L, 0L, null
+                });
+            }
+        }
+        return new RustSqlResultSet(null, cols, out);
+    }
     @Override public ResultSet getUDTs(String c, String s, String t, int[] types) { return emptyRs("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME"); }
     @Override public ResultSet getSuperTypes(String c, String s, String t) { return emptyRs("TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME"); }
     @Override public ResultSet getSuperTables(String c, String s, String t) { return emptyRs("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME"); }
