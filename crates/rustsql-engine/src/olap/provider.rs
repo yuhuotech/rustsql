@@ -1,5 +1,8 @@
-use crate::columnar::segment::{SegmentEntry, align_and_filter_batch};
+use crate::columnar::segment::{
+    DEFAULT_STREAM_BATCH_ROWS, ProjectedSegmentIter, SegmentEntry, align_and_filter_batch,
+};
 use crate::columnar::table::{DeltaEntry, TableSnapshot};
+use std::collections::VecDeque;
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -26,13 +29,19 @@ use std::sync::Arc;
 pub struct RustSqlTableProvider {
     snapshot: Arc<TableSnapshot>,
     target_partitions: usize,
+    scan_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl RustSqlTableProvider {
-    pub fn new(snapshot: Arc<TableSnapshot>, target_partitions: usize) -> Self {
+    pub fn new(
+        snapshot: Arc<TableSnapshot>,
+        target_partitions: usize,
+        scan_permits: Arc<tokio::sync::Semaphore>,
+    ) -> Self {
         Self {
             snapshot,
             target_partitions: target_partitions.max(1),
+            scan_permits,
         }
     }
 }
@@ -120,6 +129,7 @@ impl TableProvider for RustSqlTableProvider {
             part_segments,
             part_deltas,
             limit: effective_limit,
+            scan_permits: Arc::clone(&self.scan_permits),
             properties: props,
         }))
     }
@@ -134,6 +144,7 @@ struct RustSqlColumnarExec {
     part_segments: Vec<Vec<Arc<SegmentEntry>>>,
     part_deltas: Vec<Vec<Arc<DeltaEntry>>>,
     limit: Option<usize>,
+    scan_permits: Arc<tokio::sync::Semaphore>,
     properties: Arc<PlanProperties>,
 }
 
@@ -200,107 +211,136 @@ impl ExecutionPlan for RustSqlColumnarExec {
             .get(partition)
             .cloned()
             .unwrap_or_default();
-        let target_schema = Arc::clone(&self.target_schema);
+        let state = PartitionScanState {
+            segs: VecDeque::from(segs),
+            deltas: VecDeque::from(deltas),
+            active_iter: None,
+            target_schema: Arc::clone(&self.target_schema),
+            projection: self.projection.clone(),
+            limit: self.limit,
+            produced: 0,
+            scan_permits: Arc::clone(&self.scan_permits),
+        };
         let projected_schema = Arc::clone(&self.projected_schema);
-        let projection = self.projection.clone();
-        let limit = self.limit;
 
-        // Stream batches incrementally through a bounded channel so memory usage stays bounded
-        // and early termination (e.g. LIMIT) immediately halts Parquet reading.
-        let (tx, rx) = tokio::sync::mpsc::channel::<DfResult<RecordBatch>>(4);
-        tokio::task::spawn_blocking(move || {
-            let mut produced = 0usize;
-
-            for seg in segs {
-                if let Some(lim) = limit
-                    && produced >= lim
-                {
-                    return;
-                }
-                let batches = match seg.read_projected(&target_schema, &projection) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = tx.blocking_send(Err(DataFusionError::Execution(e.to_string())));
-                        return;
-                    }
-                };
-                for b in batches {
-                    let n = b.num_rows();
-                    if n == 0 {
-                        continue;
-                    }
-                    let to_send = if let Some(lim) = limit
-                        && produced + n > lim
-                    {
-                        let keep = lim - produced;
-                        produced += keep;
-                        b.slice(0, keep)
-                    } else {
-                        produced += n;
-                        b
-                    };
-                    if tx.blocking_send(Ok(to_send)).is_err() {
-                        return;
-                    }
-                    if let Some(lim) = limit
-                        && produced >= lim
-                    {
-                        return;
-                    }
-                }
+        // Pull-based lazy stream: acquires a scan permit only for the duration of decoding a
+        // single bounded batch on the blocking pool, then immediately releases the permit before
+        // yielding to DataFusion. This guarantees deadlock freedom under concurrent multi-table
+        // JOINs, zero memory allocation for unpolled probe partitions, and strict O(1) scan RAM.
+        let batch_stream = stream::unfold(Some(state), |state_opt| async move {
+            let mut st = state_opt?;
+            if st.limit.is_some_and(|lim| st.produced >= lim) {
+                return None;
             }
 
-            for delta in deltas {
-                if let Some(lim) = limit
-                    && produced >= lim
-                {
-                    return;
-                }
-                let batch = match align_and_filter_batch(
-                    &delta.batch,
-                    &target_schema,
-                    &projection,
-                    &delta.deleted,
-                ) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = tx.blocking_send(Err(DataFusionError::Execution(e.to_string())));
-                        return;
-                    }
-                };
-                let n = batch.num_rows();
-                if n == 0 {
-                    continue;
-                }
-                let to_send = if let Some(lim) = limit
-                    && produced + n > lim
-                {
-                    let keep = lim - produced;
-                    produced += keep;
-                    batch.slice(0, keep)
-                } else {
-                    produced += n;
-                    batch
-                };
-                if tx.blocking_send(Ok(to_send)).is_err() {
-                    return;
-                }
-                if let Some(lim) = limit
-                    && produced >= lim
-                {
-                    return;
-                }
-            }
-        });
+            let permit = match Arc::clone(&st.scan_permits).acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => return None,
+            };
 
-        let batch_stream = stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
+            let step = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let res = st.pull_next_batch();
+                (st, res)
+            })
+            .await;
+
+            match step {
+                Ok((next_st, Ok(Some(batch)))) => Some((Ok(batch), Some(next_st))),
+                Ok((_, Ok(None))) => None,
+                Ok((_, Err(e))) => Some((Err(e), None)),
+                Err(join_err) => Some((
+                    Err(DataFusionError::Execution(format!(
+                        "columnar scan task failed: {join_err}"
+                    ))),
+                    None,
+                )),
+            }
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             projected_schema,
             batch_stream,
         )))
+    }
+}
+
+struct PartitionScanState {
+    segs: VecDeque<Arc<SegmentEntry>>,
+    deltas: VecDeque<Arc<DeltaEntry>>,
+    active_iter: Option<ProjectedSegmentIter>,
+    target_schema: SchemaRef,
+    projection: Vec<usize>,
+    limit: Option<usize>,
+    produced: usize,
+    scan_permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl PartitionScanState {
+    fn pull_next_batch(&mut self) -> DfResult<Option<RecordBatch>> {
+        loop {
+            if let Some(lim) = self.limit
+                && self.produced >= lim
+            {
+                self.active_iter = None;
+                return Ok(None);
+            }
+
+            if let Some(iter) = self.active_iter.as_mut() {
+                match iter.next_batch() {
+                    Ok(Some(batch)) => return Ok(Some(self.apply_limit(batch))),
+                    Ok(None) => {
+                        self.active_iter = None;
+                    }
+                    Err(e) => {
+                        self.active_iter = None;
+                        return Err(DataFusionError::Execution(e.to_string()));
+                    }
+                }
+            }
+
+            if let Some(seg) = self.segs.pop_front() {
+                let iter = seg
+                    .open_projected_iter(
+                        Arc::clone(&self.target_schema),
+                        self.projection.clone(),
+                        DEFAULT_STREAM_BATCH_ROWS,
+                    )
+                    .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                self.active_iter = Some(iter);
+                continue;
+            }
+
+            if let Some(delta) = self.deltas.pop_front() {
+                let batch = align_and_filter_batch(
+                    &delta.batch,
+                    &self.target_schema,
+                    &self.projection,
+                    &delta.deleted,
+                )
+                .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                return Ok(Some(self.apply_limit(batch)));
+            }
+
+            return Ok(None);
+        }
+    }
+
+    fn apply_limit(&mut self, batch: RecordBatch) -> RecordBatch {
+        let n = batch.num_rows();
+        if let Some(lim) = self.limit
+            && self.produced + n > lim
+        {
+            let keep = lim - self.produced;
+            self.produced += keep;
+            batch.slice(0, keep)
+        } else {
+            self.produced += n;
+            batch
+        }
     }
 }
 

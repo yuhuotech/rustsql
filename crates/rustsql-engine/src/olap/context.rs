@@ -22,6 +22,7 @@ pub struct OlapEngine {
     cfg: OlapConfig,
     runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
     target_partitions: usize,
+    scan_permits: Arc<tokio::sync::Semaphore>,
     scalar_udfs: Vec<ScalarUDF>,
     agg_udfs: Vec<AggregateUDF>,
 }
@@ -48,11 +49,15 @@ impl OlapEngine {
             .map_err(|e| RustSqlError::Olap(format!("failed to build DataFusion runtime: {e}")))?;
 
         let (scalar_udfs, agg_udfs) = build_sqlite_udfs();
+        let scan_permits = Arc::new(tokio::sync::Semaphore::new(
+            target_partitions.saturating_mul(2).clamp(4, 16),
+        ));
 
         Ok(Self {
             cfg,
             runtime_env,
             target_partitions,
+            scan_permits,
             scalar_udfs,
             agg_udfs,
         })
@@ -112,8 +117,11 @@ impl OlapEngine {
                                 .entry(f.name().to_ascii_lowercase())
                                 .or_insert_with(|| f.name().clone());
                         }
-                        let provider =
-                            Arc::new(RustSqlTableProvider::new(snap, self.target_partitions));
+                        let provider = Arc::new(RustSqlTableProvider::new(
+                            snap,
+                            self.target_partitions,
+                            Arc::clone(&self.scan_permits),
+                        ));
                         let _ = ctx.register_table(name, provider);
                     }
                 }
@@ -135,8 +143,11 @@ impl OlapEngine {
                             .entry(f.name().to_ascii_lowercase())
                             .or_insert_with(|| f.name().clone());
                     }
-                    let provider =
-                        Arc::new(RustSqlTableProvider::new(snap, self.target_partitions));
+                    let provider = Arc::new(RustSqlTableProvider::new(
+                        snap,
+                        self.target_partitions,
+                        Arc::clone(&self.scan_permits),
+                    ));
                     // Register under lowercase key (DataFusion normalizes SQL identifiers to lowercase)
                     ctx.register_table(tbl_name.to_ascii_lowercase(), provider)
                         .map_err(|e| RustSqlError::Olap(format!("register table error: {e}")))?;
@@ -232,7 +243,11 @@ impl OlapEngine {
                         "table '{tbl_name}' columnar index is rebuilding"
                     )));
                 }
-                let provider = Arc::new(RustSqlTableProvider::new(snap, self.target_partitions));
+                let provider = Arc::new(RustSqlTableProvider::new(
+                    snap,
+                    self.target_partitions,
+                    Arc::clone(&self.scan_permits),
+                ));
                 ctx.register_table(tbl_name.to_ascii_lowercase(), provider)
                     .map_err(|e| RustSqlError::Olap(format!("register table error: {e}")))?;
             }

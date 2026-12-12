@@ -134,13 +134,21 @@ impl ColumnarStore {
             return;
         }
         let tables: Vec<Arc<ColumnarTable>> = self.tables.read().values().cloned().collect();
+        let mut did_work = false;
         for tbl in tables {
-            if let Err(e) = tbl.flush_deltas(false) {
-                warn!("columnar flush error for '{}': {e}", tbl.table_name);
+            match tbl.flush_deltas(false) {
+                Ok(true) => did_work = true,
+                Ok(false) => {}
+                Err(e) => warn!("columnar flush error for '{}': {e}", tbl.table_name),
             }
-            if let Err(e) = tbl.compact(false) {
-                warn!("columnar compact error for '{}': {e}", tbl.table_name);
+            match tbl.compact(false) {
+                Ok(true) => did_work = true,
+                Ok(false) => {}
+                Err(e) => warn!("columnar compact error for '{}': {e}", tbl.table_name),
             }
+        }
+        if did_work {
+            trim_allocator_memory();
         }
     }
 
@@ -162,7 +170,24 @@ impl ColumnarStore {
             tbl.flush_deltas(true)?;
             tbl.compact(true)?;
         }
+        trim_allocator_memory();
         Ok(())
+    }
+}
+
+/// Release unused arena heap pages back to the OS on Linux glibc after heavy columnar I/O.
+#[inline]
+pub(crate) fn trim_allocator_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and only releases free pages
+        // back to the kernel without touching live allocations.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
     }
 }
 

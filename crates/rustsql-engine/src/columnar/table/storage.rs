@@ -1,12 +1,14 @@
+use super::ColumnarTable;
 use super::snapshot::{
     TableManifest, TableSnapshot, build_arrow_schemas, build_storage_batch, compute_pk_rowid,
     extract_pk_indices,
 };
-use super::ColumnarTable;
 use crate::columnar::segment::{
-    SegmentCacheBudget, SegmentEntry, align_and_filter_batch, extract_rowids_from_batch,
-    sync_dir_best_effort, write_parquet_segment,
+    DEFAULT_STREAM_BATCH_ROWS, MAX_CACHED_ROWS, MAX_CACHED_SEGMENT_BYTES, SegmentCacheBudget,
+    SegmentEntry, StreamingSegmentWriter, TARGET_SEGMENT_UNCOMPRESSED_BYTES,
+    TARGET_SMALL_SEGMENT_FILE_BYTES, align_and_filter_batch, sync_dir_best_effort,
 };
+use crate::columnar::trim_allocator_memory;
 use crate::sqlite_util::{TableSchemaInfo, map_sqlite_err, rusqlite_ref_to_sql_value};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -189,9 +191,13 @@ impl ColumnarTable {
         let num_user_cols = info.columns.len();
 
         let mut dirty_columns: HashSet<String> = info.collated_columns.iter().cloned().collect();
-        let mut segments = Vec::new();
-        let chunk_size = (self.cfg.flush_max_rows * 8).max(524_288);
-        let mut buf: Vec<(i64, Vec<SqlValue>)> = Vec::with_capacity(chunk_size.min(524_288));
+        let mut segments: Vec<Arc<SegmentEntry>> = Vec::new();
+        let target_seg_rows = self.target_segment_rows();
+        const REBUILD_BATCH_ROWS: usize = 16_384;
+        const REBUILD_BATCH_BYTES: usize = 16 * 1024 * 1024;
+        let mut buf: Vec<(i64, Vec<SqlValue>)> = Vec::with_capacity(4096);
+        let mut buf_bytes = 0usize;
+        let mut active_writer: Option<StreamingSegmentWriter> = None;
 
         while let Some(row) = rows_iter.next().map_err(map_sqlite_err)? {
             let mut vals = Vec::with_capacity(num_user_cols);
@@ -209,27 +215,45 @@ impl ColumnarTable {
                 }
                 compute_pk_rowid(&vals, &pk_indices)
             };
+            buf_bytes = buf_bytes.saturating_add(estimate_sql_row_bytes(&vals));
             buf.push((rid, vals));
-            if buf.len() >= chunk_size {
-                self.flush_rebuild_chunk(
+            if buf.len() >= REBUILD_BATCH_ROWS || buf_bytes >= REBUILD_BATCH_BYTES {
+                self.stream_rebuild_batch(
                     &storage_schema,
                     &column_affinities,
                     &buf,
                     &mut dirty_columns,
+                    &mut active_writer,
                     &mut segments,
+                    target_seg_rows,
                 )?;
                 buf.clear();
+                buf_bytes = 0;
             }
         }
 
         if !buf.is_empty() {
-            self.flush_rebuild_chunk(
+            self.stream_rebuild_batch(
                 &storage_schema,
                 &column_affinities,
                 &buf,
                 &mut dirty_columns,
+                &mut active_writer,
                 &mut segments,
+                target_seg_rows,
             )?;
+            buf.clear();
+        }
+        if let Some(writer) = active_writer.take() {
+            let (meta, seg_path, rowids) = writer.finish()?;
+            segments.push(Arc::new(SegmentEntry::new(
+                meta,
+                seg_path,
+                Arc::new(RoaringTreemap::new()),
+                Some(Arc::new(rowids)),
+                None,
+                Arc::clone(&self.budget),
+            )));
         }
 
         let new_paths: HashSet<PathBuf> = segments.iter().map(|s| s.path.clone()).collect();
@@ -271,30 +295,55 @@ impl ColumnarTable {
                 let _ = std::fs::remove_file(&p);
             }
         }
+        trim_allocator_memory();
         Ok(())
     }
 
-    fn flush_rebuild_chunk(
+    fn target_segment_rows(&self) -> u64 {
+        (self.cfg.flush_max_rows.saturating_mul(4)).clamp(131_072, 262_144) as u64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_rebuild_batch(
         &self,
         storage_schema: &datafusion::arrow::datatypes::SchemaRef,
         column_affinities: &[rustsql_common::ColumnAffinity],
         rows: &[(i64, Vec<SqlValue>)],
         dirty_columns: &mut HashSet<String>,
+        active_writer: &mut Option<StreamingSegmentWriter>,
         segments: &mut Vec<Arc<SegmentEntry>>,
+        target_seg_rows: u64,
     ) -> Result<()> {
-        let (batch, rowids) =
+        let (batch, _batch_rowids) =
             build_storage_batch(storage_schema, column_affinities, rows, dirty_columns)?;
-        let seg_id = self.alloc_seg_id();
-        let meta = write_parquet_segment(&self.dir, seg_id, &batch, &self.cfg.compression)?;
-        let seg_path = self.dir.join(&meta.file_name);
-        segments.push(Arc::new(SegmentEntry::new(
-            meta,
-            seg_path,
-            Arc::new(RoaringTreemap::new()),
-            Some(Arc::new(rowids)),
-            Some(Arc::new(batch)),
-            Arc::clone(&self.budget),
-        )));
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        if active_writer.is_none() {
+            let seg_id = self.alloc_seg_id();
+            *active_writer = Some(StreamingSegmentWriter::try_new(
+                &self.dir,
+                seg_id,
+                Arc::clone(storage_schema),
+                &self.cfg.compression,
+            )?);
+        }
+        let writer = active_writer.as_mut().unwrap();
+        writer.write_batch(&batch)?;
+        let should_roll = writer.row_count() >= target_seg_rows
+            || writer.approx_bytes() >= TARGET_SEGMENT_UNCOMPRESSED_BYTES;
+        if should_roll {
+            let finished = active_writer.take().unwrap();
+            let (meta, seg_path, rowids) = finished.finish()?;
+            segments.push(Arc::new(SegmentEntry::new(
+                meta,
+                seg_path,
+                Arc::new(RoaringTreemap::new()),
+                Some(Arc::new(rowids)),
+                None,
+                Arc::clone(&self.budget),
+            )));
+        }
         Ok(())
     }
 
@@ -338,26 +387,36 @@ impl ColumnarTable {
         let mut newly_written_path: Option<PathBuf> = None;
 
         if !live_batches.is_empty() {
-            let combined = if live_batches.len() == 1 {
-                live_batches.pop().unwrap()
-            } else {
-                datafusion::arrow::compute::concat_batches(&old.storage_schema, &live_batches)
-                    .map_err(|e| RustSqlError::Olap(format!("delta concat error: {e}")))?
-            };
-
-            if combined.num_rows() > 0 {
-                let rowids = extract_rowids_from_batch(&combined)?;
-                let seg_id = self.alloc_seg_id();
-                let meta =
-                    write_parquet_segment(&self.dir, seg_id, &combined, &self.cfg.compression)?;
-                let seg_path = self.dir.join(&meta.file_name);
+            let seg_id = self.alloc_seg_id();
+            let mut writer = StreamingSegmentWriter::try_new(
+                &self.dir,
+                seg_id,
+                Arc::clone(&old.storage_schema),
+                &self.cfg.compression,
+            )?;
+            for b in &live_batches {
+                writer.write_batch(b)?;
+            }
+            if writer.row_count() > 0 {
+                let approx_bytes = writer.approx_bytes();
+                let (meta, seg_path, rowids) = writer.finish()?;
                 newly_written_path = Some(seg_path.clone());
+                // Only keep an immediate RAM cache copy when a single small batch was flushed;
+                // avoid duplicating memory via `concat_batches` for multi-batch or wide flushes.
+                let initial_cache = if live_batches.len() == 1
+                    && meta.row_count <= MAX_CACHED_ROWS
+                    && approx_bytes <= MAX_CACHED_SEGMENT_BYTES
+                {
+                    Some(Arc::new(live_batches.pop().unwrap()))
+                } else {
+                    None
+                };
                 new_segments.push(Arc::new(SegmentEntry::new(
                     meta,
                     seg_path,
                     Arc::new(RoaringTreemap::new()),
                     Some(Arc::new(rowids)),
-                    Some(Arc::new(combined)),
+                    initial_cache,
                     Arc::clone(&self.budget),
                 )));
             }
@@ -392,8 +451,8 @@ impl ColumnarTable {
         Ok(true)
     }
 
-    /// Compact multiple segments and physically reclaim deleted rows without holding `mutate_lock`
-    /// during heavy Parquet I/O.
+    /// Compact fragmented or high-delete segments using bounded O(1)-memory streaming I/O
+    /// without holding `mutate_lock` during disk writes.
     pub fn compact(&self, force: bool) -> Result<bool> {
         let _compact_guard = self.compact_lock.lock();
         let old = self.snapshot.load_full();
@@ -401,59 +460,123 @@ impl ColumnarTable {
             return Ok(false);
         }
 
-        let should_compact = force
-            || old.segments.len() >= self.cfg.compact_min_segments
-            || old.delete_ratio() >= self.cfg.compact_delete_ratio;
-        if !should_compact {
+        let target_seg_rows = self.target_segment_rows();
+        let is_small_seg = |s: &Arc<SegmentEntry>| -> bool {
+            s.meta.row_count < target_seg_rows / 2
+                && s.file_bytes() < TARGET_SMALL_SEGMENT_FILE_BYTES
+        };
+
+        let selected_segments: Vec<Arc<SegmentEntry>> = if force {
+            if old.segments.len() == 1 && old.segments[0].deleted.is_empty() {
+                return Ok(false);
+            }
+            old.segments.clone()
+        } else {
+            let has_empty = old.segments.iter().any(|s| s.live_rows() == 0);
+            let has_high_delete = old
+                .segments
+                .iter()
+                .any(|s| s.delete_ratio() >= self.cfg.compact_delete_ratio)
+                || old.delete_ratio() >= self.cfg.compact_delete_ratio;
+            let small_count = old.segments.iter().filter(|s| is_small_seg(s)).count();
+
+            if !has_empty && !has_high_delete && small_count < self.cfg.compact_min_segments {
+                return Ok(false);
+            }
+
+            if has_high_delete {
+                // Reclaim every segment carrying deletes plus small fragments; leave clean full
+                // large segments untouched to avoid endless full-table write amplification.
+                old.segments
+                    .iter()
+                    .filter(|s| !s.deleted.is_empty() || s.live_rows() == 0 || is_small_seg(s))
+                    .cloned()
+                    .collect()
+            } else {
+                // Only merge small fragments / empty segments; preserve healthy full segments.
+                old.segments
+                    .iter()
+                    .filter(|s| s.live_rows() == 0 || is_small_seg(s))
+                    .cloned()
+                    .collect()
+            }
+        };
+
+        if selected_segments.is_empty() {
             return Ok(false);
         }
-        if !force && old.segments.len() == 1 && old.segments[0].deleted.is_empty() {
+        if selected_segments.len() == 1
+            && selected_segments[0].deleted.is_empty()
+            && selected_segments[0].live_rows() > 0
+        {
             return Ok(false);
         }
 
-        let compacted_old_deletes: HashMap<u64, Arc<RoaringTreemap>> = old
-            .segments
+        let compacted_old_deletes: HashMap<u64, Arc<RoaringTreemap>> = selected_segments
             .iter()
             .map(|s| (s.meta.seg_id, Arc::clone(&s.deleted)))
             .collect();
 
-        let mut all_live = Vec::new();
-        for seg in &old.segments {
-            let batches = seg.read_all_live(&old.storage_schema)?;
-            all_live.extend(batches);
-        }
-
         let mut new_segments: Vec<Arc<SegmentEntry>> = Vec::new();
         let mut written_paths: Vec<PathBuf> = Vec::new();
+        let mut active_writer: Option<StreamingSegmentWriter> = None;
 
-        if !all_live.is_empty() {
-            let combined = if all_live.len() == 1 {
-                all_live.pop().unwrap()
-            } else {
-                datafusion::arrow::compute::concat_batches(&old.storage_schema, &all_live)
-                    .map_err(|e| RustSqlError::Olap(format!("compaction concat error: {e}")))?
-            };
-
-            let target_seg_rows = (self.cfg.flush_max_rows * 8).max(524_288);
-            let mut offset = 0usize;
-            while offset < combined.num_rows() {
-                let len = target_seg_rows.min(combined.num_rows() - offset);
-                let slice = combined.slice(offset, len);
-                let rowids = extract_rowids_from_batch(&slice)?;
-                let seg_id = self.alloc_seg_id();
-                let meta = write_parquet_segment(&self.dir, seg_id, &slice, &self.cfg.compression)?;
-                let seg_path = self.dir.join(&meta.file_name);
-                written_paths.push(seg_path.clone());
-                new_segments.push(Arc::new(SegmentEntry::new(
+        let flush_writer = |writer_opt: &mut Option<StreamingSegmentWriter>,
+                            new_segs: &mut Vec<Arc<SegmentEntry>>,
+                            paths: &mut Vec<PathBuf>|
+         -> Result<()> {
+            if let Some(writer) = writer_opt.take()
+                && writer.row_count() > 0
+            {
+                let (meta, seg_path, rowids) = writer.finish()?;
+                paths.push(seg_path.clone());
+                new_segs.push(Arc::new(SegmentEntry::new(
                     meta,
                     seg_path,
                     Arc::new(RoaringTreemap::new()),
                     Some(Arc::new(rowids)),
-                    Some(Arc::new(slice)),
+                    None,
                     Arc::clone(&self.budget),
                 )));
-                offset += len;
             }
+            Ok(())
+        };
+
+        let stream_res: Result<()> = (|| {
+            for seg in &selected_segments {
+                seg.stream_live_batches(&old.storage_schema, DEFAULT_STREAM_BATCH_ROWS, |batch| {
+                    if batch.num_rows() == 0 {
+                        return Ok(());
+                    }
+                    if active_writer.is_none() {
+                        let seg_id = self.alloc_seg_id();
+                        active_writer = Some(StreamingSegmentWriter::try_new(
+                            &self.dir,
+                            seg_id,
+                            Arc::clone(&old.storage_schema),
+                            &self.cfg.compression,
+                        )?);
+                    }
+                    let writer = active_writer.as_mut().unwrap();
+                    writer.write_batch(&batch)?;
+                    if writer.row_count() >= target_seg_rows
+                        || writer.approx_bytes() >= TARGET_SEGMENT_UNCOMPRESSED_BYTES
+                    {
+                        flush_writer(&mut active_writer, &mut new_segments, &mut written_paths)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            flush_writer(&mut active_writer, &mut new_segments, &mut written_paths)?;
+            Ok(())
+        })();
+
+        if let Err(e) = stream_res {
+            drop(active_writer);
+            for p in written_paths {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
         }
 
         {
@@ -467,14 +590,16 @@ impl ColumnarTable {
             }
 
             let mut concurrent_deletes = RoaringTreemap::new();
-            let mut trailing_segments = Vec::new();
+            let mut preserved_segments = Vec::new();
             for cur_seg in &cur.segments {
                 if let Some(prev_del) = compacted_old_deletes.get(&cur_seg.meta.seg_id) {
                     if cur_seg.deleted.len() > prev_del.len() {
                         concurrent_deletes |= cur_seg.deleted.as_ref() - prev_del.as_ref();
                     }
                 } else {
-                    trailing_segments.push(Arc::clone(cur_seg));
+                    // Includes both healthy full segments skipped by partial compaction and any
+                    // new trailing segments flushed while compaction was running off-lock.
+                    preserved_segments.push(Arc::clone(cur_seg));
                 }
             }
 
@@ -488,7 +613,7 @@ impl ColumnarTable {
                 }
             }
 
-            new_segments.extend(trailing_segments);
+            preserved_segments.extend(new_segments);
 
             let next = TableSnapshot {
                 table_name: cur.table_name.clone(),
@@ -501,7 +626,7 @@ impl ColumnarTable {
                 storage_schema: Arc::clone(&cur.storage_schema),
                 column_affinities: cur.column_affinities.clone(),
                 dirty_columns: cur.dirty_columns.clone(),
-                segments: new_segments,
+                segments: preserved_segments,
                 deltas: cur.deltas.clone(),
                 next_seg_id: self.next_seg_id.load(Ordering::Acquire),
                 committed_seq: cur.committed_seq,
@@ -518,11 +643,26 @@ impl ColumnarTable {
             self.snapshot.store(Arc::new(next));
         }
 
-        for seg in &old.segments {
+        for seg in &selected_segments {
             seg.mark_for_deletion();
         }
+        trim_allocator_memory();
         Ok(true)
     }
+}
+
+#[inline]
+fn estimate_sql_row_bytes(vals: &[SqlValue]) -> usize {
+    let mut sum = 64usize;
+    for v in vals {
+        sum = sum.saturating_add(match v {
+            SqlValue::Null => 8,
+            SqlValue::Integer(_) | SqlValue::Real(_) => 16,
+            SqlValue::Text(s) => 24 + s.len(),
+            SqlValue::Blob(b) => 24 + b.len(),
+        });
+    }
+    sum
 }
 
 pub(super) fn persist_manifest(dir: &Path, snap: &TableSnapshot) -> Result<()> {

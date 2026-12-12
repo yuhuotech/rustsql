@@ -2,6 +2,7 @@ use super::extract_rows;
 use crate::DatabaseManager;
 use rusqlite::Connection;
 use rustsql_common::{Config, EngineHint, EngineKind, QueryParams, SqlValue};
+use std::sync::Arc;
 use tempfile::tempdir;
 
 #[tokio::test]
@@ -537,4 +538,244 @@ async fn olap_fix11_spill_dir_udfs_excess_params_and_cold_count() {
     assert_eq!(rows_cnt, vec![vec![SqlValue::Integer(2)]]);
 
     mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn olap_streaming_scan_concurrent_joins_singleflight_and_streaming_compaction() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.olap.min_rows_for_olap = 1;
+    cfg.olap.worker_threads = 2; // small permit pool (4) so 16 concurrent JOINs strongly stress deadlock freedom
+    cfg.columnar.flush_max_rows = 200;
+    cfg.columnar.flush_interval_ms = 60_000;
+    cfg.columnar.compact_min_segments = 4;
+    cfg.columnar.compact_delete_ratio = 0.20;
+    cfg.columnar.cache_memory_mb = 1; // tight 1 MiB RAM cache budget
+
+    let mgr = Arc::new(DatabaseManager::open(cfg.clone()).unwrap());
+
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE big_customers (id INTEGER PRIMARY KEY, tier TEXT NOT NULL, bio TEXT NOT NULL)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE big_orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL, region TEXT NOT NULL, amount REAL NOT NULL, payload TEXT NOT NULL, raw BLOB NOT NULL)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // Seed customers across 2 flushed segments
+    let tiers = ["bronze", "silver", "gold", "platinum"];
+    for batch in 0..2 {
+        mgr.execute("default", 1, "BEGIN", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+        for i in 1..=150 {
+            let cid = batch * 150 + i;
+            let bio = format!("bio_{cid}_{}", "x".repeat(512));
+            mgr.execute(
+                "default",
+                1,
+                "INSERT INTO big_customers VALUES (?, ?, ?)",
+                QueryParams::Positional(vec![
+                    SqlValue::Integer(cid),
+                    SqlValue::Text(tiers[(cid as usize) % tiers.len()].to_string()),
+                    SqlValue::Text(bio),
+                ]),
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        }
+        mgr.execute("default", 1, "COMMIT", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+        mgr.get_db("default")
+            .unwrap()
+            .columnar
+            .get_table("big_customers")
+            .unwrap()
+            .flush_deltas(true)
+            .unwrap();
+    }
+
+    // Seed orders across 6 flushed segments (~2.4K rows with wide payloads + blobs)
+    let regions = ["APAC", "EU", "US", "LATAM"];
+    for seg_i in 0..6 {
+        mgr.execute("default", 1, "BEGIN", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+        for j in 1..=400 {
+            let oid = seg_i * 400 + j;
+            let payload = format!("p_{oid}_{}", ((oid * 7919) % 99991)).repeat(24);
+            let raw = vec![(oid % 251) as u8; 384];
+            mgr.execute(
+                "default",
+                1,
+                "INSERT INTO big_orders VALUES (?, ?, ?, ?, ?, ?)",
+                QueryParams::Positional(vec![
+                    SqlValue::Integer(oid),
+                    SqlValue::Integer(((oid - 1) % 300) + 1),
+                    SqlValue::Text(regions[(oid as usize) % regions.len()].to_string()),
+                    SqlValue::Real(((oid % 500) + 10) as f64 * 1.25),
+                    SqlValue::Text(payload),
+                    SqlValue::Blob(raw),
+                ]),
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        }
+        mgr.execute("default", 1, "COMMIT", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+        mgr.get_db("default")
+            .unwrap()
+            .columnar
+            .get_table("big_orders")
+            .unwrap()
+            .flush_deltas(true)
+            .unwrap();
+    }
+
+    // Delete 30% of rows in segment 0 and 100% of rows in segment 1 to exercise partial + empty segment compaction
+    mgr.execute(
+        "default",
+        1,
+        "DELETE FROM big_orders WHERE (id <= 150) OR (id BETWEEN 401 AND 800)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // 1. Verify early-stop streaming on SegmentEntry (callback returning false halts after 1st batch)
+    {
+        let tbl = mgr
+            .get_db("default")
+            .unwrap()
+            .columnar
+            .get_table("big_orders")
+            .unwrap();
+        let snap = tbl.snapshot();
+        let seg = &snap.segments[0];
+        let mut emitted_batches = 0usize;
+        seg.stream_projected(&snap.olap_schema, &[0, 2], 1024, |_b| {
+            emitted_batches += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(emitted_batches, 1, "stream_projected must stop immediately when callback returns false");
+    }
+
+    // 2. Verify 16 concurrent multi-table JOINs exceed scan_permits without deadlock and match SQLite
+    let join_sql = "SELECT c.tier, o.region, COUNT(*) AS cnt, ROUND(SUM(o.amount), 2) AS total \
+                    FROM big_orders o INNER JOIN big_customers c ON o.cid = c.id \
+                    GROUP BY c.tier, o.region ORDER BY c.tier, o.region";
+    let (_, expected_join) = extract_rows(
+        mgr.execute("default", 2, join_sql, QueryParams::None, EngineHint::Sqlite)
+            .await
+            .unwrap(),
+    );
+    assert!(!expected_join.is_empty());
+
+    let join_tasks = (0..16).map(|idx| {
+        let m = Arc::clone(&mgr);
+        async move {
+            let (eng, rows) = extract_rows(
+                m.execute(
+                    "default",
+                    100 + idx as u64,
+                    join_sql,
+                    QueryParams::None,
+                    EngineHint::Olap,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(eng, EngineKind::Olap);
+            rows
+        }
+    });
+    let all_results = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        futures::future::join_all(join_tasks),
+    )
+    .await
+    .expect("16 concurrent OLAP JOINs must not deadlock on scan permits");
+    for res in all_results {
+        assert_eq!(res, expected_join);
+    }
+
+    // Cache usage must strictly obey configured 1 MiB budget
+    let cache_used = mgr.get_db("default").unwrap().columnar.cache_used_bytes();
+    assert!(
+        cache_used <= 1024 * 1024,
+        "columnar cache exceeded configured 1 MiB budget: {cache_used}"
+    );
+
+    // 3. Streaming partial compaction (`compact(false)`) + full `OPTIMIZE TABLE`
+    let compacted = mgr
+        .get_db("default")
+        .unwrap()
+        .columnar
+        .get_table("big_orders")
+        .unwrap()
+        .compact(false)
+        .unwrap();
+    assert!(compacted, "high-delete & fragmented segments must trigger streaming compaction");
+
+    let (eng_after_c, olap_after_c) = extract_rows(
+        mgr.execute("default", 3, join_sql, QueryParams::None, EngineHint::Olap)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(eng_after_c, EngineKind::Olap);
+    assert_eq!(olap_after_c, expected_join, "streaming compaction must preserve exact rows");
+
+    mgr.execute(
+        "default",
+        1,
+        "OPTIMIZE TABLE big_orders",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "OPTIMIZE TABLE big_customers",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // 4. Cold restart recovery from manifest.json written by StreamingSegmentWriter
+    mgr.shutdown().await;
+    drop(mgr);
+
+    let mgr2 = DatabaseManager::open(cfg).unwrap();
+    let (eng_reopen, olap_reopen) = extract_rows(
+        mgr2.execute("default", 1, join_sql, QueryParams::None, EngineHint::Olap)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(eng_reopen, EngineKind::Olap);
+    assert_eq!(
+        olap_reopen, expected_join,
+        "cold restart after streaming compaction must match SQLite exactly"
+    );
+    mgr2.shutdown().await;
 }
