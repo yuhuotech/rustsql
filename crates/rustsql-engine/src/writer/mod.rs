@@ -78,9 +78,8 @@ pub(super) enum WriterCmd {
         item: DeterministicSqlItem,
         reply: oneshot::Sender<Result<QueryResult>>,
     },
-    Optimize {
-        table: Option<String>,
-        reply: oneshot::Sender<Result<()>>,
+    FlushFence {
+        reply: oneshot::Sender<()>,
     },
 }
 
@@ -198,18 +197,17 @@ impl WriterHandle {
             .map_err(|_| RustSqlError::Internal("writer dropped reply".to_string()))?
     }
 
-    pub async fn optimize(&self, table: Option<String>) -> Result<()> {
+    /// Microsecond write-queue barrier ensuring all previously queued writes have committed and
+    /// been applied to the columnar delta buffer without stalling the writer thread on heavy I/O.
+    pub async fn flush_fence(&self) -> Result<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send_async(WriterCmd::Optimize {
-                table,
-                reply: reply_tx,
-            })
+            .send_async(WriterCmd::FlushFence { reply: reply_tx })
             .await
             .map_err(|_| RustSqlError::Internal("writer channel closed".to_string()))?;
         reply_rx
             .await
-            .map_err(|_| RustSqlError::Internal("writer dropped reply".to_string()))?
+            .map_err(|_| RustSqlError::Internal("writer dropped fence reply".to_string()))
     }
 
     /// Execute a single statement (e.g., inside a cluster Leader preview transaction)

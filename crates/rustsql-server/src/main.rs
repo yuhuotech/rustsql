@@ -46,8 +46,35 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() {
+/// Configure Linux glibc malloc before spawning worker threads to prevent multi-thread arena
+/// proliferation and return >=128 KiB transient Arrow/Parquet buffers directly to the kernel.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_allocator(cpus: usize) {
+    unsafe extern "C" {
+        fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+    const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+    const M_ARENA_MAX: std::ffi::c_int = -8;
+
+    let max_arenas = cpus.clamp(4, 16) as std::ffi::c_int;
+    // SAFETY: `mallopt` is called on the main thread before any worker threads start.
+    unsafe {
+        let _ = mallopt(M_ARENA_MAX, max_arenas);
+        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        let _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn configure_allocator(_cpus: usize) {}
+
+fn main() {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    configure_allocator(cpus);
+
     let cli = Cli::parse();
 
     if let Some(Commands::HashPassword { password, stdin }) = cli.command {
@@ -71,6 +98,22 @@ async fn main() {
         println!("{}", hash_password(&raw));
         return;
     }
+
+    // Bound Tokio's blocking pool (default 512) to prevent thread explosion and per-thread
+    // allocator fragmentation under sustained concurrent SQLite/OLAP load.
+    let max_blocking = cpus.saturating_mul(5).clamp(24, 64);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(cpus)
+        .max_blocking_threads(max_blocking)
+        .thread_keep_alive(std::time::Duration::from_secs(30))
+        .build()
+        .expect("failed to build Tokio runtime");
+
+    rt.block_on(async_main(cli));
+}
+
+async fn async_main(cli: Cli) {
 
     tracing_subscriber::fmt()
         .with_env_filter(

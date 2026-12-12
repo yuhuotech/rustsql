@@ -779,3 +779,132 @@ async fn olap_streaming_scan_concurrent_joins_singleflight_and_streaming_compact
     );
     mgr2.shutdown().await;
 }
+
+#[tokio::test]
+async fn optimize_table_runs_off_writer_thread_without_blocking_writes() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.olap.min_rows_for_olap = 1;
+    cfg.columnar.flush_max_rows = 200;
+    cfg.columnar.flush_interval_ms = 60_000;
+    cfg.columnar.compact_min_segments = 100;
+    cfg.columnar.cache_memory_mb = 4;
+
+    let mgr = Arc::new(DatabaseManager::open(cfg).unwrap());
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE heavy_tbl (id INTEGER PRIMARY KEY, val INTEGER NOT NULL, pad TEXT NOT NULL)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE other_tbl (id INTEGER PRIMARY KEY, cnt INTEGER NOT NULL)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // Create 6 segments in heavy_tbl so OPTIMIZE TABLE does real streaming Parquet compaction
+    for s in 0..6 {
+        mgr.execute("default", 1, "BEGIN", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+        for j in 1..=300 {
+            let id = s * 300 + j;
+            mgr.execute(
+                "default",
+                1,
+                "INSERT INTO heavy_tbl VALUES (?, ?, ?)",
+                QueryParams::Positional(vec![
+                    SqlValue::Integer(id),
+                    SqlValue::Integer(id * 2),
+                    SqlValue::Text(format!("row_{id}_{}", "z".repeat(512))),
+                ]),
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        }
+        mgr.execute("default", 1, "COMMIT", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+        mgr.get_db("default")
+            .unwrap()
+            .columnar
+            .get_table("heavy_tbl")
+            .unwrap()
+            .flush_deltas(true)
+            .unwrap();
+    }
+
+    // Run OPTIMIZE TABLE concurrently with writes to both `other_tbl` and `heavy_tbl`
+    let m_opt = Arc::clone(&mgr);
+    let opt_task = tokio::spawn(async move {
+        m_opt
+            .execute(
+                "default",
+                10,
+                "OPTIMIZE TABLE heavy_tbl",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+    });
+
+    let m_w = Arc::clone(&mgr);
+    let write_task = tokio::spawn(async move {
+        for i in 1..=120 {
+            m_w.execute(
+                "default",
+                20,
+                "INSERT INTO other_tbl VALUES (?, ?)",
+                QueryParams::Positional(vec![SqlValue::Integer(i), SqlValue::Integer(i * 10)]),
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+            if i % 4 == 0 {
+                m_w.execute(
+                    "default",
+                    20,
+                    "DELETE FROM heavy_tbl WHERE id = ?",
+                    QueryParams::Positional(vec![SqlValue::Integer(i)]),
+                    EngineHint::Auto,
+                )
+                .await
+                .unwrap();
+            }
+        }
+    });
+
+    opt_task.await.unwrap();
+    write_task.await.unwrap();
+
+    // Verify exact OLAP vs SQLite parity on both tables after concurrent optimize + writes/deletes
+    for sql in [
+        "SELECT COUNT(*), SUM(val) FROM heavy_tbl",
+        "SELECT COUNT(*), SUM(cnt) FROM other_tbl",
+    ] {
+        let (eng, olap_rows) = extract_rows(
+            mgr.execute("default", 30, sql, QueryParams::None, EngineHint::Olap)
+                .await
+                .unwrap(),
+        );
+        let (_, sql_rows) = extract_rows(
+            mgr.execute("default", 30, sql, QueryParams::None, EngineHint::Sqlite)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(eng, EngineKind::Olap);
+        assert_eq!(olap_rows, sql_rows, "parity mismatch for {sql}");
+    }
+    mgr.shutdown().await;
+}

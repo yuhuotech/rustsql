@@ -316,11 +316,8 @@ impl<'a> WriterRuntime<'a> {
         };
 
         match first_cmd {
-            WriterCmd::Optimize { table, reply } => {
-                if !reply.is_closed() {
-                    let res = self.sink.on_optimize_table(self.conn, table.as_deref());
-                    let _ = reply.send(res);
-                }
+            WriterCmd::FlushFence { reply } => {
+                let _ = reply.send(());
             }
             WriterCmd::ExecDeterministic {
                 session_id,
