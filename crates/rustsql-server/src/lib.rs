@@ -1,3 +1,4 @@
+pub mod logging;
 pub mod native;
 pub mod tls;
 

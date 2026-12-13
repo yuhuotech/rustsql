@@ -6,6 +6,15 @@ max_connections = 2000
 slow_query_ms = 200
 default_database = "default"
 
+# Three-channel structured logging (`rustsql.log`, `slow.log`, `error.log`).
+# Leave `dir = ""` to log only to stdout (container/systemd journald friendly).
+[logging]
+dir = ""                             # e.g. "/var/log/rustsql" or "/data/rustsql/logs"
+level = "info"                       # trace | debug | info | warn | error (overridden by RUST_LOG)
+stdout = true                        # mirror logs to stdout when `dir` is set
+retention_days = 14                  # rotated daily archives older than N days are pruned (0 = keep all)
+max_sql_len = 4096                   # max SQL bytes recorded per slow/error log entry
+
 [tls]
 enabled = false
 cert_path = ""

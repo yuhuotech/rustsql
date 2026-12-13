@@ -1,7 +1,8 @@
 use rand::RngCore;
 use rustsql_common::auth::{verify_native_auth, verify_native_auth_dummy};
 use rustsql_common::{
-    EngineHint, QueryParams, QueryResult, Result, RustSqlError, SqlValue, UserConfig,
+    EngineHint, QUERY_ERROR_LOG_TARGET, QueryParams, QueryResult, Result, RustSqlError,
+    SLOW_QUERY_LOG_TARGET, SqlValue, UserConfig, truncate_sql_for_log,
 };
 use rustsql_engine::{DatabaseManager, QueryBackend, StandaloneBackend};
 use rustsql_engine::manager::sanitize_db_name;
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::watch;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 const ROW_CHUNK_SIZE: usize = 4096;
 const ROW_CHUNK_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -42,6 +43,7 @@ struct NativeSession {
     session_id: u64,
     allow_zstd: bool,
     slow_us: u64,
+    max_sql_len: usize,
     prepared: HashMap<u32, String>,
     prepared_total_bytes: usize,
     next_stmt_id: u32,
@@ -98,6 +100,7 @@ pub async fn handle_native_connection_with_backend<S: AsyncRead + AsyncWrite + U
     };
 
     let slow_us = mgr.config().server.slow_query_ms.saturating_mul(1000);
+    let max_sql_len = mgr.config().logging.max_sql_len;
     let mut session = NativeSession {
         backend,
         user,
@@ -105,6 +108,7 @@ pub async fn handle_native_connection_with_backend<S: AsyncRead + AsyncWrite + U
         session_id,
         allow_zstd,
         slow_us,
+        max_sql_len,
         prepared: HashMap::new(),
         prepared_total_bytes: 0,
         next_stmt_id: 1,
@@ -575,7 +579,10 @@ impl NativeSession {
                 )
                 .await
             }
-            Err(e) => send_error(stream, &e, self.allow_zstd).await,
+            Err(e) => {
+                self.log_query_error(&sql, &e);
+                send_error(stream, &e, self.allow_zstd).await
+            }
         }
     }
 
@@ -613,46 +620,38 @@ impl NativeSession {
         match classify_sql_access(sql) {
             SqlAccess::ReadOnly => {}
             SqlAccess::Forbidden(reason) => {
-                return send_error(stream, &RustSqlError::Permission(reason), self.allow_zstd)
-                    .await;
+                let err = RustSqlError::Permission(reason);
+                self.log_query_error(sql, &err);
+                return send_error(stream, &err, self.allow_zstd).await;
             }
             SqlAccess::Write => {
                 if !self.user.role.can_write() {
-                    return send_error(
-                        stream,
-                        &RustSqlError::Permission(format!(
-                            "user '{}' is read-only",
-                            self.user.username
-                        )),
-                        self.allow_zstd,
-                    )
-                    .await;
+                    let err = RustSqlError::Permission(format!(
+                        "user '{}' is read-only",
+                        self.user.username
+                    ));
+                    self.log_query_error(sql, &err);
+                    return send_error(stream, &err, self.allow_zstd).await;
                 }
             }
             SqlAccess::AdminDb { target } => {
                 if !self.user.role.is_admin() || !self.user.can_access_db(&target) {
-                    return send_error(
-                        stream,
-                        &RustSqlError::Permission(format!(
-                            "user '{}' requires admin privilege for database '{target}'",
-                            self.user.username
-                        )),
-                        self.allow_zstd,
-                    )
-                    .await;
+                    let err = RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for database '{target}'",
+                        self.user.username
+                    ));
+                    self.log_query_error(sql, &err);
+                    return send_error(stream, &err, self.allow_zstd).await;
                 }
             }
             SqlAccess::AdminCluster => {
                 if !self.user.role.is_admin() {
-                    return send_error(
-                        stream,
-                        &RustSqlError::Permission(format!(
-                            "user '{}' requires admin privilege for cluster operations",
-                            self.user.username
-                        )),
-                        self.allow_zstd,
-                    )
-                    .await;
+                    let err = RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for cluster operations",
+                        self.user.username
+                    ));
+                    self.log_query_error(sql, &err);
+                    return send_error(stream, &err, self.allow_zstd).await;
                 }
             }
         }
@@ -673,19 +672,43 @@ impl NativeSession {
                             .is_some_and(|db| self.user.can_access_db(db))
                     });
                 }
-                if self.slow_us > 0 && res.elapsed_us() >= self.slow_us {
+                let elapsed_us = res.elapsed_us();
+                if self.slow_us > 0 && elapsed_us >= self.slow_us {
                     warn!(
+                        target: SLOW_QUERY_LOG_TARGET,
+                        protocol = "native",
                         session_id = self.session_id,
+                        user = %self.user.username,
                         db = %self.current_db,
                         engine = res.engine().as_str(),
-                        elapsed_ms = res.elapsed_us() / 1000,
-                        "slow query: {sql}"
+                        elapsed_ms = elapsed_us / 1000,
+                        elapsed_us,
+                        sql = %truncate_sql_for_log(sql, self.max_sql_len),
+                        "slow query"
                     );
                 }
                 send_query_result(stream, res, self.allow_zstd).await
             }
-            Err(e) => send_error(stream, &e, self.allow_zstd).await,
+            Err(e) => {
+                self.log_query_error(sql, &e);
+                send_error(stream, &e, self.allow_zstd).await
+            }
         }
+    }
+
+    fn log_query_error(&self, sql: &str, err: &RustSqlError) {
+        error!(
+            target: QUERY_ERROR_LOG_TARGET,
+            source = "query",
+            protocol = "native",
+            session_id = self.session_id,
+            user = %self.user.username,
+            db = %self.current_db,
+            code = err.error_code(),
+            sql = %truncate_sql_for_log(sql, self.max_sql_len),
+            error = %err,
+            "query error"
+        );
     }
 }
 

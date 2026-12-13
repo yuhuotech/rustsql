@@ -1302,6 +1302,45 @@ async fn mysql8_caching_sha2_ddl_dml_upsert_udfs_and_binary_protocol_suite() {
         .await;
     assert_eq!(sel_for_upd, vec![vec![Some("AliasName".to_string())]]);
 
+    // Verify standard MySQL error codes (1062, 1146, 1054, 1064, 1048) & `RustSQL error` branding
+    match cli
+        .query_all("INSERT INTO `members` (`email`, `name`) VALUES ('o@b.com', 'Dup')")
+        .await
+        .pop()
+        .unwrap()
+    {
+        QueryResp::Err { code, msg } => {
+            assert_eq!(code, 1062, "expected ER_DUP_ENTRY 1062, got {code}: {msg}");
+            assert!(msg.starts_with("RustSQL error"), "expected RustSQL branding: {msg}");
+            assert!(!msg.contains("SQLite error"));
+        }
+        other => panic!("expected duplicate key error, got {other:?}"),
+    }
+    match cli.query_all("SELECT * FROM `totally_missing_tbl`").await.pop().unwrap() {
+        QueryResp::Err { code, msg } => {
+            assert_eq!(code, 1146, "expected ER_NO_SUCH_TABLE 1146, got {code}: {msg}");
+            assert!(msg.starts_with("RustSQL error"));
+        }
+        other => panic!("expected missing table error, got {other:?}"),
+    }
+    match cli.query_all("SELECT `no_such_col` FROM `members`").await.pop().unwrap() {
+        QueryResp::Err { code, .. } => assert_eq!(code, 1054),
+        other => panic!("expected bad column error, got {other:?}"),
+    }
+    match cli.query_all("SELECT FROM WHERE").await.pop().unwrap() {
+        QueryResp::Err { code, .. } => assert_eq!(code, 1064),
+        other => panic!("expected syntax error, got {other:?}"),
+    }
+    match cli
+        .query_all("INSERT INTO `members` (`email`, `name`) VALUES (NULL, 'NoMail')")
+        .await
+        .pop()
+        .unwrap()
+    {
+        QueryResp::Err { code, .. } => assert_eq!(code, 1048),
+        other => panic!("expected NOT NULL error, got {other:?}"),
+    }
+
     // Session error & boundary paths: unsupported command, COM_INIT_DB errors,
     // COM_STMT_PREPARE rejecting multi-DDL/NoOpAlterTable, unknown stmt_id reset/execute,
     // read-only user denied on ALTER TABLE ENGINE=InnoDB.

@@ -13,11 +13,12 @@ use crate::packet::{
     COM_SET_OPTION, COM_STATISTICS, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE,
     COM_STMT_RESET, COM_STMT_SEND_LONG_DATA, PacketStream, SERVER_MORE_RESULTS_EXISTS,
     build_column_def41, build_column_def41_with_type, build_eof_packet, build_err_packet,
-    build_ok_packet, put_lenenc_int, put_lenenc_str,
+    build_ok_packet, mysql_error_for_rustsql, put_lenenc_int, put_lenenc_str,
 };
 use bytes::{BufMut, BytesMut};
 use rustsql_common::{
-    ColumnMeta, EngineHint, QueryParams, QueryResult, Result, RustSqlError, UserConfig,
+    ColumnMeta, EngineHint, QUERY_ERROR_LOG_TARGET, QueryParams, QueryResult, Result, RustSqlError,
+    SLOW_QUERY_LOG_TARGET, UserConfig, truncate_sql_for_log,
 };
 use rustsql_engine::QueryBackend;
 use rustsql_engine::manager::sanitize_db_name;
@@ -27,7 +28,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 const MAX_PREPARED_STMTS: usize = 1024;
 const MAX_PREPARED_SQL_LEN: usize = 1024 * 1024;
@@ -327,8 +328,9 @@ impl MysqlSession {
                                 .await?;
                         }
                         Err(e) => {
-                            warn!(session_id = self.session_id, "mysql query error: {e}");
-                            ps.write_packet(&build_err_packet(1105, b"HY000", &e.to_string()))
+                            let (code, state) = mysql_error_for_rustsql(&e);
+                            self.log_query_error(code, stmt, &e);
+                            ps.write_packet(&build_err_packet(code, state, &e.to_string()))
                                 .await?;
                             break;
                         }
@@ -349,8 +351,9 @@ impl MysqlSession {
                 send_text_result(ps, &self.current_db, res, self.deprecate_eof, st).await?;
             }
             Err(e) => {
-                warn!(session_id = self.session_id, "mysql query error: {e}");
-                ps.write_packet(&build_err_packet(1105, b"HY000", &e.to_string()))
+                let (code, state) = mysql_error_for_rustsql(&e);
+                self.log_query_error(code, &sql, &e);
+                ps.write_packet(&build_err_packet(code, state, &e.to_string()))
                     .await?;
             }
         }
@@ -487,7 +490,9 @@ impl MysqlSession {
                 }
             }
             Err(e) => {
-                ps.write_packet(&build_err_packet(1064, b"42000", &e.to_string()))
+                let (code, state) = mysql_error_for_rustsql(&e);
+                self.log_query_error(code, &sql, &e);
+                ps.write_packet(&build_err_packet(code, state, &e.to_string()))
                     .await?;
             }
         }
@@ -575,7 +580,9 @@ impl MysqlSession {
                             .await?;
                     }
                     Err(e) => {
-                        ps.write_packet(&build_err_packet(1105, b"HY000", &e.to_string()))
+                        let (code, state) = mysql_error_for_rustsql(&e);
+                        self.log_query_error(code, &sql, &e);
+                        ps.write_packet(&build_err_packet(code, state, &e.to_string()))
                             .await?;
                     }
                 }
@@ -819,15 +826,22 @@ impl MysqlSession {
                                 self.metrics.last_found_rows = rows.len() as u64;
                             }
                         }
-                        let slow_ms = self.backend.local_manager().config().server.slow_query_ms;
+                        let cfg = self.backend.local_manager().config();
+                        let slow_ms = cfg.server.slow_query_ms;
                         let elapsed_us = start.elapsed().as_micros() as u64;
                         if slow_ms > 0 && elapsed_us >= slow_ms.saturating_mul(1000) {
+                            let max_sql_len = cfg.logging.max_sql_len;
                             warn!(
+                                target: SLOW_QUERY_LOG_TARGET,
+                                protocol = "mysql",
                                 session_id = self.session_id,
+                                user = %self.user.username,
                                 db = %target_db,
+                                engine = res.engine().as_str(),
+                                elapsed_ms = elapsed_us / 1000,
                                 elapsed_us,
-                                "slow mysql query: {}",
-                                statements[0]
+                                sql = %truncate_sql_for_log(&statements[0], max_sql_len),
+                                "slow query"
                             );
                         }
                         Ok(res)
@@ -835,6 +849,22 @@ impl MysqlSession {
                 }
             }
         }
+    }
+
+    fn log_query_error(&self, code: u16, sql: &str, err: &RustSqlError) {
+        let max_sql_len = self.backend.local_manager().config().logging.max_sql_len;
+        error!(
+            target: QUERY_ERROR_LOG_TARGET,
+            source = "query",
+            protocol = "mysql",
+            session_id = self.session_id,
+            user = %self.user.username,
+            db = %self.current_db,
+            code,
+            sql = %truncate_sql_for_log(sql, max_sql_len),
+            error = %err,
+            "query error"
+        );
     }
 }
 

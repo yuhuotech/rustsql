@@ -239,6 +239,62 @@ pub fn build_err_packet(error_code: u16, sql_state: &[u8; 5], message: &str) -> 
     buf.to_vec()
 }
 
+/// Map a `RustSqlError` to a standard MySQL 8.0 `(error_code, SQLSTATE)` pair so ORMs and drivers
+/// (JDBC, GORM, SQLAlchemy, pymysql, mysql2) can handle duplicate keys, missing tables, syntax
+/// errors, permission errors, and lock timeouts idiomatically.
+pub fn mysql_error_for_rustsql(err: &RustSqlError) -> (u16, &'static [u8; 5]) {
+    match err {
+        RustSqlError::Auth(_) => (1045, b"28000"),
+        RustSqlError::Permission(_) => (1142, b"42000"),
+        RustSqlError::DatabaseNotFound(_) => (1049, b"42000"),
+        RustSqlError::Timeout(_) => (1205, b"HY000"),
+        RustSqlError::Sqlite { code, message } => {
+            let lower = message.to_ascii_lowercase();
+            // Extended SQLite constraint codes: UNIQUE (2067), PRIMARYKEY (1555)
+            if *code == 2067
+                || *code == 1555
+                || lower.contains("unique constraint failed")
+                || lower.contains("primary key constraint failed")
+            {
+                (1062, b"23000")
+            // NOTNULL (1299)
+            } else if *code == 1299 || lower.contains("not null constraint failed") {
+                (1048, b"23000")
+            // FOREIGNKEY (787)
+            } else if *code == 787 || lower.contains("foreign key constraint failed") {
+                (1452, b"23000")
+            // CHECK (275)
+            } else if *code == 275 || lower.contains("check constraint failed") {
+                (3819, b"HY000")
+            } else if lower.contains("no such table") || lower.contains("no such view") {
+                (1146, b"42S02")
+            } else if lower.contains("no such column") || lower.contains("has no column named") {
+                (1054, b"42S22")
+            } else if lower.contains("duplicate column name") {
+                (1060, b"42S21")
+            } else if lower.contains("already exists") {
+                (1050, b"42S01")
+            } else if lower.contains("syntax error")
+                || lower.contains("incomplete input")
+                || lower.contains("unrecognized token")
+            {
+                (1064, b"42000")
+            } else if lower.contains("no such function") {
+                (1305, b"42000")
+            } else if *code == 5
+                || *code == 6
+                || lower.contains("database is locked")
+                || lower.contains("database table is locked")
+            {
+                (1205, b"HY000")
+            } else {
+                (1105, b"HY000")
+            }
+        }
+        _ => (1105, b"HY000"),
+    }
+}
+
 pub fn mysql_type_for_column(col: &ColumnMeta) -> u8 {
     match col.affinity {
         ColumnAffinity::Integer => MYSQL_TYPE_LONGLONG,
@@ -431,4 +487,169 @@ pub fn parse_handshake_response41(data: &[u8]) -> Result<HandshakeResponse> {
         database,
         auth_plugin,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mysql_error_mapping_covers_standard_codes_and_sqlstates() {
+        let cases = [
+            (
+                RustSqlError::Sqlite {
+                    code: 2067,
+                    message: "UNIQUE constraint failed: users.email".into(),
+                },
+                (1062, b"23000"),
+            ),
+            (
+                RustSqlError::Sqlite {
+                    code: 1299,
+                    message: "NOT NULL constraint failed: users.name".into(),
+                },
+                (1048, b"23000"),
+            ),
+            (
+                RustSqlError::Sqlite {
+                    code: 787,
+                    message: "FOREIGN KEY constraint failed".into(),
+                },
+                (1452, b"23000"),
+            ),
+            (
+                RustSqlError::Sqlite {
+                    code: 275,
+                    message: "CHECK constraint failed: age > 0".into(),
+                },
+                (3819, b"HY000"),
+            ),
+            (
+                RustSqlError::Sqlite {
+                    code: 1,
+                    message: "no such table: missing".into(),
+                },
+                (1146, b"42S02"),
+            ),
+            (
+                RustSqlError::Sqlite {
+                    code: 1,
+                    message: "no such column: nope".into(),
+                },
+                (1054, b"42S22"),
+            ),
+            (
+                RustSqlError::Sqlite {
+                    code: 1,
+                    message: "duplicate column name: c".into(),
+                },
+                (1060, b"42S21"),
+            ),
+            (
+                RustSqlError::Sqlite {
+                    code: 1,
+                    message: "table users already exists".into(),
+                },
+                (1050, b"42S01"),
+            ),
+            (
+                RustSqlError::Sqlite {
+                    code: 1,
+                    message: "near \"FROM\": syntax error".into(),
+                },
+                (1064, b"42000"),
+            ),
+            (
+                RustSqlError::Sqlite {
+                    code: 1,
+                    message: "no such function: FOO".into(),
+                },
+                (1305, b"42000"),
+            ),
+            (
+                RustSqlError::Sqlite {
+                    code: 5,
+                    message: "database is locked".into(),
+                },
+                (1205, b"HY000"),
+            ),
+            (RustSqlError::Auth("bad".into()), (1045, b"28000")),
+            (RustSqlError::Permission("ro".into()), (1142, b"42000")),
+            (RustSqlError::DatabaseNotFound("x".into()), (1049, b"42000")),
+            (RustSqlError::Timeout("slow".into()), (1205, b"HY000")),
+            (RustSqlError::Internal("boom".into()), (1105, b"HY000")),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(mysql_error_for_rustsql(&err), expected, "for {err:?}");
+        }
+    }
+
+    #[test]
+    fn lenenc_int_handshake_and_eof_encoding_boundaries() {
+        // Roundtrip all 4 lenenc_int width tiers (1, 2, 3, 8 bytes)
+        let mut buf = BytesMut::new();
+        for &v in &[0u64, 250, 251, 65_535, 65_536, 16_777_215, 16_777_216, u64::MAX] {
+            put_lenenc_int(&mut buf, v);
+        }
+        let mut pos = 0usize;
+        for &expected in &[0u64, 250, 251, 65_535, 65_536, 16_777_215, 16_777_216, u64::MAX] {
+            assert_eq!(read_lenenc_int(&buf, &mut pos).unwrap(), expected);
+        }
+        // EOF, truncated 2/3/8-byte, and invalid prefix 0xfb
+        assert!(read_lenenc_int(&[], &mut 0).is_err());
+        assert!(read_lenenc_int(&[0xfc, 0x01], &mut 0).is_err());
+        assert!(read_lenenc_int(&[0xfd, 0x01, 0x02], &mut 0).is_err());
+        assert!(read_lenenc_int(&[0xfe, 1, 2, 3, 4], &mut 0).is_err());
+        assert!(read_lenenc_int(&[0xfb], &mut 0).is_err());
+
+        // Handshake v10 TLS flag & deprecate_eof EOF packet
+        let hs_tls = build_handshake_v10(1, &[0x11; 20], true);
+        assert_eq!(hs_tls[0], 10);
+        let eof_dep = build_eof_packet(SERVER_STATUS_AUTOCOMMIT, 0, true);
+        assert_eq!(eof_dep[0], 0xfe);
+        assert_eq!(eof_dep.len(), 7);
+
+        // Parse HandshakeResponse41: too short, lenenc auth data, legacy NUL auth, and truncations
+        assert!(parse_handshake_response41(&[0u8; 10]).is_err());
+
+        let mut lenenc_pkt = Vec::new();
+        let caps = CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA | CLIENT_CONNECT_WITH_DB | CLIENT_PLUGIN_AUTH;
+        lenenc_pkt.extend_from_slice(&caps.to_le_bytes());
+        lenenc_pkt.extend_from_slice(&[0u8; 28]);
+        lenenc_pkt.extend_from_slice(b"u1\0");
+        lenenc_pkt.push(3);
+        lenenc_pkt.extend_from_slice(b"abc");
+        lenenc_pkt.extend_from_slice(b"db1\0");
+        lenenc_pkt.extend_from_slice(b"caching_sha2_password\0");
+        let parsed = parse_handshake_response41(&lenenc_pkt).unwrap();
+        assert_eq!(parsed.username, "u1");
+        assert_eq!(parsed.auth_response, b"abc");
+        assert_eq!(parsed.database.as_deref(), Some("db1"));
+        assert_eq!(parsed.auth_plugin.as_deref(), Some("caching_sha2_password"));
+
+        // Truncated lenenc auth_response & truncated secure-connection auth_response
+        let mut trunc_lenenc = Vec::new();
+        trunc_lenenc.extend_from_slice(&CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA.to_le_bytes());
+        trunc_lenenc.extend_from_slice(&[0u8; 28]);
+        trunc_lenenc.extend_from_slice(b"u\0\x0a12");
+        assert!(parse_handshake_response41(&trunc_lenenc).is_err());
+
+        let mut trunc_sec = Vec::new();
+        trunc_sec.extend_from_slice(&CLIENT_SECURE_CONNECTION.to_le_bytes());
+        trunc_sec.extend_from_slice(&[0u8; 28]);
+        trunc_sec.extend_from_slice(b"u\0");
+        assert!(parse_handshake_response41(&trunc_sec).is_err());
+        trunc_sec.extend_from_slice(b"\x0a12");
+        assert!(parse_handshake_response41(&trunc_sec).is_err());
+
+        // Legacy NUL-terminated password without SECURE_CONNECTION
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        legacy.extend_from_slice(&[0u8; 28]);
+        legacy.extend_from_slice(b"u\0pw\0");
+        let parsed_leg = parse_handshake_response41(&legacy).unwrap();
+        assert_eq!(parsed_leg.auth_response, b"pw");
+        assert!(parsed_leg.database.is_none());
+        assert!(parsed_leg.auth_plugin.is_none());
+    }
 }

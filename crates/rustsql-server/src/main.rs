@@ -114,29 +114,31 @@ fn main() {
 }
 
 async fn async_main(cli: Cli) {
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
+    let mut used_default_cfg = false;
     let mut cfg = match &cli.config {
         Some(path) => match Config::from_file(path) {
             Ok(c) => c,
             Err(e) => {
-                error!("failed to load config {}: {e}", path.display());
+                eprintln!("Error: failed to load config {}: {e}", path.display());
                 std::process::exit(1);
             }
         },
         None => {
-            warn!(
-                "No --config specified: starting with default development credentials (root/root) bound to 127.0.0.1. Provide a rustsql.toml with hashed passwords before exposing to a network."
-            );
+            used_default_cfg = true;
             Config::default()
         }
     };
+
+    if let Err(e) = rustsql_server::logging::init_logging(&cfg.logging) {
+        eprintln!("Error: failed to initialize logging: {e}");
+        std::process::exit(1);
+    }
+
+    if used_default_cfg {
+        warn!(
+            "No --config specified: starting with default development credentials (root/root) bound to 127.0.0.1. Provide a rustsql.toml with hashed passwords before exposing to a network."
+        );
+    }
 
     if let Some(d) = cli.data_dir {
         cfg.server.data_dir = d;

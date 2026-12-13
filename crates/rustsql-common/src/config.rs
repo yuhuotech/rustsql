@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct Config {
     pub server: ServerConfig,
+    pub logging: LoggingConfig,
     pub tls: TlsConfig,
     pub sqlite: SqliteConfig,
     pub columnar: ColumnarConfig,
@@ -19,6 +20,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server: ServerConfig::default(),
+            logging: LoggingConfig::default(),
             tls: TlsConfig::default(),
             sqlite: SqliteConfig::default(),
             columnar: ColumnarConfig::default(),
@@ -150,6 +152,7 @@ impl Config {
             }
             crate::auth::validate_password_hash(&u.password_hash)?;
         }
+        self.logging.validate()?;
         self.cdc.validate()?;
         self.cluster.validate()?;
         Ok(())
@@ -197,6 +200,53 @@ impl Default for ServerConfig {
             slow_query_ms: 200,
             default_database: "default".to_string(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    /// Directory where split daily log files (`rustsql.log`, `slow.log`, `error.log`) are written.
+    /// When empty (default), logs are written only to stdout.
+    pub dir: PathBuf,
+    /// Log level or `EnvFilter` directive (`trace`, `debug`, `info`, `warn`, `error`).
+    /// Overridden by the `RUST_LOG` environment variable when set.
+    pub level: String,
+    /// Mirror server logs to stdout even when `dir` is configured.
+    pub stdout: bool,
+    /// Number of days to retain rotated daily log files (`0` = keep indefinitely).
+    pub retention_days: u32,
+    /// Maximum SQL length recorded in `slow.log` and `error.log` before truncation.
+    pub max_sql_len: usize,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::new(),
+            level: "info".to_string(),
+            stdout: true,
+            retention_days: 14,
+            max_sql_len: 4096,
+        }
+    }
+}
+
+impl LoggingConfig {
+    pub fn validate(&self) -> Result<()> {
+        let lvl = self.level.trim();
+        if lvl.is_empty() || lvl.contains(['\n', '\r', '\0']) {
+            return Err(RustSqlError::Config(format!(
+                "invalid logging.level '{}': must be a non-empty level or filter directive",
+                self.level
+            )));
+        }
+        if self.max_sql_len < 64 {
+            return Err(RustSqlError::Config(
+                "logging.max_sql_len must be >= 64".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -609,5 +659,41 @@ mod tests {
             role: ClusterRole::Data,
         }];
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn logging_config_defaults_toml_parsing_and_validation() {
+        let mut cfg = Config::default();
+        assert!(cfg.logging.dir.as_os_str().is_empty());
+        assert_eq!(cfg.logging.level, "info");
+        assert!(cfg.logging.stdout);
+        assert_eq!(cfg.logging.retention_days, 14);
+        assert_eq!(cfg.logging.max_sql_len, 4096);
+        cfg.validate().unwrap();
+
+        cfg.logging.level = "   ".to_string();
+        assert!(cfg.validate().is_err());
+
+        cfg.logging.level = "debug".to_string();
+        cfg.logging.max_sql_len = 32;
+        assert!(cfg.validate().is_err());
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [logging]
+            dir = "/var/log/rustsql"
+            level = "warn"
+            stdout = false
+            retention_days = 30
+            max_sql_len = 2048
+            "#,
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.logging.dir, PathBuf::from("/var/log/rustsql"));
+        assert_eq!(parsed.logging.level, "warn");
+        assert!(!parsed.logging.stdout);
+        assert_eq!(parsed.logging.retention_days, 30);
+        assert_eq!(parsed.logging.max_sql_len, 2048);
     }
 }
