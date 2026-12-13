@@ -2,6 +2,7 @@ pub mod backend;
 pub mod columnar;
 pub mod det_vfs;
 pub mod manager;
+pub mod mysql_udfs;
 pub mod olap;
 pub mod reader_pool;
 pub mod router;

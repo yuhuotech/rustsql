@@ -1,8 +1,10 @@
+mod ddl;
 mod dialect;
 mod info_schema;
 mod show;
 
 use chrono::Utc;
+use ddl::{DdlRewriteResult, normalize_mysql_ddl_and_upsert};
 use dialect::rewrite_mysql_dialect_sql;
 use info_schema::{
     prepare_virtual_info_schema_stmt as prepare_is_stmt, query_virtual_information_schema,
@@ -32,6 +34,60 @@ pub enum CompatOutcome {
     Handled(QueryResult),
     SwitchDb(String),
     PassThrough(String),
+}
+
+pub(crate) enum MysqlExecPlan {
+    /// One or more normalized SQLite statements targeting `target_db`.
+    Statements {
+        target_db: String,
+        statements: Vec<String>,
+    },
+    /// Pure MySQL storage-engine metadata `ALTER TABLE` no-op (caller checks write privilege & table existence).
+    NoOpAlterTable {
+        target_db: String,
+        table: String,
+    },
+}
+
+/// Resolve `<db>.<table>` qualification, apply MySQL lexical dialect rewrites, and normalize
+/// MySQL DDL / `INSERT ... ON DUPLICATE KEY UPDATE` into executable SQLite statement(s).
+pub(crate) async fn prepare_mysql_exec_plan(
+    mgr: &DatabaseManager,
+    current_db: &str,
+    sql: &str,
+) -> Result<MysqlExecPlan> {
+    let (target_db, dialect_sql) = rewrite_db_qualified_sql(mgr, current_db, sql)?;
+    match normalize_mysql_ddl_and_upsert(mgr, &target_db, &dialect_sql).await? {
+        DdlRewriteResult::Statements(statements) => Ok(MysqlExecPlan::Statements {
+            target_db,
+            statements,
+        }),
+        DdlRewriteResult::NoOpAlterTable { table } => {
+            Ok(MysqlExecPlan::NoOpAlterTable { target_db, table })
+        }
+        DdlRewriteResult::PassThrough => Ok(MysqlExecPlan::Statements {
+            target_db,
+            statements: vec![dialect_sql],
+        }),
+    }
+}
+
+pub(crate) fn substitute_session_functions(
+    sql: &str,
+    current_db: &str,
+    username: &str,
+    session_id: u64,
+    metrics: SessionMetrics,
+) -> String {
+    dialect::substitute_mysql_session_funcs(
+        sql,
+        current_db,
+        username,
+        session_id,
+        metrics.last_insert_id,
+        metrics.last_rows_affected,
+        metrics.last_found_rows,
+    )
 }
 
 /// Returns `true` if `raw_sql` is a single read-only query targeting the virtual `information_schema`
@@ -135,11 +191,15 @@ pub(crate) fn rewrite_db_qualified_sql(
             out.push_str(&sql[start..i]);
             continue;
         }
-        // Single-quoted string literal
+        // Single-quoted string literal (respects both SQL `''` and MySQL `\'` escapes)
         if b == b'\'' {
             let start = i;
             i += 1;
             while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
                 if bytes[i] == b'\'' {
                     if i + 1 < n && bytes[i + 1] == b'\'' {
                         i += 2;
@@ -595,6 +655,8 @@ pub(crate) async fn intercept_mysql_compat_with_metrics(
 }
 
 fn is_mysql_probe_select(upper_norm: &str) -> bool {
+    let has_non_dual_from = upper_norm.contains(" FROM ")
+        && !(upper_norm.ends_with(" FROM DUAL") || upper_norm.contains(" FROM DUAL LIMIT "));
     upper_norm.starts_with("SELECT ")
         && (upper_norm.contains("@@")
             || upper_norm.contains("DATABASE()")
@@ -613,7 +675,7 @@ fn is_mysql_probe_select(upper_norm: &str) -> bool {
             || upper_norm.contains("CURRENT_TIME()")
             || upper_norm.contains("UNIX_TIMESTAMP()")
             || upper_norm.contains("UUID()"))
-        && !upper_norm.contains(" FROM ")
+        && !has_non_dual_from
 }
 
 /// Uppercase ASCII text and collapse runs of ASCII whitespace into a single space outside
@@ -693,8 +755,15 @@ fn eval_mysql_probe_select(
     start: Instant,
 ) -> Option<QueryResult> {
     let body_raw = sql.trim()[6..].trim(); // after "SELECT"
-    // Strip optional trailing `LIMIT <n>` (e.g., `select @@version_comment limit 1` from mysql CLI)
-    let body = strip_trailing_limit(body_raw);
+    // Strip optional trailing `LIMIT <n>` and `FROM DUAL`
+    let body_no_limit = strip_trailing_limit(body_raw);
+    let body = if body_no_limit.len() >= 10
+        && body_no_limit[body_no_limit.len() - 10..].eq_ignore_ascii_case(" FROM DUAL")
+    {
+        body_no_limit[..body_no_limit.len() - 10].trim_end()
+    } else {
+        body_no_limit
+    };
     let items = split_top_level_commas(body);
     let mut columns = Vec::with_capacity(items.len());
     let mut row = Vec::with_capacity(items.len());
@@ -783,10 +852,33 @@ fn eval_mysql_probe_select(
                 }
                 "UNIX_TIMESTAMP()" => SqlValue::Integer(Utc::now().timestamp()),
                 "UUID()" => SqlValue::Text(generate_v4_uuid()),
-                _ => return None,
+                "NULL" => SqlValue::Null,
+                "TRUE" => SqlValue::Integer(1),
+                "FALSE" => SqlValue::Integer(0),
+                _ => {
+                    if let Ok(i) = expr_clean.parse::<i64>() {
+                        SqlValue::Integer(i)
+                    } else if let Ok(f) = expr_clean.parse::<f64>() {
+                        SqlValue::Real(f)
+                    } else if expr_clean.len() >= 2
+                        && expr_clean.starts_with('\'')
+                        && expr_clean.ends_with('\'')
+                        && !expr_clean[1..expr_clean.len() - 1].contains('\'')
+                    {
+                        SqlValue::Text(expr_clean[1..expr_clean.len() - 1].to_string())
+                    } else {
+                        return None;
+                    }
+                }
             }
         };
-        columns.push(ColumnMeta::new(col_name, "TEXT"));
+        let decl = match &val {
+            SqlValue::Integer(_) => "INTEGER",
+            SqlValue::Real(_) => "REAL",
+            SqlValue::Blob(_) => "BLOB",
+            _ => "TEXT",
+        };
+        columns.push(ColumnMeta::new(col_name, decl));
         row.push(val);
     }
 

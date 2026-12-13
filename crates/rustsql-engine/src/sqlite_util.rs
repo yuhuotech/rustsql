@@ -156,6 +156,7 @@ pub fn open_sqlite_conn(path: &Path, cfg: &SqliteConfig, read_only: bool) -> Res
         c
     };
     apply_pragmas(&conn, cfg, read_only)?;
+    crate::mysql_udfs::register_mysql_compat_functions(&conn)?;
     harden_sqlite_conn(&mut conn, read_only)?;
     Ok(conn)
 }

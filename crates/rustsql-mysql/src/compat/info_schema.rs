@@ -1,9 +1,7 @@
 use super::dialect::rewrite_mysql_dialect_sql;
 use super::show::{status_variables, system_variables};
-use chrono::Utc;
 use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
-use rusqlite::types::{Value as SqliteValue, ValueRef};
 use rustsql_common::{ColumnMeta, QueryParams, QueryResult, Result, UserConfig};
 use rustsql_engine::DatabaseManager;
 use rustsql_engine::sqlite_util::{
@@ -445,6 +443,7 @@ fn register_mysql_compat_functions(
     current_db: &str,
     username: &str,
 ) -> Result<()> {
+    rustsql_engine::mysql_udfs::register_mysql_compat_functions(mem)?;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     let db_val = current_db.to_string();
     mem.create_scalar_function("DATABASE", 0, flags, move |_| Ok(db_val.clone()))
@@ -460,169 +459,6 @@ fn register_mysql_compat_functions(
     }
     mem.create_scalar_function("CONNECTION_ID", 0, flags, |_| Ok(1i64))
         .map_err(map_sqlite_err)?;
-    let ver_val = concat!("8.0.36-rustsql-", env!("CARGO_PKG_VERSION")).to_string();
-    mem.create_scalar_function("VERSION", 0, flags, move |_| Ok(ver_val.clone()))
-        .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("NOW", 0, flags, |_| {
-        Ok(Utc::now().format("%Y-%m-%d %H:%M:%S").to_string())
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("SYSDATE", 0, flags, |_| {
-        Ok(Utc::now().format("%Y-%m-%d %H:%M:%S").to_string())
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("CURDATE", 0, flags, |_| {
-        Ok(Utc::now().format("%Y-%m-%d").to_string())
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("CURTIME", 0, flags, |_| {
-        Ok(Utc::now().format("%H:%M:%S").to_string())
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("UNIX_TIMESTAMP", 0, flags, |_| Ok(Utc::now().timestamp()))
-        .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("LCASE", 1, flags, |ctx| {
-        Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase()))
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("UCASE", 1, flags, |ctx| {
-        Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_uppercase()))
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("LEFT", 2, flags, |ctx| {
-        let Some(s) = ctx.get::<Option<String>>(0)? else {
-            return Ok(None);
-        };
-        let n = ctx.get::<i64>(1)?.max(0) as usize;
-        Ok(Some(s.chars().take(n).collect::<String>()))
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("RIGHT", 2, flags, |ctx| {
-        let Some(s) = ctx.get::<Option<String>>(0)? else {
-            return Ok(None);
-        };
-        let n = ctx.get::<i64>(1)?.max(0) as usize;
-        let chars: Vec<char> = s.chars().collect();
-        let start = chars.len().saturating_sub(n);
-        Ok(Some(chars[start..].iter().collect::<String>()))
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("MID", 3, flags, |ctx| {
-        let Some(s) = ctx.get::<Option<String>>(0)? else {
-            return Ok(None);
-        };
-        let pos = ctx.get::<i64>(1)?;
-        let len = ctx.get::<i64>(2)?.max(0) as usize;
-        let chars: Vec<char> = s.chars().collect();
-        let start = if pos > 0 {
-            (pos - 1) as usize
-        } else if pos < 0 {
-            chars.len().saturating_sub(pos.unsigned_abs() as usize)
-        } else {
-            return Ok(Some(String::new()));
-        };
-        Ok(Some(chars.into_iter().skip(start).take(len).collect::<String>()))
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("LOCATE", 2, flags, |ctx| {
-        let (Some(sub), Some(s)) = (ctx.get::<Option<String>>(0)?, ctx.get::<Option<String>>(1)?)
-        else {
-            return Ok(None);
-        };
-        if sub.is_empty() {
-            return Ok(Some(1i64));
-        }
-        let s_low = s.to_lowercase();
-        let sub_low = sub.to_lowercase();
-        Ok(Some(
-            s_low
-                .find(&sub_low)
-                .map(|byte_idx| s_low[..byte_idx].chars().count() as i64 + 1)
-                .unwrap_or(0),
-        ))
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("LOCATE", 3, flags, |ctx| {
-        let (Some(sub), Some(s)) = (ctx.get::<Option<String>>(0)?, ctx.get::<Option<String>>(1)?)
-        else {
-            return Ok(None);
-        };
-        let pos = ctx.get::<i64>(2)?.max(1) as usize;
-        let chars: Vec<char> = s.to_lowercase().chars().collect();
-        if pos - 1 > chars.len() {
-            return Ok(Some(0i64));
-        }
-        let tail: String = chars[pos - 1..].iter().collect();
-        let sub_low = sub.to_lowercase();
-        Ok(Some(
-            tail.find(&sub_low)
-                .map(|byte_idx| (pos - 1 + tail[..byte_idx].chars().count()) as i64 + 1)
-                .unwrap_or(0),
-        ))
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("FIND_IN_SET", 2, flags, |ctx| {
-        let (Some(needle), Some(haystack)) =
-            (ctx.get::<Option<String>>(0)?, ctx.get::<Option<String>>(1)?)
-        else {
-            return Ok(None);
-        };
-        if haystack.is_empty() || needle.contains(',') {
-            return Ok(Some(0i64));
-        }
-        for (idx, item) in haystack.split(',').enumerate() {
-            if item.eq_ignore_ascii_case(&needle) {
-                return Ok(Some((idx + 1) as i64));
-            }
-        }
-        Ok(Some(0i64))
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("SPACE", 1, flags, |ctx| {
-        let n = ctx.get::<i64>(0)?.clamp(0, 65536) as usize;
-        Ok(" ".repeat(n))
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("REPEAT", 2, flags, |ctx| {
-        let Some(s) = ctx.get::<Option<String>>(0)? else {
-            return Ok(None);
-        };
-        let n = ctx.get::<i64>(1)?.clamp(0, 1024) as usize;
-        Ok(Some(s.repeat(n)))
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("REVERSE", 1, flags, |ctx| {
-        Ok(ctx
-            .get::<Option<String>>(0)?
-            .map(|s| s.chars().rev().collect::<String>()))
-    })
-    .map_err(map_sqlite_err)?;
-    mem.create_scalar_function("IF", 3, flags, |ctx| {
-        let truthy = match ctx.get_raw(0) {
-            ValueRef::Null => false,
-            ValueRef::Integer(i) => i != 0,
-            ValueRef::Real(f) => f != 0.0,
-            ValueRef::Text(bytes) => {
-                let s = std::str::from_utf8(bytes).unwrap_or("").trim();
-                !s.is_empty() && s != "0"
-            }
-            ValueRef::Blob(bytes) => !bytes.is_empty(),
-        };
-        let chosen = if truthy {
-            ctx.get_raw(1)
-        } else {
-            ctx.get_raw(2)
-        };
-        let owned = match chosen {
-            ValueRef::Null => SqliteValue::Null,
-            ValueRef::Integer(i) => SqliteValue::Integer(i),
-            ValueRef::Real(f) => SqliteValue::Real(f),
-            ValueRef::Text(b) => SqliteValue::Text(String::from_utf8_lossy(b).into_owned()),
-            ValueRef::Blob(b) => SqliteValue::Blob(b.to_vec()),
-        };
-        Ok(owned)
-    })
-    .map_err(map_sqlite_err)?;
     Ok(())
 }
 

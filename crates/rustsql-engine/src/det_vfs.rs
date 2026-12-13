@@ -72,7 +72,12 @@ fn splitmix64_next(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn next_random_u64() -> u64 {
+/// Return deterministic Raft wall-clock milliseconds when pinned, else current UTC wall time.
+pub(crate) fn effective_wall_time_ms() -> i64 {
+    DET_TIME_MS.with(|c| c.get()).unwrap_or_else(current_wall_time_ms)
+}
+
+pub(crate) fn next_random_u64() -> u64 {
     DET_RNG_STATE.with(|cell| {
         if let Some(mut s) = cell.get() {
             let out = splitmix64_next(&mut s);

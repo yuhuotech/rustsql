@@ -142,6 +142,7 @@ impl ReaderPool {
             return tokio::task::spawn_blocking(move || {
                 let mut mem = rusqlite::Connection::open_in_memory()
                     .map_err(crate::sqlite_util::map_sqlite_err)?;
+                crate::mysql_udfs::register_mysql_compat_functions(&mem)?;
                 crate::sqlite_util::harden_sqlite_conn(&mut mem, false)?;
                 let stmt = mem
                     .prepare(&sql)

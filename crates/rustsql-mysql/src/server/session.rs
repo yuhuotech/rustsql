@@ -1,10 +1,12 @@
 use super::{check_sql_permission, status_flags_for};
 use crate::binary_result::{
     decode_stmt_execute_params, encode_binary_row_with_types, resolve_binary_column_types,
+    resolve_text_column_types,
 };
 use crate::compat::{
-    CompatOutcome, SessionMetrics, intercept_mysql_compat_with_metrics, is_virtual_info_schema_query,
-    prepare_virtual_info_schema_stmt, rewrite_db_qualified_sql, show_columns_for_table,
+    CompatOutcome, MysqlExecPlan, SessionMetrics, intercept_mysql_compat_with_metrics,
+    is_virtual_info_schema_query, prepare_mysql_exec_plan, prepare_virtual_info_schema_stmt,
+    show_columns_for_table, substitute_session_functions,
 };
 use crate::packet::{
     COM_FIELD_LIST, COM_INIT_DB, COM_PING, COM_QUERY, COM_QUIT, COM_REFRESH, COM_RESET_CONNECTION,
@@ -394,19 +396,34 @@ impl MysqlSession {
             .await
             .map_err(|e| RustSqlError::Internal(format!("information_schema prepare error: {e}")))?
         } else {
-            match rewrite_db_qualified_sql(self.backend.local_manager(), &self.current_db, &sql) {
-                Ok((target_db, prep_sql)) => {
+            match prepare_mysql_exec_plan(self.backend.local_manager(), &self.current_db, &sql)
+                .await
+            {
+                Ok(MysqlExecPlan::Statements {
+                    target_db,
+                    statements,
+                }) => {
                     if target_db != self.current_db && !self.user.can_access_db(&target_db) {
                         Err(RustSqlError::Permission(format!(
                             "access denied to database '{target_db}'"
                         )))
+                    } else if statements.len() != 1 {
+                        Err(RustSqlError::Protocol(
+                            "multi-statement DDL cannot be prepared via COM_STMT_PREPARE"
+                                .to_string(),
+                        ))
+                    } else if let Err(e) = check_sql_permission(&self.user, &statements[0]) {
+                        Err(e)
                     } else {
                         self.backend
                             .local_manager()
-                            .prepare_stmt_info(&target_db, &prep_sql)
+                            .prepare_stmt_info(&target_db, &statements[0])
                             .await
                     }
                 }
+                Ok(MysqlExecPlan::NoOpAlterTable { .. }) => Err(RustSqlError::Protocol(
+                    "metadata-only ALTER TABLE cannot be prepared via COM_STMT_PREPARE".to_string(),
+                )),
                 Err(e) => Err(e),
             }
         };
@@ -663,11 +680,23 @@ impl MysqlSession {
                 })
             }
             CompatOutcome::PassThrough(rewritten) => {
-                let (target_db, exec_sql) = rewrite_db_qualified_sql(
+                let with_session = substitute_session_functions(
+                    &rewritten,
+                    &self.current_db,
+                    &self.user.username,
+                    self.session_id,
+                    self.metrics,
+                );
+                let plan = prepare_mysql_exec_plan(
                     self.backend.local_manager(),
                     &self.current_db,
-                    &rewritten,
-                )?;
+                    &with_session,
+                )
+                .await?;
+                let target_db = match &plan {
+                    MysqlExecPlan::Statements { target_db, .. }
+                    | MysqlExecPlan::NoOpAlterTable { target_db, .. } => target_db.clone(),
+                };
                 if target_db != self.current_db {
                     if !self.user.can_access_db(&target_db) {
                         return Err(RustSqlError::Permission(format!(
@@ -684,45 +713,116 @@ impl MysqlSession {
                         )));
                     }
                 }
-                check_sql_permission(&self.user, &exec_sql)?;
-                let start = Instant::now();
-                let res = self
-                    .backend
-                    .execute(
-                        &target_db,
-                        self.session_id,
-                        &exec_sql,
-                        params,
-                        EngineHint::Auto,
-                    )
-                    .await?;
-                match &res {
-                    QueryResult::Exec {
-                        rows_affected,
-                        last_insert_rowid,
-                        ..
-                    } => {
-                        self.metrics.last_rows_affected = *rows_affected as i64;
-                        if *last_insert_rowid > 0 {
-                            self.metrics.last_insert_id = *last_insert_rowid;
+
+                match plan {
+                    MysqlExecPlan::NoOpAlterTable { table, .. } => {
+                        if !self.user.role.can_write() {
+                            return Err(RustSqlError::Permission(format!(
+                                "user '{}' has read-only privileges",
+                                self.user.username
+                            )));
                         }
+                        self.backend.sync_read(self.session_id, "").await?;
+                        let db = self.backend.local_manager().get_db(&target_db)?;
+                        let exists = match db
+                            .readers
+                            .query(
+                                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND lower(name) = lower(?) LIMIT 1"
+                                    .to_string(),
+                                QueryParams::Positional(vec![rustsql_common::SqlValue::Text(
+                                    table.clone(),
+                                )]),
+                            )
+                            .await?
+                        {
+                            QueryResult::Rows { rows, .. } => !rows.is_empty(),
+                            _ => false,
+                        };
+                        if !exists {
+                            return Err(RustSqlError::Sqlite {
+                                code: 1,
+                                message: format!("no such table: {table}"),
+                            });
+                        }
+                        self.metrics.last_rows_affected = 0;
+                        Ok(QueryResult::Exec {
+                            rows_affected: 0,
+                            last_insert_rowid: 0,
+                            engine: rustsql_common::EngineKind::Sqlite,
+                            elapsed_us: 0,
+                        })
                     }
-                    QueryResult::Rows { rows, .. } => {
-                        self.metrics.last_rows_affected = -1;
-                        self.metrics.last_found_rows = rows.len() as u64;
+                    MysqlExecPlan::Statements { statements, .. } => {
+                        for stmt in &statements {
+                            check_sql_permission(&self.user, stmt)?;
+                        }
+                        let start = Instant::now();
+                        let res = if statements.len() == 1 {
+                            self.backend
+                                .execute(
+                                    &target_db,
+                                    self.session_id,
+                                    &statements[0],
+                                    params,
+                                    EngineHint::Auto,
+                                )
+                                .await?
+                        } else {
+                            if !params.is_empty() {
+                                return Err(RustSqlError::Protocol(
+                                    "multi-statement DDL cannot bind parameters".to_string(),
+                                ));
+                            }
+                            let mut last_res = QueryResult::Exec {
+                                rows_affected: 0,
+                                last_insert_rowid: 0,
+                                engine: rustsql_common::EngineKind::Sqlite,
+                                elapsed_us: 0,
+                            };
+                            for stmt in &statements {
+                                last_res = self
+                                    .backend
+                                    .execute(
+                                        &target_db,
+                                        self.session_id,
+                                        stmt,
+                                        QueryParams::None,
+                                        EngineHint::Auto,
+                                    )
+                                    .await?;
+                            }
+                            last_res
+                        };
+                        match &res {
+                            QueryResult::Exec {
+                                rows_affected,
+                                last_insert_rowid,
+                                ..
+                            } => {
+                                self.metrics.last_rows_affected = *rows_affected as i64;
+                                if *last_insert_rowid > 0 {
+                                    self.metrics.last_insert_id = *last_insert_rowid;
+                                }
+                            }
+                            QueryResult::Rows { rows, .. } => {
+                                self.metrics.last_rows_affected = -1;
+                                self.metrics.last_found_rows = rows.len() as u64;
+                            }
+                        }
+                        let slow_ms = self.backend.local_manager().config().server.slow_query_ms;
+                        let elapsed_us = start.elapsed().as_micros() as u64;
+                        if slow_ms > 0 && elapsed_us >= slow_ms.saturating_mul(1000) {
+                            warn!(
+                                session_id = self.session_id,
+                                db = %target_db,
+                                elapsed_us,
+                                "slow mysql query: {}",
+                                statements[0]
+                            );
+                        }
+                        Ok(res)
                     }
                 }
-                let slow_ms = self.backend.local_manager().config().server.slow_query_ms;
-                let elapsed_us = start.elapsed().as_micros() as u64;
-                if slow_ms > 0 && elapsed_us >= slow_ms.saturating_mul(1000) {
-                    warn!(
-                        session_id = self.session_id,
-                        db = %target_db,
-                        elapsed_us,
-                        "slow mysql query: {exec_sql}"
-                    );
-                }
-                Ok(res)
             }
         }
     }
@@ -761,12 +861,13 @@ async fn send_text_result<S: AsyncRead + AsyncWrite + Unpin>(
             .await?;
         }
         QueryResult::Rows { columns, rows, .. } => {
+            let col_types = resolve_text_column_types(&columns, &rows);
             let mut count_pkt = BytesMut::with_capacity(9);
             put_lenenc_int(&mut count_pkt, columns.len() as u64);
             ps.write_packet(&count_pkt).await?;
 
-            for col in &columns {
-                ps.write_packet(&build_column_def41(db_name, "", col))
+            for (col, &col_type) in columns.iter().zip(col_types.iter()) {
+                ps.write_packet(&build_column_def41_with_type(db_name, "", col, col_type))
                     .await?;
             }
             if !deprecate_eof {

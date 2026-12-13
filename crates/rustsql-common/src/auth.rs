@@ -173,6 +173,81 @@ pub fn verify_mysql_native_password_dummy(scramble: &[u8; 20], client_response: 
     let _ = std::hint::black_box(verify_mysql_with_plain("dummy", scramble, client_response));
 }
 
+/// Verify MySQL 8.0 `caching_sha2_password` fast-auth scramble:
+/// `SHA256(password) XOR SHA256(SHA256(SHA256(password)) || scramble)`.
+/// Works directly against `rustsql:`, `sha256:`, `plain:`, and unprefixed hashes without re-hashing.
+pub fn verify_caching_sha2_password(
+    password_hash: &str,
+    scramble: &[u8; 20],
+    client_response: &[u8],
+) -> bool {
+    let Ok(stage1) = password_sha256_key(password_hash) else {
+        return false;
+    };
+    verify_caching_sha2_with_stage1(&stage1, scramble, client_response)
+}
+
+/// Perform equivalent `caching_sha2_password` SHA-256 work for unknown usernames.
+pub fn verify_caching_sha2_password_dummy(scramble: &[u8; 20], client_response: &[u8]) {
+    let dummy_stage1: [u8; 32] = Sha256::digest(b"dummy").into();
+    let _ = std::hint::black_box(verify_caching_sha2_with_stage1(
+        &dummy_stage1,
+        scramble,
+        client_response,
+    ));
+}
+
+/// Verify a plaintext password (used by `caching_sha2_password` full-auth over TLS).
+pub fn verify_plain_password(password_hash: &str, plain: &[u8]) -> bool {
+    if let Ok(stage1) = password_sha256_key(password_hash) {
+        let candidate: [u8; 32] = Sha256::digest(plain).into();
+        return constant_time_eq(&stage1, &candidate);
+    }
+    if let Some(hex) = password_hash.strip_prefix("mysql_sha1:") {
+        let Ok(stage2_vec) = hex_decode(hex) else {
+            return false;
+        };
+        if stage2_vec.len() != 20 {
+            return false;
+        }
+        let s1: [u8; 20] = Sha1::digest(plain).into();
+        let s2: [u8; 20] = Sha1::digest(s1).into();
+        return constant_time_eq(&s2, &stage2_vec);
+    }
+    false
+}
+
+/// Perform equivalent plaintext SHA-256 work for unknown usernames.
+pub fn verify_plain_password_dummy(plain: &[u8]) {
+    let dummy: [u8; 32] = Sha256::digest(b"dummy").into();
+    let candidate: [u8; 32] = Sha256::digest(plain).into();
+    let _ = std::hint::black_box(constant_time_eq(&dummy, &candidate));
+}
+
+fn verify_caching_sha2_with_stage1(
+    stage1: &[u8; 32],
+    scramble: &[u8; 20],
+    client_response: &[u8],
+) -> bool {
+    if client_response.is_empty() || client_response == [0x00] {
+        let empty_stage1: [u8; 32] = Sha256::digest(b"").into();
+        return constant_time_eq(stage1, &empty_stage1);
+    }
+    if client_response.len() != 32 {
+        return false;
+    }
+    let stage2: [u8; 32] = Sha256::digest(stage1).into();
+    let mut h = Sha256::new();
+    h.update(stage2);
+    h.update(scramble);
+    let mask: [u8; 32] = h.finalize().into();
+    let mut expected = [0u8; 32];
+    for i in 0..32 {
+        expected[i] = stage1[i] ^ mask[i];
+    }
+    constant_time_eq(&expected, client_response)
+}
+
 fn verify_mysql_with_plain(plain: &str, scramble: &[u8; 20], client_response: &[u8]) -> bool {
     if plain.is_empty() {
         return client_response.is_empty();
@@ -314,5 +389,119 @@ mod tests {
         assert!(verify_mysql_native_password(&hashed_empty, &scramble, &[]));
         let hashed_non_empty = hash_password("secret");
         assert!(!verify_mysql_native_password(&hashed_non_empty, &scramble, &[]));
+    }
+
+    fn compute_caching_sha2_token(password: &str, scramble: &[u8; 20]) -> [u8; 32] {
+        let stage1: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+        let stage2: [u8; 32] = Sha256::digest(stage1).into();
+        let mut h = Sha256::new();
+        h.update(stage2);
+        h.update(scramble);
+        let mask: [u8; 32] = h.finalize().into();
+        let mut token = [0u8; 32];
+        for i in 0..32 {
+            token[i] = stage1[i] ^ mask[i];
+        }
+        token
+    }
+
+    #[test]
+    fn caching_sha2_password_verifies_all_supported_hashes() {
+        let scramble = [0x55u8; 20];
+        let token = compute_caching_sha2_token("s3cr3t!", &scramble);
+        let wrong = compute_caching_sha2_token("wrong", &scramble);
+
+        let rustsql_h = hash_password("s3cr3t!");
+        let sha256_h = format!("sha256:{}", hex_encode(&Sha256::digest(b"s3cr3t!")));
+        let plain_h = "plain:s3cr3t!";
+        let raw_h = "s3cr3t!";
+        let mysql_only = format!(
+            "mysql_sha1:{}",
+            hex_encode(&Sha1::digest(Sha1::digest(b"s3cr3t!")))
+        );
+
+        assert!(verify_caching_sha2_password(&rustsql_h, &scramble, &token));
+        assert!(verify_caching_sha2_password(&sha256_h, &scramble, &token));
+        assert!(verify_caching_sha2_password(plain_h, &scramble, &token));
+        assert!(verify_caching_sha2_password(raw_h, &scramble, &token));
+        assert!(!verify_caching_sha2_password(&rustsql_h, &scramble, &wrong));
+        assert!(!verify_caching_sha2_password(&rustsql_h, &scramble, &[0u8; 20]));
+        // Cross-protocol mysql_sha1: must not be accepted as plaintext
+        assert!(!verify_caching_sha2_password(&mysql_only, &scramble, &token));
+        let forged_literal = compute_caching_sha2_token(&mysql_only, &scramble);
+        assert!(!verify_caching_sha2_password(
+            &mysql_only,
+            &scramble,
+            &forged_literal
+        ));
+
+        // Empty password support (both [] and [0x00])
+        let empty_h = hash_password("");
+        assert!(verify_caching_sha2_password(&empty_h, &scramble, &[]));
+        assert!(verify_caching_sha2_password(&empty_h, &scramble, &[0x00]));
+        assert!(!verify_caching_sha2_password(&rustsql_h, &scramble, &[]));
+        assert!(!verify_caching_sha2_password(&rustsql_h, &scramble, &[0x00]));
+
+        // Plaintext verification (TLS full auth path)
+        assert!(verify_plain_password(&rustsql_h, b"s3cr3t!"));
+        assert!(verify_plain_password(&sha256_h, b"s3cr3t!"));
+        assert!(verify_plain_password(&mysql_only, b"s3cr3t!"));
+        assert!(!verify_plain_password(&rustsql_h, b"wrong"));
+        assert!(!verify_plain_password("unknown:abc", b"abc"));
+
+        // Dummy helpers execute without panicking
+        verify_caching_sha2_password_dummy(&scramble, &token);
+        verify_plain_password_dummy(b"s3cr3t!");
+    }
+
+    #[test]
+    fn validate_password_hash_and_hex_error_paths() {
+        let valid_s256 = hex_encode(&Sha256::digest(b"pw"));
+        let valid_s1 = hex_encode(&Sha1::digest(Sha1::digest(b"pw")));
+
+        assert!(validate_password_hash(&format!("sha256:{valid_s256}")).is_ok());
+        assert!(validate_password_hash(&format!("mysql_sha1:{valid_s1}")).is_ok());
+        assert!(validate_password_hash("rawplain").is_ok());
+
+        // Malformed segments & wrong lengths fail fast
+        assert!(validate_password_hash("rustsql:onlyone").is_err());
+        assert!(validate_password_hash(&format!("rustsql:{valid_s256}:{valid_s1}:extra")).is_err());
+        assert!(validate_password_hash(&format!("rustsql:abcd:{valid_s1}")).is_err());
+        assert!(validate_password_hash(&format!("rustsql:{valid_s256}:abcd")).is_err());
+        assert!(validate_password_hash("sha256:abcd").is_err());
+        assert!(validate_password_hash("sha256:zzz").is_err());
+        assert!(validate_password_hash("mysql_sha1:abcd").is_err());
+        assert!(validate_password_hash("mysql_sha1:zz").is_err());
+
+        // Native HMAC-SHA256 happy path + dummy timing-safe helpers
+        let nonce = [0x33u8; 32];
+        let mac = compute_native_auth_mac("pw", &nonce);
+        assert!(verify_native_auth(&hash_password("pw"), &nonce, &mac));
+        assert!(verify_native_auth(&format!("sha256:{valid_s256}"), &nonce, &mac));
+        assert!(verify_native_auth("plain:pw", &nonce, &mac));
+        assert!(verify_native_auth("pw", &nonce, &mac));
+        verify_native_auth_dummy(&nonce, &mac);
+
+        // MySQL native password unprefixed + malformed rustsql + dummy
+        let scramble = [0x22u8; 20];
+        let stage1: [u8; 20] = Sha1::digest(b"pw").into();
+        let stage2: [u8; 20] = Sha1::digest(stage1).into();
+        let mut h = Sha1::new();
+        h.update(scramble);
+        h.update(stage2);
+        let mask: [u8; 20] = h.finalize().into();
+        let mut tok = [0u8; 20];
+        for i in 0..20 {
+            tok[i] = stage1[i] ^ mask[i];
+        }
+        assert!(verify_mysql_native_password("pw", &scramble, &tok));
+        assert!(!verify_mysql_native_password("rustsql:missing_stage2", &scramble, &tok));
+        assert!(!verify_mysql_native_password(&format!("rustsql:{valid_s256}:{valid_s1}:extra"), &scramble, &tok));
+        verify_mysql_native_password_dummy(&scramble, &tok);
+
+        // Hex decoder boundary checks
+        assert!(hex_decode("abc").is_err());
+        assert!(hex_decode("zz").is_err());
+        assert_eq!(hex_decode("AbCd09").unwrap(), vec![0xab, 0xcd, 0x09]);
     }
 }

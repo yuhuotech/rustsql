@@ -1,12 +1,16 @@
 mod session;
 
 use crate::packet::{
-    CLIENT_DEPRECATE_EOF, CLIENT_MULTI_STATEMENTS, CLIENT_SSL, HandshakeResponse, PacketStream,
-    SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_IN_TRANS, build_auth_switch_request, build_err_packet,
+    AUTH_MORE_FAST_AUTH_SUCCESS, AUTH_MORE_PERFORM_FULL_AUTH, CLIENT_DEPRECATE_EOF,
+    CLIENT_MULTI_STATEMENTS, CLIENT_SSL, HandshakeResponse, PacketStream, SERVER_STATUS_AUTOCOMMIT,
+    SERVER_STATUS_IN_TRANS, build_auth_more_data, build_auth_switch_request, build_err_packet,
     build_handshake_v10, build_ok_packet, parse_handshake_response41,
 };
 use rand::RngCore;
-use rustsql_common::auth::{verify_mysql_native_password, verify_mysql_native_password_dummy};
+use rustsql_common::auth::{
+    verify_caching_sha2_password, verify_caching_sha2_password_dummy, verify_mysql_native_password,
+    verify_mysql_native_password_dummy, verify_plain_password, verify_plain_password_dummy,
+};
 use rustsql_common::{Result, RustSqlError, UserConfig};
 use rustsql_engine::{DatabaseManager, QueryBackend, StandaloneBackend};
 use rustsql_engine::manager::sanitize_db_name;
@@ -120,6 +124,7 @@ pub async fn handle_mysql_connection_with_backend(
     let mut scramble = [0u8; 20];
     rand::rng().fill_bytes(&mut scramble);
 
+    let handshake_backend = Arc::clone(&backend);
     let handshake_fut = tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
         let handshake = build_handshake_v10(session_id as u32, &scramble, tls_enabled);
         ps.write_packet(&handshake).await?;
@@ -171,10 +176,13 @@ pub async fn handle_mysql_connection_with_backend(
         };
 
         let resp = parse_handshake_response41(&resp_pkt)?;
-        let Some(auth_bytes) = complete_auth_switch(&mut ps, &resp, &scramble).await? else {
+        let is_tls = matches!(ps.inner, MysqlStream::Tls(_));
+        let Some((auth_method, auth_bytes)) =
+            negotiate_auth(&mut ps, &resp, &scramble, is_tls, &handshake_backend).await?
+        else {
             return Ok(None);
         };
-        Ok(Some((ps, resp, auth_bytes)))
+        Ok(Some((ps, resp, auth_method, auth_bytes)))
     });
 
     let handshake_res = tokio::select! {
@@ -185,11 +193,19 @@ pub async fn handle_mysql_connection_with_backend(
         }
     };
 
-    let Some((mut ps, resp, auth_bytes)) = handshake_res else {
+    let Some((mut ps, resp, auth_method, auth_bytes)) = handshake_res else {
         return Ok(());
     };
-    let Some(mut session) =
-        authenticate_session(&mut ps, backend, session_id, &scramble, resp, &auth_bytes).await?
+    let Some(mut session) = authenticate_session(
+        &mut ps,
+        backend,
+        session_id,
+        &scramble,
+        resp,
+        auth_method,
+        &auth_bytes,
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -221,39 +237,133 @@ pub async fn handle_mysql_connection<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok::<_, RustSqlError>(None);
         };
         let resp = parse_handshake_response41(&resp_pkt)?;
-        let Some(auth_bytes) = complete_auth_switch(&mut ps, &resp, &scramble).await? else {
+        let Some((auth_method, auth_bytes)) =
+            negotiate_auth(&mut ps, &resp, &scramble, false, &backend).await?
+        else {
             return Ok(None);
         };
-        Ok(Some((resp, auth_bytes)))
+        Ok(Some((resp, auth_method, auth_bytes)))
     })
     .await
     .map_err(|_| RustSqlError::Timeout("MySQL authentication handshake timed out".to_string()))??;
 
-    let Some((resp, auth_bytes)) = handshake_res else {
+    let Some((resp, auth_method, auth_bytes)) = handshake_res else {
         return Ok(());
     };
-    let Some(mut session) =
-        authenticate_session(&mut ps, backend, session_id, &scramble, resp, &auth_bytes).await?
+    let Some(mut session) = authenticate_session(
+        &mut ps,
+        backend,
+        session_id,
+        &scramble,
+        resp,
+        auth_method,
+        &auth_bytes,
+    )
+    .await?
     else {
         return Ok(());
     };
     session.run_loop(&mut ps, shutdown_rx).await
 }
 
-async fn complete_auth_switch<S: AsyncRead + AsyncWrite + Unpin>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MysqlAuthMethod {
+    MysqlNative,
+    CachingSha2Fast { send_fast_auth_ok: bool },
+    CachingSha2FullPlaintext,
+}
+
+async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
     ps: &mut PacketStream<S>,
     resp: &HandshakeResponse,
     scramble: &[u8; 20],
-) -> Result<Option<Vec<u8>>> {
-    if let Some(plugin) = &resp.auth_plugin
-        && plugin != "mysql_native_password"
-    {
-        let switch = build_auth_switch_request(scramble);
-        ps.write_packet(&switch).await?;
-        ps.flush().await?;
-        return ps.read_packet().await;
+    is_tls: bool,
+    backend: &Arc<dyn QueryBackend>,
+) -> Result<Option<(MysqlAuthMethod, Vec<u8>)>> {
+    match resp.auth_plugin.as_deref() {
+        Some("caching_sha2_password") => {
+            // If configured user only has a legacy `mysql_sha1:` hash (no SHA-256 digest),
+            // transparently switch the client to `mysql_native_password`.
+            let needs_native_switch = backend
+                .local_manager()
+                .config()
+                .find_user(&resp.username)
+                .is_some_and(|u| u.password_hash.starts_with("mysql_sha1:"));
+            if needs_native_switch {
+                let switch = build_auth_switch_request(scramble);
+                ps.write_packet(&switch).await?;
+                ps.flush().await?;
+                let Some(pkt) = ps.read_packet().await? else {
+                    return Ok(None);
+                };
+                return Ok(Some((MysqlAuthMethod::MysqlNative, pkt)));
+            }
+            // Client explicitly requesting RSA public key (`0x02`) for full auth:
+            if resp.auth_response == [0x02] {
+                if is_tls {
+                    ps.write_packet(&build_auth_more_data(AUTH_MORE_PERFORM_FULL_AUTH))
+                        .await?;
+                    ps.flush().await?;
+                    let Some(pkt) = ps.read_packet().await? else {
+                        return Ok(None);
+                    };
+                    return Ok(Some((MysqlAuthMethod::CachingSha2FullPlaintext, pkt)));
+                }
+                let switch = build_auth_switch_request(scramble);
+                ps.write_packet(&switch).await?;
+                ps.flush().await?;
+                let Some(pkt) = ps.read_packet().await? else {
+                    return Ok(None);
+                };
+                return Ok(Some((MysqlAuthMethod::MysqlNative, pkt)));
+            }
+            let is_empty = resp.auth_response.is_empty() || resp.auth_response == [0x00];
+            Ok(Some((
+                MysqlAuthMethod::CachingSha2Fast {
+                    send_fast_auth_ok: !is_empty,
+                },
+                resp.auth_response.clone(),
+            )))
+        }
+        Some("mysql_native_password") | None => {
+            // Per MySQL 8.0 plugin-auth spec, when a client's default plugin (`mysql_native_password`)
+            // differs from the server's advertised HandshakeV10 plugin (`caching_sha2_password`),
+            // `libmysql` intentionally sends an empty `auth_response` and waits for `AuthSwitchRequest`
+            // before sending the 20-byte SHA-1 scramble. Skip the switch only when the matched user
+            // genuinely has an empty password so empty-password logins succeed in a single round trip.
+            let is_empty_password_user = resp.auth_response.is_empty()
+                && backend
+                    .local_manager()
+                    .config()
+                    .find_user(&resp.username)
+                    .is_some_and(|u| verify_mysql_native_password(&u.password_hash, scramble, &[]));
+            if resp.auth_plugin.as_deref() == Some("mysql_native_password")
+                && resp.auth_response.is_empty()
+                && !is_empty_password_user
+            {
+                let switch = build_auth_switch_request(scramble);
+                ps.write_packet(&switch).await?;
+                ps.flush().await?;
+                let Some(pkt) = ps.read_packet().await? else {
+                    return Ok(None);
+                };
+                return Ok(Some((MysqlAuthMethod::MysqlNative, pkt)));
+            }
+            Ok(Some((
+                MysqlAuthMethod::MysqlNative,
+                resp.auth_response.clone(),
+            )))
+        }
+        Some(_) => {
+            let switch = build_auth_switch_request(scramble);
+            ps.write_packet(&switch).await?;
+            ps.flush().await?;
+            let Some(pkt) = ps.read_packet().await? else {
+                return Ok(None);
+            };
+            Ok(Some((MysqlAuthMethod::MysqlNative, pkt)))
+        }
     }
-    Ok(Some(resp.auth_response.clone()))
 }
 
 async fn authenticate_session<S: AsyncRead + AsyncWrite + Unpin>(
@@ -262,34 +372,51 @@ async fn authenticate_session<S: AsyncRead + AsyncWrite + Unpin>(
     session_id: u64,
     scramble: &[u8; 20],
     resp: HandshakeResponse,
+    auth_method: MysqlAuthMethod,
     auth_bytes: &[u8],
 ) -> Result<Option<MysqlSession>> {
     let mgr = backend.local_manager();
-    let user: UserConfig = match mgr.config().find_user(&resp.username) {
-        Some(u) if verify_mysql_native_password(&u.password_hash, scramble, auth_bytes) => {
-            u.clone()
-        }
-        Some(_) => {
-            send_auth_err(
-                ps,
-                1045,
-                b"28000",
-                &format!("Access denied for user '{}'", resp.username),
-            )
-            .await?;
-            return Ok(None);
+    let verified_user = match mgr.config().find_user(&resp.username) {
+        Some(u) => {
+            let ok = match auth_method {
+                MysqlAuthMethod::MysqlNative => {
+                    verify_mysql_native_password(&u.password_hash, scramble, auth_bytes)
+                }
+                MysqlAuthMethod::CachingSha2Fast { .. } => {
+                    verify_caching_sha2_password(&u.password_hash, scramble, auth_bytes)
+                }
+                MysqlAuthMethod::CachingSha2FullPlaintext => {
+                    let plain = auth_bytes.strip_suffix(&[0]).unwrap_or(auth_bytes);
+                    verify_plain_password(&u.password_hash, plain)
+                }
+            };
+            ok.then(|| u.clone())
         }
         None => {
-            verify_mysql_native_password_dummy(scramble, auth_bytes);
-            send_auth_err(
-                ps,
-                1045,
-                b"28000",
-                &format!("Access denied for user '{}'", resp.username),
-            )
-            .await?;
-            return Ok(None);
+            match auth_method {
+                MysqlAuthMethod::MysqlNative => {
+                    verify_mysql_native_password_dummy(scramble, auth_bytes);
+                }
+                MysqlAuthMethod::CachingSha2Fast { .. } => {
+                    verify_caching_sha2_password_dummy(scramble, auth_bytes);
+                }
+                MysqlAuthMethod::CachingSha2FullPlaintext => {
+                    let plain = auth_bytes.strip_suffix(&[0]).unwrap_or(auth_bytes);
+                    verify_plain_password_dummy(plain);
+                }
+            }
+            None
         }
+    };
+    let Some(user): Option<UserConfig> = verified_user else {
+        send_auth_err(
+            ps,
+            1045,
+            b"28000",
+            &format!("Access denied for user '{}'", resp.username),
+        )
+        .await?;
+        return Ok(None);
     };
 
     let raw_db = resp
@@ -335,6 +462,15 @@ async fn authenticate_session<S: AsyncRead + AsyncWrite + Unpin>(
         current_db
     };
 
+    if matches!(
+        auth_method,
+        MysqlAuthMethod::CachingSha2Fast {
+            send_fast_auth_ok: true
+        }
+    ) {
+        ps.write_packet(&build_auth_more_data(AUTH_MORE_FAST_AUTH_SUCCESS))
+            .await?;
+    }
     let ok = build_ok_packet(0, 0, SERVER_STATUS_AUTOCOMMIT, 0);
     ps.write_packet(&ok).await?;
     ps.flush().await?;

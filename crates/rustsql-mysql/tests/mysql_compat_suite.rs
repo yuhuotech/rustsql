@@ -5,17 +5,22 @@
 //! `mysqldump`, binary prepared statements, multi-statement framing, all 52 virtual
 //! `information_schema` tables, `performance_schema`, and RBAC security boundaries.
 
+use rustsql_common::auth::{hash_password, hex_encode};
 use rustsql_common::{Config, UserConfig, UserRole};
 use rustsql_engine::DatabaseManager;
 use rustsql_mysql::handle_mysql_connection;
 use rustsql_mysql::packet::{
-    CLIENT_CONNECT_WITH_DB, CLIENT_LONG_FLAG, CLIENT_LONG_PASSWORD, CLIENT_MULTI_RESULTS,
-    CLIENT_MULTI_STATEMENTS, CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
-    COM_FIELD_LIST, COM_INIT_DB, COM_PING, COM_QUERY, COM_QUIT, COM_REFRESH, COM_RESET_CONNECTION,
-    COM_SET_OPTION, COM_STATISTICS, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE,
-    COM_STMT_RESET, PacketStream, SERVER_MORE_RESULTS_EXISTS,
+    AUTH_MORE_FAST_AUTH_SUCCESS, CLIENT_CONNECT_WITH_DB, CLIENT_LONG_FLAG, CLIENT_LONG_PASSWORD,
+    CLIENT_MULTI_RESULTS, CLIENT_MULTI_STATEMENTS, CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41,
+    CLIENT_SECURE_CONNECTION, COM_FIELD_LIST, COM_INIT_DB, COM_PING, COM_QUERY, COM_QUIT,
+    COM_REFRESH, COM_RESET_CONNECTION, COM_SET_OPTION, COM_STATISTICS, COM_STMT_CLOSE,
+    COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET, MYSQL_TYPE_BLOB, MYSQL_TYPE_DATE,
+    MYSQL_TYPE_DATETIME, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_FLOAT, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG,
+    MYSQL_TYPE_NULL, MYSQL_TYPE_SHORT, MYSQL_TYPE_TIME, MYSQL_TYPE_TINY, MYSQL_TYPE_VAR_STRING,
+    PacketStream, SERVER_MORE_RESULTS_EXISTS,
 };
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -280,6 +285,9 @@ impl TestMysqlClient {
 }
 
 fn mysql_native_token(password: &str, scramble: &[u8; 20]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
     let s1 = Sha1::digest(password.as_bytes());
     let s2 = Sha1::digest(s1);
     let mut h = Sha1::new();
@@ -739,4 +747,620 @@ async fn full_mysql_protocol_and_client_ecosystem_compat_suite() {
     // Clean drop of test database via MySQL DROP SCHEMA syntax
     cli.query_ok("DROP SCHEMA IF EXISTS `nav_db`").await;
     cli.send_cmd(COM_QUIT, &[]).await;
+}
+
+fn caching_sha2_token(password: &str, scramble: &[u8; 20]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let stage1: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+    let stage2: [u8; 32] = Sha256::digest(stage1).into();
+    let mut h = Sha256::new();
+    h.update(stage2);
+    h.update(scramble);
+    let mask: [u8; 32] = h.finalize().into();
+    (0..32).map(|i| stage1[i] ^ mask[i]).collect()
+}
+
+fn parse_handshake_scramble_and_plugin(hs: &[u8]) -> ([u8; 20], String) {
+    assert_eq!(hs[0], 10, "expected MySQL protocol v10");
+    let ver_end = hs[1..].iter().position(|&b| b == 0).unwrap() + 1;
+    let p = ver_end + 1 + 4;
+    let mut scramble = [0u8; 20];
+    scramble[..8].copy_from_slice(&hs[p..p + 8]);
+    let p2 = p + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+    scramble[8..20].copy_from_slice(&hs[p2..p2 + 12]);
+    let plugin_start = p2 + 13;
+    let plugin_end = hs[plugin_start..]
+        .iter()
+        .position(|&b| b == 0)
+        .map(|off| plugin_start + off)
+        .unwrap_or(hs.len());
+    let plugin = String::from_utf8_lossy(&hs[plugin_start..plugin_end]).into_owned();
+    (scramble, plugin)
+}
+
+fn build_handshake_resp(user: &str, auth_response: &[u8], db: &str, plugin: &str) -> Vec<u8> {
+    let caps: u32 = CLIENT_LONG_PASSWORD
+        | CLIENT_LONG_FLAG
+        | CLIENT_CONNECT_WITH_DB
+        | CLIENT_PROTOCOL_41
+        | CLIENT_SECURE_CONNECTION
+        | CLIENT_MULTI_STATEMENTS
+        | CLIENT_MULTI_RESULTS
+        | CLIENT_PLUGIN_AUTH;
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&caps.to_le_bytes());
+    resp.extend_from_slice(&(16 * 1024 * 1024u32).to_le_bytes());
+    resp.push(45);
+    resp.extend_from_slice(&[0u8; 23]);
+    resp.extend_from_slice(user.as_bytes());
+    resp.push(0);
+    resp.push(auth_response.len() as u8);
+    resp.extend_from_slice(auth_response);
+    resp.extend_from_slice(db.as_bytes());
+    resp.push(0);
+    resp.extend_from_slice(plugin.as_bytes());
+    resp.push(0);
+    resp
+}
+
+#[tokio::test]
+async fn mysql8_caching_sha2_ddl_dml_upsert_udfs_and_binary_protocol_suite() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.columnar.enabled = false;
+    let legacy_stage2 = hex_encode(&Sha1::digest(Sha1::digest(b"legacy123")));
+    cfg.users = vec![
+        UserConfig {
+            username: "root".into(),
+            password_hash: hash_password("sha2pass!"),
+            role: UserRole::Admin,
+            databases: vec!["*".into()],
+        },
+        UserConfig {
+            username: "empty_u".into(),
+            password_hash: hash_password(""),
+            role: UserRole::ReadOnly,
+            databases: vec!["default".into()],
+        },
+        UserConfig {
+            username: "legacy_u".into(),
+            password_hash: format!("mysql_sha1:{legacy_stage2}"),
+            role: UserRole::ReadOnly,
+            databases: vec!["default".into()],
+        },
+    ];
+    let mgr = DatabaseManager::open(cfg).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut sid = 1u64;
+        while let Ok((stream, _)) = listener.accept().await {
+            let mgr_c = Arc::clone(&mgr);
+            let cur = sid;
+            sid += 1;
+            tokio::spawn(async move {
+                let _ = handle_mysql_connection(stream, mgr_c, cur).await;
+            });
+        }
+    });
+
+    // -------------------------------------------------------------------------
+    // 1. MySQL 8.0 `caching_sha2_password` Authentication Matrix
+    // -------------------------------------------------------------------------
+    // 1a. Fast auth success (`[0x01, 0x03]` followed by `0x00` OK)
+    let mut ps = PacketStream::new(TcpStream::connect(addr).await.unwrap());
+    let hs = ps.read_packet().await.unwrap().unwrap();
+    let (scramble, advertised_plugin) = parse_handshake_scramble_and_plugin(&hs);
+    assert_eq!(advertised_plugin, "caching_sha2_password");
+    let token = caching_sha2_token("sha2pass!", &scramble);
+    ps.write_packet(&build_handshake_resp(
+        "root",
+        &token,
+        "default",
+        "caching_sha2_password",
+    ))
+    .await
+    .unwrap();
+    ps.flush().await.unwrap();
+    let more_pkt = ps.read_packet().await.unwrap().unwrap();
+    assert_eq!(more_pkt, vec![0x01, AUTH_MORE_FAST_AUTH_SUCCESS]);
+    let ok_pkt = ps.read_packet().await.unwrap().unwrap();
+    assert_eq!(ok_pkt[0], 0x00);
+    let mut cli = TestMysqlClient { ps };
+
+    // 1b. Wrong password rejected with MySQL ERR 1045
+    {
+        let mut bad_ps = PacketStream::new(TcpStream::connect(addr).await.unwrap());
+        let hs = bad_ps.read_packet().await.unwrap().unwrap();
+        let (sc, _) = parse_handshake_scramble_and_plugin(&hs);
+        let bad_tok = caching_sha2_token("wrong", &sc);
+        bad_ps
+            .write_packet(&build_handshake_resp(
+                "root",
+                &bad_tok,
+                "default",
+                "caching_sha2_password",
+            ))
+            .await
+            .unwrap();
+        bad_ps.flush().await.unwrap();
+        let err_pkt = bad_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(err_pkt[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([err_pkt[1], err_pkt[2]]), 1045);
+    }
+
+    // 1c. Empty password succeeds with direct OK (no AuthMoreData packet)
+    {
+        let mut empty_ps = PacketStream::new(TcpStream::connect(addr).await.unwrap());
+        let _ = empty_ps.read_packet().await.unwrap().unwrap();
+        empty_ps
+            .write_packet(&build_handshake_resp(
+                "empty_u",
+                &[],
+                "default",
+                "caching_sha2_password",
+            ))
+            .await
+            .unwrap();
+        empty_ps.flush().await.unwrap();
+        let ok = empty_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(ok[0], 0x00);
+    }
+
+    // 1d. Legacy `mysql_sha1:` user transparently triggers AuthSwitchRequest to mysql_native_password
+    {
+        let mut leg_ps = PacketStream::new(TcpStream::connect(addr).await.unwrap());
+        let hs = leg_ps.read_packet().await.unwrap().unwrap();
+        let (sc, _) = parse_handshake_scramble_and_plugin(&hs);
+        let sha2_tok = caching_sha2_token("legacy123", &sc);
+        leg_ps
+            .write_packet(&build_handshake_resp(
+                "legacy_u",
+                &sha2_tok,
+                "default",
+                "caching_sha2_password",
+            ))
+            .await
+            .unwrap();
+        leg_ps.flush().await.unwrap();
+        let sw = leg_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(sw[0], 0xFE, "expected AuthSwitchRequest");
+        let native_tok = mysql_native_token("legacy123", &sc);
+        leg_ps.write_packet(&native_tok).await.unwrap();
+        leg_ps.flush().await.unwrap();
+        let ok = leg_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(ok[0], 0x00);
+    }
+
+    // 1e. Explicit `0x02` RSA public-key request on plaintext transparently falls back to mysql_native_password
+    {
+        let mut rsa_ps = PacketStream::new(TcpStream::connect(addr).await.unwrap());
+        let hs = rsa_ps.read_packet().await.unwrap().unwrap();
+        let (sc, _) = parse_handshake_scramble_and_plugin(&hs);
+        rsa_ps
+            .write_packet(&build_handshake_resp(
+                "root",
+                &[0x02],
+                "default",
+                "caching_sha2_password",
+            ))
+            .await
+            .unwrap();
+        rsa_ps.flush().await.unwrap();
+        let sw = rsa_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(sw[0], 0xFE);
+        rsa_ps
+            .write_packet(&mysql_native_token("sha2pass!", &sc))
+            .await
+            .unwrap();
+        rsa_ps.flush().await.unwrap();
+        assert_eq!(rsa_ps.read_packet().await.unwrap().unwrap()[0], 0x00);
+    }
+
+    // 1f. Unknown username with caching_sha2_password fails with 1045 (timing-safe dummy path)
+    {
+        let mut unk_ps = PacketStream::new(TcpStream::connect(addr).await.unwrap());
+        let hs = unk_ps.read_packet().await.unwrap().unwrap();
+        let (sc, _) = parse_handshake_scramble_and_plugin(&hs);
+        let tok = caching_sha2_token("anything", &sc);
+        unk_ps
+            .write_packet(&build_handshake_resp(
+                "ghost_user",
+                &tok,
+                "default",
+                "caching_sha2_password",
+            ))
+            .await
+            .unwrap();
+        unk_ps.flush().await.unwrap();
+        let err_pkt = unk_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(err_pkt[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([err_pkt[1], err_pkt[2]]), 1045);
+    }
+
+    // 1g. Unknown client auth plugin triggers AuthSwitchRequest to mysql_native_password
+    {
+        let mut sw_ps = PacketStream::new(TcpStream::connect(addr).await.unwrap());
+        let hs = sw_ps.read_packet().await.unwrap().unwrap();
+        let (sc, _) = parse_handshake_scramble_and_plugin(&hs);
+        sw_ps
+            .write_packet(&build_handshake_resp(
+                "root",
+                b"dummy",
+                "default",
+                "sha256_password",
+            ))
+            .await
+            .unwrap();
+        sw_ps.flush().await.unwrap();
+        let sw = sw_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(sw[0], 0xFE);
+        sw_ps
+            .write_packet(&mysql_native_token("sha2pass!", &sc))
+            .await
+            .unwrap();
+        sw_ps.flush().await.unwrap();
+        assert_eq!(sw_ps.read_packet().await.unwrap().unwrap()[0], 0x00);
+    }
+
+    // 1h. `mysql 8.0 --default-auth=mysql_native_password` sends empty auth_response first
+    //     waiting for AuthSwitchRequest("mysql_native_password") before replying with SHA-1 token
+    {
+        let mut def_ps = PacketStream::new(TcpStream::connect(addr).await.unwrap());
+        let hs = def_ps.read_packet().await.unwrap().unwrap();
+        let (sc, _) = parse_handshake_scramble_and_plugin(&hs);
+        def_ps
+            .write_packet(&build_handshake_resp(
+                "root",
+                &[],
+                "default",
+                "mysql_native_password",
+            ))
+            .await
+            .unwrap();
+        def_ps.flush().await.unwrap();
+        let sw = def_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(sw[0], 0xFE, "expected AuthSwitchRequest for empty mysql_native_password init");
+        def_ps
+            .write_packet(&mysql_native_token("sha2pass!", &sc))
+            .await
+            .unwrap();
+        def_ps.flush().await.unwrap();
+        assert_eq!(def_ps.read_packet().await.unwrap().unwrap()[0], 0x00);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. MySQL 8.0 DDL Normalization (GORM/Hibernate/Navicat/mysqldump)
+    // -------------------------------------------------------------------------
+    cli.query_ok(
+        "CREATE TABLE `members` (
+            `id` BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'user id',
+            `email` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+            `name` VARCHAR(64) NOT NULL COMMENT 'display name',
+            `tier` ENUM('free', 'pro', 'enterprise') NOT NULL DEFAULT 'free',
+            `score` INT UNSIGNED NOT NULL DEFAULT 0,
+            `created_at` DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+            PRIMARY KEY (`id`),
+            UNIQUE KEY `uk_members_email` (`email`(64)),
+            KEY `idx_members_tier` (`tier`) USING BTREE
+        ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='members table'",
+    )
+    .await;
+
+    // Verify extracted inline indexes are real B-tree indexes visible in SHOW INDEX & STATISTICS
+    let (_, idx_rows) = cli.query_rows("SHOW INDEX FROM `members`").await;
+    let idx_names: Vec<&str> = idx_rows
+        .iter()
+        .filter_map(|r| r.get(2).and_then(|v| v.as_deref()))
+        .collect();
+    assert!(idx_names.contains(&"uk_members_email"), "missing uk_members_email: {idx_names:?}");
+    assert!(idx_names.contains(&"idx_members_tier"), "missing idx_members_tier: {idx_names:?}");
+
+    // ALTER TABLE variants + DROP INDEX ON tbl + CREATE OR REPLACE VIEW
+    cli.query_ok("ALTER TABLE `members` ADD COLUMN `note` VARCHAR(255) COMMENT 'memo' AFTER `name`")
+        .await;
+    cli.query_ok("ALTER TABLE `members` ADD INDEX `idx_members_score` (`score`) USING BTREE")
+        .await;
+    cli.query_ok("ALTER TABLE `members` ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='updated'")
+        .await;
+    cli.query_expect_err("ALTER TABLE `does_not_exist` ENGINE=InnoDB")
+        .await;
+    cli.query_ok("DROP INDEX `idx_members_score` ON `members`").await;
+    cli.query_ok("CREATE OR REPLACE ALGORITHM=UNDEFINED DEFINER=`root`@`%` VIEW `v_pro` AS SELECT id, email, name FROM `members` WHERE tier = 'pro'")
+        .await;
+    cli.query_ok("CREATE OR REPLACE VIEW `v_pro` AS SELECT id, email, name, score FROM `members` WHERE tier = 'pro'")
+        .await;
+
+    // -------------------------------------------------------------------------
+    // 3. MySQL DML: INSERT IGNORE, Backslash Escapes, ON DUPLICATE KEY UPDATE
+    //    (PK, UNIQUE omitting PK, MySQL 8.0 AS alias, and COM_STMT_PREPARE!),
+    //    FROM DUAL, FOR UPDATE, EXPLAIN FORMAT=JSON, DATE_ADD/SUB, RLIKE, <=>
+    // -------------------------------------------------------------------------
+    cli.query_ok(
+        "INSERT INTO `members` (`email`, `name`, `tier`, `score`, `note`) VALUES ('o@b.com', 'O\\'Brien', 'free', 10, 'line1\\nline2')",
+    )
+    .await;
+    // INSERT IGNORE on duplicate unique email silently skips without error
+    cli.query_ok(
+        "INSERT IGNORE INTO `members` (`email`, `name`, `tier`, `score`) VALUES ('o@b.com', 'Dup', 'free', 99)",
+    )
+    .await;
+    let (_, ob) = cli
+        .query_rows("SELECT `id`, `name`, `note` FROM `members` WHERE `email` = 'o@b.com'")
+        .await;
+    assert_eq!(ob[0][0].as_deref(), Some("1"));
+    assert_eq!(ob[0][1].as_deref(), Some("O'Brien"));
+    assert_eq!(ob[0][2].as_deref(), Some("line1\nline2"));
+
+    // ON DUPLICATE KEY UPDATE via UNIQUE(email) omitting auto-increment PK + VALUES(col)
+    cli.query_ok(
+        "INSERT INTO `members` (`email`, `name`, `tier`, `score`) VALUES ('o@b.com', 'O\\'Brien Updated', 'pro', 25) \
+         ON DUPLICATE KEY UPDATE `name` = VALUES(`name`), `tier` = VALUES(`tier`), `score` = `score` + VALUES(`score`)",
+    )
+    .await;
+    let (_, up1) = cli
+        .query_rows("SELECT `name`, `tier`, `score` FROM `members` WHERE `email` = 'o@b.com' FOR UPDATE SKIP LOCKED")
+        .await;
+    assert_eq!(up1[0][0].as_deref(), Some("O'Brien Updated"));
+    assert_eq!(up1[0][1].as_deref(), Some("pro"));
+    assert_eq!(up1[0][2].as_deref(), Some("35"));
+
+    // MySQL 8.0 `AS new_m` row alias ON DUPLICATE KEY UPDATE via PK
+    cli.query_ok(
+        "INSERT INTO `members` (`id`, `email`, `name`, `tier`, `score`) VALUES (1, 'o@b.com', 'AliasName', 'pro', 50) AS new_m \
+         ON DUPLICATE KEY UPDATE `name` = new_m.`name`, `score` = new_m.`score`",
+    )
+    .await;
+    let (_, up2) = cli
+        .query_rows("SELECT `name`, `score` FROM `v_pro` WHERE `id` = 1 LOCK IN SHARE MODE")
+        .await;
+    assert_eq!(up2[0][0].as_deref(), Some("AliasName"));
+    assert_eq!(up2[0][1].as_deref(), Some("50"));
+
+    // UPDATE IGNORE & DELETE IGNORE
+    cli.query_ok("UPDATE LOW_PRIORITY IGNORE `members` SET `score` = 60 WHERE `id` = 1")
+        .await;
+    cli.query_ok("DELETE QUICK IGNORE FROM `members` WHERE `id` = 999")
+        .await;
+
+    // FROM DUAL, EXPLAIN FORMAT=JSON, RLIKE, <=>, DATE_ADD/SUB, TIMESTAMPDIFF
+    let (_, dual_r) = cli
+        .query_rows("SELECT 42 AS n, DATABASE() AS db FROM DUAL")
+        .await;
+    assert_eq!(dual_r[0][0].as_deref(), Some("42"));
+    let (_, dual_probe) = cli.query_rows("SELECT DATABASE() FROM DUAL").await;
+    assert_eq!(dual_probe[0][0].as_deref(), Some("default"));
+    let (_, mixed_sess) = cli
+        .query_rows("SELECT VERSION(), DATABASE(), CURRENT_USER(), MD5('abc') FROM DUAL")
+        .await;
+    assert!(mixed_sess[0][0].as_deref().unwrap().starts_with("8.0.36-rustsql-"));
+    assert_eq!(mixed_sess[0][1].as_deref(), Some("default"));
+    assert_eq!(mixed_sess[0][2].as_deref(), Some("root@%"));
+    assert_eq!(mixed_sess[0][3].as_deref(), Some("900150983cd24fb0d6963f7d28e17f72"));
+    let (_, exp_r) = cli
+        .query_rows("EXPLAIN FORMAT=JSON SELECT * FROM `members` WHERE `tier` = 'pro'")
+        .await;
+    assert!(!exp_r.is_empty());
+
+    // -------------------------------------------------------------------------
+    // 4. Engine MySQL Scalar UDFs on Real Business Table Queries
+    // -------------------------------------------------------------------------
+    let (_, udf_r) = cli
+        .query_rows(
+            "SELECT \
+                IF(score >= 50, 'high', 'low'), \
+                GREATEST(score, 100, 20), \
+                LEAST(score, 100, 20), \
+                FIELD(tier, 'free', 'pro', 'enterprise'), \
+                ELT(2, 'alpha', 'beta', 'gamma'), \
+                LPAD(id, 4, '0'), \
+                RPAD(tier, 5, '_'), \
+                CHAR_LENGTH('你好SQL'), \
+                SUBSTRING_INDEX(email, '@', 1), \
+                name RLIKE '^alias', \
+                REGEXP_REPLACE(email, '@.*', '@rustsql.dev'), \
+                MD5('abc'), \
+                SHA1('abc'), \
+                SHA2('abc', 256), \
+                INET_ATON('10.0.5.9'), \
+                INET_NTOA(167773449), \
+                TRUNCATE(12.987, 1), \
+                DATE_FORMAT('2026-04-15 14:05:09', '%Y/%m/%d %H:%i'), \
+                DATEDIFF('2026-04-20', '2026-04-15'), \
+                TIMESTAMPDIFF(DAY, '2026-04-15', '2026-04-20'), \
+                DATE_ADD('2026-04-15 00:00:00', INTERVAL 2 DAY), \
+                DATE_SUB('2026-04-15 00:00:00', INTERVAL 1 WEEK), \
+                (NULL <=> NULL) \
+             FROM `members` WHERE `id` = 1",
+        )
+        .await;
+    let r = &udf_r[0];
+    assert_eq!(r[0].as_deref(), Some("high"));
+    assert_eq!(r[1].as_deref(), Some("100"));
+    assert_eq!(r[2].as_deref(), Some("20"));
+    assert_eq!(r[3].as_deref(), Some("2"));
+    assert_eq!(r[4].as_deref(), Some("beta"));
+    assert_eq!(r[5].as_deref(), Some("0001"));
+    assert_eq!(r[6].as_deref(), Some("pro__"));
+    assert_eq!(r[7].as_deref(), Some("5"));
+    assert_eq!(r[8].as_deref(), Some("o"));
+    assert_eq!(r[9].as_deref(), Some("1"));
+    assert_eq!(r[10].as_deref(), Some("o@rustsql.dev"));
+    assert_eq!(r[11].as_deref(), Some("900150983cd24fb0d6963f7d28e17f72"));
+    assert_eq!(r[12].as_deref(), Some("a9993e364706816aba3e25717850c26c9cd0d89d"));
+    assert_eq!(
+        r[13].as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    assert_eq!(r[14].as_deref(), Some("167773449"));
+    assert_eq!(r[15].as_deref(), Some("10.0.5.9"));
+    assert_eq!(r[16].as_deref(), Some("12.9"));
+    assert_eq!(r[17].as_deref(), Some("2026/04/15 14:05"));
+    assert_eq!(r[18].as_deref(), Some("5"));
+    assert_eq!(r[19].as_deref(), Some("5"));
+    assert_eq!(r[20].as_deref(), Some("2026-04-17 00:00:00"));
+    assert_eq!(r[21].as_deref(), Some("2026-04-08 00:00:00"));
+    assert_eq!(r[22].as_deref(), Some("1"));
+
+    // -------------------------------------------------------------------------
+    // 5. Binary Prepared Statements with Upsert + Full Binary Param Type Matrix
+    // -------------------------------------------------------------------------
+    cli.query_ok(
+        "CREATE TABLE `bin_types` (
+            id INT PRIMARY KEY,
+            t_tiny INT, t_short INT, t_long INT, t_big INT,
+            t_flt REAL, t_dbl REAL, t_blob BLOB, t_null TEXT,
+            t_date TEXT, t_dt TEXT, t_time TEXT
+        )",
+    )
+    .await;
+    let prep_upsert = "INSERT INTO `bin_types` \
+        (id, t_tiny, t_short, t_long, t_big, t_flt, t_dbl, t_blob, t_null, t_date, t_dt, t_time) \
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+        ON DUPLICATE KEY UPDATE t_long = VALUES(t_long)";
+    cli.send_cmd(COM_STMT_PREPARE, prep_upsert.as_bytes()).await;
+    let prep_ok = cli.ps.read_packet().await.unwrap().unwrap();
+    assert_eq!(prep_ok[0], 0x00, "prepare upsert failed: {}", String::from_utf8_lossy(&prep_ok));
+    let stmt_id = u32::from_le_bytes([prep_ok[1], prep_ok[2], prep_ok[3], prep_ok[4]]);
+    let num_params = u16::from_le_bytes([prep_ok[7], prep_ok[8]]);
+    assert_eq!(num_params, 12);
+    for _ in 0..num_params {
+        let _ = cli.ps.read_packet().await.unwrap().unwrap();
+    }
+    let _eof_p = cli.ps.read_packet().await.unwrap().unwrap();
+
+    // Build COM_STMT_EXECUTE with all 12 distinct MySQL binary parameter types (param 8 is NULL)
+    let mut exec = Vec::new();
+    exec.extend_from_slice(&stmt_id.to_le_bytes());
+    exec.push(0); // flags
+    exec.extend_from_slice(&1u32.to_le_bytes()); // iter_count
+    // Null bitmap for 12 params = 2 bytes; param index 8 (t_null) is bit 0 of byte 1
+    exec.extend_from_slice(&[0x00, 0x01]);
+    exec.push(0x01); // new_params_bound = 1
+    let types: [(u8, u8); 12] = [
+        (MYSQL_TYPE_LONG, 0),
+        (MYSQL_TYPE_TINY, 0),
+        (MYSQL_TYPE_SHORT, 0),
+        (MYSQL_TYPE_LONG, 0),
+        (MYSQL_TYPE_LONGLONG, 0),
+        (MYSQL_TYPE_FLOAT, 0),
+        (MYSQL_TYPE_DOUBLE, 0),
+        (MYSQL_TYPE_BLOB, 0),
+        (MYSQL_TYPE_NULL, 0),
+        (MYSQL_TYPE_DATE, 0),
+        (MYSQL_TYPE_DATETIME, 0),
+        (MYSQL_TYPE_TIME, 0),
+    ];
+    for (t, u) in types {
+        exec.push(t);
+        exec.push(u);
+    }
+    exec.extend_from_slice(&7i32.to_le_bytes()); // id = 7
+    exec.push((-5i8) as u8); // t_tiny = -5
+    exec.extend_from_slice(&(-1234i16).to_le_bytes()); // t_short = -1234
+    exec.extend_from_slice(&100_000i32.to_le_bytes()); // t_long = 100000
+    exec.extend_from_slice(&9_000_000_000i64.to_le_bytes()); // t_big
+    exec.extend_from_slice(&1.5f32.to_le_bytes()); // t_flt
+    exec.extend_from_slice(&2.25f64.to_le_bytes()); // t_dbl
+    exec.push(3); // blob len
+    exec.extend_from_slice(&[0xde, 0xad, 0xbe]);
+    // param 8 is NULL (omitted from payload)
+    exec.extend_from_slice(&[4, 0xea, 0x07, 4, 15]); // DATE 2026-04-15 (2026 = 0x07ea)
+    exec.extend_from_slice(&[7, 0xea, 0x07, 4, 15, 14, 5, 9]); // DATETIME 2026-04-15 14:05:09
+    exec.extend_from_slice(&[8, 0, 0, 0, 0, 0, 8, 30, 45]); // TIME 08:30:45
+
+    cli.send_cmd(COM_STMT_EXECUTE, &exec).await;
+    let exec_res = cli.ps.read_packet().await.unwrap().unwrap();
+    assert_eq!(exec_res[0], 0x00, "binary execute failed: {}", String::from_utf8_lossy(&exec_res));
+    cli.send_cmd(COM_STMT_CLOSE, &stmt_id.to_le_bytes()).await;
+
+    let (_, bt) = cli
+        .query_rows("SELECT id, t_tiny, t_short, t_long, t_big, t_flt, t_dbl, HEX(t_blob), t_null, t_date, t_dt, t_time FROM `bin_types` WHERE id = 7")
+        .await;
+    assert_eq!(bt[0][0].as_deref(), Some("7"));
+    assert_eq!(bt[0][1].as_deref(), Some("-5"));
+    assert_eq!(bt[0][2].as_deref(), Some("-1234"));
+    assert_eq!(bt[0][3].as_deref(), Some("100000"));
+    assert_eq!(bt[0][4].as_deref(), Some("9000000000"));
+    assert_eq!(bt[0][5].as_deref(), Some("1.5"));
+    assert_eq!(bt[0][6].as_deref(), Some("2.25"));
+    assert_eq!(bt[0][7].as_deref(), Some("DEADBE"));
+    assert_eq!(bt[0][8], None);
+    assert_eq!(bt[0][9].as_deref(), Some("2026-04-15"));
+    assert_eq!(bt[0][10].as_deref(), Some("2026-04-15 14:05:09"));
+    assert_eq!(bt[0][11].as_deref(), Some("08:30:45"));
+
+    // Verify COM_STMT_PREPARE works on SELECT ... FOR UPDATE with string param
+    let sel_for_upd = cli
+        .prepare_and_exec_str_param(
+            "SELECT `name` FROM `members` WHERE `email` = ? FOR UPDATE",
+            "o@b.com",
+        )
+        .await;
+    assert_eq!(sel_for_upd, vec![vec![Some("AliasName".to_string())]]);
+
+    // Session error & boundary paths: unsupported command, COM_INIT_DB errors,
+    // COM_STMT_PREPARE rejecting multi-DDL/NoOpAlterTable, unknown stmt_id reset/execute,
+    // read-only user denied on ALTER TABLE ENGINE=InnoDB.
+    cli.send_cmd(0xFE, &[]).await;
+    let unsup_err = cli.ps.read_packet().await.unwrap().unwrap();
+    assert_eq!(unsup_err[0], 0xFF);
+    assert_eq!(u16::from_le_bytes([unsup_err[1], unsup_err[2]]), 1047);
+
+    cli.send_cmd(COM_INIT_DB, b"../evil").await;
+    assert_eq!(cli.ps.read_packet().await.unwrap().unwrap()[0], 0xFF);
+    cli.send_cmd(COM_INIT_DB, b"missing_db").await;
+    assert_eq!(cli.ps.read_packet().await.unwrap().unwrap()[0], 0xFF);
+    cli.send_cmd(COM_INIT_DB, b"information_schema").await;
+    assert_eq!(cli.ps.read_packet().await.unwrap().unwrap()[0], 0x00);
+    cli.send_cmd(COM_INIT_DB, b"default").await;
+    assert_eq!(cli.ps.read_packet().await.unwrap().unwrap()[0], 0x00);
+
+    // Active tx blocks COM_INIT_DB switch
+    cli.query_ok("BEGIN").await;
+    cli.send_cmd(COM_INIT_DB, b"information_schema").await;
+    let tx_sw_err = cli.ps.read_packet().await.unwrap().unwrap();
+    assert_eq!(tx_sw_err[0], 0xFF);
+    assert_eq!(u16::from_le_bytes([tx_sw_err[1], tx_sw_err[2]]), 1192);
+    cli.query_ok("ROLLBACK").await;
+
+    // COM_STMT_PREPARE rejects multi-DDL and NoOpAlterTable cleanly
+    cli.send_cmd(
+        COM_STMT_PREPARE,
+        b"CREATE TABLE m2 (id INT PRIMARY KEY, x INT, KEY idx_x (x))",
+    )
+    .await;
+    assert_eq!(cli.ps.read_packet().await.unwrap().unwrap()[0], 0xFF);
+    cli.send_cmd(COM_STMT_PREPARE, b"ALTER TABLE `members` ENGINE=InnoDB")
+        .await;
+    assert_eq!(cli.ps.read_packet().await.unwrap().unwrap()[0], 0xFF);
+
+    // Unknown stmt_id for COM_STMT_RESET (1243) and COM_STMT_EXECUTE (1210)
+    cli.send_cmd(COM_STMT_RESET, &9999u32.to_le_bytes()).await;
+    let rst_err = cli.ps.read_packet().await.unwrap().unwrap();
+    assert_eq!(rst_err[0], 0xFF);
+    assert_eq!(u16::from_le_bytes([rst_err[1], rst_err[2]]), 1243);
+    let mut bad_exec = Vec::new();
+    bad_exec.extend_from_slice(&9999u32.to_le_bytes());
+    bad_exec.push(0);
+    bad_exec.extend_from_slice(&1u32.to_le_bytes());
+    cli.send_cmd(COM_STMT_EXECUTE, &bad_exec).await;
+    let exe_err = cli.ps.read_packet().await.unwrap().unwrap();
+    assert_eq!(exe_err[0], 0xFF);
+    assert_eq!(u16::from_le_bytes([exe_err[1], exe_err[2]]), 1210);
+
+    // Read-only user rejected on metadata-only ALTER TABLE ENGINE=InnoDB and denied COM_INIT_DB
+    let mut ro = TestMysqlClient::connect(addr, "empty_u", "", "default").await;
+    ro.query_expect_err("ALTER TABLE `members` ENGINE=InnoDB").await;
+    ro.send_cmd(COM_INIT_DB, b"other_db").await;
+    let ro_db_err = ro.ps.read_packet().await.unwrap().unwrap();
+    assert_eq!(ro_db_err[0], 0xFF);
+    assert_eq!(u16::from_le_bytes([ro_db_err[1], ro_db_err[2]]), 1044);
+    ro.send_cmd(COM_QUIT, &[]).await;
+
+    cli.send_cmd(COM_QUIT, &[]).await;
+    let _ = MYSQL_TYPE_VAR_STRING; // keep import clean
 }

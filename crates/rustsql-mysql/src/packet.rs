@@ -176,8 +176,17 @@ pub fn build_handshake_v10(conn_id: u32, scramble: &[u8; 20], tls_enabled: bool)
     buf.put_slice(&[0u8; 10]); // reserved
     buf.put_slice(&scramble[8..20]);
     buf.put_u8(0); // NUL terminator for part 2
-    buf.put_slice(b"mysql_native_password\0");
+    buf.put_slice(b"caching_sha2_password\0");
     buf.to_vec()
+}
+
+/// MySQL `AuthMoreData` packet (`0x01` followed by plugin-specific code).
+/// For `caching_sha2_password`: `0x03` = fast auth success, `0x04` = perform full authentication.
+pub const AUTH_MORE_FAST_AUTH_SUCCESS: u8 = 0x03;
+pub const AUTH_MORE_PERFORM_FULL_AUTH: u8 = 0x04;
+
+pub fn build_auth_more_data(code: u8) -> Vec<u8> {
+    vec![0x01, code]
 }
 
 pub fn build_auth_switch_request(scramble: &[u8; 20]) -> Vec<u8> {
