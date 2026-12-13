@@ -119,6 +119,23 @@ impl ReaderPool {
             .map_err(|e| RustSqlError::Internal(format!("reader task join error: {e}")))?
     }
 
+    /// Execute a read-only closure directly against a checked-out pooled SQLite connection.
+    pub async fn with_conn<T, F>(self: &Arc<Self>, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let conn = self
+            .rx
+            .recv_async()
+            .await
+            .map_err(|_| RustSqlError::Internal("reader pool closed".to_string()))?;
+        let guard = PooledConn::new(conn, self.tx.clone());
+        tokio::task::spawn_blocking(move || f(guard.as_ref()))
+            .await
+            .map_err(|e| RustSqlError::Internal(format!("reader task join error: {e}")))?
+    }
+
     pub async fn prepare_param_count(self: &Arc<Self>, sql: String) -> Result<u32> {
         let (param_count, _) = self.prepare_stmt_info(sql).await?;
         Ok(param_count)

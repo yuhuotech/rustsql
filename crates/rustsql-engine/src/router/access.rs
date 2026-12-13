@@ -314,7 +314,9 @@ pub fn classify_sql_access(sql: &str) -> SqlAccess {
         return match admin {
             AdminCommand::ShowRustSqlStatus
             | AdminCommand::ShowRustSqlTables
-            | AdminCommand::ShowRustSqlCluster => SqlAccess::ReadOnly,
+            | AdminCommand::ShowRustSqlCluster
+            | AdminCommand::ShowRustSqlDatabases
+            | AdminCommand::ShowRustSqlCdc => SqlAccess::ReadOnly,
             AdminCommand::OptimizeTable(_) => SqlAccess::Write,
         };
     }

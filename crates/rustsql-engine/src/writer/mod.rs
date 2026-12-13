@@ -24,7 +24,7 @@ pub struct DeterministicSqlItem {
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 /// Row-level change captured in-process via SQLite `preupdate_hook`.
 #[derive(Debug, Clone)]
@@ -100,6 +100,11 @@ pub(super) enum CtrlCmd {
         steps: Vec<DeterministicSqlItem>,
         reply: oneshot::Sender<Result<QueryResult>>,
     },
+    PruneCdc {
+        retention_secs: u64,
+        max_events: u64,
+        reply: Option<oneshot::Sender<Result<u64>>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -127,8 +132,21 @@ impl WriterHandle {
         cfg: SqliteConfig,
         sink: Arc<dyn ChangeSink>,
     ) -> Result<Self> {
+        Self::spawn_with_cdc(db_path, cfg, sink, false, Arc::new(Notify::new()))
+    }
+
+    pub fn spawn_with_cdc(
+        db_path: PathBuf,
+        cfg: SqliteConfig,
+        sink: Arc<dyn ChangeSink>,
+        cdc_enabled: bool,
+        cdc_notify: Arc<Notify>,
+    ) -> Result<Self> {
         let mut conn = open_sqlite_conn(&db_path, &cfg, false)?;
         init_internal_meta(&conn)?;
+        if cdc_enabled {
+            crate::cdc::init_cdc_tables(&conn)?;
+        }
 
         let (tx, rx) = flume::bounded::<WriterCmd>(4096);
         let (ctrl_tx, ctrl_rx) = flume::unbounded::<CtrlCmd>();
@@ -159,6 +177,8 @@ impl WriterHandle {
                     sink,
                     stats_clone,
                     owners_clone,
+                    cdc_enabled,
+                    cdc_notify,
                 );
             })
             .map_err(|e| RustSqlError::Internal(format!("failed to spawn writer thread: {e}")))?;
@@ -287,6 +307,39 @@ impl WriterHandle {
 
     pub fn session_closed(&self, session_id: u64) {
         let _ = self.ctrl_tx.send(CtrlCmd::SessionClosed { session_id });
+    }
+
+    pub fn trigger_cdc_prune(&self, retention_secs: u64, max_events: u64) {
+        let _ = self.ctrl_tx.send(CtrlCmd::PruneCdc {
+            retention_secs,
+            max_events,
+            reply: None,
+        });
+    }
+
+    pub(crate) fn clone_prune_sender(&self) -> impl Fn(u64, u64) + Send + 'static {
+        let ctrl_tx = self.ctrl_tx.clone();
+        move |retention_secs: u64, max_events: u64| {
+            let _ = ctrl_tx.send(CtrlCmd::PruneCdc {
+                retention_secs,
+                max_events,
+                reply: None,
+            });
+        }
+    }
+
+    pub async fn prune_cdc_now(&self, retention_secs: u64, max_events: u64) -> Result<u64> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(CtrlCmd::PruneCdc {
+                retention_secs,
+                max_events,
+                reply: Some(reply_tx),
+            })
+            .map_err(|_| RustSqlError::Internal("writer control channel closed".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| RustSqlError::Internal("writer dropped prune reply".to_string()))?
     }
 
     pub async fn shutdown(&self) {

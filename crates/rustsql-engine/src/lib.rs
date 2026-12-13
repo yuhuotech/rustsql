@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod cdc;
 pub mod columnar;
 pub mod det_vfs;
 pub mod manager;

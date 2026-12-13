@@ -7,11 +7,12 @@ use rustls::ClientConfig;
 use rustsql_common::auth::compute_native_auth_mac;
 use rustsql_common::sql_lexer::{leading_words, split_sql_statements};
 use rustsql_common::{
-    ColumnMeta, EngineHint, EngineKind, QueryParams, QueryResult, Result, RustSqlError, SqlValue,
+    CdcBatch, CdcStatus, ColumnMeta, EngineHint, EngineKind, QueryParams, QueryResult, Result,
+    RustSqlError, SqlValue,
 };
 use rustsql_proto::{
-    CAP_ZSTD, Dsn, MAX_HANDSHAKE_PAYLOAD_LEN, Message, PROTO_VERSION, RowChunkData, read_message,
-    read_message_limited, write_message,
+    CAP_CDC, CAP_ZSTD, Dsn, MAX_HANDSHAKE_PAYLOAD_LEN, Message, PROTO_VERSION, RowChunkData,
+    read_message, read_message_limited, write_message,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -31,6 +32,7 @@ pub struct Client {
     session_id: u64,
     pub(crate) database: String,
     allow_zstd: bool,
+    server_caps: u32,
     last_engine: EngineKind,
     last_elapsed_us: u64,
     pub(crate) in_transaction: bool,
@@ -178,6 +180,7 @@ impl Client {
             session_id,
             database,
             allow_zstd,
+            server_caps,
             last_engine: EngineKind::Sqlite,
             last_elapsed_us: 0,
             in_transaction: false,
@@ -271,6 +274,94 @@ impl Client {
 
     pub fn in_transaction(&self) -> bool {
         self.in_transaction && !self.pending_rollback
+    }
+
+    pub fn server_supports_cdc(&self) -> bool {
+        (self.server_caps & CAP_CDC) != 0
+    }
+
+    pub async fn cdc_status(&mut self) -> Result<CdcStatus> {
+        self.flush_pending_cleanup().await?;
+        self.begin_inflight()?;
+        let res = async {
+            self.send_frame(&Message::CdcStatus, false).await?;
+            match self.recv_frame().await? {
+                Some(Message::CdcStatusResp(st)) => Ok(st),
+                Some(Message::Error {
+                    code,
+                    sqlite_code,
+                    message,
+                }) => Err(map_server_error(code, sqlite_code, message)),
+                Some(other) => Err(RustSqlError::Protocol(format!(
+                    "expected CdcStatusResp, got {:?}",
+                    other.msg_type()
+                ))),
+                None => Err(RustSqlError::Io("connection closed".into())),
+            }
+        }
+        .await;
+        self.finish_inflight();
+        res
+    }
+
+    pub async fn cdc_fetch(
+        &mut self,
+        after_event_id: u64,
+        tables: &[String],
+        limit: u32,
+        wait_ms: u32,
+    ) -> Result<CdcBatch> {
+        self.flush_pending_cleanup().await?;
+        self.begin_inflight()?;
+        let res = async {
+            self.send_frame(
+                &Message::CdcFetch {
+                    after_event_id,
+                    tables: tables.to_vec(),
+                    limit,
+                    wait_ms,
+                },
+                false,
+            )
+            .await?;
+            let read_timeout = self
+                .io_timeout()
+                .max(Duration::from_millis((wait_ms as u64).saturating_add(5000)));
+            let frame = match tokio::time::timeout(read_timeout, read_message(&mut self.stream))
+                .await
+            {
+                Ok(Ok(m)) => {
+                    if m.is_none() {
+                        self.broken = true;
+                    }
+                    m
+                }
+                Ok(Err(e)) => {
+                    self.broken = true;
+                    return Err(e);
+                }
+                Err(_) => {
+                    self.broken = true;
+                    return Err(RustSqlError::Timeout("CdcFetch read timed out".into()));
+                }
+            };
+            match frame {
+                Some(Message::CdcBatch(batch)) => Ok(batch),
+                Some(Message::Error {
+                    code,
+                    sqlite_code,
+                    message,
+                }) => Err(map_server_error(code, sqlite_code, message)),
+                Some(other) => Err(RustSqlError::Protocol(format!(
+                    "expected CdcBatch, got {:?}",
+                    other.msg_type()
+                ))),
+                None => Err(RustSqlError::Io("connection closed".into())),
+            }
+        }
+        .await;
+        self.finish_inflight();
+        res
     }
 
     pub(crate) async fn flush_pending_cleanup(&mut self) -> Result<()> {

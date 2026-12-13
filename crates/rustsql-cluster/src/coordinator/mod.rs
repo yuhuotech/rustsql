@@ -654,7 +654,9 @@ impl QueryBackend for ClusterCoordinator {
             RouteDecision::SqliteReader
             | RouteDecision::Olap { .. }
             | RouteDecision::Admin(AdminCommand::ShowRustSqlStatus)
-            | RouteDecision::Admin(AdminCommand::ShowRustSqlTables) => {
+            | RouteDecision::Admin(AdminCommand::ShowRustSqlTables)
+            | RouteDecision::Admin(AdminCommand::ShowRustSqlDatabases)
+            | RouteDecision::Admin(AdminCommand::ShowRustSqlCdc) => {
                 self.ensure_read_consistency(session_id, sql).await?;
                 self.mgr.execute(db_name, session_id, sql, params, hint).await
             }

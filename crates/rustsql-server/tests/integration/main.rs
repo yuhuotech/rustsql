@@ -1,3 +1,4 @@
+mod cdc_native;
 mod client_tx_tls;
 mod cluster_ha;
 mod e2e_native_mysql;

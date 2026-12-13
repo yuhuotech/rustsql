@@ -168,3 +168,83 @@ pub struct ServerStats {
     pub active_connections: u64,
     pub databases: Vec<DatabaseStats>,
 }
+
+/// Operation kind for persistent native CDC changelog events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CdcOp {
+    Insert = 1,
+    Update = 2,
+    Delete = 3,
+    Ddl = 4,
+}
+
+impl CdcOp {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Insert),
+            2 => Some(Self::Update),
+            3 => Some(Self::Delete),
+            4 => Some(Self::Ddl),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Insert => "I",
+            Self::Update => "U",
+            Self::Delete => "D",
+            Self::Ddl => "DDL",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "I" => Some(Self::Insert),
+            "U" => Some(Self::Update),
+            "D" => Some(Self::Delete),
+            "DDL" => Some(Self::Ddl),
+            _ => None,
+        }
+    }
+}
+
+/// A single committed row-level or DDL change captured in `_rustsql_cdc_log`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CdcEvent {
+    pub event_id: u64,
+    pub committed_seq: u64,
+    pub ts_ms: i64,
+    pub table: String,
+    pub op: CdcOp,
+    pub rowid: i64,
+    pub old_rowid: i64,
+    pub columns: Vec<String>,
+    pub before: Option<Vec<SqlValue>>,
+    pub after: Option<Vec<SqlValue>>,
+    pub ddl_sql: Option<String>,
+}
+
+/// Current CDC state and cursor watermark for a single database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdcStatus {
+    pub enabled: bool,
+    pub db_uuid: String,
+    pub min_event_id: u64,
+    pub latest_event_id: u64,
+    pub pruned_through_id: u64,
+    pub committed_seq: u64,
+    pub retention_secs: u64,
+}
+
+/// A batch of CDC events returned by `CdcFetch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CdcBatch {
+    pub db_uuid: String,
+    pub latest_event_id: u64,
+    pub pruned_through_id: u64,
+    pub gap_detected: bool,
+    pub has_more: bool,
+    pub events: Vec<CdcEvent>,
+}

@@ -1,6 +1,9 @@
 use crate::message::{ColumnDef, Message, MsgType, RowChunkData};
 use bytes::{Buf, BufMut, BytesMut};
-use rustsql_common::{EngineHint, EngineKind, QueryParams, Result, RustSqlError, SqlValue};
+use rustsql_common::{
+    CdcBatch, CdcEvent, CdcOp, CdcStatus, EngineHint, EngineKind, QueryParams, Result,
+    RustSqlError, SqlValue,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const FRAME_MAGIC: [u8; 2] = [0x52, 0x53]; // "RS"
@@ -16,6 +19,7 @@ pub const FLAG_MORE: u8 = 0x04;
 
 pub const CAP_ZSTD: u32 = 0x01;
 pub const CAP_ARROW_IPC: u32 = 0x02;
+pub const CAP_CDC: u32 = 0x04;
 
 const ZSTD_COMPRESS_THRESHOLD: usize = 2048;
 const ZSTD_OFFLOAD_THRESHOLD: usize = 64 * 1024;
@@ -263,7 +267,7 @@ fn encode_payload(msg: &Message, flags: &mut u8) -> Result<Vec<u8>> {
             buf.put_i32(*sqlite_code);
             put_str(&mut buf, message);
         }
-        Message::Ping | Message::Pong | Message::DumpDb => {}
+        Message::Ping | Message::Pong | Message::DumpDb | Message::CdcStatus => {}
         Message::UseDb { database } => {
             put_str(&mut buf, database);
         }
@@ -272,6 +276,82 @@ fn encode_payload(msg: &Message, flags: &mut u8) -> Result<Vec<u8>> {
                 *flags |= FLAG_MORE;
             }
             buf.put_slice(data);
+        }
+        Message::CdcStatusResp(st) => {
+            buf.put_u8(u8::from(st.enabled));
+            put_str(&mut buf, &st.db_uuid);
+            buf.put_u64(st.min_event_id);
+            buf.put_u64(st.latest_event_id);
+            buf.put_u64(st.pruned_through_id);
+            buf.put_u64(st.committed_seq);
+            buf.put_u64(st.retention_secs);
+        }
+        Message::CdcFetch {
+            after_event_id,
+            tables,
+            limit,
+            wait_ms,
+        } => {
+            buf.put_u64(*after_event_id);
+            buf.put_u32(tables.len() as u32);
+            for t in tables {
+                put_str(&mut buf, t);
+            }
+            buf.put_u32(*limit);
+            buf.put_u32(*wait_ms);
+        }
+        Message::CdcBatch(batch) => {
+            put_str(&mut buf, &batch.db_uuid);
+            buf.put_u64(batch.latest_event_id);
+            buf.put_u64(batch.pruned_through_id);
+            let mut bflags = 0u8;
+            if batch.gap_detected {
+                bflags |= 0x01;
+            }
+            if batch.has_more {
+                bflags |= 0x02;
+            }
+            buf.put_u8(bflags);
+            buf.put_u32(batch.events.len() as u32);
+            for ev in &batch.events {
+                buf.put_u64(ev.event_id);
+                buf.put_u64(ev.committed_seq);
+                buf.put_i64(ev.ts_ms);
+                put_str(&mut buf, &ev.table);
+                buf.put_u8(ev.op as u8);
+                buf.put_i64(ev.rowid);
+                buf.put_i64(ev.old_rowid);
+                buf.put_u32(ev.columns.len() as u32);
+                for c in &ev.columns {
+                    put_str(&mut buf, c);
+                }
+                let mut pflags = 0u8;
+                if ev.before.is_some() {
+                    pflags |= 0x01;
+                }
+                if ev.after.is_some() {
+                    pflags |= 0x02;
+                }
+                if ev.ddl_sql.is_some() {
+                    pflags |= 0x04;
+                }
+                buf.put_u8(pflags);
+                if let Some(vals) = &ev.before {
+                    buf.put_u32(vals.len() as u32);
+                    for v in vals {
+                        put_value(&mut buf, v);
+                    }
+                }
+                if let Some(vals) = &ev.after {
+                    buf.put_u32(vals.len() as u32);
+                    for v in vals {
+                        put_value(&mut buf, v);
+                    }
+                }
+                if let Some(sql) = &ev.ddl_sql {
+                    put_str(&mut buf, sql);
+                }
+            }
         }
     }
     Ok(buf.to_vec())
@@ -436,6 +516,141 @@ fn decode_payload(msg_type: MsgType, flags: u8, data: &[u8]) -> Result<Message> 
             data: cur.to_vec(),
             more: flags & FLAG_MORE != 0,
         },
+        MsgType::CdcStatus => Message::CdcStatus,
+        MsgType::CdcStatusResp => {
+            let enabled = get_u8(&mut cur)? != 0;
+            let db_uuid = get_str(&mut cur)?;
+            let min_event_id = get_u64(&mut cur)?;
+            let latest_event_id = get_u64(&mut cur)?;
+            let pruned_through_id = get_u64(&mut cur)?;
+            let committed_seq = get_u64(&mut cur)?;
+            let retention_secs = get_u64(&mut cur)?;
+            Message::CdcStatusResp(CdcStatus {
+                enabled,
+                db_uuid,
+                min_event_id,
+                latest_event_id,
+                pruned_through_id,
+                committed_seq,
+                retention_secs,
+            })
+        }
+        MsgType::CdcFetch => {
+            let after_event_id = get_u64(&mut cur)?;
+            let table_count = get_u32(&mut cur)? as usize;
+            if table_count > cur.len() / 4 {
+                return Err(RustSqlError::Protocol(format!(
+                    "CdcFetch table_count {table_count} exceeds frame bounds"
+                )));
+            }
+            let mut tables = Vec::with_capacity(table_count);
+            for _ in 0..table_count {
+                tables.push(get_str(&mut cur)?);
+            }
+            let limit = get_u32(&mut cur)?;
+            let wait_ms = get_u32(&mut cur)?;
+            Message::CdcFetch {
+                after_event_id,
+                tables,
+                limit,
+                wait_ms,
+            }
+        }
+        MsgType::CdcBatch => {
+            let db_uuid = get_str(&mut cur)?;
+            let latest_event_id = get_u64(&mut cur)?;
+            let pruned_through_id = get_u64(&mut cur)?;
+            let bflags = get_u8(&mut cur)?;
+            let gap_detected = (bflags & 0x01) != 0;
+            let has_more = (bflags & 0x02) != 0;
+            let event_count = get_u32(&mut cur)? as usize;
+            // Minimum encoded size per CdcEvent is 50 bytes (u64*2 + i64*3 + u32 table len + u8 op + u32 col_count + u8 pflags)
+            if event_count > cur.len() / 50 {
+                return Err(RustSqlError::Protocol(format!(
+                    "CdcBatch event_count {event_count} exceeds frame bounds"
+                )));
+            }
+            let mut events = Vec::with_capacity(event_count);
+            for _ in 0..event_count {
+                let event_id = get_u64(&mut cur)?;
+                let committed_seq = get_u64(&mut cur)?;
+                let ts_ms = get_i64(&mut cur)?;
+                let table = get_str(&mut cur)?;
+                let op_raw = get_u8(&mut cur)?;
+                let op = CdcOp::from_u8(op_raw).ok_or_else(|| {
+                    RustSqlError::Protocol(format!("invalid CdcOp tag: {op_raw}"))
+                })?;
+                let rowid = get_i64(&mut cur)?;
+                let old_rowid = get_i64(&mut cur)?;
+                let col_count = get_u32(&mut cur)? as usize;
+                if col_count > cur.len() / 4 {
+                    return Err(RustSqlError::Protocol(format!(
+                        "CdcEvent col_count {col_count} exceeds frame bounds"
+                    )));
+                }
+                let mut columns = Vec::with_capacity(col_count);
+                for _ in 0..col_count {
+                    columns.push(get_str(&mut cur)?);
+                }
+                let pflags = get_u8(&mut cur)?;
+                let before = if (pflags & 0x01) != 0 {
+                    let n = get_u32(&mut cur)? as usize;
+                    if n > cur.len() {
+                        return Err(RustSqlError::Protocol(format!(
+                            "CdcEvent before count {n} exceeds frame bounds"
+                        )));
+                    }
+                    let mut vals = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        vals.push(get_value(&mut cur)?);
+                    }
+                    Some(vals)
+                } else {
+                    None
+                };
+                let after = if (pflags & 0x02) != 0 {
+                    let n = get_u32(&mut cur)? as usize;
+                    if n > cur.len() {
+                        return Err(RustSqlError::Protocol(format!(
+                            "CdcEvent after count {n} exceeds frame bounds"
+                        )));
+                    }
+                    let mut vals = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        vals.push(get_value(&mut cur)?);
+                    }
+                    Some(vals)
+                } else {
+                    None
+                };
+                let ddl_sql = if (pflags & 0x04) != 0 {
+                    Some(get_str(&mut cur)?)
+                } else {
+                    None
+                };
+                events.push(CdcEvent {
+                    event_id,
+                    committed_seq,
+                    ts_ms,
+                    table,
+                    op,
+                    rowid,
+                    old_rowid,
+                    columns,
+                    before,
+                    after,
+                    ddl_sql,
+                });
+            }
+            Message::CdcBatch(CdcBatch {
+                db_uuid,
+                latest_event_id,
+                pruned_through_id,
+                gap_detected,
+                has_more,
+                events,
+            })
+        }
     };
     Ok(msg)
 }
@@ -702,5 +917,118 @@ mod tests {
             decompress_zstd_bounded(&compressed, 64 * 1024).unwrap().len(),
             64 * 1024
         );
+    }
+
+    #[tokio::test]
+    async fn roundtrip_cdc_messages_and_bounds() {
+        let msgs = vec![
+            Message::CdcStatus,
+            Message::CdcStatusResp(CdcStatus {
+                enabled: true,
+                db_uuid: "rs-db-0123456789abcdef".to_string(),
+                min_event_id: 11,
+                latest_event_id: 25,
+                pruned_through_id: 10,
+                committed_seq: 9,
+                retention_secs: 259200,
+            }),
+            Message::CdcFetch {
+                after_event_id: 10,
+                tables: vec!["orders".to_string(), "users".to_string()],
+                limit: 500,
+                wait_ms: 2000,
+            },
+            Message::CdcBatch(CdcBatch {
+                db_uuid: "rs-db-0123456789abcdef".to_string(),
+                latest_event_id: 14,
+                pruned_through_id: 10,
+                gap_detected: false,
+                has_more: true,
+                events: vec![
+                    CdcEvent {
+                        event_id: 11,
+                        committed_seq: 5,
+                        ts_ms: 1700000000123,
+                        table: "orders".to_string(),
+                        op: CdcOp::Insert,
+                        rowid: 1,
+                        old_rowid: 0,
+                        columns: vec!["id".into(), "amt".into(), "raw".into(), "note".into()],
+                        before: None,
+                        after: Some(vec![
+                            SqlValue::Integer(101),
+                            SqlValue::Real(99.5),
+                            SqlValue::Blob(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+                            SqlValue::Null,
+                        ]),
+                        ddl_sql: None,
+                    },
+                    CdcEvent {
+                        event_id: 12,
+                        committed_seq: 6,
+                        ts_ms: 1700000000456,
+                        table: "orders".to_string(),
+                        op: CdcOp::Update,
+                        rowid: 1,
+                        old_rowid: 1,
+                        columns: vec!["id".into(), "amt".into()],
+                        before: Some(vec![SqlValue::Integer(101), SqlValue::Real(99.5)]),
+                        after: Some(vec![SqlValue::Integer(101), SqlValue::Real(120.0)]),
+                        ddl_sql: None,
+                    },
+                    CdcEvent {
+                        event_id: 13,
+                        committed_seq: 7,
+                        ts_ms: 1700000000789,
+                        table: "orders".to_string(),
+                        op: CdcOp::Delete,
+                        rowid: 0,
+                        old_rowid: 1,
+                        columns: vec!["id".into(), "amt".into()],
+                        before: Some(vec![SqlValue::Integer(101), SqlValue::Real(120.0)]),
+                        after: None,
+                        ddl_sql: None,
+                    },
+                    CdcEvent {
+                        event_id: 14,
+                        committed_seq: 8,
+                        ts_ms: 1700000001000,
+                        table: "orders".to_string(),
+                        op: CdcOp::Ddl,
+                        rowid: 0,
+                        old_rowid: 0,
+                        columns: vec![],
+                        before: None,
+                        after: None,
+                        ddl_sql: Some("ALTER TABLE orders ADD COLUMN tag TEXT".to_string()),
+                    },
+                ],
+            }),
+        ];
+
+        for msg in msgs {
+            let mut buf = Vec::new();
+            write_message(&mut buf, &msg, true).await.unwrap();
+            let mut slice = buf.as_slice();
+            let decoded = read_message(&mut slice).await.unwrap().unwrap();
+            assert_eq!(decoded, msg);
+        }
+
+        // Forged CdcFetch with huge table_count must fail cleanly
+        let mut bad = vec![0x52, 0x53, MsgType::CdcFetch as u8, 0, 0, 0, 0, 12];
+        bad.extend_from_slice(&0u64.to_be_bytes());
+        bad.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut slice = bad.as_slice();
+        assert!(read_message(&mut slice).await.is_err());
+
+        // Forged CdcBatch with huge event_count must fail cleanly
+        let mut bad_b = vec![0x52, 0x53, MsgType::CdcBatch as u8, 0, 0, 0, 0, 25];
+        bad_b.extend_from_slice(&0u32.to_be_bytes()); // db_uuid len
+        bad_b.extend_from_slice(&0u64.to_be_bytes()); // latest_event_id
+        bad_b.extend_from_slice(&0u64.to_be_bytes()); // pruned_through_id
+        bad_b.push(0); // bflags
+        bad_b.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut slice = bad_b.as_slice();
+        assert!(read_message(&mut slice).await.is_err());
     }
 }

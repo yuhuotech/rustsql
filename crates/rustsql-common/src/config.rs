@@ -10,6 +10,7 @@ pub struct Config {
     pub sqlite: SqliteConfig,
     pub columnar: ColumnarConfig,
     pub olap: OlapConfig,
+    pub cdc: CdcConfig,
     pub cluster: ClusterConfig,
     pub users: Vec<UserConfig>,
 }
@@ -22,6 +23,7 @@ impl Default for Config {
             sqlite: SqliteConfig::default(),
             columnar: ColumnarConfig::default(),
             olap: OlapConfig::default(),
+            cdc: CdcConfig::default(),
             cluster: ClusterConfig::default(),
             users: vec![UserConfig {
                 username: "root".to_string(),
@@ -148,6 +150,7 @@ impl Config {
             }
             crate::auth::validate_password_hash(&u.password_hash)?;
         }
+        self.cdc.validate()?;
         self.cluster.validate()?;
         Ok(())
     }
@@ -158,6 +161,7 @@ impl Config {
         let mut cfg = self.clone();
         if cfg.cluster.enabled && cfg.cluster.role == ClusterRole::Voter {
             cfg.columnar.enabled = false;
+            cfg.cdc.enabled = false;
             cfg.sqlite.read_pool_size = 1;
             cfg.sqlite.mmap_size_mb = cfg.sqlite.mmap_size_mb.min(64);
             cfg.sqlite.cache_size_kb = cfg.sqlite.cache_size_kb.min(8192);
@@ -273,6 +277,54 @@ impl Default for OlapConfig {
             spill_dir: PathBuf::new(),
             min_rows_for_olap: 5000,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CdcConfig {
+    /// Enable transactional row-level CDC changelog capture (default: false for zero overhead).
+    pub enabled: bool,
+    /// Retention window in seconds for committed CDC events (default: 72 hours).
+    pub retention_secs: u64,
+    /// Maximum number of CDC events retained per database before oldest rows are pruned.
+    pub max_events: u64,
+    /// Interval in seconds between background retention prune sweeps.
+    pub prune_interval_secs: u64,
+}
+
+impl Default for CdcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            retention_secs: 72 * 3600,
+            max_events: 1_000_000,
+            prune_interval_secs: 60,
+        }
+    }
+}
+
+impl CdcConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.retention_secs < 60 {
+            return Err(RustSqlError::Config(
+                "cdc.retention_secs must be >= 60 when cdc.enabled = true".to_string(),
+            ));
+        }
+        if self.max_events < 100 {
+            return Err(RustSqlError::Config(
+                "cdc.max_events must be >= 100 when cdc.enabled = true".to_string(),
+            ));
+        }
+        if self.prune_interval_secs == 0 {
+            return Err(RustSqlError::Config(
+                "cdc.prune_interval_secs must be >= 1 when cdc.enabled = true".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 

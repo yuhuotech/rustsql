@@ -7,8 +7,8 @@ use rustsql_engine::{DatabaseManager, QueryBackend, StandaloneBackend};
 use rustsql_engine::manager::sanitize_db_name;
 use rustsql_engine::router::{SqlAccess, classify_sql_access};
 use rustsql_proto::{
-    CAP_ZSTD, ColumnDef, MAX_HANDSHAKE_PAYLOAD_LEN, MAX_PAYLOAD_LEN, Message, PROTO_VERSION,
-    RowChunkData, read_message_limited, write_message,
+    CAP_CDC, CAP_ZSTD, ColumnDef, MAX_HANDSHAKE_PAYLOAD_LEN, MAX_PAYLOAD_LEN, Message,
+    PROTO_VERSION, RowChunkData, read_message_limited, write_message,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -160,7 +160,7 @@ async fn perform_native_auth<S: AsyncRead + AsyncWrite + Unpin>(
         &Message::AuthChallenge {
             nonce,
             server_version: format!("rustsql/{}", env!("CARGO_PKG_VERSION")),
-            server_caps: CAP_ZSTD,
+            server_caps: CAP_ZSTD | CAP_CDC,
         },
         false,
     )
@@ -297,6 +297,25 @@ impl NativeSession {
                     debug!(session_id = self.session_id, db = %self.current_db, "native Query: {sql}");
                     self.run_and_send(stream, &sql, params, hint).await?;
                 }
+                Message::CdcStatus => {
+                    self.handle_cdc_status(stream).await?;
+                }
+                Message::CdcFetch {
+                    after_event_id,
+                    tables,
+                    limit,
+                    wait_ms,
+                } => {
+                    self.handle_cdc_fetch(
+                        stream,
+                        after_event_id,
+                        tables,
+                        limit,
+                        wait_ms,
+                        &mut shutdown_rx,
+                    )
+                    .await?;
+                }
                 other => {
                     send_error(
                         stream,
@@ -311,6 +330,104 @@ impl NativeSession {
             }
         }
         Ok(())
+    }
+
+    async fn handle_cdc_status<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+    ) -> Result<()> {
+        if !self.user.can_access_db(&self.current_db) {
+            return send_error(
+                stream,
+                &RustSqlError::Permission(format!(
+                    "user '{}' cannot access database '{}'",
+                    self.user.username, self.current_db
+                )),
+                self.allow_zstd,
+            )
+            .await;
+        }
+        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
+            return send_error(stream, &e, self.allow_zstd).await;
+        }
+        let db = match self.backend.local_manager().get_db(&self.current_db) {
+            Ok(db) => db,
+            Err(e) => return send_error(stream, &e, self.allow_zstd).await,
+        };
+        match db.cdc_status().await {
+            Ok(status) => write_message(stream, &Message::CdcStatusResp(status), false).await,
+            Err(e) => send_error(stream, &e, self.allow_zstd).await,
+        }
+    }
+
+    async fn handle_cdc_fetch<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        after_event_id: u64,
+        tables: Vec<String>,
+        limit: u32,
+        wait_ms: u32,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        if !self.user.can_access_db(&self.current_db) {
+            return send_error(
+                stream,
+                &RustSqlError::Permission(format!(
+                    "user '{}' cannot access database '{}'",
+                    self.user.username, self.current_db
+                )),
+                self.allow_zstd,
+            )
+            .await;
+        }
+        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
+            return send_error(stream, &e, self.allow_zstd).await;
+        }
+        let db = match self.backend.local_manager().get_db(&self.current_db) {
+            Ok(db) => db,
+            Err(e) => return send_error(stream, &e, self.allow_zstd).await,
+        };
+        let eff_limit = limit.clamp(1, rustsql_engine::cdc::MAX_CDC_FETCH_LIMIT);
+        let eff_wait_ms = wait_ms.min(rustsql_engine::cdc::MAX_CDC_WAIT_MS);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(eff_wait_ms as u64);
+
+        loop {
+            // Register Notify listener BEFORE reading so commits racing with the read never miss a wakeup.
+            let notified = db.cdc_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let batch = match db.cdc_fetch(after_event_id, tables.clone(), eff_limit).await {
+                Ok(b) => b,
+                Err(e) => return send_error(stream, &e, self.allow_zstd).await,
+            };
+
+            if !batch.events.is_empty() || batch.gap_detected || eff_wait_ms == 0 {
+                return write_message(stream, &Message::CdcBatch(batch), self.allow_zstd).await;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline || *shutdown_rx.borrow() {
+                return write_message(stream, &Message::CdcBatch(batch), self.allow_zstd).await;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown_rx) => {
+                    return write_message(stream, &Message::CdcBatch(batch), self.allow_zstd).await;
+                }
+                _ = &mut notified => {
+                    // Commit arrived; loop immediately to fetch fresh rows.
+                }
+                _ = tokio::time::sleep(remaining) => {
+                    // Final check after wait expires before returning empty batch.
+                    let final_batch = match db.cdc_fetch(after_event_id, tables, eff_limit).await {
+                        Ok(b) => b,
+                        Err(e) => return send_error(stream, &e, self.allow_zstd).await,
+                    };
+                    return write_message(stream, &Message::CdcBatch(final_batch), self.allow_zstd).await;
+                }
+            }
+        }
     }
 
     async fn handle_dump_db<S: AsyncRead + AsyncWrite + Unpin>(
@@ -545,7 +662,17 @@ impl NativeSession {
             .execute(&self.current_db, self.session_id, sql, params, hint)
             .await
         {
-            Ok(res) => {
+            Ok(mut res) => {
+                // Enforce per-user database RBAC filtering on `SHOW RUSTSQL DATABASES`.
+                if is_show_rustsql_databases(sql)
+                    && let QueryResult::Rows { ref mut rows, .. } = res
+                {
+                    rows.retain(|r| {
+                        r.first()
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|db| self.user.can_access_db(db))
+                    });
+                }
                 if self.slow_us > 0 && res.elapsed_us() >= self.slow_us {
                     warn!(
                         session_id = self.session_id,
@@ -560,6 +687,21 @@ impl NativeSession {
             Err(e) => send_error(stream, &e, self.allow_zstd).await,
         }
     }
+}
+
+fn is_show_rustsql_databases(sql: &str) -> bool {
+    let clean = rustsql_engine::sqlite_util::strip_leading_comments(sql)
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    let tokens: Vec<String> = clean
+        .split_whitespace()
+        .map(|t| t.to_ascii_uppercase())
+        .collect();
+    tokens.len() == 3
+        && tokens[0] == "SHOW"
+        && tokens[1] == "RUSTSQL"
+        && tokens[2] == "DATABASES"
 }
 
 async fn send_query_result<S: AsyncRead + AsyncWrite + Unpin>(

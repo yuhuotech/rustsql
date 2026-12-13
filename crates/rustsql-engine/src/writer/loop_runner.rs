@@ -9,11 +9,11 @@ use parking_lot::Mutex;
 use rusqlite::Connection;
 use rusqlite::hooks::PreUpdateCase;
 use rustsql_common::{QueryParams, QueryResult, Result, RustSqlError, SqlValue, SqliteConfig};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tracing::{debug, error, warn};
 
 enum NextEvent {
@@ -28,6 +28,7 @@ pub(super) struct WriterRuntime<'a> {
     pub(super) staged: Arc<Mutex<Vec<RowChange>>>,
     pub(super) savepoint_marks: Vec<(String, usize)>,
     pub(super) tx_ddl_tables: HashSet<String>,
+    pub(super) tx_ddl_sqls: Vec<(String, String)>,
     pub(super) timed_out_sessions: HashSet<u64>,
     pub(super) parked: VecDeque<WriterCmd>,
     pub(super) current_seq: u64,
@@ -37,6 +38,10 @@ pub(super) struct WriterRuntime<'a> {
     pub(super) active_tx: Option<(u64, Instant)>,
     pub(super) tx_started_by_begin: bool,
     pub(super) meta_changes: u64,
+    pub(super) cdc_enabled: bool,
+    pub(super) next_cdc_event_id: u64,
+    pub(super) cdc_col_cache: HashMap<String, Vec<String>>,
+    pub(super) cdc_notify: Arc<Notify>,
     pub(super) sink: Arc<dyn ChangeSink>,
     pub(super) stats: Arc<WriterStats>,
     pub(super) tx_owners: Arc<Mutex<HashSet<u64>>>,
@@ -54,8 +59,15 @@ impl<'a> WriterRuntime<'a> {
         sink: Arc<dyn ChangeSink>,
         stats: Arc<WriterStats>,
         tx_owners: Arc<Mutex<HashSet<u64>>>,
+        cdc_enabled: bool,
+        cdc_notify: Arc<Notify>,
     ) -> Self {
         let last_raft_index = read_last_raft_index(conn);
+        let next_cdc_event_id = if cdc_enabled {
+            crate::cdc::read_next_event_id(conn)
+        } else {
+            1
+        };
         Self {
             current_seq: read_max_committed_seq(conn),
             last_raft_index,
@@ -65,11 +77,16 @@ impl<'a> WriterRuntime<'a> {
             staged,
             savepoint_marks: Vec::new(),
             tx_ddl_tables: HashSet::new(),
+            tx_ddl_sqls: Vec::new(),
             timed_out_sessions: HashSet::new(),
             parked: VecDeque::new(),
             active_tx: None,
             tx_started_by_begin: false,
             meta_changes: 0,
+            cdc_enabled,
+            next_cdc_event_id,
+            cdc_col_cache: HashMap::new(),
+            cdc_notify,
             sink,
             stats,
             tx_owners,
@@ -85,6 +102,8 @@ impl<'a> WriterRuntime<'a> {
         self.staged.lock().clear();
         self.savepoint_marks.clear();
         self.tx_ddl_tables.clear();
+        self.tx_ddl_sqls.clear();
+        self.resync_cdc_event_id();
         self.active_tx = None;
         self.tx_started_by_begin = false;
         self.tx_owners.lock().remove(&owner_sid);
@@ -99,6 +118,7 @@ impl<'a> WriterRuntime<'a> {
             self.staged.lock().clear();
             self.savepoint_marks.clear();
             self.tx_ddl_tables.clear();
+            self.tx_ddl_sqls.clear();
             self.tx_started_by_begin = false;
             self.tx_owners.lock().clear();
         } else {
@@ -146,6 +166,33 @@ impl<'a> WriterRuntime<'a> {
                 }
                 let res = self.execute_deterministic_tx(log_index, steps);
                 let _ = reply.send(res);
+            }
+            CtrlCmd::PruneCdc {
+                retention_secs,
+                max_events,
+                reply,
+            } => {
+                // Defer pruning while an explicit user transaction is open on this connection.
+                let res = if !self.cdc_enabled || self.active_tx.is_some() || !self.conn.is_autocommit()
+                {
+                    Ok(0)
+                } else {
+                    let now_ms = crate::det_vfs::effective_wall_time_ms();
+                    let r = crate::cdc::prune_cdc_log(
+                        self.conn,
+                        retention_secs,
+                        max_events,
+                        now_ms,
+                        crate::cdc::DEFAULT_PRUNE_BATCH_SIZE,
+                    );
+                    self.resync_cdc_event_id();
+                    r
+                };
+                if let Some(tx) = reply {
+                    let _ = tx.send(res);
+                } else if let Err(e) = res {
+                    warn!("background CDC log prune failed: {e}");
+                }
             }
             CtrlCmd::Shutdown { reply } => {
                 self.pending_shutdown = Some(reply);
@@ -212,6 +259,7 @@ impl<'a> WriterRuntime<'a> {
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
+                    self.tx_ddl_sqls.clear();
                     self.tx_owners.lock().remove(&owner_sid);
                 }
                 let _ = reply.send(res);
@@ -235,6 +283,7 @@ impl<'a> WriterRuntime<'a> {
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
+                    self.tx_ddl_sqls.clear();
                     self.tx_owners.lock().remove(&owner_sid);
                 }
                 let _ = reply.send(res);
@@ -427,7 +476,11 @@ impl<'a> WriterRuntime<'a> {
     }
 }
 
-fn install_cdc_hooks(conn: &mut Connection, staged: &Arc<Mutex<Vec<RowChange>>>) {
+fn install_cdc_hooks(
+    conn: &mut Connection,
+    staged: &Arc<Mutex<Vec<RowChange>>>,
+    capture_full_old: bool,
+) {
     let staged_pre = Arc::clone(staged);
     if let Err(e) = conn.preupdate_hook(Some(
         move |_action, db_name: &str, tbl_name: &str, case: &PreUpdateCase| {
@@ -468,7 +521,7 @@ fn install_cdc_hooks(conn: &mut Connection, staged: &Arc<Mutex<Vec<RowChange>>>)
                         values.push(v);
                     }
                     let old_rowid = old_value_accessor.get_old_row_id();
-                    let old_values = if old_rowid == 0 {
+                    let old_values = if capture_full_old || old_rowid == 0 {
                         let old_cnt = old_value_accessor.get_column_count();
                         let mut ov = Vec::with_capacity(old_cnt as usize);
                         for i in 0..old_cnt {
@@ -493,7 +546,7 @@ fn install_cdc_hooks(conn: &mut Connection, staged: &Arc<Mutex<Vec<RowChange>>>)
                 }
                 PreUpdateCase::Delete(acc) => {
                     let old_rowid = acc.get_old_row_id();
-                    let old_values = if old_rowid == 0 {
+                    let old_values = if capture_full_old || old_rowid == 0 {
                         let old_cnt = acc.get_column_count();
                         let mut ov = Vec::with_capacity(old_cnt as usize);
                         for i in 0..old_cnt {
@@ -528,6 +581,7 @@ fn install_cdc_hooks(conn: &mut Connection, staged: &Arc<Mutex<Vec<RowChange>>>)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_writer_loop(
     conn: &mut Connection,
     cfg: SqliteConfig,
@@ -536,11 +590,22 @@ pub(super) fn run_writer_loop(
     sink: Arc<dyn ChangeSink>,
     stats: Arc<WriterStats>,
     tx_owners: Arc<Mutex<HashSet<u64>>>,
+    cdc_enabled: bool,
+    cdc_notify: Arc<Notify>,
 ) {
     let staged: Arc<Mutex<Vec<RowChange>>> = Arc::new(Mutex::new(Vec::new()));
-    install_cdc_hooks(conn, &staged);
+    install_cdc_hooks(conn, &staged, cdc_enabled);
 
-    let mut rt = WriterRuntime::new(conn, staged, &cfg, sink, stats, tx_owners);
+    let mut rt = WriterRuntime::new(
+        conn,
+        staged,
+        &cfg,
+        sink,
+        stats,
+        tx_owners,
+        cdc_enabled,
+        cdc_notify,
+    );
     loop {
         if let Some(reply) = rt.pending_shutdown.take() {
             rt.finish_shutdown(reply);

@@ -9,14 +9,15 @@ use crate::sqlite_util::{open_sqlite_conn, with_internal_meta_access};
 use crate::writer::WriterHandle;
 use parking_lot::{Mutex, RwLock};
 use rustsql_common::{
-    ColumnMeta, Config, DatabaseStats, EngineHint, EngineKind, QueryParams, QueryResult, Result,
-    RustSqlError, ServerStats, SqlValue,
+    CdcBatch, CdcStatus, ColumnMeta, Config, DatabaseStats, EngineHint, EngineKind, QueryParams,
+    QueryResult, Result, RustSqlError, ServerStats, SqlValue,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 pub struct Database {
@@ -25,6 +26,9 @@ pub struct Database {
     pub readers: Arc<ReaderPool>,
     pub columnar: Arc<ColumnarStore>,
     pub olap: Arc<OlapEngine>,
+    cdc_enabled: bool,
+    cdc_retention_secs: u64,
+    cdc_notify: Arc<Notify>,
     sqlite_queries: AtomicU64,
     olap_queries: AtomicU64,
     stop_signal: Arc<(std::sync::Mutex<bool>, Condvar)>,
@@ -50,6 +54,9 @@ impl Database {
                     )
                     .map_err(crate::sqlite_util::map_sqlite_err)
             })?;
+            if cfg.cdc.enabled {
+                crate::cdc::init_cdc_tables(&init_conn)?;
+            }
         }
 
         let columnar = {
@@ -62,10 +69,13 @@ impl Database {
             )?
         };
 
-        let writer = WriterHandle::spawn(
+        let cdc_notify = Arc::new(Notify::new());
+        let writer = WriterHandle::spawn_with_cdc(
             db_path.clone(),
             cfg.sqlite.clone(),
             Arc::clone(&columnar) as Arc<dyn crate::writer::ChangeSink>,
+            cfg.cdc.enabled,
+            Arc::clone(&cdc_notify),
         )?;
         let readers = ReaderPool::open(&db_path, &cfg.sqlite)?;
 
@@ -78,14 +88,23 @@ impl Database {
         let olap = Arc::new(OlapEngine::new(olap_cfg)?);
 
         let stop_signal = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
-        let bg_handle = if cfg.columnar.enabled {
+        let bg_handle = if cfg.columnar.enabled || cfg.cdc.enabled {
             let col_bg = Arc::clone(&columnar);
+            let col_enabled = cfg.columnar.enabled;
+            let cdc_cfg = cfg.cdc.clone();
+            let writer_ctrl = writer.clone_prune_sender();
             let stop_bg = Arc::clone(&stop_signal);
-            let interval = Duration::from_millis(cfg.columnar.flush_interval_ms.clamp(200, 10_000));
+            let interval = if col_enabled {
+                Duration::from_millis(cfg.columnar.flush_interval_ms.clamp(200, 10_000))
+            } else {
+                Duration::from_secs(cdc_cfg.prune_interval_secs.clamp(1, 60))
+            };
             let handle = std::thread::Builder::new()
-                .name(format!("rustsql-col-{name}"))
+                .name(format!("rustsql-bg-{name}"))
                 .spawn(move || {
                     let (lock, cv) = &*stop_bg;
+                    let mut last_prune = Instant::now();
+                    let prune_every = Duration::from_secs(cdc_cfg.prune_interval_secs.max(1));
                     loop {
                         let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                         if *guard {
@@ -98,12 +117,18 @@ impl Database {
                             break;
                         }
                         drop(guard);
-                        col_bg.run_maintenance_tick();
+                        if col_enabled {
+                            col_bg.run_maintenance_tick();
+                        }
+                        if cdc_cfg.enabled && last_prune.elapsed() >= prune_every {
+                            last_prune = Instant::now();
+                            writer_ctrl(cdc_cfg.retention_secs, cdc_cfg.max_events);
+                        }
                     }
                 })
                 .map_err(|e| {
                     RustSqlError::Internal(format!(
-                        "failed to spawn columnar maintenance thread: {e}"
+                        "failed to spawn maintenance thread: {e}"
                     ))
                 })?;
             Some(handle)
@@ -118,11 +143,44 @@ impl Database {
             readers,
             columnar,
             olap,
+            cdc_enabled: cfg.cdc.enabled,
+            cdc_retention_secs: cfg.cdc.retention_secs,
+            cdc_notify,
             sqlite_queries: AtomicU64::new(0),
             olap_queries: AtomicU64::new(0),
             stop_signal,
             bg_handle: Mutex::new(bg_handle),
         }))
+    }
+
+    pub fn cdc_enabled(&self) -> bool {
+        self.cdc_enabled
+    }
+
+    pub fn cdc_notify(&self) -> &Arc<Notify> {
+        &self.cdc_notify
+    }
+
+    pub async fn cdc_status(&self) -> Result<CdcStatus> {
+        let enabled = self.cdc_enabled;
+        let retention_secs = self.cdc_retention_secs;
+        self.readers
+            .with_conn(move |conn| crate::cdc::query_cdc_status(conn, enabled, retention_secs))
+            .await
+    }
+
+    pub async fn cdc_fetch(
+        &self,
+        after_event_id: u64,
+        tables: Vec<String>,
+        limit: u32,
+    ) -> Result<CdcBatch> {
+        let enabled = self.cdc_enabled;
+        self.readers
+            .with_conn(move |conn| {
+                crate::cdc::query_cdc_batch(conn, enabled, after_event_id, &tables, limit)
+            })
+            .await
     }
 
     pub async fn execute(
@@ -295,6 +353,53 @@ impl Database {
                 engine: EngineKind::Sqlite,
                 elapsed_us: start.elapsed().as_micros() as u64,
             }),
+            AdminCommand::ShowRustSqlDatabases => Ok(QueryResult::Rows {
+                columns: vec![ColumnMeta::new("database", "TEXT")],
+                rows: vec![vec![SqlValue::Text(self.name.clone())]],
+                engine: EngineKind::Sqlite,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            }),
+            AdminCommand::ShowRustSqlCdc => {
+                let st = self.cdc_status().await?;
+                Ok(QueryResult::Rows {
+                    columns: vec![
+                        ColumnMeta::new("metric", "TEXT"),
+                        ColumnMeta::new("value", "TEXT"),
+                    ],
+                    rows: vec![
+                        vec![
+                            SqlValue::Text("enabled".into()),
+                            SqlValue::Text(if st.enabled { "true" } else { "false" }.into()),
+                        ],
+                        vec![
+                            SqlValue::Text("db_uuid".into()),
+                            SqlValue::Text(st.db_uuid),
+                        ],
+                        vec![
+                            SqlValue::Text("min_event_id".into()),
+                            SqlValue::Integer(st.min_event_id as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("latest_event_id".into()),
+                            SqlValue::Integer(st.latest_event_id as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("pruned_through_id".into()),
+                            SqlValue::Integer(st.pruned_through_id as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("committed_seq".into()),
+                            SqlValue::Integer(st.committed_seq as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("retention_secs".into()),
+                            SqlValue::Integer(st.retention_secs as i64),
+                        ],
+                    ],
+                    engine: EngineKind::Sqlite,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                })
+            }
             AdminCommand::OptimizeTable(tbl) => {
                 // Fence preceding writes so their deltas are visible, then run heavy Parquet
                 // compaction off the single SQLite writer thread so OLTP writes never stall.
@@ -526,6 +631,23 @@ impl DatabaseManager {
         }
 
         let db = self.get_db(db_name)?;
+        if matches!(
+            route_sql(sql, &params, hint, false, &db.columnar, 0),
+            RouteDecision::Admin(AdminCommand::ShowRustSqlDatabases)
+        ) {
+            let start = Instant::now();
+            let rows = self
+                .list_databases()
+                .into_iter()
+                .map(|d| vec![SqlValue::Text(d)])
+                .collect();
+            return Ok(QueryResult::Rows {
+                columns: vec![ColumnMeta::new("database", "TEXT")],
+                rows,
+                engine: EngineKind::Sqlite,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            });
+        }
         let active = self.active_connections.load(Ordering::Relaxed);
         db.execute(session_id, sql, params, hint, Some(active))
             .await

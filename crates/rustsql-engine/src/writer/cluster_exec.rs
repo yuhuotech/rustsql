@@ -77,6 +77,7 @@ impl WriterRuntime<'_> {
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
+                    self.tx_ddl_sqls.clear();
                     self.tx_owners.lock().remove(&0);
                 }
                 if log_index > self.last_raft_index && self.persist_raft_index_meta(log_index).is_ok()
@@ -181,6 +182,7 @@ impl WriterRuntime<'_> {
             if let Err(e) = self.persist_meta_for_changes(&snapshot, next) {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 self.staged.lock().clear();
+                self.resync_cdc_event_id();
                 let err_msg = format!("failed to persist commit sequence: {e}");
                 return (0..completed.len())
                     .map(|_| {
@@ -201,6 +203,7 @@ impl WriterRuntime<'_> {
         {
             let _ = self.conn.execute_batch("ROLLBACK");
             self.staged.lock().clear();
+            self.resync_cdc_event_id();
             let err_msg = format!("failed to persist raft applied index: {e}");
             return (0..completed.len())
                 .map(|_| {
@@ -223,6 +226,7 @@ impl WriterRuntime<'_> {
                 let changes = std::mem::take(&mut *self.staged.lock());
                 if !changes.is_empty() {
                     self.sink.on_commit(self.conn, changes, self.current_seq);
+                    self.notify_cdc();
                 }
                 self.sync_schema_if_changed();
                 completed
@@ -230,6 +234,7 @@ impl WriterRuntime<'_> {
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 self.staged.lock().clear();
+                self.resync_cdc_event_id();
                 let err_msg = format!("deterministic group commit failed: {e}");
                 (0..completed.len())
                     .map(|_| {
@@ -265,6 +270,7 @@ impl WriterRuntime<'_> {
                     self.current_seq += 1;
                     let _ = self.persist_meta_for_changes(&changes, self.current_seq);
                     self.sink.on_commit(self.conn, changes, self.current_seq);
+                    self.notify_cdc();
                 }
                 self.sync_schema_if_changed();
             } else {
@@ -295,6 +301,7 @@ impl WriterRuntime<'_> {
         self.staged.lock().clear();
         self.savepoint_marks.clear();
         self.tx_ddl_tables.clear();
+        self.tx_ddl_sqls.clear();
 
         if let Err(e) = self.conn.execute_batch("BEGIN IMMEDIATE") {
             return Err(map_sqlite_err(e));
@@ -316,10 +323,19 @@ impl WriterRuntime<'_> {
                 self.staged.lock().clear();
                 self.savepoint_marks.clear();
                 self.tx_ddl_tables.clear();
+                self.tx_ddl_sqls.clear();
                 return Err(err);
             }
             if !self.conn.is_autocommit() {
+                let before_ddls = self.tx_ddl_tables.len();
                 record_ddl_table_targets(&step.sql, &mut self.tx_ddl_tables);
+                if self.cdc_enabled && self.tx_ddl_tables.len() > before_ddls {
+                    let mut stmt_targets = std::collections::HashSet::new();
+                    record_ddl_table_targets(&step.sql, &mut stmt_targets);
+                    for tbl in stmt_targets {
+                        self.tx_ddl_sqls.push((tbl, step.sql.trim().to_string()));
+                    }
+                }
                 update_savepoint_marks(
                     &step.sql,
                     pre_mark,
@@ -330,6 +346,7 @@ impl WriterRuntime<'_> {
         }
 
         let ddl_targets: Vec<String> = self.tx_ddl_tables.drain().collect();
+        let ddl_sqls: Vec<(String, String)> = self.tx_ddl_sqls.drain(..).collect();
         self.savepoint_marks.clear();
 
         let changes_copy = self.staged.lock().clone();
@@ -346,9 +363,13 @@ impl WriterRuntime<'_> {
             {
                 ok = false;
             }
+            if ok && !ddl_sqls.is_empty() && self.persist_cdc_ddl_list(&ddl_sqls, next).is_err() {
+                ok = false;
+            }
             if !ok {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 self.staged.lock().clear();
+                self.resync_cdc_event_id();
                 return Err(RustSqlError::Sqlite {
                     code: 1,
                     message: "failed to persist cluster transaction commit sequence".to_string(),
@@ -364,6 +385,7 @@ impl WriterRuntime<'_> {
         {
             let _ = self.conn.execute_batch("ROLLBACK");
             self.staged.lock().clear();
+            self.resync_cdc_event_id();
             return Err(RustSqlError::Sqlite {
                 code: 1,
                 message: "failed to persist cluster transaction raft index".to_string(),
@@ -375,6 +397,7 @@ impl WriterRuntime<'_> {
         {
             let _ = self.conn.execute_batch("ROLLBACK");
             self.staged.lock().clear();
+            self.resync_cdc_event_id();
             return Err(map_sqlite_err(e));
         }
 
@@ -392,6 +415,9 @@ impl WriterRuntime<'_> {
         }
         if !changes.is_empty() {
             self.sink.on_commit(self.conn, changes, self.current_seq);
+        }
+        if candidate_seq.is_some() {
+            self.notify_cdc();
         }
 
         self.stats.write_batches.fetch_add(1, Ordering::Relaxed);

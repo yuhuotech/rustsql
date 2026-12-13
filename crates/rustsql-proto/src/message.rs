@@ -1,4 +1,4 @@
-use rustsql_common::{EngineHint, EngineKind, QueryParams, SqlValue};
+use rustsql_common::{CdcBatch, CdcStatus, EngineHint, EngineKind, QueryParams, SqlValue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -25,6 +25,11 @@ pub enum MsgType {
     UseDb = 0x42,
     DumpDb = 0x43,
     DumpChunk = 0x44,
+
+    CdcStatus = 0x50,
+    CdcStatusResp = 0x51,
+    CdcFetch = 0x52,
+    CdcBatch = 0x53,
 }
 
 impl MsgType {
@@ -48,6 +53,10 @@ impl MsgType {
             0x42 => Some(Self::UseDb),
             0x43 => Some(Self::DumpDb),
             0x44 => Some(Self::DumpChunk),
+            0x50 => Some(Self::CdcStatus),
+            0x51 => Some(Self::CdcStatusResp),
+            0x52 => Some(Self::CdcFetch),
+            0x53 => Some(Self::CdcBatch),
             _ => None,
         }
     }
@@ -135,6 +144,15 @@ pub enum Message {
         data: Vec<u8>,
         more: bool,
     },
+    CdcStatus,
+    CdcStatusResp(CdcStatus),
+    CdcFetch {
+        after_event_id: u64,
+        tables: Vec<String>,
+        limit: u32,
+        wait_ms: u32,
+    },
+    CdcBatch(CdcBatch),
 }
 
 impl Message {
@@ -158,6 +176,10 @@ impl Message {
             Self::UseDb { .. } => MsgType::UseDb,
             Self::DumpDb => MsgType::DumpDb,
             Self::DumpChunk { .. } => MsgType::DumpChunk,
+            Self::CdcStatus => MsgType::CdcStatus,
+            Self::CdcStatusResp(_) => MsgType::CdcStatusResp,
+            Self::CdcFetch { .. } => MsgType::CdcFetch,
+            Self::CdcBatch(_) => MsgType::CdcBatch,
         }
     }
 }

@@ -35,6 +35,13 @@ memory_limit_mb = 4096
 spill_dir = "./data/.spill"
 min_rows_for_olap = 5000
 
+# Optional native transactional row-level CDC changelog for real-time downstream sync (e.g. DDP XSync).
+[cdc]
+enabled = false
+retention_secs = 259200              # 72 hours
+max_events = 1000000
+prune_interval_secs = 60
+
 # Optional built-in OpenRaft HA cluster mode (disabled by default = standalone zero-overhead mode).
 # See `config/cluster-node1.example.toml`, `cluster-node2.example.toml`, and `cluster-voter.example.toml`
 # for ready-to-use 2+1 deployment templates.
