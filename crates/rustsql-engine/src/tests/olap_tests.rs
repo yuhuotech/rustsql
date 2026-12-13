@@ -908,3 +908,98 @@ async fn optimize_table_runs_off_writer_thread_without_blocking_writes() {
     }
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn olap_indexed_selective_routing_and_utf8_zonemap_stats() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.columnar.flush_max_rows = 200;
+    cfg.columnar.flush_interval_ms = 60_000;
+    cfg.olap.min_rows_for_olap = 100;
+
+    let mgr = DatabaseManager::open(cfg).unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE placements (id INTEGER PRIMARY KEY, prod TEXT, dt TEXT, cost REAL)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "CREATE INDEX idx_pl_prod ON placements(prod)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute("default", 1, "BEGIN", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+    for i in 1..=600i64 {
+        let dt = if i <= 300 { "2026-11-15" } else { "2026-12-12" };
+        let prod = format!("prod_{}", i % 20);
+        mgr.execute(
+            "default",
+            1,
+            "INSERT INTO placements VALUES (?, ?, ?, ?)",
+            QueryParams::Positional(vec![
+                SqlValue::Integer(i),
+                SqlValue::Text(prod),
+                SqlValue::Text(dt.into()),
+                SqlValue::Real((i % 50) as f64 + 10.0),
+            ]),
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+    }
+    mgr.execute("default", 1, "COMMIT", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+
+    // Flush to Parquet segments so UTF-8 min_str/max_str ZoneMap stats are written
+    mgr.execute("default", 1, "OPTIMIZE TABLE placements", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+
+    // 1. Selective equality on indexed column `prod` routes to SQLite reader under Auto
+    let sql_indexed = "SELECT COUNT(*), SUM(cost) FROM placements WHERE prod = 'prod_3'";
+    let (eng_auto_idx, rows_auto_idx) = extract_rows(
+        mgr.execute("default", 2, sql_indexed, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(eng_auto_idx, EngineKind::Sqlite);
+
+    // Explicit OLAP hint still executes on DataFusion with identical output
+    let (eng_forced, rows_forced) = extract_rows(
+        mgr.execute("default", 2, sql_indexed, QueryParams::None, EngineHint::Olap)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(eng_forced, EngineKind::Olap);
+    assert_eq!(rows_auto_idx, rows_forced);
+
+    // 2. Non-indexed full-table aggregation routes to OLAP under Auto and matches SQLite
+    let sql_full = "SELECT dt, COUNT(*), ROUND(SUM(cost), 2) FROM placements WHERE dt >= '2026-12-01' GROUP BY dt ORDER BY dt";
+    let (eng_auto_full, rows_olap) = extract_rows(
+        mgr.execute("default", 2, sql_full, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    let (_, rows_sql) = extract_rows(
+        mgr.execute("default", 2, sql_full, QueryParams::None, EngineHint::Sqlite)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(eng_auto_full, EngineKind::Olap);
+    assert_eq!(rows_olap, rows_sql);
+    assert_eq!(rows_olap.len(), 1);
+
+    mgr.shutdown().await;
+}

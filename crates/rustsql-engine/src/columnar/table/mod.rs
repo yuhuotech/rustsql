@@ -51,6 +51,7 @@ impl ColumnarTable {
         for c in &info.collated_columns {
             dirty_columns.insert(c.clone());
         }
+        let indexed_columns: HashSet<String> = info.indexed_columns.iter().cloned().collect();
         let snap = TableSnapshot {
             table_name: info.name.clone(),
             has_rowid: info.has_rowid,
@@ -62,6 +63,7 @@ impl ColumnarTable {
             storage_schema,
             column_affinities,
             dirty_columns,
+            indexed_columns,
             segments: Vec::new(),
             deltas: Vec::new(),
             next_seg_id: 1,
@@ -110,6 +112,7 @@ impl ColumnarTable {
                 storage_schema: Arc::clone(&old.storage_schema),
                 column_affinities: old.column_affinities.clone(),
                 dirty_columns: old.dirty_columns.clone(),
+                indexed_columns: old.indexed_columns.clone(),
                 segments: old.segments.clone(),
                 deltas: old.deltas.clone(),
                 next_seg_id: self.next_seg_id.load(Ordering::Acquire),
@@ -250,6 +253,7 @@ impl ColumnarTable {
             storage_schema: Arc::clone(&old.storage_schema),
             column_affinities: old.column_affinities.clone(),
             dirty_columns: new_dirty,
+            indexed_columns: old.indexed_columns.clone(),
             segments: new_segments,
             deltas: new_deltas,
             next_seg_id: self.next_seg_id.load(Ordering::Acquire),
@@ -284,6 +288,7 @@ impl ColumnarTable {
             storage_schema,
             column_affinities,
             dirty_columns,
+            indexed_columns: new_info.indexed_columns.iter().cloned().collect(),
             segments: old.segments.clone(),
             deltas: old.deltas.clone(),
             next_seg_id: self.next_seg_id.load(Ordering::Acquire),
@@ -298,6 +303,34 @@ impl ColumnarTable {
                 next.table_name
             );
         }
+        self.snapshot.store(Arc::new(next));
+    }
+
+    /// Update cached SQLite leading indexed columns after `CREATE INDEX` / `DROP INDEX`
+    /// without rewriting any Parquet files.
+    pub fn update_indexed_columns(&self, cols: &[String]) {
+        let _guard = self.mutate_lock.lock();
+        let old = self.snapshot.load_full();
+        let next = TableSnapshot {
+            table_name: old.table_name.clone(),
+            has_rowid: old.has_rowid,
+            pk_col_indices: old.pk_col_indices.clone(),
+            schema_fingerprint: old.schema_fingerprint.clone(),
+            schema_version: old.schema_version,
+            user_schema: Arc::clone(&old.user_schema),
+            olap_schema: Arc::clone(&old.olap_schema),
+            storage_schema: Arc::clone(&old.storage_schema),
+            column_affinities: old.column_affinities.clone(),
+            dirty_columns: old.dirty_columns.clone(),
+            indexed_columns: cols.iter().cloned().collect(),
+            segments: old.segments.clone(),
+            deltas: old.deltas.clone(),
+            next_seg_id: self.next_seg_id.load(Ordering::Acquire),
+            committed_seq: old.committed_seq,
+            flushed_seq: old.flushed_seq,
+            columnar_ready: old.columnar_ready,
+            last_flush: old.last_flush,
+        };
         self.snapshot.store(Arc::new(next));
     }
 }
@@ -334,6 +367,7 @@ mod tests {
             ],
             has_rowid: true,
             collated_columns: Vec::new(),
+            indexed_columns: vec!["id".to_string()],
         };
         let tbl = ColumnarTable::new_empty(
             &info,

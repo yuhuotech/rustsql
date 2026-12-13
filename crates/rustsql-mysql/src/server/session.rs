@@ -2,12 +2,16 @@ use super::{check_sql_permission, status_flags_for};
 use crate::binary_result::{
     decode_stmt_execute_params, encode_binary_row_with_types, resolve_binary_column_types,
 };
-use crate::compat::{CompatOutcome, intercept_mysql_compat, show_columns_for_table};
+use crate::compat::{
+    CompatOutcome, SessionMetrics, intercept_mysql_compat_with_metrics, is_virtual_info_schema_query,
+    prepare_virtual_info_schema_stmt, rewrite_db_qualified_sql, show_columns_for_table,
+};
 use crate::packet::{
-    COM_FIELD_LIST, COM_INIT_DB, COM_PING, COM_QUERY, COM_QUIT, COM_STMT_CLOSE, COM_STMT_EXECUTE,
-    COM_STMT_PREPARE, COM_STMT_RESET, COM_STMT_SEND_LONG_DATA, PacketStream, build_column_def41,
-    build_column_def41_with_type, build_eof_packet, build_err_packet, build_ok_packet,
-    put_lenenc_int, put_lenenc_str,
+    COM_FIELD_LIST, COM_INIT_DB, COM_PING, COM_QUERY, COM_QUIT, COM_REFRESH, COM_RESET_CONNECTION,
+    COM_SET_OPTION, COM_STATISTICS, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE,
+    COM_STMT_RESET, COM_STMT_SEND_LONG_DATA, PacketStream, SERVER_MORE_RESULTS_EXISTS,
+    build_column_def41, build_column_def41_with_type, build_eof_packet, build_err_packet,
+    build_ok_packet, put_lenenc_int, put_lenenc_str,
 };
 use bytes::{BufMut, BytesMut};
 use rustsql_common::{
@@ -15,6 +19,7 @@ use rustsql_common::{
 };
 use rustsql_engine::QueryBackend;
 use rustsql_engine::manager::sanitize_db_name;
+use rustsql_engine::sqlite_util::split_sql_statements;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -42,6 +47,8 @@ pub(super) struct MysqlSession {
     current_db: String,
     session_id: u64,
     deprecate_eof: bool,
+    client_multi_statements: bool,
+    metrics: SessionMetrics,
     stmts: HashMap<u32, PreparedStmt>,
     stmts_sql_bytes: usize,
     next_stmt_id: u32,
@@ -54,6 +61,7 @@ impl MysqlSession {
         current_db: String,
         session_id: u64,
         deprecate_eof: bool,
+        client_multi_statements: bool,
     ) -> Self {
         Self {
             backend,
@@ -61,6 +69,8 @@ impl MysqlSession {
             current_db,
             session_id,
             deprecate_eof,
+            client_multi_statements,
+            metrics: SessionMetrics::default(),
             stmts: HashMap::new(),
             stmts_sql_bytes: 0,
             next_stmt_id: 1,
@@ -100,6 +110,54 @@ impl MysqlSession {
                 }
                 COM_INIT_DB => self.handle_init_db(ps, payload).await?,
                 COM_FIELD_LIST => self.handle_field_list(ps, payload, cur_status).await?,
+                COM_REFRESH => {
+                    ps.write_packet(&build_ok_packet(0, 0, cur_status, 0))
+                        .await?;
+                    ps.flush().await?;
+                }
+                COM_STATISTICS => {
+                    let stats = b"Uptime: 1  Threads: 1  Questions: 1  Slow queries: 0  Opens: 1  Flush tables: 1  Open tables: 1  Queries per second avg: 0.000";
+                    ps.write_packet(stats).await?;
+                    ps.flush().await?;
+                }
+                COM_SET_OPTION => {
+                    if payload.len() >= 2 {
+                        let opt = u16::from_le_bytes([payload[0], payload[1]]);
+                        match opt {
+                            0 => self.client_multi_statements = true,
+                            1 => self.client_multi_statements = false,
+                            _ => {}
+                        }
+                    }
+                    ps.write_packet(&build_eof_packet(cur_status, 0, self.deprecate_eof))
+                        .await?;
+                    ps.flush().await?;
+                }
+                COM_RESET_CONNECTION => {
+                    self.stmts.clear();
+                    self.stmts_sql_bytes = 0;
+                    self.metrics = SessionMetrics::default();
+                    if self
+                        .backend
+                        .is_session_in_tx(&self.current_db, self.session_id)
+                    {
+                        let _ = self
+                            .backend
+                            .execute(
+                                &self.current_db,
+                                self.session_id,
+                                "ROLLBACK",
+                                QueryParams::None,
+                                EngineHint::Auto,
+                            )
+                            .await;
+                    }
+                    let new_status =
+                        status_flags_for(&*self.backend, &self.current_db, self.session_id);
+                    ps.write_packet(&build_ok_packet(0, 0, new_status, 0))
+                        .await?;
+                    ps.flush().await?;
+                }
                 COM_QUERY => self.handle_query(ps, payload).await?,
                 COM_STMT_PREPARE => self.handle_stmt_prepare(ps, payload, cur_status).await?,
                 COM_STMT_SEND_LONG_DATA => self.handle_stmt_send_long_data(payload),
@@ -135,7 +193,8 @@ impl MysqlSession {
             .await?;
             return ps.flush().await;
         };
-        if !self.user.can_access_db(&db_name) {
+        let is_virtual_is = db_name.eq_ignore_ascii_case("information_schema");
+        if !is_virtual_is && !self.user.can_access_db(&db_name) {
             ps.write_packet(&build_err_packet(
                 1044,
                 b"42000",
@@ -154,12 +213,17 @@ impl MysqlSession {
         } else if let Err(e) = self.backend.sync_read(self.session_id, "").await {
             ps.write_packet(&build_err_packet(1105, b"HY000", &e.to_string()))
                 .await?;
-        } else if self.backend.local_manager().get_db(&db_name).is_ok() {
-            if self.current_db != db_name {
+        } else if is_virtual_is || self.backend.local_manager().get_db(&db_name).is_ok() {
+            let target_db = if is_virtual_is {
+                "information_schema".to_string()
+            } else {
+                db_name
+            };
+            if self.current_db != target_db {
                 self.stmts.clear();
                 self.stmts_sql_bytes = 0;
             }
-            self.current_db = db_name;
+            self.current_db = target_db;
             let new_status = status_flags_for(&*self.backend, &self.current_db, self.session_id);
             ps.write_packet(&build_ok_packet(0, 0, new_status, 0))
                 .await?;
@@ -240,6 +304,38 @@ impl MysqlSession {
     ) -> Result<()> {
         let sql = String::from_utf8_lossy(payload).into_owned();
         debug!(session_id = self.session_id, db = %self.current_db, "mysql COM_QUERY: {sql}");
+
+        if self.client_multi_statements {
+            let stmts = split_sql_statements(&sql);
+            if stmts.len() > 1 {
+                for (idx, stmt) in stmts.iter().enumerate() {
+                    let prev_db = self.current_db.clone();
+                    match self.execute_mysql_sql(stmt, QueryParams::None).await {
+                        Ok(res) => {
+                            if self.current_db != prev_db {
+                                self.stmts.clear();
+                                self.stmts_sql_bytes = 0;
+                            }
+                            let mut st =
+                                status_flags_for(&*self.backend, &self.current_db, self.session_id);
+                            if idx + 1 < stmts.len() {
+                                st |= SERVER_MORE_RESULTS_EXISTS;
+                            }
+                            send_text_result(ps, &self.current_db, res, self.deprecate_eof, st)
+                                .await?;
+                        }
+                        Err(e) => {
+                            warn!(session_id = self.session_id, "mysql query error: {e}");
+                            ps.write_packet(&build_err_packet(1105, b"HY000", &e.to_string()))
+                                .await?;
+                            break;
+                        }
+                    }
+                }
+                return ps.flush().await;
+            }
+        }
+
         let prev_db = self.current_db.clone();
         match self.execute_mysql_sql(&sql, QueryParams::None).await {
             Ok(res) => {
@@ -288,12 +384,33 @@ impl MysqlSession {
                 .await?;
             return ps.flush().await;
         }
-        match self
-            .backend
-            .local_manager()
-            .prepare_stmt_info(&self.current_db, &sql)
+        let prepare_res = if is_virtual_info_schema_query(&self.current_db, &sql) {
+            let db_owned = self.current_db.clone();
+            let user_owned = self.user.username.clone();
+            let sql_owned = sql.clone();
+            tokio::task::spawn_blocking(move || {
+                prepare_virtual_info_schema_stmt(&db_owned, &user_owned, &sql_owned)
+            })
             .await
-        {
+            .map_err(|e| RustSqlError::Internal(format!("information_schema prepare error: {e}")))?
+        } else {
+            match rewrite_db_qualified_sql(self.backend.local_manager(), &self.current_db, &sql) {
+                Ok((target_db, prep_sql)) => {
+                    if target_db != self.current_db && !self.user.can_access_db(&target_db) {
+                        Err(RustSqlError::Permission(format!(
+                            "access denied to database '{target_db}'"
+                        )))
+                    } else {
+                        self.backend
+                            .local_manager()
+                            .prepare_stmt_info(&target_db, &prep_sql)
+                            .await
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match prepare_res {
             Ok((param_count, col_metas)) => {
                 if param_count > u16::MAX as u32 || col_metas.len() > u16::MAX as usize {
                     ps.write_packet(&build_err_packet(
@@ -498,25 +615,32 @@ impl MysqlSession {
     }
 
     async fn execute_mysql_sql(&mut self, sql: &str, params: QueryParams) -> Result<QueryResult> {
-        match intercept_mysql_compat(
+        match intercept_mysql_compat_with_metrics(
             &self.backend,
             &self.current_db,
             &self.user,
             self.session_id,
             sql,
             &params,
+            self.metrics,
         )
         .await?
         {
             CompatOutcome::Handled(res) => Ok(res),
             CompatOutcome::SwitchDb(target_raw) => {
                 let target = sanitize_db_name(&target_raw)?;
-                if !self.user.can_access_db(&target) {
+                let is_virtual_is = target.eq_ignore_ascii_case("information_schema");
+                if !is_virtual_is && !self.user.can_access_db(&target) {
                     return Err(RustSqlError::Permission(format!(
                         "access denied to database '{target}'"
                     )));
                 }
-                if self.current_db != target
+                let normalized = if is_virtual_is {
+                    "information_schema".to_string()
+                } else {
+                    target
+                };
+                if self.current_db != normalized
                     && self
                         .backend
                         .is_session_in_tx(&self.current_db, self.session_id)
@@ -527,8 +651,10 @@ impl MysqlSession {
                     ));
                 }
                 self.backend.sync_read(self.session_id, "").await?;
-                self.backend.local_manager().get_db(&target)?;
-                self.current_db = target;
+                if !is_virtual_is {
+                    self.backend.local_manager().get_db(&normalized)?;
+                }
+                self.current_db = normalized;
                 Ok(QueryResult::Exec {
                     rows_affected: 0,
                     last_insert_rowid: 0,
@@ -537,26 +663,63 @@ impl MysqlSession {
                 })
             }
             CompatOutcome::PassThrough(rewritten) => {
-                check_sql_permission(&self.user, &rewritten)?;
+                let (target_db, exec_sql) = rewrite_db_qualified_sql(
+                    self.backend.local_manager(),
+                    &self.current_db,
+                    &rewritten,
+                )?;
+                if target_db != self.current_db {
+                    if !self.user.can_access_db(&target_db) {
+                        return Err(RustSqlError::Permission(format!(
+                            "access denied to database '{target_db}'"
+                        )));
+                    }
+                    if self
+                        .backend
+                        .is_session_in_tx(&self.current_db, self.session_id)
+                    {
+                        return Err(RustSqlError::Protocol(format!(
+                            "cannot query database '{target_db}' while a transaction is active on '{}'; commit or rollback first",
+                            self.current_db
+                        )));
+                    }
+                }
+                check_sql_permission(&self.user, &exec_sql)?;
                 let start = Instant::now();
                 let res = self
                     .backend
                     .execute(
-                        &self.current_db,
+                        &target_db,
                         self.session_id,
-                        &rewritten,
+                        &exec_sql,
                         params,
                         EngineHint::Auto,
                     )
                     .await?;
+                match &res {
+                    QueryResult::Exec {
+                        rows_affected,
+                        last_insert_rowid,
+                        ..
+                    } => {
+                        self.metrics.last_rows_affected = *rows_affected as i64;
+                        if *last_insert_rowid > 0 {
+                            self.metrics.last_insert_id = *last_insert_rowid;
+                        }
+                    }
+                    QueryResult::Rows { rows, .. } => {
+                        self.metrics.last_rows_affected = -1;
+                        self.metrics.last_found_rows = rows.len() as u64;
+                    }
+                }
                 let slow_ms = self.backend.local_manager().config().server.slow_query_ms;
                 let elapsed_us = start.elapsed().as_micros() as u64;
                 if slow_ms > 0 && elapsed_us >= slow_ms.saturating_mul(1000) {
                     warn!(
                         session_id = self.session_id,
-                        db = %self.current_db,
+                        db = %target_db,
                         elapsed_us,
-                        "slow mysql query: {rewritten}"
+                        "slow mysql query: {exec_sql}"
                     );
                 }
                 Ok(res)
@@ -707,7 +870,7 @@ mod tests {
             role: UserRole::Admin,
             databases: vec!["*".into()],
         };
-        let mut sess = MysqlSession::new(backend, user, "default".into(), 1, false);
+        let mut sess = MysqlSession::new(backend, user, "default".into(), 1, false, false);
         sess.stmts.insert(
             1,
             PreparedStmt {
@@ -748,5 +911,181 @@ mod tests {
         );
         // Flag must be cleared for next execution
         assert!(!sess.stmts.get(&1).unwrap().long_data_overflow);
+    }
+
+    async fn read_resultset_packets(
+        client_ps: &mut PacketStream<&mut tokio::io::DuplexStream>,
+    ) -> (Vec<Vec<String>>, u16) {
+        let count_pkt = client_ps.read_packet().await.unwrap().unwrap();
+        assert_ne!(
+            count_pkt[0], 0xFF,
+            "unexpected ERR packet: {}",
+            String::from_utf8_lossy(&count_pkt)
+        );
+        let col_count = count_pkt[0] as usize;
+        for _ in 0..col_count {
+            let _col_def = client_ps.read_packet().await.unwrap().unwrap();
+        }
+        let eof1 = client_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(eof1[0], 0xFE, "expected EOF after column definitions");
+
+        let mut rows = Vec::new();
+        loop {
+            let pkt = client_ps.read_packet().await.unwrap().unwrap();
+            if pkt[0] == 0xFE && pkt.len() < 9 {
+                let status = u16::from_le_bytes([pkt[3], pkt[4]]);
+                return (rows, status);
+            }
+            let mut pos = 0usize;
+            let mut row = Vec::new();
+            while pos < pkt.len() {
+                if pkt[pos] == 0xFB {
+                    row.push("NULL".to_string());
+                    pos += 1;
+                } else {
+                    let len = pkt[pos] as usize;
+                    pos += 1;
+                    row.push(String::from_utf8_lossy(&pkt[pos..pos + len]).into_owned());
+                    pos += len;
+                }
+            }
+            rows.push(row);
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_statement_com_query_frames_navicat_probes_and_blocks_attach() {
+        let dir_path = std::env::temp_dir().join(format!(
+            "rustsql_mysql_multi_stmt_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_path);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir_path.clone());
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir_path;
+        cfg.columnar.enabled = false;
+        let mgr = rustsql_engine::DatabaseManager::open(cfg).unwrap();
+        let backend: Arc<dyn QueryBackend> = rustsql_engine::StandaloneBackend::new(mgr);
+        let user = UserConfig {
+            username: "root".into(),
+            password_hash: String::new(),
+            role: UserRole::Admin,
+            databases: vec!["*".into()],
+        };
+        let mut sess = MysqlSession::new(backend, user, "default".into(), 1, false, true);
+
+        // 1. Multi-statement Navicat probe: SHOW VARIABLES LIKE 'lower_case_%'; SELECT ENGINE FROM information_schema.ENGINES
+        let (mut client_io, server_io) = tokio::io::duplex(16384);
+        let mut ps = PacketStream::new(server_io);
+        sess.handle_query(
+            &mut ps,
+            b"SHOW VARIABLES LIKE 'lower_case_%'; SELECT ENGINE, SUPPORT FROM information_schema.ENGINES;",
+        )
+        .await
+        .unwrap();
+
+        let mut client_ps = PacketStream::new(&mut client_io);
+        let (rows1, status1) = read_resultset_packets(&mut client_ps).await;
+        assert_ne!(
+            status1 & SERVER_MORE_RESULTS_EXISTS,
+            0,
+            "first result set must set SERVER_MORE_RESULTS_EXISTS"
+        );
+        assert_eq!(rows1.len(), 2);
+        assert_eq!(rows1[0][0], "lower_case_file_system");
+        assert_eq!(rows1[1][0], "lower_case_table_names");
+
+        let (rows2, status2) = read_resultset_packets(&mut client_ps).await;
+        assert_eq!(
+            status2 & SERVER_MORE_RESULTS_EXISTS,
+            0,
+            "final result set must NOT set SERVER_MORE_RESULTS_EXISTS"
+        );
+        assert_eq!(rows2, vec![vec!["RustSQL".to_string(), "DEFAULT".to_string()]]);
+
+        // 2. Security: multi-statement ATTACH attempt must fail on statement 1 with ERR packet
+        let (mut client_io2, server_io2) = tokio::io::duplex(4096);
+        let mut ps2 = PacketStream::new(server_io2);
+        sess.handle_query(
+            &mut ps2,
+            b"ATTACH DATABASE '/tmp/pwn.db' AS pwn; SELECT * FROM information_schema.SCHEMATA",
+        )
+        .await
+        .unwrap();
+        let mut client_ps2 = PacketStream::new(&mut client_io2);
+        let err_pkt = client_ps2.read_packet().await.unwrap().unwrap();
+        assert_eq!(err_pkt[0], 0xFF, "ATTACH in multi-statement must return MySQL ERR");
+
+        // 3. COM_STMT_PREPARE against virtual information_schema must succeed
+        let (mut client_io3, server_io3) = tokio::io::duplex(8192);
+        let mut ps3 = PacketStream::new(server_io3);
+        sess.handle_stmt_prepare(
+            &mut ps3,
+            b"SELECT ENGINE, SUPPORT FROM information_schema.ENGINES WHERE SUPPORT = ?",
+            0x0002,
+        )
+        .await
+        .unwrap();
+        let mut client_ps3 = PacketStream::new(&mut client_io3);
+        let prep_ok = client_ps3.read_packet().await.unwrap().unwrap();
+        assert_eq!(prep_ok[0], 0x00, "COM_STMT_PREPARE on information_schema.ENGINES must succeed");
+        let num_cols = u16::from_le_bytes([prep_ok[5], prep_ok[6]]);
+        let num_params = u16::from_le_bytes([prep_ok[7], prep_ok[8]]);
+        assert_eq!(num_cols, 2);
+        assert_eq!(num_params, 1);
+
+        // 4. Navicat cross-DB qualified table SELECT & COM_STMT_PREPARE while current_db = 'default'
+        sess.backend
+            .local_manager()
+            .create_database("audit", true)
+            .await
+            .unwrap();
+        sess.backend
+            .execute(
+                "audit",
+                99,
+                "CREATE TABLE _schema_migrations (id INTEGER PRIMARY KEY, ver TEXT); INSERT INTO _schema_migrations VALUES (1, 'init');",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        let (mut client_io4, server_io4) = tokio::io::duplex(8192);
+        let mut ps4 = PacketStream::new(server_io4);
+        sess.handle_query(
+            &mut ps4,
+            b"SELECT id, ver FROM `audit`.`_schema_migrations` LIMIT 0, 1000",
+        )
+        .await
+        .unwrap();
+        let mut client_ps4 = PacketStream::new(&mut client_io4);
+        let (rows4, _) = read_resultset_packets(&mut client_ps4).await;
+        assert_eq!(rows4, vec![vec!["1".to_string(), "init".to_string()]]);
+
+        // Restricted user without access to `audit` must get ERR packet
+        let restricted = UserConfig {
+            username: "only_default".into(),
+            password_hash: String::new(),
+            role: UserRole::ReadOnly,
+            databases: vec!["default".into()],
+        };
+        let mut restricted_sess =
+            MysqlSession::new(Arc::clone(&sess.backend), restricted, "default".into(), 2, false, true);
+        let (mut client_io5, server_io5) = tokio::io::duplex(4096);
+        let mut ps5 = PacketStream::new(server_io5);
+        restricted_sess
+            .handle_query(&mut ps5, b"SELECT * FROM `audit`.`_schema_migrations`")
+            .await
+            .unwrap();
+        let mut client_ps5 = PacketStream::new(&mut client_io5);
+        let denied_pkt = client_ps5.read_packet().await.unwrap().unwrap();
+        assert_eq!(denied_pkt[0], 0xFF, "unauthorized cross-DB query must fail with ERR");
     }
 }

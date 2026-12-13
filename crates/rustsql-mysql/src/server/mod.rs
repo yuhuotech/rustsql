@@ -1,9 +1,9 @@
 mod session;
 
 use crate::packet::{
-    CLIENT_DEPRECATE_EOF, CLIENT_SSL, HandshakeResponse, PacketStream, SERVER_STATUS_AUTOCOMMIT,
-    SERVER_STATUS_IN_TRANS, build_auth_switch_request, build_err_packet, build_handshake_v10,
-    build_ok_packet, parse_handshake_response41,
+    CLIENT_DEPRECATE_EOF, CLIENT_MULTI_STATEMENTS, CLIENT_SSL, HandshakeResponse, PacketStream,
+    SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_IN_TRANS, build_auth_switch_request, build_err_packet,
+    build_handshake_v10, build_ok_packet, parse_handshake_response41,
 };
 use rand::RngCore;
 use rustsql_common::auth::{verify_mysql_native_password, verify_mysql_native_password_dummy};
@@ -302,44 +302,52 @@ async fn authenticate_session<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(None);
         }
     };
-    if !user.can_access_db(&current_db) {
-        send_auth_err(
-            ps,
-            1044,
-            b"42000",
-            &format!(
-                "Access denied for user '{}' to database '{current_db}'",
-                user.username
-            ),
-        )
-        .await?;
-        return Ok(None);
-    }
-    if mgr.get_db(&current_db).is_err() {
-        let _ = backend.sync_read(session_id, "").await;
-        if mgr.get_db(&current_db).is_err() {
+    let is_virtual_is = current_db.eq_ignore_ascii_case("information_schema");
+    let current_db = if is_virtual_is {
+        "information_schema".to_string()
+    } else {
+        if !user.can_access_db(&current_db) {
             send_auth_err(
                 ps,
-                1049,
+                1044,
                 b"42000",
-                &format!("Unknown database '{current_db}'"),
+                &format!(
+                    "Access denied for user '{}' to database '{current_db}'",
+                    user.username
+                ),
             )
             .await?;
             return Ok(None);
         }
-    }
+        if mgr.get_db(&current_db).is_err() {
+            let _ = backend.sync_read(session_id, "").await;
+            if mgr.get_db(&current_db).is_err() {
+                send_auth_err(
+                    ps,
+                    1049,
+                    b"42000",
+                    &format!("Unknown database '{current_db}'"),
+                )
+                .await?;
+                return Ok(None);
+            }
+        }
+        current_db
+    };
 
     let ok = build_ok_packet(0, 0, SERVER_STATUS_AUTOCOMMIT, 0);
     ps.write_packet(&ok).await?;
     ps.flush().await?;
 
     let deprecate_eof = (resp.capabilities & CLIENT_DEPRECATE_EOF) != 0;
+    let client_multi_statements = (resp.capabilities & CLIENT_MULTI_STATEMENTS) != 0;
     Ok(Some(MysqlSession::new(
         backend,
         user,
         current_db,
         session_id,
         deprecate_eof,
+        client_multi_statements,
     )))
 }
 

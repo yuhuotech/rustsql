@@ -43,38 +43,47 @@ pub enum SqlAccess {
     Forbidden(String),
 }
 
-/// Parse `CREATE DATABASE [IF NOT EXISTS] <db>` / `DROP DATABASE [IF EXISTS] <db>` safely
-/// after stripping leading SQL comments and handling arbitrary whitespace.
+/// Parse `CREATE DATABASE|SCHEMA [IF NOT EXISTS] <db> [CHARACTER SET ... COLLATE ...]`
+/// and `DROP DATABASE|SCHEMA [IF EXISTS] <db>` safely after stripping leading SQL comments.
 pub fn parse_db_admin_sql(sql: &str) -> Option<DbAdminCommand> {
     if has_multiple_statements(sql) {
         return None;
     }
     let clean = strip_leading_comments(sql).trim().trim_end_matches(';').trim();
-    let tokens: Vec<&str> = clean.split_whitespace().collect();
+    // Strip MySQL versioned comments `/*!40100 ... */` wrapper tokens if present at tail
+    let normalized = clean
+        .replace("/*!", " ")
+        .replace("*/", " ");
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
     if tokens.len() < 3 {
         return None;
     }
     let w0 = tokens[0].to_ascii_uppercase();
     let w1 = tokens[1].to_ascii_uppercase();
-    if w0 == "CREATE" && w1 == "DATABASE" {
-        if tokens.len() >= 6
+    let is_db_kw = w1 == "DATABASE" || w1 == "SCHEMA";
+    if w0 == "CREATE" && is_db_kw {
+        let (target_idx, if_not_exists) = if tokens.len() >= 6
             && tokens[2].eq_ignore_ascii_case("IF")
             && tokens[3].eq_ignore_ascii_case("NOT")
             && tokens[4].eq_ignore_ascii_case("EXISTS")
         {
+            (5, true)
+        } else {
+            (2, false)
+        };
+        let target = unquote_ident(tokens[target_idx]);
+        if target.is_empty() {
+            return None;
+        }
+        let trailing = &tokens[target_idx + 1..];
+        if is_valid_create_db_options(trailing) {
             return Some(DbAdminCommand::CreateDatabase {
-                target: unquote_ident(tokens[5]),
-                if_not_exists: true,
+                target,
+                if_not_exists,
             });
         }
-        if tokens.len() == 3 {
-            return Some(DbAdminCommand::CreateDatabase {
-                target: unquote_ident(tokens[2]),
-                if_not_exists: false,
-            });
-        }
-    } else if w0 == "DROP" && w1 == "DATABASE" {
-        if tokens.len() >= 5
+    } else if w0 == "DROP" && is_db_kw {
+        if tokens.len() == 5
             && tokens[2].eq_ignore_ascii_case("IF")
             && tokens[3].eq_ignore_ascii_case("EXISTS")
         {
@@ -91,6 +100,57 @@ pub fn parse_db_admin_sql(sql: &str) -> Option<DbAdminCommand> {
         }
     }
     None
+}
+
+fn is_valid_create_db_options(trailing: &[&str]) -> bool {
+    let mut i = 0usize;
+    while i < trailing.len() {
+        let raw = trailing[i];
+        // Skip optional 5-digit MySQL version tag leftover from `/*!40100 ... */`
+        if raw.len() == 5 && raw.bytes().all(|b| b.is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        let kw = raw.to_ascii_uppercase();
+        if kw == "DEFAULT" {
+            i += 1;
+            continue;
+        }
+        if kw == "CHARACTER"
+            && i + 1 < trailing.len()
+            && trailing[i + 1].eq_ignore_ascii_case("SET")
+        {
+            i += 2;
+            if i < trailing.len() && trailing[i] == "=" {
+                i += 1;
+            }
+            if i >= trailing.len() {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if kw == "CHARSET" || kw == "COLLATE" || kw == "ENCRYPTION" {
+            i += 1;
+            if i < trailing.len() && trailing[i] == "=" {
+                i += 1;
+            }
+            if i >= trailing.len() {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if kw.starts_with("CHARSET=")
+            || kw.starts_with("COLLATE=")
+            || kw.starts_with("ENCRYPTION=")
+        {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 fn unquote_ident(s: &str) -> String {
@@ -357,5 +417,43 @@ pub(super) fn object_name_last_ident(name: &ObjectName) -> String {
             .trim_matches(['"', '`', '[', ']'])
             .to_string(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_db_admin_supports_mysql_charset_collation_and_schema_aliases() {
+        assert_eq!(
+            parse_db_admin_sql("CREATE DATABASE `nav_db` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci"),
+            Some(DbAdminCommand::CreateDatabase {
+                target: "nav_db".into(),
+                if_not_exists: false,
+            })
+        );
+        assert_eq!(
+            parse_db_admin_sql("CREATE SCHEMA IF NOT EXISTS `s1` /*!40100 DEFAULT CHARACTER SET = utf8mb4 COLLATE=utf8mb4_0900_ai_ci */"),
+            Some(DbAdminCommand::CreateDatabase {
+                target: "s1".into(),
+                if_not_exists: true,
+            })
+        );
+        assert_eq!(
+            parse_db_admin_sql("DROP SCHEMA IF EXISTS `s1`"),
+            Some(DbAdminCommand::DropDatabase {
+                target: "s1".into(),
+                if_exists: true,
+            })
+        );
+        assert_eq!(
+            parse_db_admin_sql("CREATE DATABASE `bad` UNKNOWN OPTION"),
+            None
+        );
+        assert_eq!(
+            parse_db_admin_sql("CREATE DATABASE `bad` CHARACTER SET"),
+            None
+        );
     }
 }

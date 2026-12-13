@@ -1,36 +1,66 @@
+use super::dialect::unwrap_mysql_versioned_comments;
+use super::info_schema::{VIRTUAL_INFO_SCHEMA_TABLES, parse_trigger_timing_and_event};
 use super::{
-    CompatOutcome, check_db_access, extract_from_db, parse_qualified_table,
-    parse_table_and_opt_db, split_ci_once,
+    CompatOutcome, check_db_access, extract_from_db, normalize_upper_outside_quotes,
+    parse_qualified_table, parse_table_and_opt_db, split_ci_once, unquote_ident,
 };
+use rusqlite::Connection;
 use rustsql_common::{
     ColumnMeta, EngineKind, QueryParams, QueryResult, Result, SqlValue, UserConfig,
 };
 use rustsql_engine::DatabaseManager;
+use rustsql_engine::sqlite_util::{
+    execute_on_conn, install_strict_readonly_authorizer, map_sqlite_err,
+};
 use std::time::Instant;
 
 pub(super) async fn handle_show_command(
     mgr: &DatabaseManager,
     current_db: &str,
     user: &UserConfig,
-    sql: &str,
-    upper: &str,
+    raw_sql: &str,
     start: Instant,
 ) -> Result<CompatOutcome> {
+    let unwrapped = unwrap_mysql_versioned_comments(raw_sql);
+    let sql = unwrapped.trim();
+    let upper = normalize_upper_outside_quotes(sql);
     let res = if upper.starts_with("SHOW DATABASES") || upper.starts_with("SHOW SCHEMAS") {
-        show_databases(mgr, user, start)
+        filter_show_result(show_databases(mgr, user, start), sql, 0)?
     } else if upper.starts_with("SHOW TABLES") || upper.starts_with("SHOW FULL TABLES") {
-        show_tables(mgr, current_db, user, sql, upper, start).await?
+        let raw = show_tables(mgr, current_db, user, sql, &upper, start).await?;
+        filter_show_result(raw, sql, 0)?
     } else if upper.starts_with("SHOW COLUMNS FROM ")
         || upper.starts_with("SHOW FULL COLUMNS FROM ")
         || upper.starts_with("SHOW FIELDS FROM ")
         || upper.starts_with("SHOW FULL FIELDS FROM ")
+        || upper.starts_with("SHOW COLUMNS IN ")
+        || upper.starts_with("SHOW FULL COLUMNS IN ")
+        || upper.starts_with("SHOW FIELDS IN ")
+        || upper.starts_with("SHOW FULL FIELDS IN ")
     {
         let full = upper.contains(" FULL ");
-        let after_from = split_ci_once(sql, " FROM ").map(|(_, r)| r).unwrap_or("");
+        let after_from = split_ci_once(sql, " FROM ")
+            .or_else(|| split_ci_once(sql, " IN "))
+            .map(|(_, r)| r)
+            .unwrap_or("");
         let (tbl, target_db) = parse_table_and_opt_db(after_from, current_db);
-        show_columns_for_table(mgr, &target_db, user, &tbl, full, start).await?
+        let raw = show_columns_for_table(mgr, &target_db, user, &tbl, full, start).await?;
+        filter_show_result(raw, sql, 0)?
     } else if upper.starts_with("SHOW CREATE TABLE ") {
         show_create_table(mgr, current_db, user, sql, start).await?
+    } else if upper.starts_with("SHOW CREATE VIEW ") {
+        show_create_view(mgr, current_db, user, sql, start).await?
+    } else if upper.starts_with("SHOW CREATE TRIGGER ") {
+        show_create_trigger(mgr, current_db, user, sql, start).await?
+    } else if upper.starts_with("SHOW CREATE DATABASE ")
+        || upper.starts_with("SHOW CREATE SCHEMA ")
+    {
+        show_create_database(mgr, user, sql, start)?
+    } else if upper.starts_with("SHOW CREATE PROCEDURE ")
+        || upper.starts_with("SHOW CREATE FUNCTION ")
+        || upper.starts_with("SHOW CREATE EVENT ")
+    {
+        show_create_empty_object(&upper, start)
     } else if upper.starts_with("SHOW INDEX") || upper.starts_with("SHOW KEYS") {
         let after_from = split_ci_once(sql, " FROM ")
             .or_else(|| split_ci_once(sql, " IN "))
@@ -38,16 +68,39 @@ pub(super) async fn handle_show_command(
             .unwrap_or("");
         let (tbl, target_db) = parse_table_and_opt_db(after_from, current_db);
         check_db_access(user, &target_db)?;
-        show_indexes_for_table(mgr, &target_db, &tbl, start).await?
+        let raw = show_indexes_for_table(mgr, &target_db, &tbl, start).await?;
+        filter_show_result(raw, sql, 2)?
     } else if upper.starts_with("SHOW TABLE STATUS") {
-        show_table_status(mgr, current_db, user, sql, start).await?
+        let raw = show_table_status(mgr, current_db, user, sql, start).await?;
+        filter_show_result(raw, sql, 0)?
+    } else if upper.starts_with("SHOW TRIGGERS") {
+        // Per MySQL spec, `SHOW TRIGGERS LIKE 'pat'` matches Table (column index 2), not Trigger name.
+        let raw = show_triggers(mgr, current_db, user, sql, start).await?;
+        filter_show_result(raw, sql, 2)?
+    } else if upper.starts_with("SHOW FUNCTION STATUS")
+        || upper.starts_with("SHOW PROCEDURE STATUS")
+    {
+        filter_show_result(show_routine_status(start), sql, 1)?
+    } else if upper.starts_with("SHOW EVENTS") {
+        filter_show_result(show_events(start), sql, 1)?
+    } else if upper.starts_with("SHOW GRANTS") {
+        show_grants(user, start)
     } else if upper.starts_with("SHOW VARIABLES")
         || upper.starts_with("SHOW GLOBAL VARIABLES")
         || upper.starts_with("SHOW SESSION VARIABLES")
     {
-        show_variables(start)
+        filter_show_result(show_variables(start), sql, 0)?
+    } else if upper.starts_with("SHOW STATUS")
+        || upper.starts_with("SHOW GLOBAL STATUS")
+        || upper.starts_with("SHOW SESSION STATUS")
+    {
+        filter_show_result(show_status(start), sql, 0)?
+    } else if upper.starts_with("SHOW COLLATION") {
+        filter_show_result(show_collations(start), sql, 0)?
+    } else if upper.starts_with("SHOW CHARACTER SET") || upper.starts_with("SHOW CHARSET") {
+        filter_show_result(show_charsets(start), sql, 0)?
     } else {
-        show_static_metadata(upper, start)
+        show_static_metadata(&upper, current_db, user, start)
     };
 
     Ok(CompatOutcome::Handled(res))
@@ -73,6 +126,27 @@ async fn show_tables(
 ) -> Result<QueryResult> {
     let full = upper.starts_with("SHOW FULL TABLES");
     let target_db = extract_from_db(sql).unwrap_or_else(|| current_db.to_string());
+    if target_db.eq_ignore_ascii_case("information_schema") {
+        let rows = VIRTUAL_INFO_SCHEMA_TABLES
+            .iter()
+            .map(|&name| {
+                if full {
+                    vec![
+                        SqlValue::Text(name.to_string()),
+                        SqlValue::Text("SYSTEM VIEW".to_string()),
+                    ]
+                } else {
+                    vec![SqlValue::Text(name.to_string())]
+                }
+            })
+            .collect();
+        let mut columns = vec![ColumnMeta::new("Tables_in_information_schema", "TEXT")];
+        if full {
+            columns.push(ColumnMeta::new("Table_type", "TEXT"));
+        }
+        return Ok(rows_result(columns, rows, start));
+    }
+
     check_db_access(user, &target_db)?;
     let db = mgr.get_db(&target_db)?;
     let res = db
@@ -110,6 +184,20 @@ async fn show_tables(
     Ok(rows_result(columns, rows, start))
 }
 
+fn extract_show_create_target(sql: &str) -> String {
+    let tokens: Vec<&str> = sql.split_whitespace().collect();
+    // Skip `SHOW CREATE <KIND> [IF NOT EXISTS]`
+    let mut idx = 3;
+    if tokens.len() >= idx + 3
+        && tokens[idx].eq_ignore_ascii_case("IF")
+        && tokens[idx + 1].eq_ignore_ascii_case("NOT")
+        && tokens[idx + 2].eq_ignore_ascii_case("EXISTS")
+    {
+        idx += 3;
+    }
+    tokens.get(idx).copied().unwrap_or("").to_string()
+}
+
 async fn show_create_table(
     mgr: &DatabaseManager,
     current_db: &str,
@@ -117,8 +205,8 @@ async fn show_create_table(
     sql: &str,
     start: Instant,
 ) -> Result<QueryResult> {
-    let rest = sql[18..].trim();
-    let (tbl, target_db) = parse_qualified_table(rest, current_db);
+    let rest = extract_show_create_target(sql);
+    let (tbl, target_db) = parse_qualified_table(&rest, current_db);
     check_db_access(user, &target_db)?;
     let db = mgr.get_db(&target_db)?;
     let res = db
@@ -143,6 +231,261 @@ async fn show_create_table(
     ))
 }
 
+async fn show_create_view(
+    mgr: &DatabaseManager,
+    current_db: &str,
+    user: &UserConfig,
+    sql: &str,
+    start: Instant,
+) -> Result<QueryResult> {
+    let rest = extract_show_create_target(sql);
+    let (view_name, target_db) = parse_qualified_table(&rest, current_db);
+    check_db_access(user, &target_db)?;
+    let db = mgr.get_db(&target_db)?;
+    let res = db
+        .readers
+        .query(
+            "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type='view' AND lower(name)=lower(?)"
+                .to_string(),
+            QueryParams::Positional(vec![SqlValue::Text(view_name)]),
+        )
+        .await?;
+    let mut rows = Vec::new();
+    if let QueryResult::Rows { rows: raw, .. } = res {
+        for r in raw {
+            let name = r.first().cloned().unwrap_or(SqlValue::Null);
+            let ddl = r.get(1).cloned().unwrap_or(SqlValue::Text(String::new()));
+            rows.push(vec![
+                name,
+                ddl,
+                SqlValue::Text("utf8mb4".into()),
+                SqlValue::Text("utf8mb4_general_ci".into()),
+            ]);
+        }
+    }
+    Ok(rows_result(
+        vec![
+            ColumnMeta::new("View", "TEXT"),
+            ColumnMeta::new("Create View", "TEXT"),
+            ColumnMeta::new("character_set_client", "TEXT"),
+            ColumnMeta::new("collation_connection", "TEXT"),
+        ],
+        rows,
+        start,
+    ))
+}
+
+async fn show_create_trigger(
+    mgr: &DatabaseManager,
+    current_db: &str,
+    user: &UserConfig,
+    sql: &str,
+    start: Instant,
+) -> Result<QueryResult> {
+    let rest = extract_show_create_target(sql);
+    let (trig_name, target_db) = parse_qualified_table(&rest, current_db);
+    check_db_access(user, &target_db)?;
+    let db = mgr.get_db(&target_db)?;
+    let res = db
+        .readers
+        .query(
+            "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type='trigger' AND lower(name)=lower(?)"
+                .to_string(),
+            QueryParams::Positional(vec![SqlValue::Text(trig_name)]),
+        )
+        .await?;
+    let mut rows = Vec::new();
+    if let QueryResult::Rows { rows: raw, .. } = res {
+        for r in raw {
+            let name = r.first().cloned().unwrap_or(SqlValue::Null);
+            let ddl = r.get(1).cloned().unwrap_or(SqlValue::Text(String::new()));
+            rows.push(vec![
+                name,
+                SqlValue::Text("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into()),
+                ddl,
+                SqlValue::Text("utf8mb4".into()),
+                SqlValue::Text("utf8mb4_general_ci".into()),
+                SqlValue::Text("utf8mb4_general_ci".into()),
+                SqlValue::Null,
+            ]);
+        }
+    }
+    Ok(rows_result(
+        vec![
+            ColumnMeta::new("Trigger", "TEXT"),
+            ColumnMeta::new("sql_mode", "TEXT"),
+            ColumnMeta::new("SQL Original Statement", "TEXT"),
+            ColumnMeta::new("character_set_client", "TEXT"),
+            ColumnMeta::new("collation_connection", "TEXT"),
+            ColumnMeta::new("Database Collation", "TEXT"),
+            ColumnMeta::new("Created", "TEXT"),
+        ],
+        rows,
+        start,
+    ))
+}
+
+fn show_create_database(
+    mgr: &DatabaseManager,
+    user: &UserConfig,
+    sql: &str,
+    start: Instant,
+) -> Result<QueryResult> {
+    let db_name = unquote_ident(&extract_show_create_target(sql));
+    check_db_access(user, &db_name)?;
+    let _ = mgr.get_db(&db_name)?;
+    let ddl = format!(
+        "CREATE DATABASE `{db_name}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci */"
+    );
+    Ok(rows_result(
+        vec![
+            ColumnMeta::new("Database", "TEXT"),
+            ColumnMeta::new("Create Database", "TEXT"),
+        ],
+        vec![vec![SqlValue::Text(db_name), SqlValue::Text(ddl)]],
+        start,
+    ))
+}
+
+async fn show_triggers(
+    mgr: &DatabaseManager,
+    current_db: &str,
+    user: &UserConfig,
+    sql: &str,
+    start: Instant,
+) -> Result<QueryResult> {
+    let target_db = extract_from_db(sql).unwrap_or_else(|| current_db.to_string());
+    let columns = [
+        "Trigger",
+        "Event",
+        "Table",
+        "Statement",
+        "Timing",
+        "Created",
+        "sql_mode",
+        "Definer",
+        "character_set_client",
+        "collation_connection",
+        "Database Collation",
+    ]
+    .into_iter()
+    .map(|n| ColumnMeta::new(n, "TEXT"))
+    .collect();
+
+    if target_db.eq_ignore_ascii_case("information_schema") {
+        return Ok(rows_result(columns, vec![], start));
+    }
+    check_db_access(user, &target_db)?;
+    let db = mgr.get_db(&target_db)?;
+    let res = db
+        .readers
+        .query(
+            "SELECT name, tbl_name, COALESCE(sql, '') FROM sqlite_master \
+             WHERE type = 'trigger' \
+               AND name NOT LIKE 'sqlite_%' \
+               AND name NOT LIKE '_rustsql_%' \
+             ORDER BY name"
+                .to_string(),
+            QueryParams::None,
+        )
+        .await?;
+    let mut rows = Vec::new();
+    if let QueryResult::Rows { rows: raw, .. } = res {
+        for r in raw {
+            let name = r.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let tbl = r.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let ddl = r.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let (timing, event) = parse_trigger_timing_and_event(&ddl);
+            rows.push(vec![
+                SqlValue::Text(name),
+                SqlValue::Text(event.into()),
+                SqlValue::Text(tbl),
+                SqlValue::Text(ddl),
+                SqlValue::Text(timing.into()),
+                SqlValue::Null,
+                SqlValue::Text("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into()),
+                SqlValue::Text(format!("{}@%", user.username)),
+                SqlValue::Text("utf8mb4".into()),
+                SqlValue::Text("utf8mb4_general_ci".into()),
+                SqlValue::Text("utf8mb4_general_ci".into()),
+            ]);
+        }
+    }
+    Ok(rows_result(columns, rows, start))
+}
+
+fn show_routine_status(start: Instant) -> QueryResult {
+    let columns = [
+        "Db",
+        "Name",
+        "Type",
+        "Definer",
+        "Modified",
+        "Created",
+        "Security_type",
+        "Comment",
+        "character_set_client",
+        "collation_connection",
+        "Database Collation",
+    ]
+    .into_iter()
+    .map(|n| ColumnMeta::new(n, "TEXT"))
+    .collect();
+    rows_result(columns, vec![], start)
+}
+
+fn show_events(start: Instant) -> QueryResult {
+    let columns = [
+        "Db",
+        "Name",
+        "Definer",
+        "Time zone",
+        "Type",
+        "Execute at",
+        "Interval value",
+        "Interval field",
+        "Starts",
+        "Ends",
+        "Status",
+        "Originator",
+        "character_set_client",
+        "collation_connection",
+        "Database Collation",
+    ]
+    .into_iter()
+    .map(|n| ColumnMeta::new(n, "TEXT"))
+    .collect();
+    rows_result(columns, vec![], start)
+}
+
+fn show_grants(user: &UserConfig, start: Instant) -> QueryResult {
+    let col_name = format!("Grants for {}@%", user.username);
+    let priv_desc = if user.role.is_admin() {
+        "ALL PRIVILEGES"
+    } else if user.role.can_write() {
+        "SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX"
+    } else {
+        "SELECT"
+    };
+    let rows: Vec<Vec<SqlValue>> = if user.databases.iter().any(|d| d == "*") {
+        vec![vec![SqlValue::Text(format!(
+            "GRANT {priv_desc} ON *.* TO `{}`@`%`",
+            user.username
+        ))]]
+    } else {
+        user.databases
+            .iter()
+            .map(|db| {
+                vec![SqlValue::Text(format!(
+                    "GRANT {priv_desc} ON `{db}`.* TO `{}`@`%`",
+                    user.username
+                ))]
+            })
+            .collect()
+    };
+    rows_result(vec![ColumnMeta::new(col_name, "TEXT")], rows, start)
+}
+
 async fn show_table_status(
     mgr: &DatabaseManager,
     current_db: &str,
@@ -151,6 +494,59 @@ async fn show_table_status(
     start: Instant,
 ) -> Result<QueryResult> {
     let target_db = extract_from_db(sql).unwrap_or_else(|| current_db.to_string());
+    let columns: Vec<ColumnMeta> = [
+        "Name",
+        "Engine",
+        "Version",
+        "Row_format",
+        "Rows",
+        "Avg_row_length",
+        "Data_length",
+        "Max_data_length",
+        "Index_length",
+        "Data_free",
+        "Auto_increment",
+        "Create_time",
+        "Update_time",
+        "Check_time",
+        "Collation",
+        "Checksum",
+        "Create_options",
+        "Comment",
+    ]
+    .into_iter()
+    .map(|n| ColumnMeta::new(n, "TEXT"))
+    .collect();
+
+    if target_db.eq_ignore_ascii_case("information_schema") {
+        let rows = VIRTUAL_INFO_SCHEMA_TABLES
+            .iter()
+            .map(|&name| {
+                vec![
+                    SqlValue::Text(name.to_string()),
+                    SqlValue::Text("MEMORY".into()),
+                    SqlValue::Integer(10),
+                    SqlValue::Text("Fixed".into()),
+                    SqlValue::Null,
+                    SqlValue::Integer(0),
+                    SqlValue::Integer(0),
+                    SqlValue::Integer(0),
+                    SqlValue::Integer(0),
+                    SqlValue::Integer(0),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Text("utf8mb4_general_ci".into()),
+                    SqlValue::Null,
+                    SqlValue::Text(String::new()),
+                    SqlValue::Text(String::new()),
+                ]
+            })
+            .collect();
+        return Ok(rows_result(columns, rows, start));
+    }
+
     check_db_access(user, &target_db)?;
     let db = mgr.get_db(&target_db)?;
     let row_counts: std::collections::HashMap<String, i64> = db
@@ -203,51 +599,70 @@ async fn show_table_status(
             ]);
         }
     }
-    let columns = [
-        "Name",
-        "Engine",
-        "Version",
-        "Row_format",
-        "Rows",
-        "Avg_row_length",
-        "Data_length",
-        "Max_data_length",
-        "Index_length",
-        "Data_free",
-        "Auto_increment",
-        "Create_time",
-        "Update_time",
-        "Check_time",
-        "Collation",
-        "Checksum",
-        "Create_options",
-        "Comment",
-    ]
-    .into_iter()
-    .map(|n| ColumnMeta::new(n, "TEXT"))
-    .collect();
     Ok(rows_result(columns, rows, start))
 }
 
-fn show_variables(start: Instant) -> QueryResult {
-    let vars = [
+pub(super) fn system_variables() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("auto_increment_increment", "1"),
+        ("auto_increment_offset", "1"),
+        ("autocommit", "ON"),
         ("character_set_client", "utf8mb4"),
         ("character_set_connection", "utf8mb4"),
         ("character_set_database", "utf8mb4"),
+        ("character_set_filesystem", "binary"),
         ("character_set_results", "utf8mb4"),
         ("character_set_server", "utf8mb4"),
+        ("character_set_system", "utf8mb3"),
         ("collation_connection", "utf8mb4_general_ci"),
         ("collation_database", "utf8mb4_general_ci"),
         ("collation_server", "utf8mb4_general_ci"),
+        ("default_storage_engine", "RustSQL"),
+        ("event_scheduler", "OFF"),
+        ("ft_min_word_len", "4"),
+        ("group_concat_max_len", "1048576"),
+        ("have_profiling", "NO"),
+        ("hostname", "rustsql"),
+        ("init_connect", ""),
+        ("interactive_timeout", "28800"),
+        ("license", "Apache-2.0"),
+        ("lower_case_file_system", "ON"),
         ("lower_case_table_names", "1"),
         ("max_allowed_packet", "67108864"),
+        ("max_connections", "2000"),
+        ("net_read_timeout", "60"),
+        ("net_write_timeout", "60"),
+        ("performance_schema", "OFF"),
+        ("port", "3307"),
+        ("profiling", "OFF"),
+        ("read_only", "OFF"),
+        ("server_id", "1"),
         ("sql_mode", "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"),
+        ("sql_select_limit", "18446744073709551615"),
+        ("super_read_only", "OFF"),
+        ("system_time_zone", "UTC"),
         ("time_zone", "UTC"),
         ("transaction_isolation", "SERIALIZABLE"),
+        ("transaction_read_only", "OFF"),
         ("version", concat!("8.0.36-rustsql-", env!("CARGO_PKG_VERSION"))),
         ("version_comment", "RustSQL (SQLite + DataFusion OLAP)"),
-    ];
-    let rows = vars
+        ("version_compile_machine", std::env::consts::ARCH),
+        ("version_compile_os", std::env::consts::OS),
+        ("wait_timeout", "28800"),
+    ]
+}
+
+pub(super) fn status_variables() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("Questions", "1"),
+        ("Threads_connected", "1"),
+        ("Threads_running", "1"),
+        ("Uptime", "1"),
+    ]
+}
+
+fn show_variables(start: Instant) -> QueryResult {
+    let rows = system_variables()
         .into_iter()
         .map(|(k, v)| vec![SqlValue::Text(k.into()), SqlValue::Text(v.into())])
         .collect();
@@ -261,8 +676,189 @@ fn show_variables(start: Instant) -> QueryResult {
     )
 }
 
-fn show_static_metadata(upper: &str, start: Instant) -> QueryResult {
-    if upper.starts_with("SHOW ENGINES") {
+fn show_status(start: Instant) -> QueryResult {
+    let rows = status_variables()
+        .iter()
+        .map(|&(k, v)| vec![SqlValue::Text(k.into()), SqlValue::Text(v.into())])
+        .collect();
+    rows_result(
+        vec![
+            ColumnMeta::new("Variable_name", "TEXT"),
+            ColumnMeta::new("Value", "TEXT"),
+        ],
+        rows,
+        start,
+    )
+}
+
+fn show_create_empty_object(upper: &str, start: Instant) -> QueryResult {
+    let cols: &[&str] = if upper.starts_with("SHOW CREATE PROCEDURE ") {
+        &[
+            "Procedure",
+            "sql_mode",
+            "Create Procedure",
+            "character_set_client",
+            "collation_connection",
+            "Database Collation",
+        ]
+    } else if upper.starts_with("SHOW CREATE FUNCTION ") {
+        &[
+            "Function",
+            "sql_mode",
+            "Create Function",
+            "character_set_client",
+            "collation_connection",
+            "Database Collation",
+        ]
+    } else {
+        &[
+            "Event",
+            "sql_mode",
+            "time_zone",
+            "Create Event",
+            "character_set_client",
+            "collation_connection",
+            "Database Collation",
+        ]
+    };
+    rows_result(
+        cols.iter().map(|&n| ColumnMeta::new(n, "TEXT")).collect(),
+        vec![],
+        start,
+    )
+}
+
+fn show_collations(start: Instant) -> QueryResult {
+    rows_result(
+        vec![
+            ColumnMeta::new("Collation", "TEXT"),
+            ColumnMeta::new("Charset", "TEXT"),
+            ColumnMeta::new("Id", "INTEGER"),
+            ColumnMeta::new("Default", "TEXT"),
+            ColumnMeta::new("Compiled", "TEXT"),
+            ColumnMeta::new("Sortlen", "INTEGER"),
+            ColumnMeta::new("Pad_attribute", "TEXT"),
+        ],
+        vec![
+            vec![
+                SqlValue::Text("utf8mb4_general_ci".into()),
+                SqlValue::Text("utf8mb4".into()),
+                SqlValue::Integer(45),
+                SqlValue::Text("Yes".into()),
+                SqlValue::Text("Yes".into()),
+                SqlValue::Integer(1),
+                SqlValue::Text("PAD SPACE".into()),
+            ],
+            vec![
+                SqlValue::Text("utf8mb4_unicode_ci".into()),
+                SqlValue::Text("utf8mb4".into()),
+                SqlValue::Integer(224),
+                SqlValue::Text(String::new()),
+                SqlValue::Text("Yes".into()),
+                SqlValue::Integer(8),
+                SqlValue::Text("PAD SPACE".into()),
+            ],
+            vec![
+                SqlValue::Text("utf8mb4_0900_ai_ci".into()),
+                SqlValue::Text("utf8mb4".into()),
+                SqlValue::Integer(255),
+                SqlValue::Text(String::new()),
+                SqlValue::Text("Yes".into()),
+                SqlValue::Integer(0),
+                SqlValue::Text("NO PAD".into()),
+            ],
+            vec![
+                SqlValue::Text("utf8mb4_bin".into()),
+                SqlValue::Text("utf8mb4".into()),
+                SqlValue::Integer(46),
+                SqlValue::Text(String::new()),
+                SqlValue::Text("Yes".into()),
+                SqlValue::Integer(1),
+                SqlValue::Text("PAD SPACE".into()),
+            ],
+            vec![
+                SqlValue::Text("utf8_general_ci".into()),
+                SqlValue::Text("utf8".into()),
+                SqlValue::Integer(33),
+                SqlValue::Text("Yes".into()),
+                SqlValue::Text("Yes".into()),
+                SqlValue::Integer(1),
+                SqlValue::Text("PAD SPACE".into()),
+            ],
+            vec![
+                SqlValue::Text("latin1_swedish_ci".into()),
+                SqlValue::Text("latin1".into()),
+                SqlValue::Integer(8),
+                SqlValue::Text("Yes".into()),
+                SqlValue::Text("Yes".into()),
+                SqlValue::Integer(1),
+                SqlValue::Text("PAD SPACE".into()),
+            ],
+            vec![
+                SqlValue::Text("binary".into()),
+                SqlValue::Text("binary".into()),
+                SqlValue::Integer(63),
+                SqlValue::Text("Yes".into()),
+                SqlValue::Text("Yes".into()),
+                SqlValue::Integer(1),
+                SqlValue::Text("NO PAD".into()),
+            ],
+        ],
+        start,
+    )
+}
+
+fn show_charsets(start: Instant) -> QueryResult {
+    rows_result(
+        vec![
+            ColumnMeta::new("Charset", "TEXT"),
+            ColumnMeta::new("Description", "TEXT"),
+            ColumnMeta::new("Default collation", "TEXT"),
+            ColumnMeta::new("Maxlen", "INTEGER"),
+        ],
+        vec![
+            vec![
+                SqlValue::Text("utf8mb4".into()),
+                SqlValue::Text("UTF-8 Unicode".into()),
+                SqlValue::Text("utf8mb4_general_ci".into()),
+                SqlValue::Integer(4),
+            ],
+            vec![
+                SqlValue::Text("utf8".into()),
+                SqlValue::Text("UTF-8 Unicode".into()),
+                SqlValue::Text("utf8_general_ci".into()),
+                SqlValue::Integer(3),
+            ],
+            vec![
+                SqlValue::Text("utf8mb3".into()),
+                SqlValue::Text("UTF-8 Unicode".into()),
+                SqlValue::Text("utf8mb3_general_ci".into()),
+                SqlValue::Integer(3),
+            ],
+            vec![
+                SqlValue::Text("latin1".into()),
+                SqlValue::Text("cp1252 West European".into()),
+                SqlValue::Text("latin1_swedish_ci".into()),
+                SqlValue::Integer(1),
+            ],
+            vec![
+                SqlValue::Text("binary".into()),
+                SqlValue::Text("Binary pseudo charset".into()),
+                SqlValue::Text("binary".into()),
+                SqlValue::Integer(1),
+            ],
+        ],
+        start,
+    )
+}
+
+fn show_static_metadata(
+    upper: &str,
+    current_db: &str,
+    user: &UserConfig,
+    start: Instant,
+) -> QueryResult {
+    if upper.starts_with("SHOW ENGINES") || upper.starts_with("SHOW STORAGE ENGINES") {
         return rows_result(
             vec![
                 ColumnMeta::new("Engine", "TEXT"),
@@ -284,42 +880,15 @@ fn show_static_metadata(upper: &str, start: Instant) -> QueryResult {
         );
     }
 
-    if upper.starts_with("SHOW COLLATION") {
+    if upper.starts_with("SHOW COUNT(*) WARNINGS") || upper.starts_with("SHOW COUNT(*) ERRORS") {
+        let col = if upper.ends_with("ERRORS") {
+            "@@session.error_count"
+        } else {
+            "@@session.warning_count"
+        };
         return rows_result(
-            vec![
-                ColumnMeta::new("Collation", "TEXT"),
-                ColumnMeta::new("Charset", "TEXT"),
-                ColumnMeta::new("Id", "INTEGER"),
-                ColumnMeta::new("Default", "TEXT"),
-                ColumnMeta::new("Compiled", "TEXT"),
-                ColumnMeta::new("Sortlen", "INTEGER"),
-            ],
-            vec![vec![
-                SqlValue::Text("utf8mb4_general_ci".into()),
-                SqlValue::Text("utf8mb4".into()),
-                SqlValue::Integer(45),
-                SqlValue::Text("Yes".into()),
-                SqlValue::Text("Yes".into()),
-                SqlValue::Integer(1),
-            ]],
-            start,
-        );
-    }
-
-    if upper.starts_with("SHOW CHARACTER SET") || upper.starts_with("SHOW CHARSET") {
-        return rows_result(
-            vec![
-                ColumnMeta::new("Charset", "TEXT"),
-                ColumnMeta::new("Description", "TEXT"),
-                ColumnMeta::new("Default collation", "TEXT"),
-                ColumnMeta::new("Maxlen", "INTEGER"),
-            ],
-            vec![vec![
-                SqlValue::Text("utf8mb4".into()),
-                SqlValue::Text("UTF-8 Unicode".into()),
-                SqlValue::Text("utf8mb4_general_ci".into()),
-                SqlValue::Integer(4),
-            ]],
+            vec![ColumnMeta::new(col, "INTEGER")],
+            vec![vec![SqlValue::Integer(0)]],
             start,
         );
     }
@@ -336,24 +905,428 @@ fn show_static_metadata(upper: &str, start: Instant) -> QueryResult {
         );
     }
 
-    if upper.starts_with("SHOW STATUS")
-        || upper.starts_with("SHOW GLOBAL STATUS")
-        || upper.starts_with("SHOW SESSION STATUS")
+    if upper.starts_with("SHOW PROFILES") {
+        return rows_result(
+            vec![
+                ColumnMeta::new("Query_ID", "INTEGER"),
+                ColumnMeta::new("Duration", "REAL"),
+                ColumnMeta::new("Query", "TEXT"),
+            ],
+            vec![],
+            start,
+        );
+    }
+
+    if upper.starts_with("SHOW PROFILE") {
+        return rows_result(
+            vec![
+                ColumnMeta::new("Status", "TEXT"),
+                ColumnMeta::new("Duration", "REAL"),
+            ],
+            vec![],
+            start,
+        );
+    }
+
+    if upper.starts_with("SHOW PRIVILEGES") {
+        return rows_result(
+            vec![
+                ColumnMeta::new("Privilege", "TEXT"),
+                ColumnMeta::new("Context", "TEXT"),
+                ColumnMeta::new("Comment", "TEXT"),
+            ],
+            vec![
+                vec![
+                    SqlValue::Text("Select".into()),
+                    SqlValue::Text("Tables".into()),
+                    SqlValue::Text("To retrieve rows from table".into()),
+                ],
+                vec![
+                    SqlValue::Text("Insert".into()),
+                    SqlValue::Text("Tables".into()),
+                    SqlValue::Text("To insert data into tables".into()),
+                ],
+                vec![
+                    SqlValue::Text("Update".into()),
+                    SqlValue::Text("Tables".into()),
+                    SqlValue::Text("To update existing rows".into()),
+                ],
+                vec![
+                    SqlValue::Text("Delete".into()),
+                    SqlValue::Text("Tables".into()),
+                    SqlValue::Text("To delete existing rows".into()),
+                ],
+            ],
+            start,
+        );
+    }
+
+    if upper.starts_with("SHOW MASTER STATUS")
+        || upper.starts_with("SHOW BINARY LOG STATUS")
     {
         return rows_result(
             vec![
-                ColumnMeta::new("Variable_name", "TEXT"),
-                ColumnMeta::new("Value", "TEXT"),
+                ColumnMeta::new("File", "TEXT"),
+                ColumnMeta::new("Position", "INTEGER"),
+                ColumnMeta::new("Binlog_Do_DB", "TEXT"),
+                ColumnMeta::new("Binlog_Ignore_DB", "TEXT"),
+                ColumnMeta::new("Executed_Gtid_Set", "TEXT"),
+            ],
+            vec![],
+            start,
+        );
+    }
+
+    if upper.starts_with("SHOW BINARY LOGS") || upper.starts_with("SHOW MASTER LOGS") {
+        return rows_result(
+            vec![
+                ColumnMeta::new("Log_name", "TEXT"),
+                ColumnMeta::new("File_size", "INTEGER"),
+                ColumnMeta::new("Encrypted", "TEXT"),
+            ],
+            vec![],
+            start,
+        );
+    }
+
+    if upper.starts_with("SHOW PROCESSLIST") || upper.starts_with("SHOW FULL PROCESSLIST") {
+        return rows_result(
+            vec![
+                ColumnMeta::new("Id", "INTEGER"),
+                ColumnMeta::new("User", "TEXT"),
+                ColumnMeta::new("Host", "TEXT"),
+                ColumnMeta::new("db", "TEXT"),
+                ColumnMeta::new("Command", "TEXT"),
+                ColumnMeta::new("Time", "INTEGER"),
+                ColumnMeta::new("State", "TEXT"),
+                ColumnMeta::new("Info", "TEXT"),
             ],
             vec![vec![
-                SqlValue::Text("Uptime".into()),
-                SqlValue::Text("1".into()),
+                SqlValue::Integer(1),
+                SqlValue::Text(user.username.clone()),
+                SqlValue::Text("localhost".into()),
+                SqlValue::Text(current_db.to_string()),
+                SqlValue::Text("Query".into()),
+                SqlValue::Integer(0),
+                SqlValue::Text("executing".into()),
+                SqlValue::Text("SHOW PROCESSLIST".into()),
             ]],
             start,
         );
     }
 
+    if upper.starts_with("SHOW PLUGINS") {
+        return rows_result(
+            vec![
+                ColumnMeta::new("Name", "TEXT"),
+                ColumnMeta::new("Status", "TEXT"),
+                ColumnMeta::new("Type", "TEXT"),
+                ColumnMeta::new("Library", "TEXT"),
+                ColumnMeta::new("License", "TEXT"),
+            ],
+            vec![],
+            start,
+        );
+    }
+
+    if upper.starts_with("SHOW OPEN TABLES") {
+        return rows_result(
+            vec![
+                ColumnMeta::new("Database", "TEXT"),
+                ColumnMeta::new("Table", "TEXT"),
+                ColumnMeta::new("In_use", "INTEGER"),
+                ColumnMeta::new("Name_locked", "INTEGER"),
+            ],
+            vec![],
+            start,
+        );
+    }
+
     rows_result(vec![ColumnMeta::new("Info", "TEXT")], vec![], start)
+}
+
+/// Apply optional `LIKE 'pattern'` or `WHERE <expr>` filtering from a MySQL `SHOW ...` statement.
+fn filter_show_result(res: QueryResult, sql: &str, like_col_idx: usize) -> Result<QueryResult> {
+    let Some(clause) = extract_show_filter_clause(sql) else {
+        return Ok(res);
+    };
+    let QueryResult::Rows {
+        columns,
+        rows,
+        engine,
+        elapsed_us,
+    } = res
+    else {
+        return Ok(res);
+    };
+
+    match clause {
+        ShowFilter::Like(pattern) => {
+            let filtered = rows
+                .into_iter()
+                .filter(|row| {
+                    row.get(like_col_idx)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| mysql_like_match(s, &pattern))
+                })
+                .collect();
+            Ok(QueryResult::Rows {
+                columns,
+                rows: filtered,
+                engine,
+                elapsed_us,
+            })
+        }
+        ShowFilter::Where(predicate) => {
+            let mut mem = Connection::open_in_memory().map_err(map_sqlite_err)?;
+            let col_defs: Vec<String> = columns
+                .iter()
+                .map(|c| {
+                    let name = c.name.replace('"', "\"\"");
+                    let ty = if c.decl_type.eq_ignore_ascii_case("INTEGER") {
+                        "INTEGER"
+                    } else {
+                        "TEXT"
+                    };
+                    format!("\"{name}\" {ty}")
+                })
+                .collect();
+            let create_sql = format!("CREATE TABLE _show ({})", col_defs.join(", "));
+            mem.execute(&create_sql, []).map_err(map_sqlite_err)?;
+
+            let placeholders = vec!["?"; columns.len()].join(", ");
+            let insert_sql = format!("INSERT INTO _show VALUES ({placeholders})");
+            {
+                let mut stmt = mem.prepare(&insert_sql).map_err(map_sqlite_err)?;
+                for row in &rows {
+                    let params: Vec<rusqlite::types::Value> = row
+                        .iter()
+                        .map(|v| match v {
+                            SqlValue::Null => rusqlite::types::Value::Null,
+                            SqlValue::Integer(i) => rusqlite::types::Value::Integer(*i),
+                            SqlValue::Real(f) => rusqlite::types::Value::Real(*f),
+                            SqlValue::Text(s) => rusqlite::types::Value::Text(s.clone()),
+                            SqlValue::Blob(b) => rusqlite::types::Value::Blob(b.clone()),
+                        })
+                        .collect();
+                    stmt.execute(rusqlite::params_from_iter(params))
+                        .map_err(map_sqlite_err)?;
+                }
+            }
+            install_strict_readonly_authorizer(&mut mem)?;
+            let query_sql = format!("SELECT * FROM _show WHERE {predicate}");
+            let filtered = execute_on_conn(&mem, &query_sql, &QueryParams::None)?;
+            match filtered {
+                QueryResult::Rows { rows: f_rows, .. } => Ok(QueryResult::Rows {
+                    columns,
+                    rows: f_rows,
+                    engine,
+                    elapsed_us,
+                }),
+                other => Ok(other),
+            }
+        }
+    }
+}
+
+enum ShowFilter {
+    Like(String),
+    Where(String),
+}
+
+fn extract_show_filter_clause(sql: &str) -> Option<ShowFilter> {
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+
+    while i < n {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < n && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < n && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            let boundary = start == 0 || !bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_';
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if boundary {
+                let word = &sql[start..i];
+                if word.eq_ignore_ascii_case("WHERE") {
+                    let rest = sql[i..].trim();
+                    if !rest.is_empty() {
+                        return Some(ShowFilter::Where(rest.to_string()));
+                    }
+                    return None;
+                }
+                if word.eq_ignore_ascii_case("LIKE") {
+                    let rest = sql[i..].trim();
+                    if let Some(pat) = parse_sql_string_literal(rest) {
+                        return Some(ShowFilter::Like(pat));
+                    }
+                    return None;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_sql_string_literal(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    let quote = chars.next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            // Preserve `\%` / `\_` / `\\` escapes for LIKE matcher, unescape `\'` / `\"`
+            if let Some(next) = chars.next() {
+                if next == quote {
+                    out.push(next);
+                } else {
+                    out.push('\\');
+                    out.push(next);
+                }
+            }
+        } else if c == quote {
+            if chars.clone().next() == Some(quote) {
+                chars.next();
+                out.push(quote);
+            } else {
+                return Some(out);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// Case-insensitive MySQL `LIKE` pattern matcher supporting `%`, `_`, and `\` escapes (`\%`, `\_`, `\\`).
+fn mysql_like_match(text: &str, pattern: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Token {
+        AnySeq,
+        AnyOne,
+        Lit(char),
+    }
+
+    let mut toks = Vec::with_capacity(pattern.len());
+    let mut p_chars = pattern.chars();
+    while let Some(c) = p_chars.next() {
+        match c {
+            '\\' => {
+                if let Some(next) = p_chars.next() {
+                    toks.push(Token::Lit(next.to_ascii_lowercase()));
+                } else {
+                    toks.push(Token::Lit('\\'));
+                }
+            }
+            '%' => {
+                if !matches!(toks.last(), Some(Token::AnySeq)) {
+                    toks.push(Token::AnySeq);
+                }
+            }
+            '_' => toks.push(Token::AnyOne),
+            other => toks.push(Token::Lit(other.to_ascii_lowercase())),
+        }
+    }
+
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < toks.len() {
+            match toks[pi] {
+                Token::AnyOne => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                Token::Lit(ch) if ch == t[ti] => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                Token::AnySeq => {
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < toks.len() && matches!(toks[pi], Token::AnySeq) {
+        pi += 1;
+    }
+    pi == toks.len()
 }
 
 pub(crate) async fn show_columns_for_table(

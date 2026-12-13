@@ -673,6 +673,7 @@ pub(super) fn analyze_and_rewrite_for_olap(
     }
 
     let mut max_rows = 0u64;
+    let mut largest_table: Option<String> = None;
     for tbl_name in &visitor.referenced_tables {
         let tbl = store.get_table(tbl_name)?;
         let snap = tbl.snapshot();
@@ -689,7 +690,11 @@ pub(super) fn analyze_and_rewrite_for_olap(
                 }
             }
         }
-        max_rows = max_rows.max(snap.total_live_rows());
+        let rows = snap.total_live_rows();
+        if rows >= max_rows {
+            max_rows = rows;
+            largest_table = Some(tbl_name.clone());
+        }
     }
 
     if !forced_olap {
@@ -707,9 +712,150 @@ pub(super) fn analyze_and_rewrite_for_olap(
         if !is_analytical && is_simple_point_lookup(query) {
             return None;
         }
+        // Keep selective B-tree index equality lookups (and PK point/entity lookups) on SQLite's
+        // O(log N) reader pool rather than forcing full columnar scans + multi-table hash joins.
+        if let Some(ref driving) = largest_table
+            && has_selective_indexed_filter(query, driving, max_rows, store)
+        {
+            return None;
+        }
     }
 
     Some((query.to_string(), visitor.referenced_tables, expected_col_names))
+}
+
+const INDEX_EQUALITY_OLAP_CUTOFF_ROWS: u64 = 500_000;
+
+fn is_literal_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(_) => true,
+        Expr::Nested(inner) => is_literal_expr(inner),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr,
+        } => matches!(expr.as_ref(), Expr::Value(_)),
+        _ => false,
+    }
+}
+
+fn extract_col_ref(expr: &Expr) -> Option<(Option<String>, String)> {
+    match expr {
+        Expr::Nested(inner) => extract_col_ref(inner),
+        Expr::Identifier(id) => Some((None, id.value.to_ascii_lowercase())),
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let qual = parts[parts.len() - 2].value.to_ascii_lowercase();
+            let col = parts[parts.len() - 1].value.to_ascii_lowercase();
+            Some((Some(qual), col))
+        }
+        _ => None,
+    }
+}
+
+fn collect_conjunctive_eq_cols(expr: &Expr, out: &mut Vec<(Option<String>, String)>) {
+    match expr {
+        Expr::Nested(inner) => collect_conjunctive_eq_cols(inner, out),
+        Expr::BinaryOp { left, op, right } => match op {
+            BinaryOperator::And => {
+                collect_conjunctive_eq_cols(left, out);
+                collect_conjunctive_eq_cols(right, out);
+            }
+            BinaryOperator::Eq => {
+                if let Some(col) = extract_col_ref(left)
+                    && is_literal_expr(right)
+                {
+                    out.push(col);
+                } else if let Some(col) = extract_col_ref(right)
+                    && is_literal_expr(left)
+                {
+                    out.push(col);
+                }
+            }
+            _ => {}
+        },
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } if !list.is_empty() && list.len() <= 16 && list.iter().all(is_literal_expr) => {
+            if let Some(col) = extract_col_ref(expr) {
+                out.push(col);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_from_aliases(sel: &datafusion::sql::sqlparser::ast::Select) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut record = |factor: &TableFactor| {
+        if let TableFactor::Table { name, alias, .. } = factor {
+            let tbl_lower = object_name_last_ident(name).to_ascii_lowercase();
+            if !tbl_lower.is_empty() {
+                map.insert(tbl_lower.clone(), tbl_lower.clone());
+                if let Some(a) = alias {
+                    map.insert(a.name.value.to_ascii_lowercase(), tbl_lower);
+                }
+            }
+        }
+    };
+    for twj in &sel.from {
+        record(&twj.relation);
+        for j in &twj.joins {
+            record(&j.relation);
+        }
+    }
+    map
+}
+
+fn has_selective_indexed_filter(
+    query: &Query,
+    driving_table: &str,
+    driving_rows: u64,
+    store: &ColumnarStore,
+) -> bool {
+    let SetExpr::Select(sel) = query.body.as_ref() else {
+        return false;
+    };
+    let Some(selection) = &sel.selection else {
+        return false;
+    };
+    let Some(tbl) = store.get_table(driving_table) else {
+        return false;
+    };
+    let snap = tbl.snapshot();
+    if snap.indexed_columns.is_empty() {
+        return false;
+    }
+
+    let leading_pk_col: Option<String> = snap
+        .pk_col_indices
+        .first()
+        .and_then(|&idx| snap.user_schema.fields().get(idx))
+        .map(|f| f.name().to_ascii_lowercase());
+    let driving_lower = driving_table.to_ascii_lowercase();
+    let alias_map = collect_from_aliases(sel);
+
+    let mut eq_cols = Vec::new();
+    collect_conjunctive_eq_cols(selection, &mut eq_cols);
+    for (qual, col) in eq_cols {
+        let targets_driving = match qual {
+            Some(ref q) => alias_map.get(q).is_some_and(|t| t == &driving_lower),
+            None => alias_map.values().all(|t| t == &driving_lower)
+                || snap.olap_schema.index_of(&col).is_ok(),
+        };
+        if !targets_driving {
+            continue;
+        }
+        // Single-column PK equality lookup is O(log N) on any table size.
+        if snap.pk_col_indices.len() == 1 && leading_pk_col.as_deref() == Some(col.as_str()) {
+            return true;
+        }
+        // Leading column of a SQLite B-tree index on tables up to 500k rows.
+        if driving_rows <= INDEX_EQUALITY_OLAP_CUTOFF_ROWS && snap.indexed_columns.contains(&col) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_simple_point_lookup(query: &Query) -> bool {

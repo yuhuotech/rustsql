@@ -594,6 +594,9 @@ pub struct TableSchemaInfo {
     /// Lowercase column names declared with non-BINARY SQLite `COLLATE` (e.g. `NOCASE`, `RTRIM`),
     /// which must stay marked dirty so OLAP routes queries referencing them back to SQLite.
     pub collated_columns: Vec<String>,
+    /// Lowercase leading column names of SQLite PRIMARY KEY and non-partial B-tree indexes,
+    /// used by the auto router to keep selective indexed lookups on SQLite's O(log N) reader pool.
+    pub indexed_columns: Vec<String>,
     pub create_sql: String,
 }
 
@@ -712,16 +715,68 @@ pub fn introspect_user_tables(conn: &Connection) -> Result<Vec<TableSchemaInfo>>
         }
         let has_rowid = table_has_rowid(conn, &name);
         let collated_columns = detect_non_binary_collated_columns(&create_sql, &columns);
+        let indexed_columns = introspect_indexed_leading_columns(conn, &name, &columns);
         tables.push(TableSchemaInfo {
             name,
             has_rowid,
             rootpage,
             columns,
             collated_columns,
+            indexed_columns,
             create_sql,
         });
     }
     Ok(tables)
+}
+
+fn introspect_indexed_leading_columns(
+    conn: &Connection,
+    table: &str,
+    columns: &[TableColumnInfo],
+) -> Vec<String> {
+    let mut cols: Vec<String> = columns
+        .iter()
+        .filter(|c| c.pk == 1)
+        .map(|c| c.name.to_ascii_lowercase())
+        .collect();
+
+    let escaped = table.replace('"', "\"\"");
+    if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA index_list(\"{escaped}\")"))
+        && let Ok(rows) = stmt.query_map([], |row| {
+            let idx_name: String = row.get(1)?;
+            let partial: i32 = row.get(4).unwrap_or(0);
+            Ok((idx_name, partial))
+        })
+    {
+        let idx_names: Vec<String> = rows
+            .flatten()
+            .filter(|(_, partial)| *partial == 0)
+            .map(|(n, _)| n)
+            .collect();
+        for idx_name in idx_names {
+            let idx_esc = idx_name.replace('"', "\"\"");
+            if let Ok(mut is) = conn.prepare(&format!("PRAGMA index_info(\"{idx_esc}\")"))
+                && let Ok(mut irows) = is.query_map([], |row| {
+                    let seqno: i32 = row.get(0)?;
+                    let col_name: Option<String> = row.get(2)?;
+                    Ok((seqno, col_name))
+                })
+            {
+                while let Some(Ok((seqno, col_name))) = irows.next() {
+                    if seqno == 0 {
+                        if let Some(name) = col_name {
+                            cols.push(name.to_ascii_lowercase());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    cols.sort();
+    cols.dedup();
+    cols
 }
 
 fn introspect_table_columns_xinfo(

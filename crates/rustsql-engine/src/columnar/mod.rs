@@ -272,6 +272,12 @@ impl ChangeSink for ColumnarStore {
                 }
                 Some(prev) => {
                     if is_same_table_schema(prev, &info) {
+                        if prev.indexed_columns != info.indexed_columns {
+                            if let Some(tbl) = tables_guard.get(&key) {
+                                tbl.update_indexed_columns(&info.indexed_columns);
+                            }
+                            schemas_guard.insert(key, info);
+                        }
                         continue;
                     }
                     if is_pure_append_null_columns(prev, &info) {

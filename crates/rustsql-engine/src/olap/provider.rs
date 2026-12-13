@@ -425,7 +425,29 @@ fn check_col_cmp(seg: &SegmentEntry, col_name: &str, op: Operator, lit: &ScalarV
         };
     }
 
+    if let (Some(mn), Some(mx)) = (stat.min_str.as_deref(), stat.max_str.as_deref())
+        && let Some(val) = scalar_as_str(lit)
+    {
+        return match op {
+            Operator::Eq => val >= mn && val <= mx,
+            Operator::Gt => mx > val,
+            Operator::GtEq => mx >= val,
+            Operator::Lt => mn < val,
+            Operator::LtEq => mn <= val,
+            _ => true,
+        };
+    }
+
     true
+}
+
+fn scalar_as_str(lit: &ScalarValue) -> Option<&str> {
+    match lit {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(s.as_str()),
+        _ => None,
+    }
 }
 
 fn scalar_as_i64(lit: &ScalarValue) -> Option<i64> {

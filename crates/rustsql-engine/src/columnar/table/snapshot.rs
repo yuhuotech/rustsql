@@ -109,6 +109,7 @@ pub struct TableSnapshot {
     pub storage_schema: SchemaRef,
     pub column_affinities: Vec<ColumnAffinity>,
     pub dirty_columns: HashSet<String>,
+    pub indexed_columns: HashSet<String>,
     pub segments: Vec<Arc<SegmentEntry>>,
     pub deltas: Vec<Arc<DeltaEntry>>,
     pub next_seg_id: u64,

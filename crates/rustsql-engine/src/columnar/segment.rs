@@ -23,8 +23,10 @@ use std::sync::{Arc, OnceLock};
 pub const ROWID_COL_NAME: &str = "__rustsql_rowid__";
 
 /// Hard per-segment RAM cache limits so wide high-entropy segments stream via column pruning
-/// instead of blowing heap memory with full-width decodes.
-pub const MAX_CACHED_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+/// instead of blowing heap memory with full-width decodes. Kept above
+/// `TARGET_SEGMENT_UNCOMPRESSED_BYTES` (128 MiB) so normal target-sized segments cache cleanly
+/// instead of repeatedly decoding and aborting.
+pub const MAX_CACHED_SEGMENT_BYTES: usize = 160 * 1024 * 1024;
 pub const MAX_CACHED_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CACHED_ROWS: u64 = 262_144;
 
@@ -47,6 +49,10 @@ pub struct ColumnMinMax {
     pub max_i64: Option<i64>,
     pub min_f64: Option<f64>,
     pub max_f64: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_str: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_str: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,11 +138,14 @@ impl Drop for CachedBatch {
 }
 
 /// Shared per-physical-segment cache slot with a non-blocking singleflight flag so concurrent
-/// OLAP queries never duplicate full-segment decodes on the same cold Parquet file.
+/// OLAP queries never duplicate full-segment decodes on the same cold Parquet file, plus a
+/// sticky rejection bit when a segment exceeds `MAX_CACHED_SEGMENT_BYTES` so subsequent queries
+/// go straight to column-pruned streaming without full-width decode-and-discard thrashing.
 #[derive(Debug)]
 struct SegmentCacheSlot {
     batch: RwLock<Option<Arc<CachedBatch>>>,
     filling: AtomicBool,
+    cache_rejected: AtomicBool,
 }
 
 impl SegmentCacheSlot {
@@ -144,6 +153,7 @@ impl SegmentCacheSlot {
         Arc::new(Self {
             batch: RwLock::new(initial),
             filling: AtomicBool::new(false),
+            cache_rejected: AtomicBool::new(false),
         })
     }
 }
@@ -386,7 +396,8 @@ impl SegmentEntry {
         // non-blocking singleflight flag so concurrent queries never duplicate full-width decodes.
         let remaining_budget = self.budget.remaining_bytes();
         let estimated_uncompressed = (file_len as usize).saturating_mul(3);
-        let cache_eligible = self.meta.row_count <= MAX_CACHED_ROWS
+        let cache_eligible = !self.cache_slot.cache_rejected.load(Ordering::Acquire)
+            && self.meta.row_count <= MAX_CACHED_ROWS
             && file_len <= MAX_CACHED_FILE_BYTES as u64
             && remaining_budget > 0
             && estimated_uncompressed <= remaining_budget.min(MAX_CACHED_SEGMENT_BYTES);
@@ -429,6 +440,9 @@ impl SegmentEntry {
                         }
                         raw_batches.push(batch);
                     }
+                    if aborted_for_size {
+                        self.cache_slot.cache_rejected.store(true, Ordering::Release);
+                    }
                     if !aborted_for_size && !raw_batches.is_empty() {
                         let combined = if raw_batches.len() == 1 {
                             raw_batches.pop().unwrap()
@@ -441,7 +455,9 @@ impl SegmentEntry {
                         drop(raw_batches);
                         let sz = combined.get_array_memory_size();
                         let arc_batch = Arc::new(combined);
-                        if sz <= MAX_CACHED_SEGMENT_BYTES && self.budget.try_reserve(sz) {
+                        if sz > MAX_CACHED_SEGMENT_BYTES {
+                            self.cache_slot.cache_rejected.store(true, Ordering::Release);
+                        } else if self.budget.try_reserve(sz) {
                             let mut guard = self.cache_slot.batch.write();
                             if guard.is_none() {
                                 *guard = Some(Arc::new(CachedBatch {
@@ -931,6 +947,7 @@ pub struct StreamingSegmentWriter {
     min_rowid: i64,
     max_rowid: i64,
     col_stats: HashMap<String, ColumnMinMax>,
+    skipped_str_cols: std::collections::HashSet<String>,
     rowids: RoaringTreemap,
     finished: bool,
 }
@@ -975,6 +992,7 @@ impl StreamingSegmentWriter {
             min_rowid: i64::MAX,
             max_rowid: i64::MIN,
             col_stats: HashMap::new(),
+            skipped_str_cols: std::collections::HashSet::new(),
             rowids: RoaringTreemap::new(),
             finished: false,
         })
@@ -993,7 +1011,7 @@ impl StreamingSegmentWriter {
             return Ok(());
         }
         update_rowid_stats(batch, &mut self.min_rowid, &mut self.max_rowid, &mut self.rowids)?;
-        update_col_stats(batch, &mut self.col_stats);
+        update_col_stats(batch, &mut self.col_stats, &mut self.skipped_str_cols);
 
         let writer = self
             .writer
@@ -1108,7 +1126,13 @@ fn update_rowid_stats(
     Ok(())
 }
 
-fn update_col_stats(batch: &RecordBatch, map: &mut HashMap<String, ColumnMinMax>) {
+const MAX_ZONEMAP_STR_BYTES: usize = 128;
+
+fn update_col_stats(
+    batch: &RecordBatch,
+    map: &mut HashMap<String, ColumnMinMax>,
+    skipped_str_cols: &mut std::collections::HashSet<String>,
+) {
     let schema = batch.schema();
     for (i, field) in schema.fields().iter().enumerate() {
         if field.name() == ROWID_COL_NAME {
@@ -1137,6 +1161,8 @@ fn update_col_stats(batch: &RecordBatch, map: &mut HashMap<String, ColumnMinMax>
                                 max_i64: Some(bmax),
                                 min_f64: None,
                                 max_f64: None,
+                                min_str: None,
+                                max_str: None,
                             });
                     }
                 }
@@ -1165,15 +1191,60 @@ fn update_col_stats(batch: &RecordBatch, map: &mut HashMap<String, ColumnMinMax>
                                 max_i64: None,
                                 min_f64: Some(bmin),
                                 max_f64: Some(bmax),
+                                min_str: None,
+                                max_str: None,
                             });
                     }
                 }
             }
-            DataType::Utf8 | DataType::Binary => {
-                let _ = (
-                    batch.column(i).as_any().downcast_ref::<StringArray>(),
-                    batch.column(i).as_any().downcast_ref::<BinaryArray>(),
-                );
+            DataType::Utf8 => {
+                if skipped_str_cols.contains(field.name()) {
+                    continue;
+                }
+                if let Some(arr) = batch.column(i).as_any().downcast_ref::<StringArray>() {
+                    let mut mn: Option<&str> = None;
+                    let mut mx: Option<&str> = None;
+                    let mut too_wide = false;
+                    for row in 0..arr.len() {
+                        if !arr.is_null(row) {
+                            let v = arr.value(row);
+                            if v.len() > MAX_ZONEMAP_STR_BYTES {
+                                too_wide = true;
+                                break;
+                            }
+                            mn = Some(mn.map_or(v, |c| if v < c { v } else { c }));
+                            mx = Some(mx.map_or(v, |c| if v > c { v } else { c }));
+                        }
+                    }
+                    if too_wide {
+                        skipped_str_cols.insert(field.name().clone());
+                        if let Some(e) = map.get_mut(field.name()) {
+                            e.min_str = None;
+                            e.max_str = None;
+                        }
+                    } else if let (Some(bmin), Some(bmax)) = (mn, mx) {
+                        map.entry(field.name().clone())
+                            .and_modify(|e| {
+                                if e.min_str.as_deref().is_none_or(|c| bmin < c) {
+                                    e.min_str = Some(bmin.to_string());
+                                }
+                                if e.max_str.as_deref().is_none_or(|c| bmax > c) {
+                                    e.max_str = Some(bmax.to_string());
+                                }
+                            })
+                            .or_insert(ColumnMinMax {
+                                min_i64: None,
+                                max_i64: None,
+                                min_f64: None,
+                                max_f64: None,
+                                min_str: Some(bmin.to_string()),
+                                max_str: Some(bmax.to_string()),
+                            });
+                    }
+                }
+            }
+            DataType::Binary => {
+                let _ = batch.column(i).as_any().downcast_ref::<BinaryArray>();
             }
             _ => {}
         }

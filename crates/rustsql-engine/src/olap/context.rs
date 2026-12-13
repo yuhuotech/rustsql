@@ -8,8 +8,12 @@ use datafusion::arrow::array::{
     UInt32Array, UInt64Array,
 };
 use datafusion::arrow::datatypes::DataType;
+use datafusion::catalog::{
+    CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
+    MemorySchemaProvider,
+};
+use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::logical_expr::{AggregateUDF, ScalarUDF};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use rustsql_common::{
     ColumnMeta, EngineKind, OlapConfig, QueryResult, Result, RustSqlError, SqlValue,
@@ -20,11 +24,9 @@ use std::time::Instant;
 /// High-throughput multi-core DataFusion OLAP engine bound to a database's `ColumnarStore`.
 pub struct OlapEngine {
     cfg: OlapConfig,
-    runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    base_ctx: SessionContext,
     target_partitions: usize,
     scan_permits: Arc<tokio::sync::Semaphore>,
-    scalar_udfs: Vec<ScalarUDF>,
-    agg_udfs: Vec<AggregateUDF>,
 }
 
 impl OlapEngine {
@@ -48,28 +50,41 @@ impl OlapEngine {
             .build_arc()
             .map_err(|e| RustSqlError::Olap(format!("failed to build DataFusion runtime: {e}")))?;
 
+        let session_cfg = SessionConfig::new()
+            .with_target_partitions(target_partitions)
+            .with_batch_size(16384);
+        let base_ctx = SessionContext::new_with_config_rt(session_cfg, runtime_env);
         let (scalar_udfs, agg_udfs) = build_sqlite_udfs();
+        for u in scalar_udfs {
+            base_ctx.register_udf(u);
+        }
+        for a in agg_udfs {
+            base_ctx.register_udaf(a);
+        }
+
         let scan_permits = Arc::new(tokio::sync::Semaphore::new(
             target_partitions.saturating_mul(2).clamp(4, 16),
         ));
 
         Ok(Self {
             cfg,
-            runtime_env,
+            base_ctx,
             target_partitions,
             scan_permits,
-            scalar_udfs,
-            agg_udfs,
         })
     }
 
-    fn register_cached_udfs(&self, ctx: &SessionContext) {
-        for u in &self.scalar_udfs {
-            ctx.register_udf(u.clone());
-        }
-        for a in &self.agg_udfs {
-            ctx.register_udaf(a.clone());
-        }
+    /// Spawn a lightweight per-query `SessionContext` sharing the pre-built optimizer,
+    /// built-in functions, and SQLite UDF registries while isolating table registrations.
+    fn new_query_ctx(&self) -> SessionContext {
+        let catalogs = Arc::new(MemoryCatalogProviderList::new());
+        let default_cat = Arc::new(MemoryCatalogProvider::new());
+        let _ = default_cat.register_schema("public", Arc::new(MemorySchemaProvider::new()));
+        catalogs.register_catalog("datafusion".to_string(), default_cat);
+        let state = SessionStateBuilder::new_from_existing(self.base_ctx.state())
+            .with_catalog_list(catalogs)
+            .build();
+        SessionContext::new_with_state(state)
     }
 
     pub fn min_rows_for_olap(&self) -> u64 {
@@ -96,12 +111,7 @@ impl OlapEngine {
         expected_col_names: &[Option<String>],
     ) -> Result<QueryResult> {
         let start = Instant::now();
-        let session_cfg = SessionConfig::new()
-            .with_target_partitions(self.target_partitions)
-            .with_batch_size(16384);
-
-        let ctx = SessionContext::new_with_config_rt(session_cfg, Arc::clone(&self.runtime_env));
-        self.register_cached_udfs(&ctx);
+        let ctx = self.new_query_ctx();
 
         // Acquire all table snapshots atomically under the store snapshot barrier to prevent
         // cross-table torn reads during concurrent multi-table commits.
@@ -222,12 +232,7 @@ impl OlapEngine {
         referenced_tables: &[String],
     ) -> Result<(datafusion::arrow::datatypes::SchemaRef, Vec<RecordBatch>, u64)> {
         let start = Instant::now();
-        let session_cfg = SessionConfig::new()
-            .with_target_partitions(self.target_partitions)
-            .with_batch_size(16384);
-
-        let ctx = SessionContext::new_with_config_rt(session_cfg, Arc::clone(&self.runtime_env));
-        self.register_cached_udfs(&ctx);
+        let ctx = self.new_query_ctx();
 
         {
             let _snap_guard = store.snapshot_read_guard();
