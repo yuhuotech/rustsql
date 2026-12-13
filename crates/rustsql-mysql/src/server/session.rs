@@ -757,7 +757,7 @@ impl MysqlSession {
                             check_sql_permission(&self.user, stmt)?;
                         }
                         let start = Instant::now();
-                        let res = if statements.len() == 1 {
+                        let mut res = if statements.len() == 1 {
                             self.backend
                                 .execute(
                                     &target_db,
@@ -793,6 +793,16 @@ impl MysqlSession {
                             }
                             last_res
                         };
+                        // Enforce per-user database RBAC filtering on `SHOW RUSTSQL DATABASES` over MySQL wire.
+                        if statements.last().is_some_and(|s| is_show_rustsql_databases(s))
+                            && let QueryResult::Rows { ref mut rows, .. } = res
+                        {
+                            rows.retain(|r| {
+                                r.first()
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|db| self.user.can_access_db(db))
+                            });
+                        }
                         match &res {
                             QueryResult::Exec {
                                 rows_affected,
@@ -939,6 +949,21 @@ async fn send_binary_result<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     Ok(())
+}
+
+fn is_show_rustsql_databases(sql: &str) -> bool {
+    let clean = rustsql_engine::sqlite_util::strip_leading_comments(sql)
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    let tokens: Vec<String> = clean
+        .split_whitespace()
+        .map(|t| t.to_ascii_uppercase())
+        .collect();
+    tokens.len() == 3
+        && tokens[0] == "SHOW"
+        && tokens[1] == "RUSTSQL"
+        && tokens[2] == "DATABASES"
 }
 
 #[cfg(test)]
@@ -1188,5 +1213,20 @@ mod tests {
         let mut client_ps5 = PacketStream::new(&mut client_io5);
         let denied_pkt = client_ps5.read_packet().await.unwrap().unwrap();
         assert_eq!(denied_pkt[0], 0xFF, "unauthorized cross-DB query must fail with ERR");
+
+        // SHOW RUSTSQL DATABASES over MySQL wire must also filter databases by RBAC
+        let (mut client_io6, server_io6) = tokio::io::duplex(4096);
+        let mut ps6 = PacketStream::new(server_io6);
+        restricted_sess
+            .handle_query(&mut ps6, b"SHOW RUSTSQL DATABASES")
+            .await
+            .unwrap();
+        let mut client_ps6 = PacketStream::new(&mut client_io6);
+        let (rows6, _) = read_resultset_packets(&mut client_ps6).await;
+        assert_eq!(
+            rows6,
+            vec![vec!["default".to_string()]],
+            "SHOW RUSTSQL DATABASES over MySQL protocol must filter out unauthorized databases"
+        );
     }
 }

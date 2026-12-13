@@ -258,3 +258,265 @@ async fn native_cdc_disabled_reports_status_and_rejects_fetch() {
 
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_cdc_tx_ordering_multi_ddl_savepoint_ddl_rollback_and_drop_columns() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.server.native_listen = "127.0.0.1:0".to_string();
+    cfg.server.mysql_listen = String::new();
+    cfg.cdc.enabled = true;
+    cfg.cdc.retention_secs = 3600;
+    cfg.cdc.max_events = 10_000;
+    cfg.cdc.prune_interval_secs = 60;
+    cfg.users.push(UserConfig {
+        username: "reader_only".to_string(),
+        password_hash: "plain:rdpass".to_string(),
+        role: UserRole::ReadOnly,
+        databases: vec!["default".to_string()],
+    });
+
+    let server = start_server(cfg).await.unwrap();
+    let addr = server.native_addr.unwrap();
+    let admin_dsn = format!("rustsql://root:root@{addr}/default");
+    let mut admin = Client::connect(&admin_dsn).await.unwrap();
+
+    // 1. Explicit tx: CREATE TABLE -> multiple ALTER TABLEs on SAME table -> INSERT -> SAVEPOINT + ALTER + ROLLBACK TO -> COMMIT
+    {
+        let mut tx = admin.begin_immediate().await.unwrap();
+        tx.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)",
+            params![],
+        )
+        .await
+        .unwrap();
+        tx.execute("ALTER TABLE items ADD COLUMN price REAL", params![])
+            .await
+            .unwrap();
+        tx.execute("ALTER TABLE items ADD COLUMN tag TEXT", params![])
+            .await
+            .unwrap();
+        tx.execute(
+            "INSERT INTO items (id, title, price, tag) VALUES (1, 'book', 49.9, 'hot')",
+            params![],
+        )
+        .await
+        .unwrap();
+        // Savepoint rolls back BOTH a DDL and a DML; neither may appear in CDC!
+        let mut sp = tx.savepoint("sp_ddl").await.unwrap();
+        sp.execute("ALTER TABLE items ADD COLUMN ghost_col TEXT", params![])
+            .await
+            .unwrap();
+        sp.execute(
+            "INSERT INTO items (id, title, price, tag, ghost_col) VALUES (2, 'ghost', 0.0, 'x', 'y')",
+            params![],
+        )
+        .await
+        .unwrap();
+        sp.rollback().await.unwrap();
+        // Subsequent insert after savepoint rollback must still use 4-column schema (not ghost_col)
+        tx.execute(
+            "INSERT INTO items (id, title, price, tag) VALUES (3, 'pen', 5.5, 'sale')",
+            params![],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let b1 = admin
+        .cdc_fetch(0, &["items".to_string()], 100, 0)
+        .await
+        .unwrap();
+    let ops1: Vec<CdcOp> = b1.events.iter().map(|e| e.op).collect();
+    // Exact order: CREATE -> ALTER(price) -> ALTER(tag) -> INSERT(1) -> INSERT(3)
+    assert_eq!(
+        ops1,
+        vec![
+            CdcOp::Ddl,
+            CdcOp::Ddl,
+            CdcOp::Ddl,
+            CdcOp::Insert,
+            CdcOp::Insert,
+        ],
+        "events={:?}",
+        b1.events
+    );
+    assert!(b1.events[0]
+        .ddl_sql
+        .as_deref()
+        .unwrap()
+        .contains("CREATE TABLE items"));
+    assert!(b1.events[1]
+        .ddl_sql
+        .as_deref()
+        .unwrap()
+        .contains("ADD COLUMN price"));
+    assert!(b1.events[2]
+        .ddl_sql
+        .as_deref()
+        .unwrap()
+        .contains("ADD COLUMN tag"));
+    assert_eq!(
+        b1.events[3].columns,
+        vec!["id", "title", "price", "tag"]
+    );
+    assert_eq!(
+        b1.events[4].columns,
+        vec!["id", "title", "price", "tag"]
+    );
+    assert_eq!(
+        b1.events[4].after.as_ref().unwrap()[0],
+        SqlValue::Integer(3)
+    );
+    assert!(
+        !b1.events
+            .iter()
+            .any(|e| e.ddl_sql.as_deref().is_some_and(|s| s.contains("ghost_col"))),
+        "rolled-back savepoint DDL leaked into CDC"
+    );
+
+    // 2. Explicit tx: INSERT then DROP TABLE in same tx must preserve real column names on INSERT!
+    let c1 = b1.latest_event_id;
+    {
+        let mut tx = admin.begin_immediate().await.unwrap();
+        tx.execute(
+            "INSERT INTO items (id, title, price, tag) VALUES (4, 'last', 1.0, 'end')",
+            params![],
+        )
+        .await
+        .unwrap();
+        tx.execute("DROP TABLE items", params![]).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let b2 = admin
+        .cdc_fetch(c1, &["items".to_string()], 100, 0)
+        .await
+        .unwrap();
+    assert_eq!(b2.events.len(), 2);
+    assert_eq!(b2.events[0].op, CdcOp::Insert);
+    assert_eq!(
+        b2.events[0].columns,
+        vec!["id", "title", "price", "tag"],
+        "columns must be snapshotted before DROP TABLE"
+    );
+    assert_eq!(b2.events[1].op, CdcOp::Ddl);
+    assert!(b2.events[1]
+        .ddl_sql
+        .as_deref()
+        .unwrap()
+        .contains("DROP TABLE items"));
+
+    // 3. Standalone CREATE TABLE ... AS SELECT captures DDL (SQLite preupdate_hook does not fire on CTAS),
+    //    while INSERT INTO ... SELECT captures every inserted row in order.
+    let c2 = b2.latest_event_id;
+    admin
+        .execute("CREATE TABLE src_t (k INTEGER PRIMARY KEY, v TEXT)", params![])
+        .await
+        .unwrap();
+    admin
+        .execute("INSERT INTO src_t VALUES (10, 'hello'), (11, 'world')", params![])
+        .await
+        .unwrap();
+    let c3 = admin.cdc_status().await.unwrap().latest_event_id;
+    admin
+        .execute("CREATE TABLE copy_t AS SELECT k, v FROM src_t", params![])
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO copy_t SELECT k + 100, v || '_2' FROM src_t",
+            params![],
+        )
+        .await
+        .unwrap();
+    let b3 = admin
+        .cdc_fetch(c3, &["copy_t".to_string()], 100, 0)
+        .await
+        .unwrap();
+    assert_eq!(b3.events.len(), 3, "events={:?}", b3.events);
+    assert_eq!(b3.events[0].op, CdcOp::Ddl);
+    assert_eq!(b3.events[1].op, CdcOp::Insert);
+    assert_eq!(b3.events[1].columns, vec!["k", "v"]);
+    assert_eq!(b3.events[1].after.as_ref().unwrap()[0], SqlValue::Integer(110));
+    assert_eq!(b3.events[2].op, CdcOp::Insert);
+    assert_eq!(b3.events[2].after.as_ref().unwrap()[0], SqlValue::Integer(111));
+
+    // 4. Boundary & negative checks:
+    // - after_event_id > latest_event_id returns empty without gap_detected
+    let future_batch = admin.cdc_fetch(999_999, &[], 10, 0).await.unwrap();
+    assert!(!future_batch.gap_detected);
+    assert!(future_batch.events.is_empty());
+
+    // - ReadOnly user CAN read CDC on authorized DB, CANNOT access unauthorized DB
+    admin
+        .execute("CREATE DATABASE private_db", params![])
+        .await
+        .unwrap();
+    let mut ro = Client::connect(&format!("rustsql://reader_only:rdpass@{addr}/default"))
+        .await
+        .unwrap();
+    let ro_st = ro.cdc_status().await.unwrap();
+    assert!(ro_st.enabled);
+    assert!(ro.cdc_fetch(c2, &[], 10, 0).await.is_ok());
+    assert!(
+        Client::connect(&format!("rustsql://reader_only:rdpass@{addr}/private_db"))
+            .await
+            .is_err()
+    );
+
+    // - Extreme SqlValue roundtrip (i64::MIN, i64::MAX, negative float, empty/binary blob, UTF-8 emoji, NULL)
+    let c4 = admin.cdc_status().await.unwrap().latest_event_id;
+    admin
+        .execute(
+            "CREATE TABLE extremes (id INTEGER PRIMARY KEY, n INTEGER, f REAL, s TEXT, b BLOB)",
+            params![],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO extremes VALUES (?, ?, ?, ?, ?)",
+            params![
+                1i64,
+                i64::MIN,
+                -1.23456789012345f64,
+                "中文🚀'\"\\\n\t",
+                vec![0u8, 1u8, 255u8, 128u8]
+            ],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE extremes SET id = ?, n = ?, b = NULL WHERE id = 1",
+            params![i64::MAX, i64::MAX],
+        )
+        .await
+        .unwrap();
+    let b4 = admin
+        .cdc_fetch(c4, &["extremes".to_string()], 100, 0)
+        .await
+        .unwrap();
+    assert_eq!(b4.events.len(), 3);
+    assert_eq!(b4.events[1].after.as_ref().unwrap()[1], SqlValue::Integer(i64::MIN));
+    assert_eq!(
+        b4.events[1].after.as_ref().unwrap()[3],
+        SqlValue::Text("中文🚀'\"\\\n\t".into())
+    );
+    assert_eq!(
+        b4.events[1].after.as_ref().unwrap()[4],
+        SqlValue::Blob(vec![0u8, 1u8, 255u8, 128u8])
+    );
+    // PK update captures both old PK (1) and new PK (i64::MAX)
+    assert_eq!(b4.events[2].op, CdcOp::Update);
+    assert_eq!(b4.events[2].before.as_ref().unwrap()[0], SqlValue::Integer(1));
+    assert_eq!(
+        b4.events[2].after.as_ref().unwrap()[0],
+        SqlValue::Integer(i64::MAX)
+    );
+    assert_eq!(b4.events[2].after.as_ref().unwrap()[4], SqlValue::Null);
+
+    server.shutdown().await;
+}

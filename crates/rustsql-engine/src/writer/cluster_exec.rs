@@ -77,7 +77,7 @@ impl WriterRuntime<'_> {
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
-                    self.tx_ddl_sqls.clear();
+                    self.tx_cdc_events.clear();
                     self.tx_owners.lock().remove(&0);
                 }
                 if log_index > self.last_raft_index && self.persist_raft_index_meta(log_index).is_ok()
@@ -301,7 +301,7 @@ impl WriterRuntime<'_> {
         self.staged.lock().clear();
         self.savepoint_marks.clear();
         self.tx_ddl_tables.clear();
-        self.tx_ddl_sqls.clear();
+        self.tx_cdc_events.clear();
 
         if let Err(e) = self.conn.execute_batch("BEGIN IMMEDIATE") {
             return Err(map_sqlite_err(e));
@@ -312,6 +312,8 @@ impl WriterRuntime<'_> {
 
         for step in &steps {
             let pre_mark = self.staged.lock().len();
+            let pre_cdc_mark = self.tx_cdc_events.len();
+            let pre_schema_ver = get_schema_version(self.conn).unwrap_or(self.last_schema_ver);
             let step_before = self.conn.total_changes();
             let res = with_deterministic_context(step.wall_time_ms, step.rng_seed, || {
                 execute_on_conn(self.conn, &step.sql, &step.params)
@@ -323,37 +325,39 @@ impl WriterRuntime<'_> {
                 self.staged.lock().clear();
                 self.savepoint_marks.clear();
                 self.tx_ddl_tables.clear();
-                self.tx_ddl_sqls.clear();
+                self.tx_cdc_events.clear();
+                self.cdc_col_cache.clear();
                 return Err(err);
             }
             if !self.conn.is_autocommit() {
-                let before_ddls = self.tx_ddl_tables.len();
                 record_ddl_table_targets(&step.sql, &mut self.tx_ddl_tables);
-                if self.cdc_enabled && self.tx_ddl_tables.len() > before_ddls {
-                    let mut stmt_targets = std::collections::HashSet::new();
-                    record_ddl_table_targets(&step.sql, &mut stmt_targets);
-                    for tbl in stmt_targets {
-                        self.tx_ddl_sqls.push((tbl, step.sql.trim().to_string()));
-                    }
-                }
-                update_savepoint_marks(
+                self.stage_tx_cdc_for_stmt(&step.sql, pre_mark, pre_schema_ver);
+                if update_savepoint_marks(
                     &step.sql,
                     pre_mark,
+                    pre_cdc_mark,
                     &self.staged,
+                    &mut self.tx_cdc_events,
                     &mut self.savepoint_marks,
-                );
+                ) {
+                    self.cdc_col_cache.clear();
+                }
             }
         }
 
         let ddl_targets: Vec<String> = self.tx_ddl_tables.drain().collect();
-        let ddl_sqls: Vec<(String, String)> = self.tx_ddl_sqls.drain(..).collect();
+        let staged_cdc: Vec<crate::cdc::StagedCdcEvent> = std::mem::take(&mut self.tx_cdc_events);
         self.savepoint_marks.clear();
 
         let changes_copy = self.staged.lock().clone();
-        let candidate_seq = if !changes_copy.is_empty() || !ddl_targets.is_empty() {
+        let candidate_seq = if !changes_copy.is_empty()
+            || !ddl_targets.is_empty()
+            || !staged_cdc.is_empty()
+        {
             let next = self.current_seq + 1;
             let mut ok = true;
-            if !changes_copy.is_empty() && self.persist_meta_for_changes(&changes_copy, next).is_err()
+            if !changes_copy.is_empty()
+                && self.persist_committed_seq_only(&changes_copy, next).is_err()
             {
                 ok = false;
             }
@@ -363,7 +367,10 @@ impl WriterRuntime<'_> {
             {
                 ok = false;
             }
-            if ok && !ddl_sqls.is_empty() && self.persist_cdc_ddl_list(&ddl_sqls, next).is_err() {
+            if ok
+                && !staged_cdc.is_empty()
+                && self.persist_staged_cdc_list(&staged_cdc, next).is_err()
+            {
                 ok = false;
             }
             if !ok {

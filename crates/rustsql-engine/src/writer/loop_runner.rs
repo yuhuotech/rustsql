@@ -26,9 +26,10 @@ enum NextEvent {
 pub(super) struct WriterRuntime<'a> {
     pub(super) conn: &'a Connection,
     pub(super) staged: Arc<Mutex<Vec<RowChange>>>,
-    pub(super) savepoint_marks: Vec<(String, usize)>,
+    /// `(savepoint_name, staged_len, tx_cdc_events_len)`
+    pub(super) savepoint_marks: Vec<(String, usize, usize)>,
     pub(super) tx_ddl_tables: HashSet<String>,
-    pub(super) tx_ddl_sqls: Vec<(String, String)>,
+    pub(super) tx_cdc_events: Vec<crate::cdc::StagedCdcEvent>,
     pub(super) timed_out_sessions: HashSet<u64>,
     pub(super) parked: VecDeque<WriterCmd>,
     pub(super) current_seq: u64,
@@ -52,6 +53,7 @@ pub(super) struct WriterRuntime<'a> {
 }
 
 impl<'a> WriterRuntime<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         conn: &'a Connection,
         staged: Arc<Mutex<Vec<RowChange>>>,
@@ -77,7 +79,7 @@ impl<'a> WriterRuntime<'a> {
             staged,
             savepoint_marks: Vec::new(),
             tx_ddl_tables: HashSet::new(),
-            tx_ddl_sqls: Vec::new(),
+            tx_cdc_events: Vec::new(),
             timed_out_sessions: HashSet::new(),
             parked: VecDeque::new(),
             active_tx: None,
@@ -102,7 +104,8 @@ impl<'a> WriterRuntime<'a> {
         self.staged.lock().clear();
         self.savepoint_marks.clear();
         self.tx_ddl_tables.clear();
-        self.tx_ddl_sqls.clear();
+        self.tx_cdc_events.clear();
+        self.cdc_col_cache.clear();
         self.resync_cdc_event_id();
         self.active_tx = None;
         self.tx_started_by_begin = false;
@@ -118,7 +121,7 @@ impl<'a> WriterRuntime<'a> {
             self.staged.lock().clear();
             self.savepoint_marks.clear();
             self.tx_ddl_tables.clear();
-            self.tx_ddl_sqls.clear();
+            self.tx_cdc_events.clear();
             self.tx_started_by_begin = false;
             self.tx_owners.lock().clear();
         } else {
@@ -259,7 +262,7 @@ impl<'a> WriterRuntime<'a> {
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
-                    self.tx_ddl_sqls.clear();
+                    self.tx_cdc_events.clear();
                     self.tx_owners.lock().remove(&owner_sid);
                 }
                 let _ = reply.send(res);
@@ -283,7 +286,7 @@ impl<'a> WriterRuntime<'a> {
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
-                    self.tx_ddl_sqls.clear();
+                    self.tx_cdc_events.clear();
                     self.tx_owners.lock().remove(&owner_sid);
                 }
                 let _ = reply.send(res);

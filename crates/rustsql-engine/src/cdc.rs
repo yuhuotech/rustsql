@@ -8,6 +8,64 @@ use std::collections::HashMap;
 pub const MAX_CDC_FETCH_LIMIT: u32 = 10_000;
 pub const MAX_CDC_WAIT_MS: u32 = 30_000;
 pub const DEFAULT_PRUNE_BATCH_SIZE: usize = 10_000;
+const MAX_SQL_IN_TABLES: usize = 900;
+
+/// Ordered, schema-snapshotted CDC event staged inside an explicit transaction so:
+/// - DML and DDL events commit in exact statement execution order;
+/// - column names are captured before subsequent `DROP COLUMN` / `DROP TABLE` in the same tx;
+/// - `ROLLBACK TO SAVEPOINT` cleanly truncates both DML and DDL events together.
+#[derive(Debug, Clone)]
+pub enum StagedCdcEvent {
+    Dml {
+        table: String,
+        op: CdcOp,
+        rowid: i64,
+        old_rowid: i64,
+        columns: Vec<String>,
+        before: Option<Vec<SqlValue>>,
+        after: Option<Vec<SqlValue>>,
+    },
+    Ddl {
+        table: String,
+        ddl_sql: String,
+    },
+}
+
+struct ReadTxGuard<'a> {
+    conn: &'a Connection,
+    active: bool,
+}
+
+impl<'a> ReadTxGuard<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self> {
+        if conn.is_autocommit() {
+            conn.execute_batch("BEGIN DEFERRED")
+                .map_err(map_sqlite_err)?;
+            Ok(Self { conn, active: true })
+        } else {
+            Ok(Self {
+                conn,
+                active: false,
+            })
+        }
+    }
+
+    fn finish(mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("COMMIT");
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for ReadTxGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.active = false;
+        }
+    }
+}
 
 /// Initialize internal `_rustsql_cdc_meta` and `_rustsql_cdc_log` tables for a database.
 /// Must be called on the writable connection when `cdc.enabled = true`.
@@ -278,6 +336,145 @@ fn resolve_columns_for_len(
     cols
 }
 
+/// Snapshot a slice of `RowChange` items into ordered `StagedCdcEvent`s using the table's
+/// current physical columns on `conn`.
+pub fn snapshot_row_changes(
+    conn: &Connection,
+    changes: &[RowChange],
+    col_cache: &mut HashMap<String, Vec<String>>,
+) -> Vec<StagedCdcEvent> {
+    let mut out = Vec::with_capacity(changes.len());
+    for ch in changes {
+        match ch {
+            RowChange::Insert {
+                table,
+                rowid,
+                values,
+            } => {
+                let cols = resolve_columns_for_len(conn, table, values.len(), col_cache);
+                out.push(StagedCdcEvent::Dml {
+                    table: table.clone(),
+                    op: CdcOp::Insert,
+                    rowid: *rowid,
+                    old_rowid: 0,
+                    columns: cols,
+                    before: None,
+                    after: Some(values.clone()),
+                });
+            }
+            RowChange::Update {
+                table,
+                old_rowid,
+                new_rowid,
+                old_values,
+                values,
+            } => {
+                let cols = resolve_columns_for_len(conn, table, values.len(), col_cache);
+                out.push(StagedCdcEvent::Dml {
+                    table: table.clone(),
+                    op: CdcOp::Update,
+                    rowid: *new_rowid,
+                    old_rowid: *old_rowid,
+                    columns: cols,
+                    before: old_values.clone(),
+                    after: Some(values.clone()),
+                });
+            }
+            RowChange::Delete {
+                table,
+                old_rowid,
+                old_values,
+            } => {
+                let expected = old_values.as_ref().map_or(0, Vec::len);
+                let cols = resolve_columns_for_len(conn, table, expected, col_cache);
+                out.push(StagedCdcEvent::Dml {
+                    table: table.clone(),
+                    op: CdcOp::Delete,
+                    rowid: 0,
+                    old_rowid: *old_rowid,
+                    columns: cols,
+                    before: old_values.clone(),
+                    after: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Persist ordered, pre-snapshotted CDC events (both DML and DDL) atomically in exact order.
+pub fn persist_staged_cdc_events(
+    conn: &Connection,
+    next_event_id: &mut u64,
+    events: &[StagedCdcEvent],
+    committed_seq: u64,
+    ts_ms: i64,
+) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    with_internal_meta_access(|| {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO _rustsql_cdc_log
+                 (event_id, committed_seq, ts_ms, table_name, op, rowid, old_rowid, columns_json, before_data, after_data, ddl_sql)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )
+            .map_err(map_sqlite_err)?;
+
+        for ev in events {
+            let ev_id = *next_event_id;
+            *next_event_id = next_event_id.saturating_add(1);
+            match ev {
+                StagedCdcEvent::Dml {
+                    table,
+                    op,
+                    rowid,
+                    old_rowid,
+                    columns,
+                    before,
+                    after,
+                } => {
+                    let cols_json = serde_json::to_string(columns).unwrap_or_else(|_| "[]".into());
+                    let before_blob = before.as_deref().map(encode_sql_values);
+                    let after_blob = after.as_deref().map(encode_sql_values);
+                    stmt.execute(params![
+                        ev_id as i64,
+                        committed_seq as i64,
+                        ts_ms,
+                        table,
+                        op.as_str(),
+                        *rowid,
+                        *old_rowid,
+                        cols_json,
+                        before_blob,
+                        after_blob,
+                        Option::<&str>::None,
+                    ])
+                    .map_err(map_sqlite_err)?;
+                }
+                StagedCdcEvent::Ddl { table, ddl_sql } => {
+                    stmt.execute(params![
+                        ev_id as i64,
+                        committed_seq as i64,
+                        ts_ms,
+                        table,
+                        CdcOp::Ddl.as_str(),
+                        0i64,
+                        0i64,
+                        "[]",
+                        Option::<Vec<u8>>::None,
+                        Option::<Vec<u8>>::None,
+                        Some(ddl_sql.as_str()),
+                    ])
+                    .map_err(map_sqlite_err)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Persist row-level `RowChange` items into `_rustsql_cdc_log` inside the caller's active transaction.
 pub fn persist_cdc_changes(
     conn: &Connection,
@@ -524,10 +721,12 @@ pub fn prune_cdc_log(
     })
 }
 
-/// Query current CDC metadata & cursor bounds on a read-only WAL connection.
+/// Query current CDC metadata & cursor bounds on a consistent read-only WAL snapshot.
 pub fn query_cdc_status(conn: &Connection, enabled: bool, retention_secs: u64) -> Result<CdcStatus> {
+    let tx_guard = ReadTxGuard::begin(conn)?;
     let committed_seq = read_max_committed_seq(conn);
     if !cdc_tables_exist(conn) {
+        tx_guard.finish();
         return Ok(CdcStatus {
             enabled,
             db_uuid: String::new(),
@@ -552,6 +751,7 @@ pub fn query_cdc_status(conn: &Connection, enabled: bool, retention_secs: u64) -
             },
         )
         .map_err(map_sqlite_err)?;
+    tx_guard.finish();
 
     Ok(CdcStatus {
         enabled,
@@ -564,7 +764,7 @@ pub fn query_cdc_status(conn: &Connection, enabled: bool, retention_secs: u64) -
     })
 }
 
-/// Fetch a bounded batch of committed CDC events strictly after `after_event_id`.
+/// Fetch a bounded batch of committed CDC events strictly after `after_event_id` on a single WAL snapshot.
 pub fn query_cdc_batch(
     conn: &Connection,
     enabled: bool,
@@ -577,7 +777,9 @@ pub fn query_cdc_batch(
             "CDC is disabled on this server (set [cdc] enabled = true in rustsql.toml)".to_string(),
         ));
     }
+    let tx_guard = ReadTxGuard::begin(conn)?;
     if !cdc_tables_exist(conn) {
+        tx_guard.finish();
         return Ok(CdcBatch {
             db_uuid: String::new(),
             latest_event_id: 0,
@@ -601,6 +803,7 @@ pub fn query_cdc_batch(
     let latest_event_id = max_id.max(pruned_through_id);
 
     if pruned_through_id > 0 && after_event_id < pruned_through_id {
+        tx_guard.finish();
         return Ok(CdcBatch {
             db_uuid,
             latest_event_id,
@@ -618,6 +821,15 @@ pub fn query_cdc_batch(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
+    let use_in_memory_table_filter = clean_tables.len() > MAX_SQL_IN_TABLES;
+    let filter_set: std::collections::HashSet<String> = if use_in_memory_table_filter {
+        clean_tables
+            .iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
 
     let (sql, bind_vals): (String, Vec<RusqliteValue>) = if clean_tables.is_empty() {
         (
@@ -629,14 +841,28 @@ pub fn query_cdc_batch(
              LIMIT ?2"
                 .to_string(),
             vec![
-                RusqliteValue::Integer(after_event_id as i64),
+                RusqliteValue::Integer(after_event_id.min(i64::MAX as u64) as i64),
                 RusqliteValue::Integer(fetch_plus_one),
             ],
+        )
+    } else if use_in_memory_table_filter {
+        (
+            "SELECT event_id, committed_seq, ts_ms, table_name, op, rowid, old_rowid,
+                    columns_json, before_data, after_data, ddl_sql
+             FROM _rustsql_cdc_log
+             WHERE event_id > ?1
+             ORDER BY event_id ASC"
+                .to_string(),
+            vec![RusqliteValue::Integer(
+                after_event_id.min(i64::MAX as u64) as i64,
+            )],
         )
     } else {
         let mut placeholders = Vec::with_capacity(clean_tables.len());
         let mut vals = Vec::with_capacity(clean_tables.len() + 2);
-        vals.push(RusqliteValue::Integer(after_event_id as i64));
+        vals.push(RusqliteValue::Integer(
+            after_event_id.min(i64::MAX as u64) as i64,
+        ));
         for (i, tbl) in clean_tables.iter().enumerate() {
             placeholders.push(format!("?{}", i + 2));
             vals.push(RusqliteValue::Text((*tbl).to_string()));
@@ -692,6 +918,9 @@ pub fn query_cdc_batch(
             after_blob,
             ddl_sql,
         ) = r.map_err(map_sqlite_err)?;
+        if use_in_memory_table_filter && !filter_set.contains(&table.to_ascii_lowercase()) {
+            continue;
+        }
         if events.len() >= eff_limit {
             has_more = true;
             break;
@@ -722,6 +951,8 @@ pub fn query_cdc_batch(
             ddl_sql,
         });
     }
+    drop(stmt);
+    tx_guard.finish();
 
     Ok(CdcBatch {
         db_uuid,
@@ -744,7 +975,7 @@ mod tests {
         let sample = vec![
             SqlValue::Null,
             SqlValue::Integer(-9_007_199_254_740_993),
-            SqlValue::Real(3.141592653589793),
+            SqlValue::Real(std::f64::consts::PI),
             SqlValue::Text("享佳 RustSQL 🚀".to_string()),
             SqlValue::Blob(vec![0x00, 0xFF, 0x10, 0xAB]),
         ];
@@ -875,5 +1106,25 @@ mod tests {
 
         // Disabled CDC rejects fetch
         assert!(query_cdc_batch(&conn, false, 0, &[], 10).is_err());
+
+        // Boundary: after_event_id > i64::MAX does not panic or wrap negative
+        let huge_after = query_cdc_batch(&conn, true, u64::MAX, &[], 10).unwrap();
+        assert!(!huge_after.gap_detected);
+        assert!(huge_after.events.is_empty());
+
+        // Boundary: >900 tables falls back cleanly to in-memory case-insensitive table filter
+        let mut many_tables: Vec<String> = (0..950).map(|i| format!("t_{i}")).collect();
+        many_tables.push("ORDERS".to_string());
+        let big_filter = query_cdc_batch(&conn, true, 3, &many_tables, 10).unwrap();
+        assert!(!big_filter.gap_detected);
+        assert_eq!(big_filter.events.len(), 1);
+        assert_eq!(big_filter.events[0].event_id, 4);
+
+        // Negative: decode_sql_values rejects truncated int/real/text/blob and invalid UTF-8
+        assert!(decode_sql_values(&[0, 0, 0, 1, 1, 0, 1]).is_err()); // truncated i64
+        assert!(decode_sql_values(&[0, 0, 0, 1, 2, 0, 1]).is_err()); // truncated f64
+        assert!(decode_sql_values(&[0, 0, 0, 1, 3, 0, 0, 0, 5, b'a']).is_err()); // truncated text
+        assert!(decode_sql_values(&[0, 0, 0, 1, 3, 0, 0, 0, 2, 0xFF, 0xFE]).is_err()); // bad UTF-8
+        assert!(decode_sql_values(&[0, 0, 0, 1, 4, 0, 0, 0, 5, 1, 2]).is_err()); // truncated blob
     }
 }
