@@ -46,7 +46,7 @@ SQLite 在本地开发与中小型项目中极其优雅，但一旦进入生产�
 - **极致统计汇总性能（单机多核 + SIMD）**
   - 进程内通过 `preupdate_hook` + `commit_hook` 零拷贝同步变更到内存 Arrow Delta Buffer，**写完即查、强一致零延迟**。
   - 使用 64 位 `RoaringTreemap` 追踪删改行，支持 `WITHOUT ROWID` 表（主键 64 位 FNV-1a 哈希），后台自动刷盘为 Zstd/LZ4 压缩 Parquet 段并定期 Compaction。
-  - 物理机热列存常驻内存缓存，配合列投影裁剪、Min-Max 段裁剪、多核并行执行与超限磁盘溢出（Spill-to-Disk），大查询不 OOM。
+  - 物理机热列存采用非阻塞单飞缓存与单段体积上限控制，配合列投影裁剪、Min-Max 段裁剪、自适应惰性流式扫描、流式 Compaction 与超限磁盘溢出（Spill-to-Disk），宽表大查询与长期高压下内存严格有界、不 OOM。
 - **高并发远程写无锁冲突**
   - 单库专用 Writer 线程 + **Group Commit 组提交**，合并并发小写入，带 `SAVEPOINT` 单条错误隔离（单条约束报错不影响同批其他正常请求）。
 - **单二进制、零外部中间件、零 Java**
@@ -134,13 +134,44 @@ SQLite 在本地开发与中小型项目中极其优雅，但一旦进入生产�
 | 3 表 `LEFT JOIN` 前后道指标看板 | 9.7 万 + 4.4 万 + 1.4 万行，多指标 `SUM/COALESCE` | 76.4 ms | **12.93 ms** | **5.9x** |
 | 画像表关联特征宽表（含脏列保护） | 21.1 万行 LEFT JOIN 21.1 万行（自动隔离未引用脏列） | 38.0 ms | **6.67 ms** | **5.7x** |
 
+### 3. Linux 云主机并发 OLTP / HTAP 与 24 小时 5+ GiB 高熵满载压测（`v0.1.5`）
+
+测试环境：`8 vCPU / 15 GiB RAM` Linux 云主机（Ubuntu 24.04 x86_64，独立云盘 SSD，原生 `rustsql://` + MySQL `:3307` 双协议），验证远程高并发读写、读写分析混合以及 **24 小时连续高熵不可压缩大数据集** 满载运行下的内存、资源回收与稳定性表现：
+
+| 并发基准场景（20 万行订单表，0 错误） | 并发 | 实测吞吐 | P50 延迟 | P99 延迟 | 备注 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| 主键点查 (`WHERE id = ?`) | 32 | **30,978 QPS** | 0.94 ms | 2.62 ms | 单连接 6,499 QPS / P99 0.23 ms |
+| 二级索引范围读 (`LIMIT 20`) | 32 | **27,453 QPS** | 1.06 ms | 3.07 ms | 274,358 rows/s |
+| 自动提交写入（Group Commit） | 32 | **10,822 TPS** | 2.89 ms | 3.72 ms | 较单连接（418 TPS）线性扩展 **25.9x** |
+| 主键点更新 (`UPDATE`) | 16 | **5,203 TPS** | 2.85 ms | 3.56 ms | 组提交平均批大小 16 |
+| OLAP 聚合对比 SQLite（3 类聚合） | 1 | **4.3 ~ 8.0 ms** | — | — | 较 SQLite（83~102 ms）加速 **11.3x ~ 20.1x**，结果 100% 一致 |
+| HTAP 混合并发（32 读 + 16 写 + 4 OLAP） | 52 | **11,447 QPS 读 + 2,789 TPS 写 + 228 QPS OLAP** | — | 读 6.98 ms / 写 10.77 ms | 15s 并发零报错，OLAP 100% 命中列存 |
+
+**24 小时高熵反缓存满载长稳压测（5.2+ GiB / 160 万+ 行不可压缩随机 JSON & BLOB / 39 并发 / 8 核 83% 持续满载）**：
+
+针对宽表高熵数据容易暴露的真实内存与阻塞隐患，连续完成 `v0.1.4`（惰性流式 Parquet 扫描、非阻塞单飞缓存上限、流式分片 Compaction）与 `v0.1.5`（`OPTIMIZE TABLE` 移出单写者线程、有界阻塞线程池、Linux glibc arena 调优）两轮根因修复，并在 `v0.1.5` 上跑满 **24 小时（累计 1.11 亿次操作）** 完成闭环验收：
+
+| 长稳关键指标（8 vCPU / 15 GiB RAM，CPU 均 662.7% 满载） | `v0.1.3`（优化前） | `v0.1.4`（1h / 631 万 ops） | **`v0.1.5`（24h 满载 / 1.11 亿 ops）** | 24h 实测改善 |
+| :--- | ---: | ---: | ---: | :--- |
+| 匿名堆内存 `Pss_Anon`（峰值 / 停压冷却） | 峰 10.1 GiB | 峰 3.63 GiB | **峰 1.12 GiB / 冷却 473 MiB** | **峰值直降 88.9%，`-0.81 MiB/h` (`R²=0.00`) 零泄漏** |
+| 常驻内存 `VmRSS` / 堆段 `VmData` | 峰 10.2 GiB / 10.8 GiB | 峰 5.86 GiB / +1.27 GiB/h | **峰 2.45 GiB / `VmData` 1.21 GiB (`-2.70 M/h`)** | **宿主机余量 13.9 GiB（92%+ 空闲），`Swap=0`** |
+| 进程总线程数 / FD 句柄回收 | 80 线程（爬升） | 152 线程（爬升） | **线程封顶 `55` → 空载 `15`；FD 峰 `226` → `116`** | **零线程/句柄/TCP 泄漏（`deleted_fds=0`）** |
+| 在线 `OPTIMIZE TABLE` 期间跨表写 Max 延迟 | 单线程 9.0 GiB RSS | 23.2 ~ 24.7 s（全库卡顿） | **`<= 3.23 s`（24h 共 88 次全表重写无阻塞）** | **彻底消除 24~30s 写卡顿** |
+| 稳定性 / 存储 / OLAP 一致性 | 触发高内存告警 | 0 错误 / 12/12 对账通过 | **0 崩溃 / 0 告警 / 0 服务端错误 / 286/286 通过** | **1,337 万次写入零磁盘膨胀（5.10 → 4.88 GiB）** |
+
+- **24 小时零性能衰减**：7 类复杂 OLAP 共执行 **74.66 万次**（100% 命中列存、0 错误），后 6 小时 P95 全部持平或优于前 6 小时；停压空载后 138.8 万行全表聚合探针仅 **`35.6 ms`**；**1.048 亿次**随机冷读 P95 全程稳定在 `22 ~ 32 ms`。
+- **抗极端连接与写入风暴**：24 小时承受 **268.6 万次**短连接建断 + **4.55 万次**事务中强制断网 + **1,337 万次**持续写入后，CPU 瞬时回落至 `0.03%`，`ESTABLISHED=0`、`CLOSE_WAIT=0`、`WAL` 峰值仅 `64.1 MiB`、`spill=0`，全部表 `delta=0 / lag=0`。
+- **全周期日志与边界说明**：27 小时服务端日志 `0 ERROR / 0 panic / 0 OOM / 0 SQLITE_BUSY`；1.11 亿次操作中唯一 1 次报错（`0.0000009%`）为压测客户端对百万行 `OPTIMIZE TABLE` 配置了 30s 读超时（实测峰值 34.5s），建议生产侧对该运维命令设置 `>= 60s` 超时。
+
+完整压测方案、24 小时全分项数据明细及两轮根因排查复盘见 [docs/SOAK_TEST.md](docs/SOAK_TEST.md)（第 7 节）。
+
 ---
 
 ## 快速开始
 
 ### 方式一：下载预编译单二进制
 
-前往 [GitHub Releases](https://github.com/yuhuotech/rustsql/releases) 下载对应平台压缩包（Linux x86_64 / Linux ARM64 / macOS ARM64），解压即可运行，无任何外部运行时依赖。
+前往 [GitHub Releases](https://github.com/yuhuotech/rustsql/releases) 下载对应平台压缩包（Linux x86_64 / Linux ARM64 / macOS ARM64 / macOS x86_64 / Windows x86_64），解压即可运行，无任何外部运行时依赖。
 
 ### 方式二：从源码构建
 
@@ -184,7 +215,7 @@ mysql -h 127.0.0.1 -P 3307 -u root -proot -D default
 SHOW RUSTSQL STATUS;                    -- 查看连接数、OLAP/SQLite 路由比例、写队列与列存缓存占用
 SHOW RUSTSQL TABLES;                    -- 查看各表行数、Parquet 段数、增量行数、删除数、脏列清单
 SHOW RUSTSQL CLUSTER;                   -- 查看当前运行模式（standalone/cluster）、节点角色、Leader 与复制延迟
-OPTIMIZE TABLE orders;                  -- 手动触发列存立即刷盘与 Compaction
+OPTIMIZE TABLE orders;                  -- 后台非阻塞触发列存流式刷盘与 Compaction（不阻塞并发写入）
 /*+ ENGINE(OLAP) */   SELECT ...;       -- 强制指定走 DataFusion 列存引擎（便于压测与排障）
 /*+ ENGINE(SQLITE) */ SELECT ...;       -- 强制指定走 SQLite 只读池
 /*+ CONSISTENCY(STRONG) */ SELECT ...;  -- 集群模式下按语句覆盖读一致性（LOCAL / SESSION / STRONG）

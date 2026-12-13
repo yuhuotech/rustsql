@@ -162,12 +162,13 @@ pub struct TableSnapshot {
   2. **投影裁剪**：只读取 SQL 涉及的列及隐藏 `_rowid` 列，磁盘/内存 IO 降低 10~50 倍。
   3. **谓词裁剪**：比对过滤条件与每个 Parquet 段的 RowGroup Min/Max 统计信息，直接整块跳过无关数据段。
   4. **向量化过滤失效行**：对读取的每个 `RecordBatch`，按 `segment_deletes` 位图批量生成布尔掩码并调用 Arrow `filter_record_batch` 瞬间过滤旧版本行。
-  5. **合并执行**：将所有有效 Parquet 段流与内存 `delta_batches` 组成多分区并行流，交由 DataFusion 跑满物理机多核与 CPU SIMD 指令执行哈希聚合、排序、窗口函数和 Join。
-  6. **热列存缓存与防 OOM**：高频 Parquet 页缓存在本地内存 LRU 中；DataFusion 开启内存上限与磁盘溢出（Spill-to-Disk），大查询超过物理机配置内存上限时自动落临时盘，不发生 OOM 崩溃。
+  5. **惰性流式合并执行**：通过按需拉取迭代器 `ProjectedSegmentIter` 与全局无死锁扫描信号量 `scan_permits` 逐批解码 Parquet（窄表 16,384 行/批，宽表自适应收敛至 ~4 MiB/批），与内存 `delta_batches` 组成多分区并行流，交由 DataFusion 跑满多核 SIMD 执行聚合、排序、窗口函数和 Join。
+  6. **单飞热缓存与严格内存控制**：热段缓存通过跨快照共享 `SegmentCacheSlot` 非阻塞单飞回填，并限制单段入缓存上限（`<= 64 MiB` 未压缩 / `<= 32 MiB` 文件 / `<= 262k` 行），超宽段直接走列裁剪真流式扫描；配合 DataFusion 内存上限与磁盘溢出（Spill-to-Disk）、有界 Tokio 阻塞线程池及 Linux glibc `mallopt`/`malloc_trim` 回收，持续高压下无 OOM 与堆碎片膨胀。
 
-- **后台刷盘与合并（Compactor）**：
-  - 当某表 `delta_batches` 总行数达到阈值（默认 `65,536` 行）或滞留超过 `2s`，后台线程池将其按配置压缩（默认 `Zstd` 或 `LZ4`）写成新的不可变 Parquet 段并更新 `manifest.json`。
-  - 当小段数量超过阈值或某段删除率超过 `20%` 时，后台自动触发 Compaction 合并多段、物理剔除已删除的旧行并原子切换快照，旧段待现有查询句柄释放后自动删盘。
+- **后台刷盘与流式合并（Compactor）**：
+  - 当某表 `delta_batches` 总行数达到阈值（默认 `65,536` 行）或滞留超过 `2s`，后台线程池通过 `StreamingSegmentWriter` 流式将其按配置压缩（默认 `Zstd` 或 `LZ4`）写成新的不可变 Parquet 段并更新 `manifest.json`。
+  - 当小碎段数量超过阈值或某段删除率超过 `20%` 时，后台自动触发 O(1) 内存流式 Compaction（仅合并碎段与高删除率段，保留已满载健康大段，按 `128 MiB` / `262k` 行滚动切段），物理剔除已删除旧行并原子切换快照，旧段待现有查询句柄释放后自动删盘。
+  - 在线 `OPTIMIZE TABLE` 先经写者线程微秒级 `FlushFence` 保证先序提交可见，再将重压缩移出单写者线程在阻塞池执行，**不阻塞全库并发 OLTP 写入**。
 
 ### 4.4 100% SQLite 兼容保障与智能路由策略
 
@@ -273,7 +274,7 @@ pub struct TableSnapshot {
 - **内置运维管理指令（双协议均支持）**：
   - `SHOW RUSTSQL STATUS;` — 查看各库连接数、写队列状态、OLAP/SQLite 命中比例、列存内存缓存占用
   - `SHOW RUSTSQL TABLES;` — 查看各表列存段数、总行数、删除率、脏列清单、同步延迟
-  - `OPTIMIZE TABLE <table>;` — 手动立即触发列存刷盘与 Compaction
+  - `OPTIMIZE TABLE <table>;` — 后台非阻塞触发列存流式刷盘与 Compaction（不阻塞并发 OLTP 写入）
 
 ---
 
