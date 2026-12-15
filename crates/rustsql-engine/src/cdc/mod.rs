@@ -2,7 +2,7 @@ mod stage;
 mod store;
 
 pub use stage::{StageMark, TxCdcStage};
-pub use store::{CdcBinlog, PreparedTxAppend};
+pub use store::{CdcBinlog, CdcBinlogMetrics, PreparedTxAppend};
 
 use rusqlite::Connection;
 use rusqlite::hooks::PreUpdateCase;
@@ -824,7 +824,7 @@ mod tests {
             .count();
         assert!(seg_files_before >= 4);
 
-        let pruned = binlog.prune(36000, 30, 4_000_500).unwrap();
+        let pruned = binlog.prune(36000, 30, 0, 4_000_500).unwrap();
         assert_eq!(pruned, 70);
         assert_eq!(binlog.status(true, 3600, 4).pruned_through_id, 70);
         assert_eq!(binlog.status(true, 3600, 4).min_event_id, 71);
@@ -887,7 +887,7 @@ mod tests {
         let after_rec = recovered.fetch(true, 70, &[], 100).unwrap();
         assert_eq!(after_rec.events.len(), 30);
 
-        let pruned_all = recovered.prune(1, 1000, 10_000_000).unwrap();
+        let pruned_all = recovered.prune(1, 1000, 0, 10_000_000).unwrap();
         assert_eq!(pruned_all, 30);
         assert_eq!(recovered.status(true, 3600, 4).min_event_id, 0);
         assert_eq!(recovered.status(true, 3600, 4).latest_event_id, 100);
@@ -975,7 +975,7 @@ mod tests {
 
         // Boundary time prune inside single segment: cutoff = 5_000_000 - 2_000_000 = 3_000_000
         // Expires tx 1 (events 1..=2) while keeping tx 2 (event 3)!
-        let pruned = binlog.prune(2_000, 1000, 5_000_000).unwrap();
+        let pruned = binlog.prune(2_000, 1000, 0, 5_000_000).unwrap();
         assert_eq!(pruned, 2);
         let rem = binlog.fetch(true, 2, &[], 10).unwrap();
         assert_eq!(rem.events.len(), 1);
@@ -1031,5 +1031,225 @@ mod tests {
         assert_eq!(decode_sql_values(&recs[1].2).unwrap()[2], SqlValue::Text("bye".into()));
         assert_eq!(recs[2].0, CdcOp::Delete);
         assert_eq!(decode_sql_values(&recs[2].1).unwrap()[3], SqlValue::Blob(vec![0xAA, 0xBB]));
+    }
+
+    #[test]
+    fn binlog_seekable_zstd_compression_byte_prune_and_compressed_recovery() {
+        let dir = tempdir().unwrap();
+        let cdc_dir = dir.path().join("shared_call").join("cdc");
+        let binlog = CdcBinlog::open_with_options(
+            "shared_call".into(),
+            cdc_dir.clone(),
+            0,
+            1024 * 1024,
+            30,
+            rustsql_common::CdcTableFilter::all(),
+        )
+        .unwrap();
+        let mut stage = TxCdcStage::new(cdc_dir.clone());
+        let mut payload = Vec::new();
+        let mut val_buf = Vec::new();
+
+        // 6 transactions x 30 events = 180 events -> 5 sealed segments + 1 active segment.
+        // Put 2 distinct timestamps inside seg 1 (events 1..=15 at ts=1_000_000, 16..=30 at ts=2_000_000)
+        // so we can also test straddling-segment time pruning on a compressed `.rlog.zst`!
+        let mut seq = 0u64;
+        for batch in 0..12u64 {
+            seq += 1;
+            let tbl = if batch % 2 == 0 {
+                "call_mirror_tags"
+            } else {
+                "call_mirror_customers"
+            };
+            let ts = ((batch + 1) as i64) * 1_000_000;
+            for i in 1..=15i64 {
+                let rowid = (batch as i64) * 15 + i;
+                encode_sql_values_into(
+                    &[
+                        SqlValue::Text("2026-12-15".into()),
+                        SqlValue::Integer(10_000 + rowid),
+                        SqlValue::Text("high_value_repeat_tag_name_001".into()),
+                    ],
+                    &mut val_buf,
+                );
+                encode_staged_payload(
+                    &mut payload,
+                    CdcOp::Insert,
+                    rowid,
+                    0,
+                    tbl,
+                    "[\"dt\",\"customer_id\",\"tag_name\"]",
+                    None,
+                    Some(&val_buf),
+                    None,
+                );
+                stage.push_payload(&payload, false).unwrap();
+            }
+            let prep = binlog
+                .prepare_append_tx(&mut stage, seq, ts)
+                .unwrap()
+                .unwrap();
+            binlog.publish_tx(prep);
+            stage.reset();
+        }
+
+        let before = binlog.metrics(12_500_000);
+        assert_eq!(before.retained_events, 180);
+        assert_eq!(before.segment_count, 6);
+        assert_eq!(before.compressed_segments, 0);
+        assert_eq!(before.disk_bytes, before.raw_bytes);
+
+        // Early stop flag must abort compression immediately without touching files.
+        assert_eq!(
+            binlog
+                .compress_sealed_segments_with_block_events(3, 10, || true)
+                .unwrap(),
+            0
+        );
+
+        // Compress all 5 sealed segments with 10 events per independent zstd frame (3 frames/seg).
+        let compressed = binlog
+            .compress_sealed_segments_with_block_events(3, 10, || false)
+            .unwrap();
+        assert_eq!(compressed, 5);
+        // Second pass is an idempotent no-op.
+        assert_eq!(
+            binlog
+                .compress_sealed_segments_with_block_events(3, 10, || false)
+                .unwrap(),
+            0
+        );
+
+        let after = binlog.metrics(12_500_000);
+        assert_eq!(after.compressed_segments, 5);
+        assert!(
+            after.disk_bytes < before.disk_bytes / 2,
+            "zstd compression must shrink binlog significantly: {} -> {}",
+            before.disk_bytes,
+            after.disk_bytes
+        );
+        assert!(after.oldest_event_age_secs >= 11_000);
+
+        // Verify disk has 5 `.rlog.zst` sealed files and 1 active `.rlog` file.
+        let zst_files: Vec<_> = std::fs::read_dir(&cdc_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".rlog.zst"))
+            .collect();
+        let rlog_files: Vec<_> = std::fs::read_dir(&cdc_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".rlog"))
+            .collect();
+        assert_eq!(zst_files.len(), 5);
+        assert_eq!(rlog_files.len(), 1);
+
+        // Full fetch across all 5 compressed segments + 1 active segment.
+        let all = binlog.fetch(true, 0, &[], 500).unwrap();
+        assert_eq!(all.events.len(), 180);
+        assert!(!all.gap_detected && !all.has_more);
+        assert_eq!(all.events[0].event_id, 1);
+        assert_eq!(all.events[179].event_id, 180);
+
+        // Sparse-index seeking into block 1 (after_event_id=12) and block 2 (after_event_id=24)
+        // inside compressed segment 1, then continuing seamlessly across segments.
+        let mid1 = binlog.fetch(true, 12, &[], 25).unwrap();
+        assert_eq!(mid1.events.len(), 25);
+        assert!(mid1.has_more);
+        assert_eq!(mid1.events[0].event_id, 13);
+        assert_eq!(mid1.events[24].event_id, 37);
+
+        let mid2 = binlog.fetch(true, 24, &[], 10).unwrap();
+        assert_eq!(mid2.events.len(), 10);
+        assert_eq!(mid2.events[0].event_id, 25);
+        assert_eq!(mid2.events[9].event_id, 34);
+
+        // Table filter across compressed + active segments.
+        let tags_only = binlog
+            .fetch(true, 0, &["CALL_MIRROR_TAGS".into()], 500)
+            .unwrap();
+        assert_eq!(tags_only.events.len(), 90);
+        assert!(tags_only.events.iter().all(|e| e.table == "call_mirror_tags"));
+
+        // Straddling time prune inside compressed seg 1 (ts 1_000_000 vs 2_000_000):
+        // now_ms = 2_500_000, retention = 1_000s -> cutoff = 1_500_000 -> expires events 1..=15.
+        let pruned_time = binlog.prune(1_000, 0, 0, 2_500_000).unwrap();
+        assert_eq!(pruned_time, 15);
+        let after_time = binlog.fetch(true, 15, &[], 500).unwrap();
+        assert_eq!(after_time.events.len(), 165);
+        assert_eq!(after_time.events[0].event_id, 16);
+
+        // Reopen fast path with leftover duplicate `.rlog` + `.rlog.zst.tmp` cleanup.
+        drop(binlog);
+        std::fs::write(cdc_dir.join("seg_0000000000000001.rlog"), b"leftover").unwrap();
+        std::fs::write(cdc_dir.join("seg_0000000000000002.rlog.zst.tmp"), b"partial").unwrap();
+        let reopened = CdcBinlog::open_with_options(
+            "shared_call".into(),
+            cdc_dir.clone(),
+            12,
+            1024 * 1024,
+            30,
+            rustsql_common::CdcTableFilter::all(),
+        )
+        .unwrap();
+        assert!(!cdc_dir.join("seg_0000000000000001.rlog").exists());
+        assert!(!cdc_dir.join("seg_0000000000000002.rlog.zst.tmp").exists());
+        assert_eq!(reopened.metrics(12_500_000).compressed_segments, 5);
+        assert_eq!(reopened.fetch(true, 15, &[], 500).unwrap().events.len(), 165);
+
+        // Fallback recovery from `.rlog.zst` when `meta.json` is deleted completely.
+        drop(reopened);
+        std::fs::remove_file(cdc_dir.join("meta.json")).unwrap();
+        let rebuilt = CdcBinlog::open_with_options(
+            "shared_call".into(),
+            cdc_dir.clone(),
+            12,
+            1024 * 1024,
+            30,
+            rustsql_common::CdcTableFilter::all(),
+        )
+        .unwrap();
+        assert_eq!(rebuilt.metrics(12_500_000).compressed_segments, 5);
+        assert_eq!(rebuilt.fetch(true, 0, &[], 500).unwrap().events.len(), 180);
+
+        // Byte-based pruning (`max_bytes`) with `max_events = 0` and huge `retention_secs`:
+        // shrink total disk bytes below half of current compressed footprint -> evicts oldest `.rlog.zst` segs.
+        let m_before_cap = rebuilt.metrics(12_500_000);
+        let active_bytes = m_before_cap.disk_bytes
+            - std::fs::read_dir(&cdc_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".rlog.zst"))
+                .map(|e| e.metadata().unwrap().len())
+                .sum::<u64>();
+        let cap = active_bytes + (m_before_cap.disk_bytes - active_bytes) / 2;
+        let pruned_bytes = rebuilt.prune(86_400, 0, cap, 12_500_000).unwrap();
+        assert!(pruned_bytes >= 60, "expected >=2 sealed segments pruned, got {pruned_bytes}");
+        let m_after_cap = rebuilt.metrics(12_500_000);
+        assert!(
+            m_after_cap.disk_bytes <= cap,
+            "disk_bytes {} should be <= cap {}",
+            m_after_cap.disk_bytes,
+            cap
+        );
+        assert!(m_after_cap.compressed_segments < 5);
+        assert!(rebuilt.fetch(true, 1, &[], 10).unwrap().gap_detected);
+
+        // Crash recovery when db_max_committed_seq rolled back into the middle of a compressed segment.
+        drop(rebuilt);
+        std::fs::remove_file(cdc_dir.join("meta.json")).unwrap();
+        let rolled = CdcBinlog::open_with_options(
+            "shared_call".into(),
+            cdc_dir.clone(),
+            9, // drops seq 10..=12 (events 136..=180)
+            1024 * 1024,
+            30,
+            rustsql_common::CdcTableFilter::all(),
+        )
+        .unwrap();
+        assert_eq!(rolled.status(true, 86_400, 9).latest_event_id, 135);
+        let rem = rolled.fetch(true, 90, &[], 100).unwrap();
+        assert!(!rem.gap_detected);
+        assert_eq!(rem.events.last().unwrap().event_id, 135);
     }
 }

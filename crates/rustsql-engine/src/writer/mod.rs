@@ -306,14 +306,36 @@ impl WriterHandle {
     }
 
     pub async fn prune_cdc_now(&self, retention_secs: u64, max_events: u64) -> Result<u64> {
+        self.prune_cdc_with_bytes(retention_secs, max_events, 0)
+            .await
+    }
+
+    pub async fn prune_cdc_with_bytes(
+        &self,
+        retention_secs: u64,
+        max_events: u64,
+        max_bytes: u64,
+    ) -> Result<u64> {
         let Some(ref binlog) = self.cdc_binlog else {
             return Ok(0);
         };
         let binlog = Arc::clone(binlog);
         let now_ms = crate::det_vfs::effective_wall_time_ms();
-        tokio::task::spawn_blocking(move || binlog.prune(retention_secs, max_events, now_ms))
+        tokio::task::spawn_blocking(move || {
+            binlog.prune(retention_secs, max_events, max_bytes, now_ms)
+        })
+        .await
+        .map_err(|e| RustSqlError::Internal(format!("CDC prune task join error: {e}")))?
+    }
+
+    pub async fn compress_cdc_now(&self, level: i32) -> Result<usize> {
+        let Some(ref binlog) = self.cdc_binlog else {
+            return Ok(0);
+        };
+        let binlog = Arc::clone(binlog);
+        tokio::task::spawn_blocking(move || binlog.compress_sealed_segments(level, || false))
             .await
-            .map_err(|e| RustSqlError::Internal(format!("CDC prune task join error: {e}")))?
+            .map_err(|e| RustSqlError::Internal(format!("CDC compress task join error: {e}")))?
     }
 
     pub async fn shutdown(&self) {

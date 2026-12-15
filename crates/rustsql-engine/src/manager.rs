@@ -1,4 +1,4 @@
-use crate::cdc::CdcBinlog;
+use crate::cdc::{CdcBinlog, CdcBinlogMetrics};
 use crate::columnar::ColumnarStore;
 use crate::olap::OlapEngine;
 use crate::reader_pool::{ReaderPool, TempDumpFile};
@@ -10,8 +10,8 @@ use crate::sqlite_util::{open_sqlite_conn, with_internal_meta_access};
 use crate::writer::{WriterHandle, read_max_committed_seq};
 use parking_lot::{Mutex, RwLock};
 use rustsql_common::{
-    CdcBatch, CdcStatus, ColumnMeta, Config, DatabaseStats, EngineHint, EngineKind, QueryParams,
-    QueryResult, Result, RustSqlError, ServerStats, SqlValue,
+    CdcBatch, CdcStatus, ColumnMeta, Config, DatabaseStats, EffectiveCdcConfig, EngineHint,
+    EngineKind, QueryParams, QueryResult, Result, RustSqlError, ServerStats, SqlValue,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,8 +27,7 @@ pub struct Database {
     pub readers: Arc<ReaderPool>,
     pub columnar: Arc<ColumnarStore>,
     pub olap: Arc<OlapEngine>,
-    cdc_enabled: bool,
-    cdc_retention_secs: u64,
+    cdc_cfg: EffectiveCdcConfig,
     cdc_binlog: Option<Arc<CdcBinlog>>,
     cdc_notify: Arc<Notify>,
     sqlite_queries: AtomicU64,
@@ -59,10 +58,13 @@ impl Database {
             read_max_committed_seq(&init_conn)
         };
 
-        let cdc_binlog = if cfg.cdc.enabled {
-            Some(Arc::new(CdcBinlog::open(
+        let cdc_cfg = cfg.cdc.for_database(&name);
+        let cdc_binlog = if cdc_cfg.enabled {
+            Some(Arc::new(CdcBinlog::open_for_db(
+                name.clone(),
                 db_dir.join("cdc"),
                 db_max_committed_seq,
+                cdc_cfg.table_filter(),
             )?))
         } else {
             None
@@ -97,23 +99,26 @@ impl Database {
         let olap = Arc::new(OlapEngine::new(olap_cfg)?);
 
         let stop_signal = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
-        let bg_handle = if cfg.columnar.enabled || cfg.cdc.enabled {
+        let bg_handle = if cfg.columnar.enabled || cdc_cfg.enabled {
             let col_bg = Arc::clone(&columnar);
             let col_enabled = cfg.columnar.enabled;
-            let cdc_cfg = cfg.cdc.clone();
+            let cdc_cfg_bg = cdc_cfg.clone();
             let cdc_bg = cdc_binlog.clone();
+            let bg_db_name = name.clone();
             let stop_bg = Arc::clone(&stop_signal);
             let interval = if col_enabled {
                 Duration::from_millis(cfg.columnar.flush_interval_ms.clamp(200, 10_000))
+            } else if cdc_cfg_bg.compress_sealed {
+                Duration::from_secs(cdc_cfg_bg.prune_interval_secs.clamp(1, 5))
             } else {
-                Duration::from_secs(cdc_cfg.prune_interval_secs.clamp(1, 60))
+                Duration::from_secs(cdc_cfg_bg.prune_interval_secs.clamp(1, 60))
             };
             let handle = std::thread::Builder::new()
                 .name(format!("rustsql-bg-{name}"))
                 .spawn(move || {
                     let (lock, cv) = &*stop_bg;
                     let mut last_prune = Instant::now();
-                    let prune_every = Duration::from_secs(cdc_cfg.prune_interval_secs.max(1));
+                    let prune_every = Duration::from_secs(cdc_cfg_bg.prune_interval_secs.max(1));
                     let prune_threshold = prune_every.saturating_sub(Duration::from_millis(5));
                     loop {
                         let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -130,15 +135,35 @@ impl Database {
                         if col_enabled {
                             col_bg.run_maintenance_tick();
                         }
-                        if let Some(ref binlog) = cdc_bg
-                            && last_prune.elapsed() >= prune_threshold
-                        {
-                            last_prune = Instant::now();
-                            let now_ms = crate::det_vfs::effective_wall_time_ms();
-                            if let Err(e) =
-                                binlog.prune(cdc_cfg.retention_secs, cdc_cfg.max_events, now_ms)
-                            {
-                                warn!("background CDC binlog prune failed: {e}");
+                        if let Some(ref binlog) = cdc_bg {
+                            // Compress newly sealed segments FIRST so max_bytes evaluates
+                            // actual compressed footprint rather than transient raw size.
+                            if cdc_cfg_bg.compress_sealed {
+                                let stop_ref = Arc::clone(&stop_bg);
+                                if let Err(e) = binlog.compress_sealed_segments(
+                                    cdc_cfg_bg.compression_level,
+                                    || *stop_ref.0.lock().unwrap_or_else(|p| p.into_inner()),
+                                ) {
+                                    warn!(
+                                        db = %bg_db_name,
+                                        "background CDC binlog compression failed: {e}"
+                                    );
+                                }
+                            }
+                            if last_prune.elapsed() >= prune_threshold {
+                                last_prune = Instant::now();
+                                let now_ms = crate::det_vfs::effective_wall_time_ms();
+                                if let Err(e) = binlog.prune(
+                                    cdc_cfg_bg.retention_secs,
+                                    cdc_cfg_bg.max_events,
+                                    cdc_cfg_bg.max_bytes,
+                                    now_ms,
+                                ) {
+                                    warn!(
+                                        db = %bg_db_name,
+                                        "background CDC binlog prune failed: {e}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -160,8 +185,7 @@ impl Database {
             readers,
             columnar,
             olap,
-            cdc_enabled: cfg.cdc.enabled,
-            cdc_retention_secs: cfg.cdc.retention_secs,
+            cdc_cfg,
             cdc_binlog,
             cdc_notify,
             sqlite_queries: AtomicU64::new(0),
@@ -172,7 +196,7 @@ impl Database {
     }
 
     pub fn cdc_enabled(&self) -> bool {
-        self.cdc_enabled
+        self.cdc_cfg.enabled
     }
 
     pub fn cdc_notify(&self) -> &Arc<Notify> {
@@ -180,8 +204,8 @@ impl Database {
     }
 
     pub async fn cdc_status(&self) -> Result<CdcStatus> {
-        let enabled = self.cdc_enabled;
-        let retention_secs = self.cdc_retention_secs;
+        let enabled = self.cdc_cfg.enabled;
+        let retention_secs = self.cdc_cfg.retention_secs;
         let committed_seq = self
             .readers
             .with_conn(|conn| Ok(read_max_committed_seq(conn)))
@@ -201,6 +225,14 @@ impl Database {
         }
     }
 
+    pub fn cdc_metrics(&self) -> CdcBinlogMetrics {
+        let now_ms = crate::det_vfs::effective_wall_time_ms();
+        self.cdc_binlog
+            .as_ref()
+            .map(|b| b.metrics(now_ms))
+            .unwrap_or_default()
+    }
+
     pub async fn cdc_fetch(
         &self,
         after_event_id: u64,
@@ -209,12 +241,12 @@ impl Database {
     ) -> Result<CdcBatch> {
         let Some(ref binlog) = self.cdc_binlog else {
             return Err(RustSqlError::Protocol(
-                "CDC is disabled on this server (set [cdc] enabled = true in rustsql.toml)"
+                "CDC is disabled for this database (enable [cdc] or [cdc.databases.<db>] in rustsql.toml)"
                     .to_string(),
             ));
         };
         let binlog = Arc::clone(binlog);
-        let enabled = self.cdc_enabled;
+        let enabled = self.cdc_cfg.enabled;
         tokio::task::spawn_blocking(move || binlog.fetch(enabled, after_event_id, &tables, limit))
             .await
             .map_err(|e| RustSqlError::Internal(format!("CDC fetch task join error: {e}")))?
@@ -398,6 +430,7 @@ impl Database {
             }),
             AdminCommand::ShowRustSqlCdc => {
                 let st = self.cdc_status().await?;
+                let metrics = self.cdc_metrics();
                 Ok(QueryResult::Rows {
                     columns: vec![
                         ColumnMeta::new("metric", "TEXT"),
@@ -431,6 +464,49 @@ impl Database {
                         vec![
                             SqlValue::Text("retention_secs".into()),
                             SqlValue::Integer(st.retention_secs as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("max_events".into()),
+                            SqlValue::Integer(self.cdc_cfg.max_events as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("max_bytes".into()),
+                            SqlValue::Integer(self.cdc_cfg.max_bytes as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("compress_sealed".into()),
+                            SqlValue::Text(
+                                if self.cdc_cfg.compress_sealed {
+                                    "true"
+                                } else {
+                                    "false"
+                                }
+                                .into(),
+                            ),
+                        ],
+                        vec![
+                            SqlValue::Text("retained_events".into()),
+                            SqlValue::Integer(metrics.retained_events as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("disk_bytes".into()),
+                            SqlValue::Integer(metrics.disk_bytes as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("raw_bytes".into()),
+                            SqlValue::Integer(metrics.raw_bytes as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("segment_count".into()),
+                            SqlValue::Integer(metrics.segment_count as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("compressed_segments".into()),
+                            SqlValue::Integer(metrics.compressed_segments as i64),
+                        ],
+                        vec![
+                            SqlValue::Text("oldest_event_age_secs".into()),
+                            SqlValue::Integer(metrics.oldest_event_age_secs as i64),
                         ],
                     ],
                     engine: EngineKind::Sqlite,

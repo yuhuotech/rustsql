@@ -1,5 +1,6 @@
 use crate::{Result, RustSqlError};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +166,7 @@ impl Config {
         if cfg.cluster.enabled && cfg.cluster.role == ClusterRole::Voter {
             cfg.columnar.enabled = false;
             cfg.cdc.enabled = false;
+            cfg.cdc.databases.clear();
             cfg.sqlite.read_pool_size = 1;
             cfg.sqlite.mmap_size_mb = cfg.sqlite.mmap_size_mb.min(64);
             cfg.sqlite.cache_size_kb = cfg.sqlite.cache_size_kb.min(8192);
@@ -330,6 +332,33 @@ impl Default for OlapConfig {
     }
 }
 
+pub const DEFAULT_CDC_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub const MIN_CDC_MAX_BYTES: u64 = 1024 * 1024;
+pub const DEFAULT_CDC_COMPRESSION_LEVEL: i32 = 3;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CdcDatabaseConfig {
+    /// Override CDC enablement for this specific database.
+    pub enabled: Option<bool>,
+    /// Override retention window in seconds for this database.
+    pub retention_secs: Option<u64>,
+    /// Override event count cap for this database (`0` disables count-based pruning).
+    pub max_events: Option<u64>,
+    /// Override on-disk byte cap for this database (`0` disables byte-based pruning).
+    pub max_bytes: Option<u64>,
+    /// Override background zstd compression of sealed binlog segments.
+    pub compress_sealed: Option<bool>,
+    /// Override zstd compression level (`1..=19`).
+    pub compression_level: Option<i32>,
+    /// Override background prune sweep interval in seconds.
+    pub prune_interval_secs: Option<u64>,
+    /// Override table allow-list (empty = all tables). Supports `*` wildcards (case-insensitive).
+    pub include_tables: Option<Vec<String>>,
+    /// Override table deny-list (takes precedence over `include_tables`). Supports `*` wildcards.
+    pub exclude_tables: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CdcConfig {
@@ -337,10 +366,24 @@ pub struct CdcConfig {
     pub enabled: bool,
     /// Retention window in seconds for committed CDC events (default: 72 hours).
     pub retention_secs: u64,
-    /// Maximum number of CDC events retained per database before oldest rows are pruned.
+    /// Optional maximum number of CDC events retained per database (`0` disables count-based
+    /// pruning so retention is governed by `retention_secs` + `max_bytes`).
     pub max_events: u64,
+    /// Maximum on-disk bytes for CDC binlog segments per database (default: 10 GiB; `0` = unlimited).
+    /// When exceeded, oldest sealed segments are pruned first regardless of `retention_secs`.
+    pub max_bytes: u64,
+    /// Asynchronously compress sealed binlog segments into seekable zstd frames (default: true).
+    pub compress_sealed: bool,
+    /// Zstd compression level for sealed segments (`1..=19`, default: 3).
+    pub compression_level: i32,
     /// Interval in seconds between background retention prune sweeps.
     pub prune_interval_secs: u64,
+    /// Optional global table allow-list (empty = all tables). Supports `*` wildcards (case-insensitive).
+    pub include_tables: Vec<String>,
+    /// Optional global table deny-list (takes precedence over `include_tables`). Supports `*` wildcards.
+    pub exclude_tables: Vec<String>,
+    /// Per-database overrides keyed by database name (`[cdc.databases.<db>]`).
+    pub databases: BTreeMap<String, CdcDatabaseConfig>,
 }
 
 impl Default for CdcConfig {
@@ -348,31 +391,233 @@ impl Default for CdcConfig {
         Self {
             enabled: false,
             retention_secs: 72 * 3600,
-            max_events: 1_000_000,
+            max_events: 0,
+            max_bytes: DEFAULT_CDC_MAX_BYTES,
+            compress_sealed: true,
+            compression_level: DEFAULT_CDC_COMPRESSION_LEVEL,
             prune_interval_secs: 60,
+            include_tables: Vec::new(),
+            exclude_tables: Vec::new(),
+            databases: BTreeMap::new(),
         }
     }
 }
 
-impl CdcConfig {
-    pub fn validate(&self) -> Result<()> {
+/// Resolved concrete CDC configuration for a single database after applying `[cdc.databases.<db>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveCdcConfig {
+    pub enabled: bool,
+    pub retention_secs: u64,
+    pub max_events: u64,
+    pub max_bytes: u64,
+    pub compress_sealed: bool,
+    pub compression_level: i32,
+    pub prune_interval_secs: u64,
+    pub include_tables: Vec<String>,
+    pub exclude_tables: Vec<String>,
+}
+
+impl EffectiveCdcConfig {
+    pub fn table_filter(&self) -> CdcTableFilter {
+        CdcTableFilter::new(&self.include_tables, &self.exclude_tables)
+    }
+
+    fn validate_for(&self, scope: &str) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
         if self.retention_secs < 60 {
-            return Err(RustSqlError::Config(
-                "cdc.retention_secs must be >= 60 when cdc.enabled = true".to_string(),
-            ));
+            return Err(RustSqlError::Config(format!(
+                "{scope}.retention_secs must be >= 60 when enabled = true"
+            )));
         }
-        if self.max_events < 100 {
-            return Err(RustSqlError::Config(
-                "cdc.max_events must be >= 100 when cdc.enabled = true".to_string(),
-            ));
+        if self.max_events != 0 && self.max_events < 100 {
+            return Err(RustSqlError::Config(format!(
+                "{scope}.max_events must be 0 (unlimited) or >= 100 when enabled = true"
+            )));
+        }
+        if self.max_bytes != 0 && self.max_bytes < MIN_CDC_MAX_BYTES {
+            return Err(RustSqlError::Config(format!(
+                "{scope}.max_bytes must be 0 (unlimited) or >= {MIN_CDC_MAX_BYTES} (1 MiB) when enabled = true"
+            )));
+        }
+        if !(1..=19).contains(&self.compression_level) {
+            return Err(RustSqlError::Config(format!(
+                "{scope}.compression_level must be in 1..=19 when enabled = true"
+            )));
         }
         if self.prune_interval_secs == 0 {
-            return Err(RustSqlError::Config(
-                "cdc.prune_interval_secs must be >= 1 when cdc.enabled = true".to_string(),
-            ));
+            return Err(RustSqlError::Config(format!(
+                "{scope}.prune_interval_secs must be >= 1 when enabled = true"
+            )));
+        }
+        for pat in &self.include_tables {
+            if pat.trim().is_empty() {
+                return Err(RustSqlError::Config(format!(
+                    "{scope}.include_tables entries must not be empty"
+                )));
+            }
+        }
+        for pat in &self.exclude_tables {
+            if pat.trim().is_empty() {
+                return Err(RustSqlError::Config(format!(
+                    "{scope}.exclude_tables entries must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fast ASCII case-insensitive table filter supporting exact names and `*` wildcards.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CdcTableFilter {
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl CdcTableFilter {
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    pub fn new(include_tables: &[String], exclude_tables: &[String]) -> Self {
+        let norm = |list: &[String]| -> Vec<String> {
+            list.iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        Self {
+            include: norm(include_tables),
+            exclude: norm(exclude_tables),
+        }
+    }
+
+    pub fn is_unfiltered(&self) -> bool {
+        self.include.is_empty() && self.exclude.is_empty()
+    }
+
+    /// Returns `true` if `table` should be captured into the CDC binlog.
+    /// `exclude_tables` takes precedence over `include_tables`.
+    pub fn matches(&self, table: &str) -> bool {
+        if self.is_unfiltered() {
+            return true;
+        }
+        let tbl = table.as_bytes();
+        if self
+            .exclude
+            .iter()
+            .any(|pat| wildcard_match_ascii_icase(pat.as_bytes(), tbl))
+        {
+            return false;
+        }
+        if self.include.is_empty() {
+            return true;
+        }
+        self.include
+            .iter()
+            .any(|pat| wildcard_match_ascii_icase(pat.as_bytes(), tbl))
+    }
+}
+
+/// Iterative O(N+M) wildcard matcher supporting `*` (0+ chars) with ASCII case folding.
+fn wildcard_match_ascii_icase(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < pat.len() && pat[pi].eq_ignore_ascii_case(&text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+impl CdcConfig {
+    /// Resolve effective CDC settings for `db_name` (case-insensitive database key lookup).
+    pub fn for_database(&self, db_name: &str) -> EffectiveCdcConfig {
+        let ov = self.databases.get(db_name).or_else(|| {
+            self.databases
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(db_name))
+                .map(|(_, v)| v)
+        });
+        EffectiveCdcConfig {
+            enabled: ov.and_then(|o| o.enabled).unwrap_or(self.enabled),
+            retention_secs: ov
+                .and_then(|o| o.retention_secs)
+                .unwrap_or(self.retention_secs),
+            max_events: ov.and_then(|o| o.max_events).unwrap_or(self.max_events),
+            max_bytes: ov.and_then(|o| o.max_bytes).unwrap_or(self.max_bytes),
+            compress_sealed: ov
+                .and_then(|o| o.compress_sealed)
+                .unwrap_or(self.compress_sealed),
+            compression_level: ov
+                .and_then(|o| o.compression_level)
+                .unwrap_or(self.compression_level),
+            prune_interval_secs: ov
+                .and_then(|o| o.prune_interval_secs)
+                .unwrap_or(self.prune_interval_secs),
+            include_tables: ov
+                .and_then(|o| o.include_tables.clone())
+                .unwrap_or_else(|| self.include_tables.clone()),
+            exclude_tables: ov
+                .and_then(|o| o.exclude_tables.clone())
+                .unwrap_or_else(|| self.exclude_tables.clone()),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let base = EffectiveCdcConfig {
+            enabled: self.enabled,
+            retention_secs: self.retention_secs,
+            max_events: self.max_events,
+            max_bytes: self.max_bytes,
+            compress_sealed: self.compress_sealed,
+            compression_level: self.compression_level,
+            prune_interval_secs: self.prune_interval_secs,
+            include_tables: self.include_tables.clone(),
+            exclude_tables: self.exclude_tables.clone(),
+        };
+        base.validate_for("cdc")?;
+
+        let mut seen_lower = HashSet::new();
+        for db_name in self.databases.keys() {
+            if db_name.is_empty()
+                || db_name.len() > 64
+                || db_name != db_name.trim()
+                || !db_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err(RustSqlError::Config(format!(
+                    "invalid database name '{db_name}' in cdc.databases"
+                )));
+            }
+            let lower = db_name.to_ascii_lowercase();
+            if !seen_lower.insert(lower) {
+                return Err(RustSqlError::Config(format!(
+                    "duplicate database entry '{db_name}' in cdc.databases (names are case-insensitive)"
+                )));
+            }
+            let eff = self.for_database(db_name);
+            eff.validate_for(&format!("cdc.databases.{db_name}"))?;
         }
         Ok(())
     }
@@ -695,5 +940,223 @@ mod tests {
         assert!(!parsed.logging.stdout);
         assert_eq!(parsed.logging.retention_days, 30);
         assert_eq!(parsed.logging.max_sql_len, 2048);
+    }
+
+    #[test]
+    fn cdc_config_defaults_per_db_overrides_validation_and_table_filter() {
+        let def = CdcConfig::default();
+        assert!(!def.enabled);
+        assert_eq!(def.retention_secs, 72 * 3600);
+        assert_eq!(def.max_events, 0);
+        assert_eq!(def.max_bytes, DEFAULT_CDC_MAX_BYTES);
+        assert!(def.compress_sealed);
+        assert_eq!(def.compression_level, DEFAULT_CDC_COMPRESSION_LEVEL);
+        def.validate().unwrap();
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [cdc]
+            enabled = true
+            retention_secs = 259200
+            max_events = 0
+            max_bytes = 10737418240
+            compress_sealed = true
+            compression_level = 3
+            prune_interval_secs = 60
+
+            [cdc.databases.shared_call]
+            max_bytes = 32212254720
+            compression_level = 1
+
+            [cdc.databases.scratch]
+            enabled = false
+
+            [cdc.databases.filtered]
+            include_tables = ["orders*", "users"]
+            exclude_tables = ["orders_tmp_*"]
+            "#,
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+
+        let sc = parsed.cdc.for_database("SHARED_CALL");
+        assert!(sc.enabled);
+        assert_eq!(sc.retention_secs, 259200);
+        assert_eq!(sc.max_events, 0);
+        assert_eq!(sc.max_bytes, 32_212_254_720);
+        assert_eq!(sc.compression_level, 1);
+
+        assert!(!parsed.cdc.for_database("scratch").enabled);
+
+        // Voter node must disable CDC globally AND clear per-database overrides.
+        let mut voter_cfg = parsed.clone();
+        voter_cfg.cluster.enabled = true;
+        voter_cfg.cluster.role = ClusterRole::Voter;
+        let eff_voter = voter_cfg.effective_runtime_config();
+        assert!(!eff_voter.cdc.for_database("shared_call").enabled);
+
+        let flt = parsed.cdc.for_database("filtered").table_filter();
+        assert!(!flt.is_unfiltered());
+        assert!(flt.matches("orders"));
+        assert!(flt.matches("ORDERS_2026"));
+        assert!(flt.matches("Users"));
+        assert!(!flt.matches("orders_tmp_1"));
+        assert!(!flt.matches("audit_log"));
+
+        let all = CdcTableFilter::all();
+        assert!(all.is_unfiltered());
+        assert!(all.matches("anything"));
+
+        // Exclude-only wildcard filter
+        let deny_only = CdcTableFilter::new(&[], &["call_mirror_*".into(), "*_bak".into()]);
+        assert!(!deny_only.matches("call_mirror_tags"));
+        assert!(!deny_only.matches("CALL_MIRROR_CALLS"));
+        assert!(!deny_only.matches("daily_bak"));
+        assert!(deny_only.matches("customer_tags"));
+
+        // Validation error cases
+        let mut bad = parsed.cdc.clone();
+        bad.max_events = 50; // 1..99 rejected; 0 and >=100 allowed
+        assert!(bad.validate().is_err());
+
+        bad.max_events = 0;
+        bad.max_bytes = 1024; // 1..1MiB rejected; 0 and >=1MiB allowed
+        assert!(bad.validate().is_err());
+
+        bad.max_bytes = 0;
+        bad.compression_level = 0;
+        assert!(bad.validate().is_err());
+
+        bad.compression_level = 20;
+        assert!(bad.validate().is_err());
+
+        bad.compression_level = 3;
+        bad.retention_secs = 30;
+        assert!(bad.validate().is_err());
+
+        bad.retention_secs = 3600;
+        bad.prune_interval_secs = 0;
+        assert!(bad.validate().is_err());
+
+        bad.prune_interval_secs = 60;
+        bad.exclude_tables = vec!["  ".into()];
+        assert!(bad.validate().is_err());
+
+        bad.exclude_tables.clear();
+        bad.include_tables = vec!["".into()];
+        assert!(bad.validate().is_err());
+
+        bad.include_tables.clear();
+        bad.databases
+            .insert("bad name!".into(), CdcDatabaseConfig::default());
+        assert!(bad.validate().is_err());
+
+        bad.databases.remove("bad name!");
+        bad.databases
+            .insert("Shared_Call".into(), CdcDatabaseConfig::default());
+        assert!(bad.validate().is_err());
+
+        // Round-trip TOML serialization + wildcard edge cases (multi-star, trailing star)
+        let serialized = toml::to_string(&parsed).unwrap();
+        let reparsed: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(
+            reparsed.cdc.for_database("shared_call"),
+            parsed.cdc.for_database("shared_call")
+        );
+        let multi_star = CdcTableFilter::new(&["a*b*c*".into()], &[]);
+        assert!(multi_star.matches("axxbxxcxx"));
+        assert!(multi_star.matches("abc"));
+        assert!(!multi_star.matches("abx"));
+    }
+
+    #[test]
+    fn config_validation_from_file_and_user_rbac_paths() {
+        let base = Config::default();
+        assert!(base.find_user("root").is_some());
+        assert!(base.find_user("missing").is_none());
+        let root = base.find_user("root").unwrap();
+        assert!(root.can_access_db("any_db"));
+        assert!(root.role.is_admin());
+        assert!(root.role.can_write());
+        assert!(!UserRole::ReadOnly.can_write());
+        assert!(!UserRole::ReadWrite.is_admin());
+        assert_eq!(ReadConsistency::Session.as_str(), "session");
+        assert_eq!(ReadConsistency::Local.as_str(), "local");
+        assert_eq!(ReadConsistency::Linearizable.as_str(), "linearizable");
+
+        // from_file roundtrip and missing file error
+        assert!(Config::from_file("/nonexistent/path/rustsql_missing.toml").is_err());
+        let tmp = std::env::temp_dir().join(format!(
+            "rustsql_cfg_test_{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, toml::to_string(&base).unwrap()).unwrap();
+        let loaded = Config::from_file(&tmp).unwrap();
+        assert_eq!(loaded.server.default_database, "default");
+        std::fs::write(&tmp, "not valid toml = = =").unwrap();
+        assert!(Config::from_file(&tmp).is_err());
+        let _ = std::fs::remove_file(&tmp);
+
+        // Server/SQLite/Columnar/TLS/Users validation errors
+        let mut c = Config::default();
+        c.server.native_listen.clear();
+        c.server.mysql_listen.clear();
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.server.max_connections = 0;
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.server.default_database = "bad db!".into();
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.sqlite.read_pool_size = 0;
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.sqlite.group_commit_max_batch = 0;
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.sqlite.synchronous = "INVALID".into();
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.columnar.flush_max_rows = 0;
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.columnar.flush_interval_ms = 0;
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.columnar.compact_min_segments = 0;
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.columnar.compact_delete_ratio = 0.0;
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.columnar.compression = "brotli".into();
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.tls.enabled = true;
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.users.clear();
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.users[0].username = " bad ".into();
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.users.push(c.users[0].clone());
+        assert!(c.validate().is_err());
     }
 }

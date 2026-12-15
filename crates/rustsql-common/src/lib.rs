@@ -6,9 +6,10 @@ pub mod types;
 pub mod value;
 
 pub use config::{
-    CdcConfig, ClusterConfig, ClusterPeerConfig, ClusterRole, ColumnarConfig, Config,
-    LoggingConfig, OlapConfig, ReadConsistency, ServerConfig, SqliteConfig, TlsConfig, UserConfig,
-    UserRole,
+    CdcConfig, CdcDatabaseConfig, CdcTableFilter, ClusterConfig, ClusterPeerConfig, ClusterRole,
+    ColumnarConfig, Config, DEFAULT_CDC_COMPRESSION_LEVEL, DEFAULT_CDC_MAX_BYTES,
+    EffectiveCdcConfig, LoggingConfig, MIN_CDC_MAX_BYTES, OlapConfig, ReadConsistency,
+    ServerConfig, SqliteConfig, TlsConfig, UserConfig, UserRole,
 };
 pub use error::{
     QUERY_ERROR_LOG_TARGET, Result, RustSqlError, SLOW_QUERY_LOG_TARGET, truncate_sql_for_log,

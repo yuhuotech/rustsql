@@ -11,6 +11,7 @@ async fn native_cdc_full_lifecycle_long_poll_rollback_without_rowid_and_rbac_dat
     cfg.server.data_dir = dir.path().to_path_buf();
     cfg.server.native_listen = "127.0.0.1:0".to_string();
     cfg.server.mysql_listen = String::new();
+    cfg.sqlite.read_pool_size = 2;
     cfg.cdc.enabled = true;
     cfg.cdc.retention_secs = 3600;
     cfg.cdc.max_events = 10_000;
@@ -266,6 +267,7 @@ async fn native_cdc_tx_ordering_multi_ddl_savepoint_ddl_rollback_and_drop_column
     cfg.server.data_dir = dir.path().to_path_buf();
     cfg.server.native_listen = "127.0.0.1:0".to_string();
     cfg.server.mysql_listen = String::new();
+    cfg.sqlite.read_pool_size = 2;
     cfg.cdc.enabled = true;
     cfg.cdc.retention_secs = 3600;
     cfg.cdc.max_events = 10_000;
@@ -517,6 +519,170 @@ async fn native_cdc_tx_ordering_multi_ddl_savepoint_ddl_rollback_and_drop_column
         SqlValue::Integer(i64::MAX)
     );
     assert_eq!(b4.events[2].after.as_ref().unwrap()[4], SqlValue::Null);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_cdc_per_database_overrides_table_filter_and_show_status_metrics() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.server.native_listen = "127.0.0.1:0".to_string();
+    cfg.server.mysql_listen = String::new();
+    cfg.sqlite.read_pool_size = 2;
+    cfg.cdc.enabled = true;
+    cfg.cdc.retention_secs = 259_200;
+    cfg.cdc.max_events = 0;
+    cfg.cdc.max_bytes = 16 * 1024 * 1024;
+    cfg.cdc.compress_sealed = true;
+    cfg.cdc.prune_interval_secs = 60;
+
+    cfg.cdc.databases.insert(
+        "disabled_db".to_string(),
+        rustsql_common::CdcDatabaseConfig {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    );
+    cfg.cdc.databases.insert(
+        "filtered_db".to_string(),
+        rustsql_common::CdcDatabaseConfig {
+            retention_secs: Some(86_400),
+            max_bytes: Some(32 * 1024 * 1024),
+            exclude_tables: Some(vec!["tmp_*".to_string(), "call_mirror_*".to_string()]),
+            ..Default::default()
+        },
+    );
+
+    let server = start_server(cfg).await.unwrap();
+    let addr = server.native_addr.unwrap();
+    let mut admin = Client::connect(&format!("rustsql://root:root@{addr}/default"))
+        .await
+        .unwrap();
+
+    admin
+        .execute("CREATE DATABASE disabled_db", params![])
+        .await
+        .unwrap();
+    admin
+        .execute("CREATE DATABASE filtered_db", params![])
+        .await
+        .unwrap();
+
+    // 1. Per-DB disabled override: CDC status disabled & fetch rejected
+    let mut dis_cli = Client::connect(&format!("rustsql://root:root@{addr}/disabled_db"))
+        .await
+        .unwrap();
+    let dis_st = dis_cli.cdc_status().await.unwrap();
+    assert!(!dis_st.enabled);
+    assert!(dis_cli.cdc_fetch(0, &[], 10, 0).await.is_err());
+
+    // 2. Per-DB filtered override: excluded tables skip both DDL and DML in CDC,
+    //    while SQLite storage and included tables remain 100% intact.
+    let mut flt_cli = Client::connect(&format!("rustsql://root:root@{addr}/filtered_db"))
+        .await
+        .unwrap();
+    let flt_st = flt_cli.cdc_status().await.unwrap();
+    assert!(flt_st.enabled);
+    assert_eq!(flt_st.retention_secs, 86_400);
+
+    // Standalone statements
+    flt_cli
+        .execute(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, amt INT)",
+            params![],
+        )
+        .await
+        .unwrap();
+    flt_cli
+        .execute(
+            "CREATE TABLE call_mirror_tags (id INTEGER PRIMARY KEY, tag TEXT)",
+            params![],
+        )
+        .await
+        .unwrap();
+    flt_cli
+        .execute("INSERT INTO orders VALUES (1, 100)", params![])
+        .await
+        .unwrap();
+    flt_cli
+        .execute("INSERT INTO call_mirror_tags VALUES (1, 'vip')", params![])
+        .await
+        .unwrap();
+
+    // Explicit transaction mixing included and excluded tables
+    {
+        let mut tx = flt_cli.begin_immediate().await.unwrap();
+        tx.execute("CREATE TABLE tmp_stage (id INTEGER PRIMARY KEY)", params![])
+            .await
+            .unwrap();
+        tx.execute("INSERT INTO tmp_stage VALUES (99)", params![])
+            .await
+            .unwrap();
+        tx.execute("UPDATE orders SET amt = 200 WHERE id = 1", params![])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Excluded tables still stored normally in SQLite
+    let cnt_rows = match flt_cli
+        .query("SELECT count(*) FROM call_mirror_tags", params![])
+        .await
+        .unwrap()
+    {
+        rustsql_common::QueryResult::Rows { rows, .. } => rows,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    assert_eq!(cnt_rows[0][0], SqlValue::Integer(1));
+
+    // CDC stream only contains `orders` (CREATE TABLE + INSERT + UPDATE = 3 events)
+    let batch = flt_cli.cdc_fetch(0, &[], 100, 0).await.unwrap();
+    assert_eq!(batch.events.len(), 3);
+    assert!(batch.events.iter().all(|e| e.table == "orders"));
+    assert_eq!(batch.events[0].op, CdcOp::Ddl);
+    assert_eq!(batch.events[1].op, CdcOp::Insert);
+    assert_eq!(batch.events[2].op, CdcOp::Update);
+
+    // 3. SHOW RUSTSQL CDC exposes extended operational telemetry
+    let status_rows = match flt_cli.query("SHOW RUSTSQL CDC", params![]).await.unwrap() {
+        rustsql_common::QueryResult::Rows { rows, .. } => rows,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    let metrics: std::collections::HashMap<String, SqlValue> = status_rows
+        .into_iter()
+        .map(|r| {
+            let k = match &r[0] {
+                SqlValue::Text(s) => s.clone(),
+                _ => panic!("expected text metric key"),
+            };
+            (k, r[1].clone())
+        })
+        .collect();
+    assert_eq!(metrics.get("enabled"), Some(&SqlValue::Text("true".into())));
+    assert_eq!(
+        metrics.get("retention_secs"),
+        Some(&SqlValue::Integer(86_400))
+    );
+    assert_eq!(metrics.get("max_events"), Some(&SqlValue::Integer(0)));
+    assert_eq!(
+        metrics.get("max_bytes"),
+        Some(&SqlValue::Integer(32 * 1024 * 1024))
+    );
+    assert_eq!(
+        metrics.get("compress_sealed"),
+        Some(&SqlValue::Text("true".into()))
+    );
+    assert_eq!(metrics.get("retained_events"), Some(&SqlValue::Integer(3)));
+    assert!(matches!(metrics.get("disk_bytes"), Some(&SqlValue::Integer(n)) if n > 0));
+    assert!(matches!(metrics.get("raw_bytes"), Some(&SqlValue::Integer(n)) if n > 0));
+    assert_eq!(metrics.get("segment_count"), Some(&SqlValue::Integer(1)));
+    assert_eq!(
+        metrics.get("compressed_segments"),
+        Some(&SqlValue::Integer(0))
+    );
+    assert!(metrics.contains_key("oldest_event_age_secs"));
 
     server.shutdown().await;
 }

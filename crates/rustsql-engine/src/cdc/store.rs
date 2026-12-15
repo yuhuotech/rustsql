@@ -4,13 +4,14 @@ use super::{
 };
 use parking_lot::{Mutex, RwLock};
 use rand::Rng;
-use rustsql_common::{CdcBatch, CdcEvent, CdcStatus, Result, RustSqlError};
+use rustsql_common::{CdcBatch, CdcEvent, CdcStatus, CdcTableFilter, Result, RustSqlError};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tracing::warn;
 
 const SPARSE_INDEX_STRIDE: u64 = 2_048;
 const META_SYNC_COMMITS: u64 = 256;
@@ -29,8 +30,14 @@ struct SegmentMeta {
     event_count: u64,
     valid_bytes: u64,
     sealed: bool,
+    #[serde(default)]
+    compressed: bool,
+    #[serde(default)]
+    disk_bytes: u64,
     tables: Vec<String>,
     /// Sparse `(event_id, file_byte_offset)` entries sampled every `SPARSE_INDEX_STRIDE` events.
+    /// For uncompressed `.rlog`, `file_byte_offset` points to a frame header; for compressed
+    /// `.rlog.zst`, it points to the start byte of an independent zstd frame.
     sparse_index: Vec<(u64, u64)>,
 }
 
@@ -46,8 +53,18 @@ impl SegmentMeta {
             event_count: 0,
             valid_bytes: SEGMENT_MAGIC.len() as u64,
             sealed: false,
+            compressed: false,
+            disk_bytes: SEGMENT_MAGIC.len() as u64,
             tables: Vec::new(),
             sparse_index: Vec::new(),
+        }
+    }
+
+    fn effective_disk_bytes(&self) -> u64 {
+        if self.disk_bytes > 0 {
+            self.disk_bytes
+        } else {
+            self.valid_bytes
         }
     }
 
@@ -65,7 +82,11 @@ impl SegmentMeta {
     }
 
     fn seek_offset_for(&self, target_event_id: u64) -> u64 {
-        let mut off = SEGMENT_MAGIC.len() as u64;
+        let mut off = if self.compressed {
+            0
+        } else {
+            SEGMENT_MAGIC.len() as u64
+        };
         for &(ev_id, byte_off) in &self.sparse_index {
             if ev_id <= target_event_id {
                 off = byte_off;
@@ -75,6 +96,17 @@ impl SegmentMeta {
         }
         off
     }
+}
+
+/// Live in-memory operational telemetry for a database's CDC binlog (O(segments), zero disk I/O).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CdcBinlogMetrics {
+    pub retained_events: u64,
+    pub disk_bytes: u64,
+    pub raw_bytes: u64,
+    pub segment_count: usize,
+    pub compressed_segments: usize,
+    pub oldest_event_age_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,23 +155,48 @@ pub struct PreparedTxAppend {
 /// Key properties:
 /// - **Zero `main.db` write amplification**: no SQLite B-Tree / secondary index maintenance.
 /// - **Bounded RAM**: streams from `TxCdcStage` in 64 KiB chunks.
-/// - **O(1) pruning & instant disk reclamation**: unlinks sealed segment files via `fs::remove_file`.
+/// - **Seekable Zstd compression**: sealed segments compress asynchronously into independent
+///   block-aligned zstd frames (`.rlog.zst`) while preserving O(1) `sparse_index` seeking.
+/// - **O(1) pruning & instant disk reclamation**: unlinks sealed segment files by `retention_secs`,
+///   `max_bytes`, and optional `max_events`.
 /// - **2PC crash safety**: CRC32-protected frames + `committed_seq <= db_max_committed_seq` recovery.
 pub struct CdcBinlog {
+    db_name: String,
     dir: PathBuf,
     max_segment_bytes: u64,
     max_segment_events: u64,
+    table_filter: CdcTableFilter,
     state: RwLock<BinlogState>,
     writer: Mutex<ActiveWriter>,
+    compress_lock: Mutex<()>,
 }
 
 impl CdcBinlog {
     pub fn open(cdc_dir: PathBuf, db_max_committed_seq: u64) -> Result<Self> {
-        Self::open_with_limits(
+        let db_name = infer_db_name(&cdc_dir);
+        Self::open_with_options(
+            db_name,
             cdc_dir,
             db_max_committed_seq,
             DEFAULT_MAX_SEGMENT_BYTES,
             DEFAULT_MAX_SEGMENT_EVENTS,
+            CdcTableFilter::all(),
+        )
+    }
+
+    pub fn open_for_db(
+        db_name: String,
+        cdc_dir: PathBuf,
+        db_max_committed_seq: u64,
+        table_filter: CdcTableFilter,
+    ) -> Result<Self> {
+        Self::open_with_options(
+            db_name,
+            cdc_dir,
+            db_max_committed_seq,
+            DEFAULT_MAX_SEGMENT_BYTES,
+            DEFAULT_MAX_SEGMENT_EVENTS,
+            table_filter,
         )
     }
 
@@ -149,11 +206,31 @@ impl CdcBinlog {
         max_segment_bytes: u64,
         max_segment_events: u64,
     ) -> Result<Self> {
+        let db_name = infer_db_name(&cdc_dir);
+        Self::open_with_options(
+            db_name,
+            cdc_dir,
+            db_max_committed_seq,
+            max_segment_bytes,
+            max_segment_events,
+            CdcTableFilter::all(),
+        )
+    }
+
+    pub fn open_with_options(
+        db_name: String,
+        cdc_dir: PathBuf,
+        db_max_committed_seq: u64,
+        max_segment_bytes: u64,
+        max_segment_events: u64,
+        table_filter: CdcTableFilter,
+    ) -> Result<Self> {
         fs::create_dir_all(&cdc_dir)?;
         // Clean up any temp files from a prior crash
         let _ = fs::remove_file(cdc_dir.join(".tx_stage.tmp"));
         let _ = fs::remove_file(cdc_dir.join(".tx_stage.splice.tmp"));
         let _ = fs::remove_file(cdc_dir.join("meta.json.tmp"));
+        cleanup_temp_zst_files(&cdc_dir);
 
         let meta_path = cdc_dir.join("meta.json");
         let loaded_meta: Option<BinlogMetaFile> = fs::read_to_string(&meta_path)
@@ -172,34 +249,81 @@ impl CdcBinlog {
             .map(|m| m.segments.iter().map(|s| (s.seg_id, s.clone())).collect())
             .unwrap_or_default();
 
-        let disk_seg_ids = list_segment_ids(&cdc_dir)?;
+        let disk_segs = list_segment_files(&cdc_dir)?;
         let mut segments: Vec<SegmentMeta> = Vec::new();
         let mut truncate_after = false;
 
-        for seg_id in disk_seg_ids {
-            let path = segment_path(&cdc_dir, seg_id);
+        for (seg_id, has_rlog, has_zst) in disk_segs {
+            let rlog_path = segment_path(&cdc_dir, seg_id);
+            let zst_path = compressed_segment_path(&cdc_dir, seg_id);
             if truncate_after {
-                let _ = fs::remove_file(&path);
+                if has_rlog {
+                    let _ = fs::remove_file(&rlog_path);
+                }
+                if has_zst {
+                    let _ = fs::remove_file(&zst_path);
+                }
                 continue;
             }
-            let file_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+            // Handle segments that already have a compressed `.rlog.zst` file on disk.
+            if has_zst {
+                let zst_len = fs::metadata(&zst_path).map(|m| m.len()).unwrap_or(0);
+                if let Some(tm) = trusted_map.get(&seg_id)
+                    && tm.sealed
+                    && tm.compressed
+                    && tm.effective_disk_bytes() == zst_len
+                    && tm.last_committed_seq <= db_max_committed_seq
+                {
+                    if has_rlog {
+                        // Crash occurred right after persisting meta.json before unlinking old .rlog
+                        let _ = fs::remove_file(&rlog_path);
+                    }
+                    let mut m = tm.clone();
+                    m.disk_bytes = zst_len;
+                    segments.push(m);
+                    continue;
+                }
+                if has_rlog {
+                    // Crash occurred before meta.json flipped to compressed; recover cleanly from .rlog.
+                    let _ = fs::remove_file(&zst_path);
+                } else {
+                    let (seg_meta, hit_uncommitted) =
+                        recover_compressed_segment(&zst_path, seg_id, db_max_committed_seq)?;
+                    if hit_uncommitted {
+                        truncate_after = true;
+                    }
+                    if seg_meta.event_count > 0 {
+                        segments.push(seg_meta);
+                    } else {
+                        let _ = fs::remove_file(&zst_path);
+                    }
+                    continue;
+                }
+            }
+
+            // Uncompressed `.rlog` segment path.
+            let file_len = fs::metadata(&rlog_path).map(|m| m.len()).unwrap_or(0);
             if let Some(tm) = trusted_map.get(&seg_id)
                 && tm.sealed
+                && !tm.compressed
                 && tm.valid_bytes == file_len
                 && tm.last_committed_seq <= db_max_committed_seq
             {
-                segments.push(tm.clone());
+                let mut m = tm.clone();
+                m.disk_bytes = file_len;
+                segments.push(m);
                 continue;
             }
             let (seg_meta, hit_uncommitted) =
-                recover_segment(&path, seg_id, db_max_committed_seq)?;
+                recover_segment(&rlog_path, seg_id, db_max_committed_seq)?;
             if hit_uncommitted {
                 truncate_after = true;
             }
             if seg_meta.event_count > 0 || segments.is_empty() {
                 segments.push(seg_meta);
             } else {
-                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(&rlog_path);
             }
         }
 
@@ -207,6 +331,7 @@ impl CdcBinlog {
         segments.retain(|s| {
             if s.sealed && s.last_event_id > 0 && s.last_event_id <= pruned_through_id {
                 let _ = fs::remove_file(segment_path(&cdc_dir, s.seg_id));
+                let _ = fs::remove_file(compressed_segment_path(&cdc_dir, s.seg_id));
                 false
             } else {
                 true
@@ -218,8 +343,8 @@ impl CdcBinlog {
             .map_or(1, |m| m.next_seg_id)
             .max(segments.last().map_or(1, |s| s.seg_id + 1));
 
-        // Ensure there is always an open active (unsealed) segment at the tail
-        if segments.last().is_none_or(|s| s.sealed) {
+        // Ensure there is always an open active (unsealed, uncompressed) segment at the tail
+        if segments.last().is_none_or(|s| s.sealed || s.compressed) {
             let seg_id = next_seg_id;
             next_seg_id += 1;
             create_empty_segment(&cdc_dir, seg_id)?;
@@ -239,9 +364,11 @@ impl CdcBinlog {
 
         let active_writer = open_active_writer(&cdc_dir, active_meta.seg_id, active_meta.valid_bytes)?;
         let binlog = Self {
+            db_name,
             dir: cdc_dir,
             max_segment_bytes: max_segment_bytes.max(1024),
             max_segment_events: max_segment_events.max(1),
+            table_filter,
             state: RwLock::new(BinlogState {
                 db_uuid,
                 pruned_through_id,
@@ -250,6 +377,7 @@ impl CdcBinlog {
                 segments,
             }),
             writer: Mutex::new(active_writer),
+            compress_lock: Mutex::new(()),
         };
         binlog.persist_meta_snapshot()?;
         Ok(binlog)
@@ -257,6 +385,14 @@ impl CdcBinlog {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn table_filter(&self) -> &CdcTableFilter {
+        &self.table_filter
+    }
+
+    pub fn matches_table(&self, table: &str) -> bool {
+        self.table_filter.matches(table)
     }
 
     /// Phase 1 of 2PC commit: stream staged events sequentially into the active binlog segment
@@ -352,6 +488,7 @@ impl CdcBinlog {
             cur_seg.last_committed_seq = committed_seq;
             cur_seg.event_count += 1;
             cur_seg.valid_bytes = w.file_pos;
+            cur_seg.disk_bytes = w.file_pos;
 
             if let Ok(tbl) = staged_payload_table(payload) {
                 if tbl != last_tbl_raw {
@@ -432,10 +569,128 @@ impl CdcBinlog {
         w.in_flight_start_seg_id = None;
     }
 
-    /// O(1) whole-segment pruning by retention window (`retention_secs`) and event count cap
-    /// (`max_events`). Never touches SQLite `main.db` and immediately reclaims disk space via
-    /// `fs::remove_file`.
-    pub fn prune(&self, retention_secs: u64, max_events: u64, now_ms: i64) -> Result<u64> {
+    /// Asynchronously compress sealed, uncompressed `.rlog` segments into seekable multi-frame
+    /// `.rlog.zst` files (each independent zstd frame aligns to `SPARSE_INDEX_STRIDE` events so
+    /// `fetch()` keeps O(1) sparse-index seeking). Never holds `writer` or `state` locks during
+    /// compression I/O.
+    pub fn compress_sealed_segments(
+        &self,
+        level: i32,
+        should_stop: impl Fn() -> bool,
+    ) -> Result<usize> {
+        self.compress_sealed_segments_with_block_events(level, SPARSE_INDEX_STRIDE, should_stop)
+    }
+
+    pub(crate) fn compress_sealed_segments_with_block_events(
+        &self,
+        level: i32,
+        block_events: u64,
+        should_stop: impl Fn() -> bool,
+    ) -> Result<usize> {
+        let _guard = self.compress_lock.lock();
+        let in_flight_floor = self.writer.lock().in_flight_start_seg_id;
+        let candidates: Vec<(u64, u64)> = {
+            let st = self.state.read();
+            st.segments
+                .iter()
+                .filter(|s| {
+                    s.sealed
+                        && !s.compressed
+                        && s.event_count > 0
+                        && in_flight_floor.is_none_or(|f| s.seg_id < f)
+                })
+                .map(|s| (s.seg_id, s.valid_bytes))
+                .collect()
+        };
+
+        let block_events = block_events.max(1);
+        let mut compressed_count = 0usize;
+
+        for (seg_id, valid_bytes) in candidates {
+            if should_stop() {
+                break;
+            }
+            // Re-verify segment is still present and uncompressed before doing disk I/O.
+            {
+                let st = self.state.read();
+                let still_eligible = st
+                    .segments
+                    .iter()
+                    .any(|s| s.seg_id == seg_id && s.sealed && !s.compressed);
+                if !still_eligible {
+                    continue;
+                }
+            }
+
+            let rlog_path = segment_path(&self.dir, seg_id);
+            let zst_path = compressed_segment_path(&self.dir, seg_id);
+            let tmp_path = temp_compressed_segment_path(&self.dir, seg_id);
+
+            let (zst_bytes, new_sparse_index) = match compress_segment_to_zst(
+                &rlog_path,
+                &tmp_path,
+                valid_bytes,
+                level,
+                block_events,
+            ) {
+                Ok(Some(res)) => res,
+                Ok(None) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    continue;
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    if !rlog_path.exists() {
+                        // Concurrently pruned while compressing; not an error.
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+
+            if let Err(e) = fs::rename(&tmp_path, &zst_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
+
+            let swapped = {
+                let mut st = self.state.write();
+                if let Some(seg) = st.segments.iter_mut().find(|s| s.seg_id == seg_id)
+                    && seg.sealed
+                    && !seg.compressed
+                {
+                    seg.compressed = true;
+                    seg.disk_bytes = zst_bytes;
+                    seg.sparse_index = new_sparse_index;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if swapped {
+                self.persist_meta_snapshot()?;
+                let _ = fs::remove_file(&rlog_path);
+                compressed_count += 1;
+            } else {
+                // Segment was concurrently pruned before swap; discard orphaned .rlog.zst.
+                let _ = fs::remove_file(&zst_path);
+            }
+        }
+
+        Ok(compressed_count)
+    }
+
+    /// O(1) whole-segment pruning by retention window (`retention_secs`), optional event count cap
+    /// (`max_events`, `0` = disabled), and disk footprint cap (`max_bytes`, `0` = disabled).
+    /// Never touches SQLite `main.db` and immediately reclaims disk space via `fs::remove_file`.
+    pub fn prune(
+        &self,
+        retention_secs: u64,
+        max_events: u64,
+        max_bytes: u64,
+        now_ms: i64,
+    ) -> Result<u64> {
         let mut w = self.writer.lock();
         let (old_pruned, latest_event_id, seg_snapshot) = {
             let st = self.state.read();
@@ -446,7 +701,7 @@ impl CdcBinlog {
         }
 
         // 1. Time-based cutoff: skip whole segments within retention, whole-expire older ones,
-        //    and scan at most ONE straddling boundary segment.
+        //    and scan at most ONE straddling boundary segment (compressed or uncompressed).
         let cutoff_ts = now_ms.saturating_sub((retention_secs as i64).saturating_mul(1000));
         let mut time_cutoff = 0u64;
         for seg in &seg_snapshot {
@@ -456,10 +711,14 @@ impl CdcBinlog {
             if seg.max_ts_ms < cutoff_ts {
                 time_cutoff = time_cutoff.max(seg.last_event_id);
             } else if seg.min_ts_ms < cutoff_ts {
-                let path = segment_path(&self.dir, seg.seg_id);
-                if let Ok(boundary_id) =
+                let res = if seg.compressed {
+                    let path = compressed_segment_path(&self.dir, seg.seg_id);
+                    find_time_cutoff_in_compressed_segment(&path, cutoff_ts)
+                } else {
+                    let path = segment_path(&self.dir, seg.seg_id);
                     find_time_cutoff_in_segment(&path, seg.valid_bytes, cutoff_ts)
-                {
+                };
+                if let Ok(boundary_id) = res {
                     time_cutoff = time_cutoff.max(boundary_id);
                 }
                 break;
@@ -468,7 +727,7 @@ impl CdcBinlog {
             }
         }
 
-        // 2. Count-based cutoff: exact O(1) integer subtraction (event_ids are strictly contiguous).
+        // 2. Count-based cutoff: exact O(1) integer subtraction (disabled when max_events == 0).
         let live_count = latest_event_id.saturating_sub(old_pruned);
         let count_cutoff = if max_events > 0 && live_count > max_events {
             latest_event_id.saturating_sub(max_events)
@@ -476,17 +735,42 @@ impl CdcBinlog {
             0
         };
 
-        let target_cutoff = time_cutoff.max(count_cutoff);
+        // 3. Disk-byte cutoff: evict oldest sealed segments until total disk_bytes <= max_bytes.
+        let in_flight_floor = w.in_flight_start_seg_id;
+        let active_seg_id_snap = seg_snapshot.last().map(|s| s.seg_id).unwrap_or(0);
+        let mut remaining_bytes: u64 = seg_snapshot
+            .iter()
+            .map(SegmentMeta::effective_disk_bytes)
+            .sum();
+        let mut byte_cutoff = 0u64;
+        if max_bytes > 0 && remaining_bytes > max_bytes {
+            for seg in &seg_snapshot {
+                if remaining_bytes <= max_bytes {
+                    break;
+                }
+                let protected = in_flight_floor.is_some_and(|floor| seg.seg_id >= floor);
+                if protected || seg.seg_id == active_seg_id_snap {
+                    break;
+                }
+                if seg.last_event_id > old_pruned {
+                    byte_cutoff = byte_cutoff.max(seg.last_event_id);
+                }
+                remaining_bytes = remaining_bytes.saturating_sub(seg.effective_disk_bytes());
+            }
+        }
+
+        let target_cutoff = time_cutoff.max(count_cutoff).max(byte_cutoff);
         if target_cutoff <= old_pruned {
             return Ok(0);
         }
         let new_pruned = target_cutoff.min(latest_event_id);
         let newly_pruned = new_pruned.saturating_sub(old_pruned);
+        let early_cap_triggered = target_cutoff > time_cutoff;
 
-        // 3. Advance pruned_through_id and unlink every fully-pruned segment file.
-        let in_flight_floor = w.in_flight_start_seg_id;
+        // 4. Advance pruned_through_id and unlink every fully-pruned segment file.
         let mut to_unlink: Vec<PathBuf> = Vec::new();
         let mut rotate_active_empty = false;
+        let (post_disk_bytes, post_oldest_age_secs);
 
         {
             let mut st = self.state.write();
@@ -501,7 +785,7 @@ impl CdcBinlog {
                     && seg.last_event_id > 0
                     && seg.last_event_id <= cur_pruned
                 {
-                    to_unlink.push(segment_path(&self.dir, seg.seg_id));
+                    to_unlink.push(segment_file_path(&self.dir, seg.seg_id, seg.compressed));
                     false
                 } else {
                     true
@@ -519,7 +803,7 @@ impl CdcBinlog {
             }
 
             if rotate_active_empty {
-                let old_active_id = st.segments.pop().unwrap().seg_id;
+                let old_active = st.segments.pop().unwrap();
                 let fresh_seg_id = st.next_seg_id;
                 st.next_seg_id += 1;
                 create_empty_segment(&self.dir, fresh_seg_id)?;
@@ -529,15 +813,56 @@ impl CdcBinlog {
                 w.writer = new_w.writer;
                 w.file_pos = new_w.file_pos;
                 st.segments.push(SegmentMeta::new_empty(fresh_seg_id));
-                to_unlink.push(segment_path(&self.dir, old_active_id));
+                to_unlink.push(segment_file_path(
+                    &self.dir,
+                    old_active.seg_id,
+                    old_active.compressed,
+                ));
             }
+
+            post_disk_bytes = st
+                .segments
+                .iter()
+                .map(SegmentMeta::effective_disk_bytes)
+                .sum::<u64>();
+            let oldest_min_ts = st
+                .segments
+                .iter()
+                .filter(|s| s.event_count > 0 && s.min_ts_ms > 0)
+                .map(|s| s.min_ts_ms)
+                .min();
+            post_oldest_age_secs = oldest_min_ts
+                .map(|ts| now_ms.saturating_sub(ts).max(0) as u64 / 1000)
+                .unwrap_or(0);
         }
 
+        let unlinked_segments = to_unlink.len();
         for path in to_unlink {
             let _ = fs::remove_file(path);
         }
         drop(w);
         self.persist_meta_snapshot()?;
+
+        if early_cap_triggered {
+            let reason = if byte_cutoff >= count_cutoff {
+                "max_bytes"
+            } else {
+                "max_events"
+            };
+            warn!(
+                db = %self.db_name,
+                reason,
+                pruned_events = newly_pruned,
+                unlinked_segments,
+                retained_disk_bytes = post_disk_bytes,
+                max_bytes,
+                max_events,
+                configured_retention_secs = retention_secs,
+                effective_window_secs = post_oldest_age_secs,
+                "CDC binlog hit capacity cap before retention_secs expired; effective maintenance window narrowed"
+            );
+        }
+
         Ok(newly_pruned)
     }
 
@@ -560,8 +885,35 @@ impl CdcBinlog {
         }
     }
 
+    /// In-memory operational telemetry (disk usage, compression count, effective window age).
+    pub fn metrics(&self, now_ms: i64) -> CdcBinlogMetrics {
+        let st = self.state.read();
+        let retained_events = st.latest_event_id.saturating_sub(st.pruned_through_id);
+        let disk_bytes: u64 = st.segments.iter().map(SegmentMeta::effective_disk_bytes).sum();
+        let raw_bytes: u64 = st.segments.iter().map(|s| s.valid_bytes).sum();
+        let compressed_segments = st.segments.iter().filter(|s| s.compressed).count();
+        let oldest_min_ts = st
+            .segments
+            .iter()
+            .filter(|s| s.event_count > 0 && s.min_ts_ms > 0)
+            .map(|s| s.min_ts_ms)
+            .min();
+        let oldest_event_age_secs = oldest_min_ts
+            .map(|ts| now_ms.saturating_sub(ts).max(0) as u64 / 1000)
+            .unwrap_or(0);
+        CdcBinlogMetrics {
+            retained_events,
+            disk_bytes,
+            raw_bytes,
+            segment_count: st.segments.len(),
+            compressed_segments,
+            oldest_event_age_secs,
+        }
+    }
+
     /// Stream committed CDC events strictly after `after_event_id` with O(1) table-set segment
-    /// skipping and sparse-index seeking. Never holds locks during disk I/O and never touches SQLite.
+    /// skipping and sparse-index seeking across both `.rlog` and seekable `.rlog.zst` segments.
+    /// Never holds locks during disk I/O and never touches SQLite.
     pub fn fetch(
         &self,
         enabled: bool,
@@ -628,66 +980,116 @@ impl CdcBinlog {
         let mut hdr = [0u8; FRAME_HDR_LEN];
         let mut body = Vec::with_capacity(1024);
 
-        'segs: for seg in candidates {
-            let path = segment_path(&self.dir, seg.seg_id);
-            let file = match File::open(&path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // Concurrent prune unlinked this segment right before open: check gap cleanly.
-                    let st = self.state.read();
-                    if st.pruned_through_id > 0 && after_event_id < st.pruned_through_id {
-                        return Ok(CdcBatch {
-                            db_uuid: st.db_uuid.clone(),
-                            latest_event_id: st.latest_event_id,
-                            pruned_through_id: st.pruned_through_id,
-                            gap_detected: true,
-                            has_more: false,
-                            events: Vec::new(),
-                        });
+        'segs: for mut seg in candidates {
+            let mut open_attempts = 0u8;
+            let file = loop {
+                let path = segment_file_path(&self.dir, seg.seg_id, seg.compressed);
+                match File::open(&path) {
+                    Ok(f) => break Some(f),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let st = self.state.read();
+                        if st.pruned_through_id > 0 && after_event_id < st.pruned_through_id {
+                            return Ok(CdcBatch {
+                                db_uuid: st.db_uuid.clone(),
+                                latest_event_id: st.latest_event_id,
+                                pruned_through_id: st.pruned_through_id,
+                                gap_detected: true,
+                                has_more: false,
+                                events: Vec::new(),
+                            });
+                        }
+                        // Background compression may have swapped `.rlog` -> `.rlog.zst` right
+                        // before File::open; refresh segment metadata and retry once.
+                        if open_attempts == 0
+                            && let Some(fresh) = st.segments.iter().find(|s| s.seg_id == seg.seg_id)
+                            && fresh.compressed != seg.compressed
+                        {
+                            seg = fresh.clone();
+                            open_attempts += 1;
+                            continue;
+                        }
+                        break None;
                     }
-                    continue;
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) => return Err(e.into()),
+            };
+            let Some(file) = file else {
+                continue;
             };
 
             let start_off = seg.seek_offset_for(after_event_id.saturating_add(1));
-            let mut reader = BufReader::with_capacity(64 * 1024, file);
-            reader.seek(SeekFrom::Start(start_off))?;
-            let mut pos = start_off;
+            let mut buf_reader = BufReader::with_capacity(64 * 1024, file);
+            buf_reader.seek(SeekFrom::Start(start_off))?;
 
-            while pos + (FRAME_HDR_LEN as u64) <= seg.valid_bytes {
-                reader.read_exact(&mut hdr)?;
-                let body_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
-                let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-                let next_pos = pos + FRAME_HDR_LEN as u64 + body_len as u64;
-                if next_pos > seg.valid_bytes || body_len < COMMIT_PREFIX_LEN + 19 {
-                    break;
-                }
-                body.resize(body_len, 0);
-                reader.read_exact(&mut body)?;
-                pos = next_pos;
+            if seg.compressed {
+                let mut decoder = zstd::stream::read::Decoder::with_buffer(buf_reader)?;
+                while read_frame_hdr_or_eof(&mut decoder, &mut hdr)? {
+                    let body_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                    let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    if body_len < COMMIT_PREFIX_LEN + 19 {
+                        break;
+                    }
+                    body.resize(body_len, 0);
+                    decoder.read_exact(&mut body)?;
 
-                let ev_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                if ev_id <= after_event_id {
-                    continue;
-                }
-                if !filter_set.is_empty() {
-                    let tbl = staged_payload_table(&body[COMMIT_PREFIX_LEN..])?;
-                    if !filter_set.contains(&tbl.to_ascii_lowercase()) {
+                    let ev_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                    if ev_id <= after_event_id {
                         continue;
                     }
+                    if !filter_set.is_empty() {
+                        let tbl = staged_payload_table(&body[COMMIT_PREFIX_LEN..])?;
+                        if !filter_set.contains(&tbl.to_ascii_lowercase()) {
+                            continue;
+                        }
+                    }
+                    if crc32_ieee(&body) != expected_crc {
+                        return Err(RustSqlError::Internal(format!(
+                            "CDC binlog CRC32 mismatch at compressed segment {} event_id {}",
+                            seg.seg_id, ev_id
+                        )));
+                    }
+                    if events.len() >= eff_limit {
+                        has_more = true;
+                        break 'segs;
+                    }
+                    events.push(decode_committed_frame(&body)?);
                 }
-                if crc32_ieee(&body) != expected_crc {
-                    return Err(RustSqlError::Internal(format!(
-                        "CDC binlog CRC32 mismatch at segment {} event_id {}",
-                        seg.seg_id, ev_id
-                    )));
+            } else {
+                let mut pos = start_off;
+                while pos + (FRAME_HDR_LEN as u64) <= seg.valid_bytes {
+                    buf_reader.read_exact(&mut hdr)?;
+                    let body_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                    let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let next_pos = pos + FRAME_HDR_LEN as u64 + body_len as u64;
+                    if next_pos > seg.valid_bytes || body_len < COMMIT_PREFIX_LEN + 19 {
+                        break;
+                    }
+                    body.resize(body_len, 0);
+                    buf_reader.read_exact(&mut body)?;
+                    pos = next_pos;
+
+                    let ev_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                    if ev_id <= after_event_id {
+                        continue;
+                    }
+                    if !filter_set.is_empty() {
+                        let tbl = staged_payload_table(&body[COMMIT_PREFIX_LEN..])?;
+                        if !filter_set.contains(&tbl.to_ascii_lowercase()) {
+                            continue;
+                        }
+                    }
+                    if crc32_ieee(&body) != expected_crc {
+                        return Err(RustSqlError::Internal(format!(
+                            "CDC binlog CRC32 mismatch at segment {} event_id {}",
+                            seg.seg_id, ev_id
+                        )));
+                    }
+                    if events.len() >= eff_limit {
+                        has_more = true;
+                        break 'segs;
+                    }
+                    events.push(decode_committed_frame(&body)?);
                 }
-                if events.len() >= eff_limit {
-                    has_more = true;
-                    break 'segs;
-                }
-                events.push(decode_committed_frame(&body)?);
             }
         }
 
@@ -763,6 +1165,16 @@ impl CdcBinlog {
     }
 }
 
+fn infer_db_name(cdc_dir: &Path) -> String {
+    cdc_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
 fn generate_db_uuid() -> String {
     format!(
         "rs-{:016x}{:016x}",
@@ -775,8 +1187,40 @@ fn segment_path(dir: &Path, seg_id: u64) -> PathBuf {
     dir.join(format!("seg_{seg_id:016}.rlog"))
 }
 
-fn list_segment_ids(dir: &Path) -> Result<Vec<u64>> {
-    let mut ids = Vec::new();
+fn compressed_segment_path(dir: &Path, seg_id: u64) -> PathBuf {
+    dir.join(format!("seg_{seg_id:016}.rlog.zst"))
+}
+
+fn temp_compressed_segment_path(dir: &Path, seg_id: u64) -> PathBuf {
+    dir.join(format!("seg_{seg_id:016}.rlog.zst.tmp"))
+}
+
+fn segment_file_path(dir: &Path, seg_id: u64, compressed: bool) -> PathBuf {
+    if compressed {
+        compressed_segment_path(dir, seg_id)
+    } else {
+        segment_path(dir, seg_id)
+    }
+}
+
+fn cleanup_temp_zst_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && s.starts_with("seg_")
+            && s.ends_with(".rlog.zst.tmp")
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Lists all segments present on disk grouped by `seg_id` as `(seg_id, has_rlog, has_zst)`.
+fn list_segment_files(dir: &Path) -> Result<Vec<(u64, bool, bool)>> {
+    let mut map: BTreeMap<u64, (bool, bool)> = BTreeMap::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -786,11 +1230,146 @@ fn list_segment_ids(dir: &Path) -> Result<Vec<u64>> {
         if let Some(mid) = s.strip_prefix("seg_").and_then(|x| x.strip_suffix(".rlog"))
             && let Ok(id) = mid.parse::<u64>()
         {
-            ids.push(id);
+            map.entry(id).or_insert((false, false)).0 = true;
+        } else if let Some(mid) = s
+            .strip_prefix("seg_")
+            .and_then(|x| x.strip_suffix(".rlog.zst"))
+            && let Ok(id) = mid.parse::<u64>()
+        {
+            map.entry(id).or_insert((false, false)).1 = true;
         }
     }
-    ids.sort_unstable();
-    Ok(ids)
+    Ok(map.into_iter().map(|(id, (r, z))| (id, r, z)).collect())
+}
+
+/// Reads an 8-byte frame header, returning `Ok(false)` on clean EOF at a frame boundary
+/// and `Err(UnexpectedEof)` if a truncated partial header is encountered.
+fn read_frame_hdr_or_eof(
+    reader: &mut impl Read,
+    hdr: &mut [u8; FRAME_HDR_LEN],
+) -> io::Result<bool> {
+    let mut filled = 0usize;
+    while filled < FRAME_HDR_LEN {
+        match reader.read(&mut hdr[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated CDC frame header",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+type CompressedSegmentOutput = (u64, Vec<(u64, u64)>);
+
+/// Compresses an uncompressed sealed `.rlog` segment into seekable concatenated zstd frames,
+/// one independent zstd frame per `block_events` events, returning `(zst_bytes, sparse_index)`.
+fn compress_segment_to_zst(
+    rlog_path: &Path,
+    tmp_zst_path: &Path,
+    valid_bytes: u64,
+    level: i32,
+    block_events: u64,
+) -> Result<Option<CompressedSegmentOutput>> {
+    let src = File::open(rlog_path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, src);
+    reader.seek(SeekFrom::Start(SEGMENT_MAGIC.len() as u64))?;
+
+    let dst = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(tmp_zst_path)?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, dst);
+    let mut compressor = zstd::bulk::Compressor::new(level)
+        .map_err(|e| RustSqlError::Internal(format!("zstd compressor init failed: {e}")))?;
+
+    let mut pos = SEGMENT_MAGIC.len() as u64;
+    let mut hdr = [0u8; FRAME_HDR_LEN];
+    let mut body = Vec::with_capacity(1024);
+    let mut raw_block = Vec::with_capacity(256 * 1024);
+    let mut sparse_index: Vec<(u64, u64)> = Vec::new();
+    let mut zst_pos = 0u64;
+    let mut block_first_ev = 0u64;
+    let mut block_count = 0u64;
+    let mut total_events = 0u64;
+
+    let flush_block = |compressor: &mut zstd::bulk::Compressor<'_>,
+                       raw_block: &mut Vec<u8>,
+                       writer: &mut BufWriter<File>,
+                       sparse_index: &mut Vec<(u64, u64)>,
+                       zst_pos: &mut u64,
+                       first_ev: u64|
+     -> Result<()> {
+        if raw_block.is_empty() {
+            return Ok(());
+        }
+        let compressed = compressor
+            .compress(raw_block)
+            .map_err(|e| RustSqlError::Internal(format!("zstd compress CDC block failed: {e}")))?;
+        sparse_index.push((first_ev, *zst_pos));
+        writer.write_all(&compressed)?;
+        *zst_pos += compressed.len() as u64;
+        raw_block.clear();
+        Ok(())
+    };
+
+    while pos + (FRAME_HDR_LEN as u64) <= valid_bytes {
+        reader.read_exact(&mut hdr)?;
+        let body_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+        let next_pos = pos + FRAME_HDR_LEN as u64 + body_len as u64;
+        if next_pos > valid_bytes || body_len < COMMIT_PREFIX_LEN + 19 {
+            break;
+        }
+        body.resize(body_len, 0);
+        reader.read_exact(&mut body)?;
+        pos = next_pos;
+
+        let ev_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
+        if block_count == 0 {
+            block_first_ev = ev_id;
+        }
+        raw_block.extend_from_slice(&hdr);
+        raw_block.extend_from_slice(&body);
+        block_count += 1;
+        total_events += 1;
+
+        if block_count >= block_events {
+            flush_block(
+                &mut compressor,
+                &mut raw_block,
+                &mut writer,
+                &mut sparse_index,
+                &mut zst_pos,
+                block_first_ev,
+            )?;
+            block_count = 0;
+        }
+    }
+
+    if total_events == 0 {
+        return Ok(None);
+    }
+
+    flush_block(
+        &mut compressor,
+        &mut raw_block,
+        &mut writer,
+        &mut sparse_index,
+        &mut zst_pos,
+        block_first_ev,
+    )?;
+    writer.flush()?;
+    writer.get_ref().sync_data()?;
+    Ok(Some((zst_pos, sparse_index)))
 }
 
 fn create_empty_segment(dir: &Path, seg_id: u64) -> Result<()> {
@@ -914,6 +1493,146 @@ fn recover_segment(
         let _ = f.sync_data();
     }
     meta.valid_bytes = valid_pos;
+    meta.disk_bytes = valid_pos;
+    Ok((meta, hit_uncommitted))
+}
+
+/// Fallback recovery for a compressed `.rlog.zst` segment when `meta.json` is missing/corrupt
+/// or `committed_seq` was rolled back. Re-writes a clean compressed segment if truncation is needed.
+fn recover_compressed_segment(
+    path: &Path,
+    seg_id: u64,
+    db_max_committed_seq: u64,
+) -> Result<(SegmentMeta, bool)> {
+    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut meta = SegmentMeta::new_empty(seg_id);
+    meta.sealed = true;
+    meta.compressed = true;
+    meta.disk_bytes = file_len;
+
+    if file_len == 0 {
+        return Ok((meta, false));
+    }
+
+    let f = File::open(path)?;
+    let mut decoder = match zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, f))
+    {
+        Ok(d) => d,
+        Err(_) => return Ok((meta, false)),
+    };
+
+    let mut hdr = [0u8; FRAME_HDR_LEN];
+    let mut body = Vec::with_capacity(1024);
+    let mut valid_raw_bytes = SEGMENT_MAGIC.len() as u64;
+    let mut hit_uncommitted = false;
+    let mut hit_corrupt_tail = false;
+    let mut valid_frames: Vec<(u64, Vec<u8>)> = Vec::new();
+
+    loop {
+        match read_frame_hdr_or_eof(&mut decoder, &mut hdr) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => {
+                hit_corrupt_tail = true;
+                break;
+            }
+        }
+        let body_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        if body_len < COMMIT_PREFIX_LEN + 19 {
+            hit_corrupt_tail = true;
+            break;
+        }
+        body.resize(body_len, 0);
+        if decoder.read_exact(&mut body).is_err() {
+            hit_corrupt_tail = true;
+            break;
+        }
+        if crc32_ieee(&body) != expected_crc {
+            hit_corrupt_tail = true;
+            break;
+        }
+        let ev_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
+        let cseq = u64::from_le_bytes(body[8..16].try_into().unwrap());
+        let ts_ms = i64::from_le_bytes(body[16..24].try_into().unwrap());
+        if cseq > db_max_committed_seq {
+            hit_uncommitted = true;
+            break;
+        }
+        if meta.event_count == 0 {
+            meta.first_event_id = ev_id;
+            meta.min_ts_ms = ts_ms;
+            meta.max_ts_ms = ts_ms;
+            meta.sparse_index.push((ev_id, 0));
+        } else {
+            meta.min_ts_ms = meta.min_ts_ms.min(ts_ms);
+            meta.max_ts_ms = meta.max_ts_ms.max(ts_ms);
+        }
+        meta.last_event_id = ev_id;
+        meta.last_committed_seq = cseq;
+        meta.event_count += 1;
+        valid_raw_bytes += FRAME_HDR_LEN as u64 + body_len as u64;
+        if let Ok(tbl) = staged_payload_table(&body[COMMIT_PREFIX_LEN..]) {
+            meta.record_table(&tbl.to_ascii_lowercase());
+        }
+        let mut frame = Vec::with_capacity(FRAME_HDR_LEN + body_len);
+        frame.extend_from_slice(&hdr);
+        frame.extend_from_slice(&body);
+        valid_frames.push((ev_id, frame));
+    }
+
+    meta.valid_bytes = valid_raw_bytes;
+    if (hit_uncommitted || hit_corrupt_tail) && meta.event_count > 0 {
+        // Rewrite only the validated prefix into a clean seekable `.rlog.zst` so no uncommitted
+        // or corrupt bytes remain on disk.
+        let tmp = path.with_extension("zst.tmp");
+        let dst = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, dst);
+        let mut compressor = zstd::bulk::Compressor::new(3)
+            .map_err(|e| RustSqlError::Internal(format!("zstd compressor init failed: {e}")))?;
+        let mut raw_block = Vec::with_capacity(256 * 1024);
+        let mut new_sparse = Vec::new();
+        let mut zst_pos = 0u64;
+        let mut block_first_ev = 0u64;
+        let mut block_count = 0u64;
+
+        for (ev_id, frame) in &valid_frames {
+            if block_count == 0 {
+                block_first_ev = *ev_id;
+            }
+            raw_block.extend_from_slice(frame);
+            block_count += 1;
+            if block_count >= SPARSE_INDEX_STRIDE {
+                let comp = compressor.compress(&raw_block).map_err(|e| {
+                    RustSqlError::Internal(format!("zstd recover compress failed: {e}"))
+                })?;
+                new_sparse.push((block_first_ev, zst_pos));
+                writer.write_all(&comp)?;
+                zst_pos += comp.len() as u64;
+                raw_block.clear();
+                block_count = 0;
+            }
+        }
+        if !raw_block.is_empty() {
+            let comp = compressor.compress(&raw_block).map_err(|e| {
+                RustSqlError::Internal(format!("zstd recover compress failed: {e}"))
+            })?;
+            new_sparse.push((block_first_ev, zst_pos));
+            writer.write_all(&comp)?;
+            zst_pos += comp.len() as u64;
+        }
+        writer.flush()?;
+        writer.get_ref().sync_data()?;
+        drop(writer);
+        fs::rename(&tmp, path)?;
+        meta.disk_bytes = zst_pos;
+        meta.sparse_index = new_sparse;
+    }
+
     Ok((meta, hit_uncommitted))
 }
 
@@ -944,6 +1663,32 @@ fn find_time_cutoff_in_segment(path: &Path, valid_bytes: u64, cutoff_ts: i64) ->
             reader.seek(SeekFrom::Current(skip as i64))?;
         }
         pos = next_pos;
+    }
+    Ok(max_expired_id)
+}
+
+fn find_time_cutoff_in_compressed_segment(path: &Path, cutoff_ts: i64) -> Result<u64> {
+    let f = File::open(path)?;
+    let mut decoder = zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, f))?;
+    let mut hdr = [0u8; FRAME_HDR_LEN];
+    let mut prefix = [0u8; COMMIT_PREFIX_LEN];
+    let mut max_expired_id = 0u64;
+
+    while read_frame_hdr_or_eof(&mut decoder, &mut hdr)? {
+        let body_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as u64;
+        if body_len < COMMIT_PREFIX_LEN as u64 {
+            break;
+        }
+        decoder.read_exact(&mut prefix)?;
+        let ev_id = u64::from_le_bytes(prefix[0..8].try_into().unwrap());
+        let ts_ms = i64::from_le_bytes(prefix[16..24].try_into().unwrap());
+        if ts_ms < cutoff_ts {
+            max_expired_id = max_expired_id.max(ev_id);
+        }
+        let skip = body_len - COMMIT_PREFIX_LEN as u64;
+        if skip > 0 {
+            io::copy(&mut (&mut decoder).take(skip), &mut io::sink())?;
+        }
     }
     Ok(max_expired_id)
 }

@@ -86,9 +86,9 @@ impl WriterRuntime<'_> {
         pre_cdc_mark: StageMark,
         pre_schema_ver: i64,
     ) {
-        if self.cdc_binlog.is_none() {
+        let Some(ref binlog) = self.cdc_binlog else {
             return;
-        }
+        };
         let post_schema_ver = get_schema_version(self.conn).unwrap_or(pre_schema_ver);
         let schema_changed = post_schema_ver != pre_schema_ver;
         let mut cap = self.capture.lock();
@@ -97,15 +97,22 @@ impl WriterRuntime<'_> {
             refresh_schema_column_cache(self.conn, &mut cap.schema_cols);
             let mut stmt_targets = HashSet::new();
             record_ddl_table_targets(sql, &mut stmt_targets);
-            let mut sorted_targets: Vec<String> = stmt_targets.into_iter().collect();
+            let mut sorted_targets: Vec<String> = stmt_targets
+                .into_iter()
+                .filter(|t| binlog.matches_table(t))
+                .collect();
             sorted_targets.sort();
             if let Some(ref mut cdc) = cap.cdc_stage {
-                let _ = cdc.finalize_ddl_stmt(
-                    pre_cdc_mark,
-                    &sorted_targets,
-                    sql.trim(),
-                    &cap.schema_cols,
-                );
+                if !sorted_targets.is_empty() {
+                    let _ = cdc.finalize_ddl_stmt(
+                        pre_cdc_mark,
+                        &sorted_targets,
+                        sql.trim(),
+                        &cap.schema_cols,
+                    );
+                } else if cdc.has_unresolved_cols() {
+                    let _ = cdc.patch_unresolved_tail(pre_cdc_mark, &cap.schema_cols);
+                }
             }
         } else if let Some(ref mut cdc) = cap.cdc_stage
             && cdc.has_unresolved_cols()
@@ -421,8 +428,20 @@ impl WriterRuntime<'_> {
             if schema_changed && self.cdc_binlog.is_some() {
                 record_ddl_table_targets(sql, &mut ddl_targets);
             }
-            let has_cdc = self.capture_has_cdc() || !ddl_targets.is_empty();
-            if !touched_tables.is_empty() || has_cdc {
+            let mut cdc_ddl_targets: Vec<String> = self
+                .cdc_binlog
+                .as_ref()
+                .map(|b| {
+                    ddl_targets
+                        .iter()
+                        .filter(|t| b.matches_table(t))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            cdc_ddl_targets.sort();
+            let has_cdc = self.capture_has_cdc() || !cdc_ddl_targets.is_empty();
+            if !touched_tables.is_empty() || !ddl_targets.is_empty() || has_cdc {
                 self.current_seq += 1;
                 let mut meta_tables = touched_tables;
                 for t in &ddl_targets {
@@ -433,15 +452,13 @@ impl WriterRuntime<'_> {
                 let _ = self.persist_meta_for_tables(&meta_tables, self.current_seq);
 
                 if self.cdc_binlog.is_some() {
-                    if !ddl_targets.is_empty() {
-                        let mut sorted: Vec<String> = ddl_targets.into_iter().collect();
-                        sorted.sort();
+                    if !cdc_ddl_targets.is_empty() {
                         let mut cap = self.capture.lock();
                         let cap = &mut *cap;
                         if let Some(ref mut cdc) = cap.cdc_stage {
                             let _ = cdc.finalize_ddl_stmt(
                                 StageMark::default(),
-                                &sorted,
+                                &cdc_ddl_targets,
                                 sql.trim(),
                                 &cap.schema_cols,
                             );

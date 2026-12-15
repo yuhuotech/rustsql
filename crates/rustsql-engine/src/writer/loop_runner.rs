@@ -12,7 +12,9 @@ use flume::Receiver;
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use rusqlite::hooks::PreUpdateCase;
-use rustsql_common::{QueryParams, QueryResult, Result, RustSqlError, SqlValue, SqliteConfig};
+use rustsql_common::{
+    CdcTableFilter, QueryParams, QueryResult, Result, RustSqlError, SqlValue, SqliteConfig,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -34,9 +36,11 @@ enum NextEvent {
 pub(super) struct HookCapture {
     pub(super) staged: Vec<RowChange>,
     pub(super) cdc_stage: Option<TxCdcStage>,
+    pub(super) cdc_filter: CdcTableFilter,
     pub(super) schema_cols: CdcColumnCache,
     last_tbl_raw: String,
     last_tbl_lower: String,
+    last_tbl_cdc_included: bool,
     before_buf: Vec<u8>,
     after_buf: Vec<u8>,
     payload_buf: Vec<u8>,
@@ -47,9 +51,13 @@ impl HookCapture {
         Self {
             staged: Vec::new(),
             cdc_stage: cdc_binlog.map(|b| TxCdcStage::new(b.dir().to_path_buf())),
+            cdc_filter: cdc_binlog
+                .map(|b| b.table_filter().clone())
+                .unwrap_or_else(CdcTableFilter::all),
             schema_cols: HashMap::new(),
             last_tbl_raw: String::new(),
             last_tbl_lower: String::new(),
+            last_tbl_cdc_included: true,
             before_buf: Vec::new(),
             after_buf: Vec::new(),
             payload_buf: Vec::new(),
@@ -553,11 +561,12 @@ fn install_cdc_hooks(conn: &mut Connection, capture: &Arc<Mutex<HookCapture>>) {
                 cap.last_tbl_raw.push_str(tbl_name);
                 cap.last_tbl_lower.clear();
                 cap.last_tbl_lower.push_str(&tbl_name.to_ascii_lowercase());
+                cap.last_tbl_cdc_included = cap.cdc_filter.matches(tbl_name);
             }
 
             // 1. Stream directly into bounded-memory TxCdcStage (4 MiB RAM -> automatic disk spill)
             //    with zero intermediate Vec<SqlValue> allocations for before/after images.
-            if cap.cdc_stage.is_some() {
+            if cap.cdc_stage.is_some() && cap.last_tbl_cdc_included {
                 let (op, rowid, old_rowid, col_cnt, has_before, has_after) =
                     encode_preupdate_case(case, &mut cap.before_buf, &mut cap.after_buf);
                 let (cols_json, unresolved) =
