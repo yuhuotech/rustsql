@@ -1,3 +1,4 @@
+use crate::cdc::CdcBinlog;
 use crate::columnar::ColumnarStore;
 use crate::olap::OlapEngine;
 use crate::reader_pool::{ReaderPool, TempDumpFile};
@@ -6,7 +7,7 @@ use crate::router::{
     route_sql,
 };
 use crate::sqlite_util::{open_sqlite_conn, with_internal_meta_access};
-use crate::writer::WriterHandle;
+use crate::writer::{WriterHandle, read_max_committed_seq};
 use parking_lot::{Mutex, RwLock};
 use rustsql_common::{
     CdcBatch, CdcStatus, ColumnMeta, Config, DatabaseStats, EngineHint, EngineKind, QueryParams,
@@ -28,6 +29,7 @@ pub struct Database {
     pub olap: Arc<OlapEngine>,
     cdc_enabled: bool,
     cdc_retention_secs: u64,
+    cdc_binlog: Option<Arc<CdcBinlog>>,
     cdc_notify: Arc<Notify>,
     sqlite_queries: AtomicU64,
     olap_queries: AtomicU64,
@@ -41,8 +43,8 @@ impl Database {
         let db_path = db_dir.join("main.db");
         let columnar_dir = db_dir.join("columnar");
 
-        // Ensure main.db & _rustsql_meta exist and perform initial columnar sync/recovery
-        {
+        // Ensure main.db & _rustsql_meta exist and read committed_seq for 2PC binlog recovery
+        let db_max_committed_seq = {
             let init_conn = open_sqlite_conn(&db_path, &cfg.sqlite, false)?;
             with_internal_meta_access(|| {
                 init_conn
@@ -54,10 +56,17 @@ impl Database {
                     )
                     .map_err(crate::sqlite_util::map_sqlite_err)
             })?;
-            if cfg.cdc.enabled {
-                crate::cdc::init_cdc_tables(&init_conn)?;
-            }
-        }
+            read_max_committed_seq(&init_conn)
+        };
+
+        let cdc_binlog = if cfg.cdc.enabled {
+            Some(Arc::new(CdcBinlog::open(
+                db_dir.join("cdc"),
+                db_max_committed_seq,
+            )?))
+        } else {
+            None
+        };
 
         let columnar = {
             let sync_conn = open_sqlite_conn(&db_path, &cfg.sqlite, false)?;
@@ -74,7 +83,7 @@ impl Database {
             db_path.clone(),
             cfg.sqlite.clone(),
             Arc::clone(&columnar) as Arc<dyn crate::writer::ChangeSink>,
-            cfg.cdc.enabled,
+            cdc_binlog.clone(),
             Arc::clone(&cdc_notify),
         )?;
         let readers = ReaderPool::open(&db_path, &cfg.sqlite)?;
@@ -92,7 +101,7 @@ impl Database {
             let col_bg = Arc::clone(&columnar);
             let col_enabled = cfg.columnar.enabled;
             let cdc_cfg = cfg.cdc.clone();
-            let writer_ctrl = writer.clone_prune_sender();
+            let cdc_bg = cdc_binlog.clone();
             let stop_bg = Arc::clone(&stop_signal);
             let interval = if col_enabled {
                 Duration::from_millis(cfg.columnar.flush_interval_ms.clamp(200, 10_000))
@@ -105,6 +114,7 @@ impl Database {
                     let (lock, cv) = &*stop_bg;
                     let mut last_prune = Instant::now();
                     let prune_every = Duration::from_secs(cdc_cfg.prune_interval_secs.max(1));
+                    let prune_threshold = prune_every.saturating_sub(Duration::from_millis(5));
                     loop {
                         let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                         if *guard {
@@ -120,9 +130,16 @@ impl Database {
                         if col_enabled {
                             col_bg.run_maintenance_tick();
                         }
-                        if cdc_cfg.enabled && last_prune.elapsed() >= prune_every {
+                        if let Some(ref binlog) = cdc_bg
+                            && last_prune.elapsed() >= prune_threshold
+                        {
                             last_prune = Instant::now();
-                            writer_ctrl(cdc_cfg.retention_secs, cdc_cfg.max_events);
+                            let now_ms = crate::det_vfs::effective_wall_time_ms();
+                            if let Err(e) =
+                                binlog.prune(cdc_cfg.retention_secs, cdc_cfg.max_events, now_ms)
+                            {
+                                warn!("background CDC binlog prune failed: {e}");
+                            }
                         }
                     }
                 })
@@ -145,6 +162,7 @@ impl Database {
             olap,
             cdc_enabled: cfg.cdc.enabled,
             cdc_retention_secs: cfg.cdc.retention_secs,
+            cdc_binlog,
             cdc_notify,
             sqlite_queries: AtomicU64::new(0),
             olap_queries: AtomicU64::new(0),
@@ -164,9 +182,23 @@ impl Database {
     pub async fn cdc_status(&self) -> Result<CdcStatus> {
         let enabled = self.cdc_enabled;
         let retention_secs = self.cdc_retention_secs;
-        self.readers
-            .with_conn(move |conn| crate::cdc::query_cdc_status(conn, enabled, retention_secs))
-            .await
+        let committed_seq = self
+            .readers
+            .with_conn(|conn| Ok(read_max_committed_seq(conn)))
+            .await?;
+        if let Some(ref binlog) = self.cdc_binlog {
+            Ok(binlog.status(enabled, retention_secs, committed_seq))
+        } else {
+            Ok(CdcStatus {
+                enabled,
+                db_uuid: String::new(),
+                min_event_id: 0,
+                latest_event_id: 0,
+                pruned_through_id: 0,
+                committed_seq,
+                retention_secs,
+            })
+        }
     }
 
     pub async fn cdc_fetch(
@@ -175,12 +207,17 @@ impl Database {
         tables: Vec<String>,
         limit: u32,
     ) -> Result<CdcBatch> {
+        let Some(ref binlog) = self.cdc_binlog else {
+            return Err(RustSqlError::Protocol(
+                "CDC is disabled on this server (set [cdc] enabled = true in rustsql.toml)"
+                    .to_string(),
+            ));
+        };
+        let binlog = Arc::clone(binlog);
         let enabled = self.cdc_enabled;
-        self.readers
-            .with_conn(move |conn| {
-                crate::cdc::query_cdc_batch(conn, enabled, after_event_id, &tables, limit)
-            })
+        tokio::task::spawn_blocking(move || binlog.fetch(enabled, after_event_id, &tables, limit))
             .await
+            .map_err(|e| RustSqlError::Internal(format!("CDC fetch task join error: {e}")))?
     }
 
     pub async fn execute(
@@ -739,6 +776,10 @@ impl DatabaseManager {
                 let columnar_dir = db_dir.join("columnar");
                 if columnar_dir.exists() {
                     let _ = std::fs::remove_dir_all(&columnar_dir);
+                }
+                let cdc_dir = db_dir.join("cdc");
+                if cdc_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&cdc_dir);
                 }
                 if let Err(e) = std::fs::copy(&src_path, &tmp_path) {
                     let _ = std::fs::remove_file(&tmp_path);

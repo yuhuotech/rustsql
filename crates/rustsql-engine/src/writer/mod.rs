@@ -2,6 +2,7 @@ mod cluster_exec;
 mod exec;
 mod loop_runner;
 
+use crate::cdc::CdcBinlog;
 use crate::sqlite_util::{
     introspect_user_tables, map_sqlite_err, open_sqlite_conn, with_internal_meta_access,
 };
@@ -11,6 +12,10 @@ use rusqlite::Connection;
 use rustsql_common::{QueryParams, QueryResult, Result, RustSqlError, SqlValue, SqliteConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{Notify, oneshot};
 
 /// A SQL write command carrying deterministic wall-clock time and PRNG seed
 /// captured on the cluster Leader so every Raft node executes identically.
@@ -21,10 +26,6 @@ pub struct DeterministicSqlItem {
     pub wall_time_ms: i64,
     pub rng_seed: u64,
 }
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{Notify, oneshot};
 
 /// Row-level change captured in-process via SQLite `preupdate_hook`.
 #[derive(Debug, Clone)]
@@ -100,11 +101,6 @@ pub(super) enum CtrlCmd {
         steps: Vec<DeterministicSqlItem>,
         reply: oneshot::Sender<Result<QueryResult>>,
     },
-    PruneCdc {
-        retention_secs: u64,
-        max_events: u64,
-        reply: Option<oneshot::Sender<Result<u64>>>,
-    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -124,6 +120,7 @@ pub struct WriterHandle {
     stats: Arc<WriterStats>,
     /// Tracks active transaction owner sessions so the router can route reads inside a tx to Writer.
     tx_owners: Arc<Mutex<HashSet<u64>>>,
+    cdc_binlog: Option<Arc<CdcBinlog>>,
 }
 
 impl WriterHandle {
@@ -132,21 +129,18 @@ impl WriterHandle {
         cfg: SqliteConfig,
         sink: Arc<dyn ChangeSink>,
     ) -> Result<Self> {
-        Self::spawn_with_cdc(db_path, cfg, sink, false, Arc::new(Notify::new()))
+        Self::spawn_with_cdc(db_path, cfg, sink, None, Arc::new(Notify::new()))
     }
 
     pub fn spawn_with_cdc(
         db_path: PathBuf,
         cfg: SqliteConfig,
         sink: Arc<dyn ChangeSink>,
-        cdc_enabled: bool,
+        cdc_binlog: Option<Arc<CdcBinlog>>,
         cdc_notify: Arc<Notify>,
     ) -> Result<Self> {
         let mut conn = open_sqlite_conn(&db_path, &cfg, false)?;
         init_internal_meta(&conn)?;
-        if cdc_enabled {
-            crate::cdc::init_cdc_tables(&conn)?;
-        }
 
         let (tx, rx) = flume::bounded::<WriterCmd>(4096);
         let (ctrl_tx, ctrl_rx) = flume::unbounded::<CtrlCmd>();
@@ -158,6 +152,7 @@ impl WriterHandle {
 
         let stats_clone = Arc::clone(&stats);
         let owners_clone = Arc::clone(&tx_owners);
+        let binlog_clone = cdc_binlog.clone();
 
         std::thread::Builder::new()
             .name(format!(
@@ -177,7 +172,7 @@ impl WriterHandle {
                     sink,
                     stats_clone,
                     owners_clone,
-                    cdc_enabled,
+                    binlog_clone,
                     cdc_notify,
                 );
             })
@@ -188,6 +183,7 @@ impl WriterHandle {
             ctrl_tx,
             stats,
             tx_owners,
+            cdc_binlog,
         })
     }
 
@@ -309,37 +305,15 @@ impl WriterHandle {
         let _ = self.ctrl_tx.send(CtrlCmd::SessionClosed { session_id });
     }
 
-    pub fn trigger_cdc_prune(&self, retention_secs: u64, max_events: u64) {
-        let _ = self.ctrl_tx.send(CtrlCmd::PruneCdc {
-            retention_secs,
-            max_events,
-            reply: None,
-        });
-    }
-
-    pub(crate) fn clone_prune_sender(&self) -> impl Fn(u64, u64) + Send + 'static {
-        let ctrl_tx = self.ctrl_tx.clone();
-        move |retention_secs: u64, max_events: u64| {
-            let _ = ctrl_tx.send(CtrlCmd::PruneCdc {
-                retention_secs,
-                max_events,
-                reply: None,
-            });
-        }
-    }
-
     pub async fn prune_cdc_now(&self, retention_secs: u64, max_events: u64) -> Result<u64> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.ctrl_tx
-            .send(CtrlCmd::PruneCdc {
-                retention_secs,
-                max_events,
-                reply: Some(reply_tx),
-            })
-            .map_err(|_| RustSqlError::Internal("writer control channel closed".to_string()))?;
-        reply_rx
+        let Some(ref binlog) = self.cdc_binlog else {
+            return Ok(0);
+        };
+        let binlog = Arc::clone(binlog);
+        let now_ms = crate::det_vfs::effective_wall_time_ms();
+        tokio::task::spawn_blocking(move || binlog.prune(retention_secs, max_events, now_ms))
             .await
-            .map_err(|_| RustSqlError::Internal("writer dropped prune reply".to_string()))?
+            .map_err(|e| RustSqlError::Internal(format!("CDC prune task join error: {e}")))?
     }
 
     pub async fn shutdown(&self) {
@@ -350,6 +324,9 @@ impl WriterHandle {
             .is_ok()
         {
             let _ = reply_rx.await;
+        }
+        if let Some(ref binlog) = self.cdc_binlog {
+            binlog.flush_and_sync();
         }
     }
 
@@ -394,7 +371,7 @@ pub fn read_meta_seqs(conn: &Connection) -> Result<HashMap<String, u64>> {
     Ok(map)
 }
 
-pub(super) fn read_max_committed_seq(conn: &Connection) -> u64 {
+pub(crate) fn read_max_committed_seq(conn: &Connection) -> u64 {
     conn.query_row(
         "SELECT COALESCE(MAX(committed_seq), 0) FROM _rustsql_meta",
         [],
@@ -424,27 +401,6 @@ pub(super) fn persist_committed_seq_tables(
         }
         Ok(())
     })
-}
-
-pub(super) fn persist_committed_seq(
-    conn: &Connection,
-    changes: &[RowChange],
-    seq: u64,
-) -> Result<()> {
-    if changes.is_empty() {
-        return Ok(());
-    }
-    let mut touched = HashSet::new();
-    for ch in changes {
-        let tbl = match ch {
-            RowChange::Insert { table, .. }
-            | RowChange::Update { table, .. }
-            | RowChange::Delete { table, .. } => table,
-        };
-        touched.insert(tbl.to_ascii_lowercase());
-    }
-    let list: Vec<String> = touched.into_iter().collect();
-    persist_committed_seq_tables(conn, &list, seq)
 }
 
 pub(super) fn bump_all_tables_committed_seq(conn: &Connection, current_seq: &mut u64) {

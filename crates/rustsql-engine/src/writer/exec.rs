@@ -1,7 +1,6 @@
-use super::loop_runner::WriterRuntime;
-use super::{
-    RowChange, bump_all_tables_committed_seq, persist_committed_seq, persist_committed_seq_tables,
-};
+use super::loop_runner::{HookCapture, WriterRuntime};
+use super::{RowChange, bump_all_tables_committed_seq, persist_committed_seq_tables};
+use crate::cdc::{PreparedTxAppend, StageMark, refresh_schema_column_cache};
 use crate::sqlite_util::{
     execute_on_conn, get_schema_version, has_multiple_statements, map_sqlite_err,
     split_sql_statements, strip_leading_comments,
@@ -14,142 +13,120 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 
 impl WriterRuntime<'_> {
-    pub(super) fn resync_cdc_event_id(&mut self) {
-        if self.cdc_enabled {
-            self.next_cdc_event_id = crate::cdc::read_next_event_id(self.conn);
+    pub(super) fn refresh_cdc_schema_cols(&self) {
+        if self.cdc_binlog.is_some() {
+            let mut cap = self.capture.lock();
+            refresh_schema_column_cache(self.conn, &mut cap.schema_cols);
         }
     }
 
-    pub(super) fn notify_cdc(&self) {
-        if self.cdc_enabled {
+    pub(super) fn reset_capture_and_refresh_cols(&self) {
+        let mut cap = self.capture.lock();
+        cap.reset_all();
+        if self.cdc_binlog.is_some() {
+            refresh_schema_column_cache(self.conn, &mut cap.schema_cols);
+        }
+    }
+
+    pub(super) fn take_staged_and_reset_cdc(&self) -> Vec<RowChange> {
+        let mut cap = self.capture.lock();
+        let changes = std::mem::take(&mut cap.staged);
+        if let Some(ref mut cdc) = cap.cdc_stage {
+            cdc.reset();
+        }
+        changes
+    }
+
+    pub(super) fn capture_has_cdc(&self) -> bool {
+        self.capture
+            .lock()
+            .cdc_stage
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Phase 1 of 2PC CDC commit: stream `TxCdcStage` sequentially into the active binlog segment
+    /// right before SQLite `COMMIT` (zero clones, bounded 64 KiB streaming RAM).
+    pub(super) fn prepare_cdc_for_commit(&self, seq: u64) -> Result<Option<PreparedTxAppend>> {
+        let Some(ref binlog) = self.cdc_binlog else {
+            return Ok(None);
+        };
+        let ts_ms = crate::det_vfs::effective_wall_time_ms();
+        let mut cap = self.capture.lock();
+        let Some(ref mut stage) = cap.cdc_stage else {
+            return Ok(None);
+        };
+        if stage.is_empty() {
+            return Ok(None);
+        }
+        binlog.prepare_append_tx(stage, seq, ts_ms)
+    }
+
+    /// Phase 2 (SQLite `COMMIT` succeeded): publish prepared events to CDC readers & wake waiters.
+    pub(super) fn finish_cdc_commit(&self, prepared: Option<PreparedTxAppend>) {
+        if let (Some(binlog), Some(prep)) = (&self.cdc_binlog, prepared) {
+            binlog.publish_tx(prep);
             self.cdc_notify.notify_waiters();
         }
     }
 
-    /// Persist `_rustsql_meta` committed_seq only (used when CDC events are persisted separately via `tx_cdc_events`).
-    pub(super) fn persist_committed_seq_only(
-        &mut self,
-        changes: &[RowChange],
-        seq: u64,
-    ) -> Result<()> {
-        let before = self.conn.total_changes();
-        let res = persist_committed_seq(self.conn, changes, seq);
-        self.meta_changes = self
-            .meta_changes
-            .saturating_add(self.conn.total_changes().saturating_sub(before));
-        res
+    /// Phase 2 (SQLite `COMMIT` failed): truncate uncommitted tail bytes from the active segment.
+    pub(super) fn abort_cdc_commit(&self, prepared: Option<PreparedTxAppend>) {
+        if let (Some(binlog), Some(prep)) = (&self.cdc_binlog, prepared) {
+            binlog.abort_append_tx(prep);
+        }
     }
 
-    pub(super) fn persist_staged_cdc_list(
-        &mut self,
-        events: &[crate::cdc::StagedCdcEvent],
-        seq: u64,
-    ) -> Result<()> {
-        if !self.cdc_enabled || events.is_empty() {
-            return Ok(());
-        }
-        let before = self.conn.total_changes();
-        let ts_ms = crate::det_vfs::effective_wall_time_ms();
-        let mut next_id = self.next_cdc_event_id;
-        let res = crate::cdc::persist_staged_cdc_events(self.conn, &mut next_id, events, seq, ts_ms);
-        if res.is_ok() {
-            self.next_cdc_event_id = next_id;
-        }
-        self.meta_changes = self
-            .meta_changes
-            .saturating_add(self.conn.total_changes().saturating_sub(before));
-        res
-    }
-
-    /// Capture ordered CDC events produced by a single statement inside an explicit transaction.
-    /// Captures DDL before DML when a single statement does both (e.g. `CREATE TABLE t AS SELECT ...`).
-    pub(super) fn stage_tx_cdc_for_stmt(
+    /// Finalize CDC staging after one statement runs inside an explicit transaction:
+    /// refreshes column cache on schema change, appends DDL (splicing DDL before DML for CTAS),
+    /// and patches any unresolved column placeholders.
+    pub(super) fn finalize_tx_stmt_cdc(
         &mut self,
         sql: &str,
-        pre_staged_mark: usize,
+        pre_cdc_mark: StageMark,
         pre_schema_ver: i64,
     ) {
-        if !self.cdc_enabled {
+        if self.cdc_binlog.is_none() {
             return;
         }
         let post_schema_ver = get_schema_version(self.conn).unwrap_or(pre_schema_ver);
         let schema_changed = post_schema_ver != pre_schema_ver;
+        let mut cap = self.capture.lock();
+        let cap = &mut *cap;
         if schema_changed {
-            self.cdc_col_cache.clear();
+            refresh_schema_column_cache(self.conn, &mut cap.schema_cols);
             let mut stmt_targets = HashSet::new();
             record_ddl_table_targets(sql, &mut stmt_targets);
             let mut sorted_targets: Vec<String> = stmt_targets.into_iter().collect();
             sorted_targets.sort();
-            for tbl in sorted_targets {
-                self.tx_cdc_events.push(crate::cdc::StagedCdcEvent::Ddl {
-                    table: tbl,
-                    ddl_sql: sql.trim().to_string(),
-                });
+            if let Some(ref mut cdc) = cap.cdc_stage {
+                let _ = cdc.finalize_ddl_stmt(
+                    pre_cdc_mark,
+                    &sorted_targets,
+                    sql.trim(),
+                    &cap.schema_cols,
+                );
             }
-        }
-        let new_changes: Vec<RowChange> = {
-            let guard = self.staged.lock();
-            if guard.len() > pre_staged_mark {
-                guard[pre_staged_mark..].to_vec()
-            } else {
-                Vec::new()
-            }
-        };
-        if !new_changes.is_empty() {
-            let snap = crate::cdc::snapshot_row_changes(
-                self.conn,
-                &new_changes,
-                &mut self.cdc_col_cache,
-            );
-            self.tx_cdc_events.extend(snap);
+        } else if let Some(ref mut cdc) = cap.cdc_stage
+            && cdc.has_unresolved_cols()
+        {
+            refresh_schema_column_cache(self.conn, &mut cap.schema_cols);
+            let _ = cdc.patch_unresolved_tail(pre_cdc_mark, &cap.schema_cols);
         }
     }
 
-    pub(super) fn persist_meta_for_changes(&mut self, changes: &[RowChange], seq: u64) -> Result<()> {
-        let before = self.conn.total_changes();
-        let mut res = persist_committed_seq(self.conn, changes, seq);
-        if res.is_ok() && self.cdc_enabled && !changes.is_empty() {
-            let ts_ms = crate::det_vfs::effective_wall_time_ms();
-            let mut next_id = self.next_cdc_event_id;
-            res = crate::cdc::persist_cdc_changes(
-                self.conn,
-                &mut next_id,
-                changes,
-                seq,
-                ts_ms,
-                &mut self.cdc_col_cache,
-            );
-            if res.is_ok() {
-                self.next_cdc_event_id = next_id;
-            }
+    pub(super) fn patch_unresolved_cdc_if_needed(&self, pre_cdc_mark: StageMark) {
+        if self.cdc_binlog.is_none() {
+            return;
         }
-        self.meta_changes = self
-            .meta_changes
-            .saturating_add(self.conn.total_changes().saturating_sub(before));
-        res
-    }
-
-    pub(super) fn persist_cdc_ddl_list(&mut self, ddls: &[(String, String)], seq: u64) -> Result<()> {
-        if !self.cdc_enabled || ddls.is_empty() {
-            return Ok(());
+        let mut cap = self.capture.lock();
+        let cap = &mut *cap;
+        if let Some(ref mut cdc) = cap.cdc_stage
+            && cdc.has_unresolved_cols()
+        {
+            refresh_schema_column_cache(self.conn, &mut cap.schema_cols);
+            let _ = cdc.patch_unresolved_tail(pre_cdc_mark, &cap.schema_cols);
         }
-        let before = self.conn.total_changes();
-        let ts_ms = crate::det_vfs::effective_wall_time_ms();
-        let mut next_id = self.next_cdc_event_id;
-        let mut res = Ok(());
-        for (tbl, sql) in ddls {
-            res = crate::cdc::persist_cdc_ddl(self.conn, &mut next_id, tbl, sql, seq, ts_ms);
-            if res.is_err() {
-                break;
-            }
-        }
-        if res.is_ok() {
-            self.next_cdc_event_id = next_id;
-        }
-        self.meta_changes = self
-            .meta_changes
-            .saturating_add(self.conn.total_changes().saturating_sub(before));
-        res
     }
 
     pub(super) fn persist_meta_for_tables(&mut self, tables: &[String], seq: u64) -> Result<()> {
@@ -192,7 +169,6 @@ impl WriterRuntime<'_> {
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
-                    self.tx_cdc_events.clear();
                 }
                 res?;
             }
@@ -220,22 +196,20 @@ impl WriterRuntime<'_> {
 
         let mut candidate_seq: Option<u64> = None;
         let mut meta_sp_created = false;
-        let mut had_cdc_events = false;
+        let mut prepared_cdc: Option<PreparedTxAppend> = None;
         if may_commit {
-            let changes_copy = self.staged.lock().clone();
+            let touched_tables = self.capture.lock().collect_touched_tables();
             let has_ddl_rebuilds = !self.tx_ddl_tables.is_empty();
-            let has_cdc = self.cdc_enabled && !self.tx_cdc_events.is_empty();
-            if !changes_copy.is_empty() || has_ddl_rebuilds || has_cdc {
+            let has_cdc = self.capture_has_cdc();
+            if !touched_tables.is_empty() || has_ddl_rebuilds || has_cdc {
                 let next_seq = self.current_seq + 1;
                 if self.conn.execute_batch("SAVEPOINT _rs_meta_seq").is_ok() {
                     meta_sp_created = true;
                 }
                 let mut ok = true;
                 let mut cdc_err: Option<RustSqlError> = None;
-                if !changes_copy.is_empty()
-                    && self
-                        .persist_committed_seq_only(&changes_copy, next_seq)
-                        .is_err()
+                if !touched_tables.is_empty()
+                    && self.persist_meta_for_tables(&touched_tables, next_seq).is_err()
                 {
                     ok = false;
                 }
@@ -246,10 +220,9 @@ impl WriterRuntime<'_> {
                     }
                 }
                 if ok && has_cdc {
-                    let evs_copy = self.tx_cdc_events.clone();
-                    match self.persist_staged_cdc_list(&evs_copy, next_seq) {
-                        Ok(()) => {
-                            had_cdc_events = true;
+                    match self.prepare_cdc_for_commit(next_seq) {
+                        Ok(prep) => {
+                            prepared_cdc = prep;
                         }
                         Err(e) => {
                             ok = false;
@@ -266,7 +239,6 @@ impl WriterRuntime<'_> {
                         );
                         meta_sp_created = false;
                     }
-                    self.resync_cdc_event_id();
                     if let Some(e) = cdc_err {
                         return Err(RustSqlError::Sqlite {
                             code: 1,
@@ -277,52 +249,56 @@ impl WriterRuntime<'_> {
             }
         }
 
-        let pre_exec_mark = self.staged.lock().len();
-        let pre_cdc_mark = self.tx_cdc_events.len();
+        let (pre_exec_mark, pre_cdc_mark) = self.capture.lock().marks();
         let pre_schema_ver = get_schema_version(self.conn).unwrap_or(self.last_schema_ver);
         let before_changes = self.conn.total_changes();
         let res = execute_on_conn(self.conn, sql, params);
 
         if res.is_ok() {
             if !self.conn.is_autocommit() {
+                if prepared_cdc.is_some() {
+                    self.abort_cdc_commit(prepared_cdc.take());
+                }
                 record_ddl_table_targets(sql, &mut self.tx_ddl_tables);
-                self.stage_tx_cdc_for_stmt(sql, pre_exec_mark, pre_schema_ver);
+                self.finalize_tx_stmt_cdc(sql, pre_cdc_mark, pre_schema_ver);
                 if update_savepoint_marks(
                     sql,
                     pre_exec_mark,
                     pre_cdc_mark,
-                    &self.staged,
-                    &mut self.tx_cdc_events,
+                    &self.capture,
                     &mut self.savepoint_marks,
                 ) {
-                    // ROLLBACK TO SAVEPOINT may have undone DDL; clear column cache safely.
-                    self.cdc_col_cache.clear();
+                    // ROLLBACK TO SAVEPOINT may have undone DDL; refresh column cache safely.
+                    self.refresh_cdc_schema_cols();
                 }
             } else {
                 let rolled_back = first_keyword(sql) == "ROLLBACK";
                 let ddl_targets: Vec<String> = if rolled_back {
+                    self.abort_cdc_commit(prepared_cdc.take());
                     self.tx_ddl_tables.clear();
-                    self.tx_cdc_events.clear();
-                    self.cdc_col_cache.clear();
-                    self.resync_cdc_event_id();
+                    self.reset_capture_and_refresh_cols();
                     Vec::new()
                 } else {
-                    self.tx_cdc_events.clear();
                     self.tx_ddl_tables.drain().collect()
                 };
                 self.tx_started_by_begin = false;
                 self.savepoint_marks.clear();
 
-                if !rolled_back && let Some(next_seq) = candidate_seq {
-                    self.current_seq = next_seq;
-                }
-                let changes = std::mem::take(&mut *self.staged.lock());
                 if !rolled_back {
-                    if !changes.is_empty() && candidate_seq.is_none() {
-                        self.current_seq += 1;
-                        let _ = self.persist_meta_for_changes(&changes, self.current_seq);
-                        had_cdc_events = true;
+                    if let Some(next_seq) = candidate_seq {
+                        self.current_seq = next_seq;
                     }
+                    if prepared_cdc.is_some() {
+                        self.finish_cdc_commit(prepared_cdc.take());
+                    } else if self.capture_has_cdc() {
+                        let touched = self.capture.lock().collect_touched_tables();
+                        self.current_seq += 1;
+                        let _ = self.persist_meta_for_tables(&touched, self.current_seq);
+                        if let Ok(prep) = self.prepare_cdc_for_commit(self.current_seq) {
+                            self.finish_cdc_commit(prep);
+                        }
+                    }
+                    let changes = self.take_staged_and_reset_cdc();
                     let _ = self.sync_schema_if_changed();
                     if !ddl_targets.is_empty() {
                         self.sink
@@ -331,34 +307,32 @@ impl WriterRuntime<'_> {
                     if !changes.is_empty() {
                         self.sink.on_commit(self.conn, changes, self.current_seq);
                     }
-                    if had_cdc_events || candidate_seq.is_some() || !ddl_targets.is_empty() {
-                        self.notify_cdc();
-                    }
                 } else {
                     let _ = self.sync_schema_if_changed();
                 }
             }
         } else if !self.conn.is_autocommit() {
+            if prepared_cdc.is_some() {
+                self.abort_cdc_commit(prepared_cdc.take());
+            }
             if meta_sp_created {
                 let _ = self.conn.execute_batch(
                     "ROLLBACK TO SAVEPOINT _rs_meta_seq; RELEASE SAVEPOINT _rs_meta_seq",
                 );
-                self.resync_cdc_event_id();
             }
             if self.conn.total_changes() == before_changes {
-                self.staged.lock().truncate(pre_exec_mark);
-                self.tx_cdc_events.truncate(pre_cdc_mark);
+                self.capture.lock().truncate(pre_exec_mark, pre_cdc_mark);
             } else {
-                self.stage_tx_cdc_for_stmt(sql, pre_exec_mark, pre_schema_ver);
+                self.finalize_tx_stmt_cdc(sql, pre_cdc_mark, pre_schema_ver);
             }
         } else {
-            self.staged.lock().clear();
+            if prepared_cdc.is_some() {
+                self.abort_cdc_commit(prepared_cdc.take());
+            }
             self.tx_started_by_begin = false;
             self.savepoint_marks.clear();
             self.tx_ddl_tables.clear();
-            self.tx_cdc_events.clear();
-            self.cdc_col_cache.clear();
-            self.resync_cdc_event_id();
+            self.reset_capture_and_refresh_cols();
         }
 
         res
@@ -386,7 +360,6 @@ impl WriterRuntime<'_> {
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
-                    self.tx_cdc_events.clear();
                     self.tx_owners.lock().remove(&session_id);
                 }
                 res?;
@@ -412,7 +385,7 @@ impl WriterRuntime<'_> {
         sql: &str,
         params: &QueryParams,
     ) -> Result<QueryResult> {
-        self.staged.lock().clear();
+        self.capture.lock().reset_all();
 
         if is_atomic_dml_candidate(sql)
             && self.conn.is_autocommit()
@@ -429,14 +402,12 @@ impl WriterRuntime<'_> {
             self.tx_started_by_begin = first_keyword(sql) != "SAVEPOINT";
             self.tx_owners.lock().insert(session_id);
             self.tx_ddl_tables.clear();
-            self.tx_cdc_events.clear();
             if res.is_ok() {
                 update_savepoint_marks(
                     sql,
                     0,
-                    0,
-                    &self.staged,
-                    &mut self.tx_cdc_events,
+                    StageMark::default(),
+                    &self.capture,
                     &mut self.savepoint_marks,
                 );
             }
@@ -444,64 +415,78 @@ impl WriterRuntime<'_> {
         }
 
         if res.is_ok() {
-            let changes = std::mem::take(&mut *self.staged.lock());
             let schema_changed = self.sync_schema_if_changed();
-            let mut emitted_cdc = false;
+            let touched_tables = self.capture.lock().collect_touched_tables();
             let mut ddl_targets = HashSet::new();
-            if schema_changed && self.cdc_enabled {
+            if schema_changed && self.cdc_binlog.is_some() {
                 record_ddl_table_targets(sql, &mut ddl_targets);
             }
-            if !changes.is_empty() || !ddl_targets.is_empty() {
+            let has_cdc = self.capture_has_cdc() || !ddl_targets.is_empty();
+            if !touched_tables.is_empty() || has_cdc {
                 self.current_seq += 1;
-            }
-            // Emit DDL BEFORE row changes so `CREATE TABLE t AS SELECT ...` appears as DDL -> Insert(s).
-            if !ddl_targets.is_empty() {
-                let mut sorted: Vec<String> = ddl_targets.into_iter().collect();
-                sorted.sort();
-                let ddls: Vec<(String, String)> = sorted
-                    .into_iter()
-                    .map(|t| (t, sql.trim().to_string()))
-                    .collect();
-                if self.persist_cdc_ddl_list(&ddls, self.current_seq).is_err() {
-                    self.resync_cdc_event_id();
-                } else {
-                    emitted_cdc = true;
+                let mut meta_tables = touched_tables;
+                for t in &ddl_targets {
+                    if !meta_tables.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        meta_tables.push(t.clone());
+                    }
+                }
+                let _ = self.persist_meta_for_tables(&meta_tables, self.current_seq);
+
+                if self.cdc_binlog.is_some() {
+                    if !ddl_targets.is_empty() {
+                        let mut sorted: Vec<String> = ddl_targets.into_iter().collect();
+                        sorted.sort();
+                        let mut cap = self.capture.lock();
+                        let cap = &mut *cap;
+                        if let Some(ref mut cdc) = cap.cdc_stage {
+                            let _ = cdc.finalize_ddl_stmt(
+                                StageMark::default(),
+                                &sorted,
+                                sql.trim(),
+                                &cap.schema_cols,
+                            );
+                        }
+                    } else {
+                        self.patch_unresolved_cdc_if_needed(StageMark::default());
+                    }
+                    if let Ok(prep) = self.prepare_cdc_for_commit(self.current_seq) {
+                        self.finish_cdc_commit(prep);
+                    }
                 }
             }
-            if !changes.is_empty() {
-                if self.persist_meta_for_changes(&changes, self.current_seq).is_err() {
-                    self.resync_cdc_event_id();
-                } else {
-                    emitted_cdc = true;
-                }
-            }
+            let changes = self.take_staged_and_reset_cdc();
             if is_vacuum_sql(sql) {
                 self.bump_all_meta_seqs();
                 self.sink.on_force_rebuild_tables(self.conn, None);
             } else if !changes.is_empty() {
                 self.sink.on_commit(self.conn, changes, self.current_seq);
             }
-            if emitted_cdc {
-                self.notify_cdc();
-            }
         } else if self.conn.total_changes() > before_changes {
-            let changes = std::mem::take(&mut *self.staged.lock());
-            if !changes.is_empty() {
+            let touched_tables = self.capture.lock().collect_touched_tables();
+            if !touched_tables.is_empty() || self.capture_has_cdc() {
                 self.current_seq += 1;
-                let _ = self.persist_meta_for_changes(&changes, self.current_seq);
+                let _ = self.persist_meta_for_tables(&touched_tables, self.current_seq);
                 let _ = self.sync_schema_if_changed();
-                self.sink.on_commit(self.conn, changes, self.current_seq);
-                self.notify_cdc();
+                self.patch_unresolved_cdc_if_needed(StageMark::default());
+                if let Ok(prep) = self.prepare_cdc_for_commit(self.current_seq) {
+                    self.finish_cdc_commit(prep);
+                }
+                let changes = self.take_staged_and_reset_cdc();
+                if !changes.is_empty() {
+                    self.sink.on_commit(self.conn, changes, self.current_seq);
+                }
+            } else {
+                self.capture.lock().reset_all();
             }
         } else {
-            self.staged.lock().clear();
+            self.capture.lock().reset_all();
             let _ = self.sync_schema_if_changed();
         }
         res
     }
 
-    /// Execute a single DML inside an already-opened `BEGIN IMMEDIATE` transaction so row writes
-    /// and `_rustsql_meta` commit atomically.
+    /// Execute a single DML inside an already-opened `BEGIN IMMEDIATE` transaction so row writes,
+    /// `_rustsql_meta`, and CDC binlog commit atomically (zero `staged.clone()`).
     pub(super) fn execute_wrapped_atomic_dml(
         &mut self,
         sql: &str,
@@ -510,29 +495,39 @@ impl WriterRuntime<'_> {
         let before_changes = self.conn.total_changes();
         let res = execute_on_conn(self.conn, sql, params);
         if self.conn.is_autocommit() {
-            self.staged.lock().clear();
+            self.capture.lock().reset_all();
             return res;
         }
         let partial_commit = res.is_err() && self.conn.total_changes() > before_changes;
         if res.is_ok() || partial_commit {
-            let changes_copy = self.staged.lock().clone();
-            let candidate_seq = if !changes_copy.is_empty() {
+            self.patch_unresolved_cdc_if_needed(StageMark::default());
+            let touched_tables = self.capture.lock().collect_touched_tables();
+            let has_cdc = self.capture_has_cdc();
+            let mut prepared_cdc: Option<PreparedTxAppend> = None;
+            let candidate_seq = if !touched_tables.is_empty() || has_cdc {
                 let next = self.current_seq + 1;
-                match self.persist_meta_for_changes(&changes_copy, next) {
-                    Ok(()) => Some(next),
-                    Err(e) => {
-                        if self.cdc_enabled {
+                if let Err(e) = self.persist_meta_for_tables(&touched_tables, next) {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    self.capture.lock().reset_all();
+                    return Err(RustSqlError::Sqlite {
+                        code: 1,
+                        message: format!("failed to persist commit sequence: {e}"),
+                    });
+                }
+                if has_cdc {
+                    match self.prepare_cdc_for_commit(next) {
+                        Ok(prep) => prepared_cdc = prep,
+                        Err(e) => {
                             let _ = self.conn.execute_batch("ROLLBACK");
-                            self.staged.lock().clear();
-                            self.resync_cdc_event_id();
+                            self.capture.lock().reset_all();
                             return Err(RustSqlError::Sqlite {
                                 code: 1,
                                 message: format!("failed to persist CDC changelog: {e}"),
                             });
                         }
-                        None
                     }
                 }
+                Some(next)
             } else {
                 None
             };
@@ -541,25 +536,24 @@ impl WriterRuntime<'_> {
                     if let Some(next) = candidate_seq {
                         self.current_seq = next;
                     }
-                    let changes = std::mem::take(&mut *self.staged.lock());
+                    self.finish_cdc_commit(prepared_cdc);
+                    let changes = self.take_staged_and_reset_cdc();
                     let _ = self.sync_schema_if_changed();
                     if !changes.is_empty() {
                         self.sink.on_commit(self.conn, changes, self.current_seq);
-                        self.notify_cdc();
                     }
                     res
                 }
                 Err(e) => {
                     let _ = self.conn.execute_batch("ROLLBACK");
-                    self.staged.lock().clear();
-                    self.resync_cdc_event_id();
+                    self.abort_cdc_commit(prepared_cdc);
+                    self.capture.lock().reset_all();
                     Err(map_sqlite_err(e))
                 }
             }
         } else {
             let _ = self.conn.execute_batch("ROLLBACK");
-            self.staged.lock().clear();
-            self.resync_cdc_event_id();
+            self.capture.lock().reset_all();
             res
         }
     }
@@ -568,7 +562,7 @@ impl WriterRuntime<'_> {
         &mut self,
         batch: Vec<(String, QueryParams, oneshot::Sender<Result<QueryResult>>)>,
     ) {
-        self.staged.lock().clear();
+        self.capture.lock().reset_all();
 
         if let Err(e) = self.conn.execute_batch("BEGIN IMMEDIATE") {
             let err_msg = e.to_string();
@@ -592,7 +586,7 @@ impl WriterRuntime<'_> {
 
         let mut iter = batch.into_iter();
         while let Some((sql, params, reply)) = iter.next() {
-            let mark = self.staged.lock().len();
+            let (mark, cdc_mark) = self.capture.lock().marks();
             let before_changes = self.conn.total_changes();
             if use_savepoints && let Err(e) = self.conn.execute_batch("SAVEPOINT _rs_gc") {
                 completed.push(CompletedBatchItem {
@@ -607,7 +601,7 @@ impl WriterRuntime<'_> {
             let res = execute_on_conn(self.conn, &sql, &params);
 
             if self.conn.is_autocommit() {
-                self.staged.lock().clear();
+                self.capture.lock().reset_all();
                 let _ = reply.send(res);
                 for item in completed {
                     self.replay_single_autocommit(&item.sql, &item.params, item.reply);
@@ -626,10 +620,10 @@ impl WriterRuntime<'_> {
                     let _ = self
                         .conn
                         .execute_batch("ROLLBACK TO SAVEPOINT _rs_gc; RELEASE SAVEPOINT _rs_gc");
-                    self.staged.lock().truncate(mark);
+                    self.capture.lock().truncate(mark, cdc_mark);
                 }
             } else if res.is_err() && !partial_commit {
-                self.staged.lock().clear();
+                self.capture.lock().reset_all();
             }
             completed.push(CompletedBatchItem {
                 sql,
@@ -639,14 +633,15 @@ impl WriterRuntime<'_> {
             });
         }
 
-        let has_changes = !self.staged.lock().is_empty();
-        let candidate_seq = if has_changes {
+        self.patch_unresolved_cdc_if_needed(StageMark::default());
+        let touched_tables = self.capture.lock().collect_touched_tables();
+        let has_cdc = self.capture_has_cdc();
+        let mut prepared_cdc: Option<PreparedTxAppend> = None;
+        let candidate_seq = if !touched_tables.is_empty() || has_cdc {
             let next = self.current_seq + 1;
-            let snapshot = self.staged.lock().clone();
-            if let Err(e) = self.persist_meta_for_changes(&snapshot, next) {
+            if let Err(e) = self.persist_meta_for_tables(&touched_tables, next) {
                 let _ = self.conn.execute_batch("ROLLBACK");
-                self.staged.lock().clear();
-                self.resync_cdc_event_id();
+                self.capture.lock().reset_all();
                 let err_msg = format!("failed to persist commit sequence: {e}");
                 for item in completed {
                     let _ = item.reply.send(Err(RustSqlError::Sqlite {
@@ -655,6 +650,23 @@ impl WriterRuntime<'_> {
                     }));
                 }
                 return;
+            }
+            if has_cdc {
+                match self.prepare_cdc_for_commit(next) {
+                    Ok(prep) => prepared_cdc = prep,
+                    Err(e) => {
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                        self.capture.lock().reset_all();
+                        let err_msg = format!("failed to persist CDC changelog: {e}");
+                        for item in completed {
+                            let _ = item.reply.send(Err(RustSqlError::Sqlite {
+                                code: 1,
+                                message: err_msg.clone(),
+                            }));
+                        }
+                        return;
+                    }
+                }
             }
             Some(next)
         } else {
@@ -666,10 +678,10 @@ impl WriterRuntime<'_> {
                 if let Some(next) = candidate_seq {
                     self.current_seq = next;
                 }
-                let changes = std::mem::take(&mut *self.staged.lock());
+                self.finish_cdc_commit(prepared_cdc);
+                let changes = self.take_staged_and_reset_cdc();
                 if !changes.is_empty() {
                     self.sink.on_commit(self.conn, changes, self.current_seq);
-                    self.notify_cdc();
                 }
                 self.sync_schema_if_changed();
                 for item in completed {
@@ -678,8 +690,8 @@ impl WriterRuntime<'_> {
             }
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
-                self.staged.lock().clear();
-                self.resync_cdc_event_id();
+                self.abort_cdc_commit(prepared_cdc);
+                self.capture.lock().reset_all();
                 let err_msg = format!("group commit failed: {e}");
                 for item in completed {
                     let _ = item.reply.send(Err(RustSqlError::Sqlite {
@@ -700,7 +712,7 @@ impl WriterRuntime<'_> {
         if reply.is_closed() {
             return;
         }
-        self.staged.lock().clear();
+        self.capture.lock().reset_all();
         if self.conn.is_autocommit() && self.conn.execute_batch("BEGIN IMMEDIATE").is_ok() {
             let res = self.execute_wrapped_atomic_dml(sql, params);
             let _ = reply.send(res);
@@ -711,16 +723,24 @@ impl WriterRuntime<'_> {
         let res = execute_on_conn(self.conn, sql, params);
         let partial_commit = res.is_err() && self.conn.total_changes() > before_changes;
         if res.is_ok() || partial_commit {
-            let changes = std::mem::take(&mut *self.staged.lock());
-            if !changes.is_empty() {
+            let touched_tables = self.capture.lock().collect_touched_tables();
+            if !touched_tables.is_empty() || self.capture_has_cdc() {
                 self.current_seq += 1;
-                let _ = self.persist_meta_for_changes(&changes, self.current_seq);
-                self.sink.on_commit(self.conn, changes, self.current_seq);
-                self.notify_cdc();
+                let _ = self.persist_meta_for_tables(&touched_tables, self.current_seq);
+                self.patch_unresolved_cdc_if_needed(StageMark::default());
+                if let Ok(prep) = self.prepare_cdc_for_commit(self.current_seq) {
+                    self.finish_cdc_commit(prep);
+                }
+                let changes = self.take_staged_and_reset_cdc();
+                if !changes.is_empty() {
+                    self.sink.on_commit(self.conn, changes, self.current_seq);
+                }
+            } else {
+                self.capture.lock().reset_all();
             }
             self.sync_schema_if_changed();
         } else {
-            self.staged.lock().clear();
+            self.capture.lock().reset_all();
         }
         let _ = reply.send(res);
     }
@@ -730,7 +750,7 @@ impl WriterRuntime<'_> {
             && ver != self.last_schema_ver
         {
             self.last_schema_ver = ver;
-            self.cdc_col_cache.clear();
+            self.refresh_cdc_schema_cols();
             self.sink.on_schema_change(self.conn, ver);
             return true;
         }
@@ -894,7 +914,7 @@ fn is_atomic_dml_candidate(sql: &str) -> bool {
     )
 }
 
-fn is_top_level_release_sql(sql: &str, marks: &[(String, usize, usize)]) -> bool {
+fn is_top_level_release_sql(sql: &str, marks: &[(String, usize, StageMark)]) -> bool {
     let tokens = lex_sql_tokens(sql);
     if tokens.first().map(|s| s.as_str()) != Some("release") {
         return false;
@@ -909,15 +929,14 @@ fn is_top_level_release_sql(sql: &str, marks: &[(String, usize, usize)]) -> bool
     marks.iter().rposition(|(n, _, _)| n == name) == Some(0)
 }
 
-/// Updates savepoint marks for `staged` and `tx_cdc_events`.
+/// Updates savepoint marks for `capture.staged` and `capture.cdc_stage`.
 /// Returns `true` if a `ROLLBACK TO SAVEPOINT` occurred.
 pub(super) fn update_savepoint_marks(
     sql: &str,
     pre_exec_mark: usize,
-    pre_cdc_mark: usize,
-    staged: &Arc<Mutex<Vec<RowChange>>>,
-    tx_cdc_events: &mut Vec<crate::cdc::StagedCdcEvent>,
-    marks: &mut Vec<(String, usize, usize)>,
+    pre_cdc_mark: StageMark,
+    capture: &Arc<Mutex<HookCapture>>,
+    marks: &mut Vec<(String, usize, StageMark)>,
 ) -> bool {
     let mut rolled_back_to_sp = false;
     for part in split_sql_statements(sql) {
@@ -956,8 +975,7 @@ pub(super) fn update_savepoint_marks(
                     {
                         let staged_mark = marks[pos].1;
                         let cdc_mark = marks[pos].2;
-                        staged.lock().truncate(staged_mark);
-                        tx_cdc_events.truncate(cdc_mark);
+                        capture.lock().truncate(staged_mark, cdc_mark);
                         marks.truncate(pos + 1);
                         rolled_back_to_sp = true;
                     }

@@ -3,6 +3,10 @@ use super::{
     ChangeSink, CtrlCmd, RowChange, WriterCmd, WriterStats, read_last_raft_index,
     read_max_committed_seq,
 };
+use crate::cdc::{
+    CdcBinlog, CdcColumnCache, StageMark, TxCdcStage, encode_preupdate_case, encode_staged_payload,
+    lookup_cached_columns_json, refresh_schema_column_cache,
+};
 use crate::sqlite_util::{get_schema_version, rusqlite_ref_to_sql_value};
 use flume::Receiver;
 use parking_lot::Mutex;
@@ -16,20 +20,106 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
 use tracing::{debug, error, warn};
 
+const STAGED_SHRINK_THRESHOLD: usize = 4096;
+
 enum NextEvent {
     Ctrl(CtrlCmd),
     Work(WriterCmd),
     Disconnected,
 }
 
+/// Single-writer hook state shared with SQLite's `preupdate_hook` and `rollback_hook`.
+/// Consolidates columnar `RowChange` staging and bounded-memory streaming `TxCdcStage` under
+/// one uncontended lock with reusable encoding scratch buffers (zero per-row CDC heap allocs).
+pub(super) struct HookCapture {
+    pub(super) staged: Vec<RowChange>,
+    pub(super) cdc_stage: Option<TxCdcStage>,
+    pub(super) schema_cols: CdcColumnCache,
+    last_tbl_raw: String,
+    last_tbl_lower: String,
+    before_buf: Vec<u8>,
+    after_buf: Vec<u8>,
+    payload_buf: Vec<u8>,
+}
+
+impl HookCapture {
+    fn new(cdc_binlog: Option<&Arc<CdcBinlog>>) -> Self {
+        Self {
+            staged: Vec::new(),
+            cdc_stage: cdc_binlog.map(|b| TxCdcStage::new(b.dir().to_path_buf())),
+            schema_cols: HashMap::new(),
+            last_tbl_raw: String::new(),
+            last_tbl_lower: String::new(),
+            before_buf: Vec::new(),
+            after_buf: Vec::new(),
+            payload_buf: Vec::new(),
+        }
+    }
+
+    pub(super) fn clear_staged(&mut self) {
+        self.staged.clear();
+        if self.staged.capacity() > STAGED_SHRINK_THRESHOLD {
+            self.staged.shrink_to(0);
+        }
+    }
+
+    pub(super) fn reset_all(&mut self) {
+        self.clear_staged();
+        if let Some(ref mut cdc) = self.cdc_stage {
+            cdc.reset();
+        }
+        if self.before_buf.capacity() > 64 * 1024 {
+            self.before_buf.clear();
+            self.before_buf.shrink_to(0);
+        }
+        if self.after_buf.capacity() > 64 * 1024 {
+            self.after_buf.clear();
+            self.after_buf.shrink_to(0);
+        }
+        if self.payload_buf.capacity() > 64 * 1024 {
+            self.payload_buf.clear();
+            self.payload_buf.shrink_to(0);
+        }
+    }
+
+    pub(super) fn truncate(&mut self, staged_mark: usize, cdc_mark: StageMark) {
+        self.staged.truncate(staged_mark);
+        if let Some(ref mut cdc) = self.cdc_stage {
+            cdc.truncate(cdc_mark);
+        }
+    }
+
+    pub(super) fn marks(&self) -> (usize, StageMark) {
+        (
+            self.staged.len(),
+            self.cdc_stage
+                .as_ref()
+                .map_or(StageMark::default(), TxCdcStage::mark),
+        )
+    }
+
+    pub(super) fn collect_touched_tables(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        for ch in &self.staged {
+            let tbl = match ch {
+                RowChange::Insert { table, .. }
+                | RowChange::Update { table, .. }
+                | RowChange::Delete { table, .. } => table,
+            };
+            let lower = tbl.to_ascii_lowercase();
+            seen.insert(lower);
+        }
+        seen.into_iter().collect()
+    }
+}
+
 /// Encapsulates all single-threaded writer runtime state so execution helpers stay cohesive.
 pub(super) struct WriterRuntime<'a> {
     pub(super) conn: &'a Connection,
-    pub(super) staged: Arc<Mutex<Vec<RowChange>>>,
-    /// `(savepoint_name, staged_len, tx_cdc_events_len)`
-    pub(super) savepoint_marks: Vec<(String, usize, usize)>,
+    pub(super) capture: Arc<Mutex<HookCapture>>,
+    /// `(savepoint_name, staged_len, cdc_stage_mark)`
+    pub(super) savepoint_marks: Vec<(String, usize, StageMark)>,
     pub(super) tx_ddl_tables: HashSet<String>,
-    pub(super) tx_cdc_events: Vec<crate::cdc::StagedCdcEvent>,
     pub(super) timed_out_sessions: HashSet<u64>,
     pub(super) parked: VecDeque<WriterCmd>,
     pub(super) current_seq: u64,
@@ -39,9 +129,7 @@ pub(super) struct WriterRuntime<'a> {
     pub(super) active_tx: Option<(u64, Instant)>,
     pub(super) tx_started_by_begin: bool,
     pub(super) meta_changes: u64,
-    pub(super) cdc_enabled: bool,
-    pub(super) next_cdc_event_id: u64,
-    pub(super) cdc_col_cache: HashMap<String, Vec<String>>,
+    pub(super) cdc_binlog: Option<Arc<CdcBinlog>>,
     pub(super) cdc_notify: Arc<Notify>,
     pub(super) sink: Arc<dyn ChangeSink>,
     pub(super) stats: Arc<WriterStats>,
@@ -56,38 +144,34 @@ impl<'a> WriterRuntime<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         conn: &'a Connection,
-        staged: Arc<Mutex<Vec<RowChange>>>,
+        capture: Arc<Mutex<HookCapture>>,
         cfg: &SqliteConfig,
         sink: Arc<dyn ChangeSink>,
         stats: Arc<WriterStats>,
         tx_owners: Arc<Mutex<HashSet<u64>>>,
-        cdc_enabled: bool,
+        cdc_binlog: Option<Arc<CdcBinlog>>,
         cdc_notify: Arc<Notify>,
     ) -> Self {
+        if cdc_binlog.is_some() {
+            let mut cap = capture.lock();
+            refresh_schema_column_cache(conn, &mut cap.schema_cols);
+        }
         let last_raft_index = read_last_raft_index(conn);
-        let next_cdc_event_id = if cdc_enabled {
-            crate::cdc::read_next_event_id(conn)
-        } else {
-            1
-        };
         Self {
             current_seq: read_max_committed_seq(conn),
             last_raft_index,
             raft_state_ready: last_raft_index > 0,
             last_schema_ver: get_schema_version(conn).unwrap_or(0),
             conn,
-            staged,
+            capture,
             savepoint_marks: Vec::new(),
             tx_ddl_tables: HashSet::new(),
-            tx_cdc_events: Vec::new(),
             timed_out_sessions: HashSet::new(),
             parked: VecDeque::new(),
             active_tx: None,
             tx_started_by_begin: false,
             meta_changes: 0,
-            cdc_enabled,
-            next_cdc_event_id,
-            cdc_col_cache: HashMap::new(),
+            cdc_binlog,
             cdc_notify,
             sink,
             stats,
@@ -101,12 +185,15 @@ impl<'a> WriterRuntime<'a> {
 
     fn rollback_active_tx(&mut self, owner_sid: u64, mark_timed_out: bool) {
         let _ = self.conn.execute_batch("ROLLBACK");
-        self.staged.lock().clear();
+        {
+            let mut cap = self.capture.lock();
+            cap.reset_all();
+            if self.cdc_binlog.is_some() {
+                refresh_schema_column_cache(self.conn, &mut cap.schema_cols);
+            }
+        }
         self.savepoint_marks.clear();
         self.tx_ddl_tables.clear();
-        self.tx_cdc_events.clear();
-        self.cdc_col_cache.clear();
-        self.resync_cdc_event_id();
         self.active_tx = None;
         self.tx_started_by_begin = false;
         self.tx_owners.lock().remove(&owner_sid);
@@ -118,10 +205,9 @@ impl<'a> WriterRuntime<'a> {
     fn finish_shutdown(&mut self, reply: oneshot::Sender<()>) {
         if self.active_tx.is_some() {
             let _ = self.conn.execute_batch("ROLLBACK");
-            self.staged.lock().clear();
+            self.capture.lock().reset_all();
             self.savepoint_marks.clear();
             self.tx_ddl_tables.clear();
-            self.tx_cdc_events.clear();
             self.tx_started_by_begin = false;
             self.tx_owners.lock().clear();
         } else {
@@ -169,33 +255,6 @@ impl<'a> WriterRuntime<'a> {
                 }
                 let res = self.execute_deterministic_tx(log_index, steps);
                 let _ = reply.send(res);
-            }
-            CtrlCmd::PruneCdc {
-                retention_secs,
-                max_events,
-                reply,
-            } => {
-                // Defer pruning while an explicit user transaction is open on this connection.
-                let res = if !self.cdc_enabled || self.active_tx.is_some() || !self.conn.is_autocommit()
-                {
-                    Ok(0)
-                } else {
-                    let now_ms = crate::det_vfs::effective_wall_time_ms();
-                    let r = crate::cdc::prune_cdc_log(
-                        self.conn,
-                        retention_secs,
-                        max_events,
-                        now_ms,
-                        crate::cdc::DEFAULT_PRUNE_BATCH_SIZE,
-                    );
-                    self.resync_cdc_event_id();
-                    r
-                };
-                if let Some(tx) = reply {
-                    let _ = tx.send(res);
-                } else if let Err(e) = res {
-                    warn!("background CDC log prune failed: {e}");
-                }
             }
             CtrlCmd::Shutdown { reply } => {
                 self.pending_shutdown = Some(reply);
@@ -262,7 +321,6 @@ impl<'a> WriterRuntime<'a> {
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
-                    self.tx_cdc_events.clear();
                     self.tx_owners.lock().remove(&owner_sid);
                 }
                 let _ = reply.send(res);
@@ -286,7 +344,6 @@ impl<'a> WriterRuntime<'a> {
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
                     self.tx_ddl_tables.clear();
-                    self.tx_cdc_events.clear();
                     self.tx_owners.lock().remove(&owner_sid);
                 }
                 let _ = reply.send(res);
@@ -479,12 +536,8 @@ impl<'a> WriterRuntime<'a> {
     }
 }
 
-fn install_cdc_hooks(
-    conn: &mut Connection,
-    staged: &Arc<Mutex<Vec<RowChange>>>,
-    capture_full_old: bool,
-) {
-    let staged_pre = Arc::clone(staged);
+fn install_cdc_hooks(conn: &mut Connection, capture: &Arc<Mutex<HookCapture>>) {
+    let cap_pre = Arc::clone(capture);
     if let Err(e) = conn.preupdate_hook(Some(
         move |_action, db_name: &str, tbl_name: &str, case: &PreUpdateCase| {
             if db_name != "main"
@@ -493,6 +546,45 @@ fn install_cdc_hooks(
             {
                 return;
             }
+            let mut cap = cap_pre.lock();
+            let cap = &mut *cap;
+            if cap.last_tbl_raw != tbl_name {
+                cap.last_tbl_raw.clear();
+                cap.last_tbl_raw.push_str(tbl_name);
+                cap.last_tbl_lower.clear();
+                cap.last_tbl_lower.push_str(&tbl_name.to_ascii_lowercase());
+            }
+
+            // 1. Stream directly into bounded-memory TxCdcStage (4 MiB RAM -> automatic disk spill)
+            //    with zero intermediate Vec<SqlValue> allocations for before/after images.
+            if cap.cdc_stage.is_some() {
+                let (op, rowid, old_rowid, col_cnt, has_before, has_after) =
+                    encode_preupdate_case(case, &mut cap.before_buf, &mut cap.after_buf);
+                let (cols_json, unresolved) =
+                    match lookup_cached_columns_json(&cap.schema_cols, &cap.last_tbl_lower, col_cnt)
+                    {
+                        Some(j) => (j, false),
+                        None => ("", true),
+                    };
+                encode_staged_payload(
+                    &mut cap.payload_buf,
+                    op,
+                    rowid,
+                    old_rowid,
+                    &cap.last_tbl_raw,
+                    cols_json,
+                    has_before.then_some(cap.before_buf.as_slice()),
+                    has_after.then_some(cap.after_buf.as_slice()),
+                    None,
+                );
+                if let Some(ref mut cdc) = cap.cdc_stage
+                    && let Err(e) = cdc.push_payload(&cap.payload_buf, unresolved)
+                {
+                    error!("failed to stage CDC event: {e}");
+                }
+            }
+
+            // 2. Capture minimal RowChange for columnar sink (old_values ONLY on WITHOUT ROWID).
             match case {
                 PreUpdateCase::Insert(acc) => {
                     let count = acc.get_column_count();
@@ -504,8 +596,9 @@ fn install_cdc_hooks(
                             .unwrap_or(SqlValue::Null);
                         values.push(v);
                     }
-                    staged_pre.lock().push(RowChange::Insert {
-                        table: tbl_name.to_string(),
+                    let table = cap.last_tbl_raw.clone();
+                    cap.staged.push(RowChange::Insert {
+                        table,
                         rowid: acc.get_new_row_id(),
                         values,
                     });
@@ -524,7 +617,7 @@ fn install_cdc_hooks(
                         values.push(v);
                     }
                     let old_rowid = old_value_accessor.get_old_row_id();
-                    let old_values = if capture_full_old || old_rowid == 0 {
+                    let old_values = if old_rowid == 0 {
                         let old_cnt = old_value_accessor.get_column_count();
                         let mut ov = Vec::with_capacity(old_cnt as usize);
                         for i in 0..old_cnt {
@@ -539,8 +632,9 @@ fn install_cdc_hooks(
                     } else {
                         None
                     };
-                    staged_pre.lock().push(RowChange::Update {
-                        table: tbl_name.to_string(),
+                    let table = cap.last_tbl_raw.clone();
+                    cap.staged.push(RowChange::Update {
+                        table,
                         old_rowid,
                         new_rowid: new_value_accessor.get_new_row_id(),
                         old_values,
@@ -549,7 +643,7 @@ fn install_cdc_hooks(
                 }
                 PreUpdateCase::Delete(acc) => {
                     let old_rowid = acc.get_old_row_id();
-                    let old_values = if capture_full_old || old_rowid == 0 {
+                    let old_values = if old_rowid == 0 {
                         let old_cnt = acc.get_column_count();
                         let mut ov = Vec::with_capacity(old_cnt as usize);
                         for i in 0..old_cnt {
@@ -563,8 +657,9 @@ fn install_cdc_hooks(
                     } else {
                         None
                     };
-                    staged_pre.lock().push(RowChange::Delete {
-                        table: tbl_name.to_string(),
+                    let table = cap.last_tbl_raw.clone();
+                    cap.staged.push(RowChange::Delete {
+                        table,
                         old_rowid,
                         old_values,
                     });
@@ -576,9 +671,9 @@ fn install_cdc_hooks(
         error!("failed to register preupdate_hook: {e}");
     }
 
-    let staged_rb = Arc::clone(staged);
+    let cap_rb = Arc::clone(capture);
     if let Err(e) = conn.rollback_hook(Some(move || {
-        staged_rb.lock().clear();
+        cap_rb.lock().reset_all();
     })) {
         error!("failed to register rollback_hook: {e}");
     }
@@ -593,20 +688,20 @@ pub(super) fn run_writer_loop(
     sink: Arc<dyn ChangeSink>,
     stats: Arc<WriterStats>,
     tx_owners: Arc<Mutex<HashSet<u64>>>,
-    cdc_enabled: bool,
+    cdc_binlog: Option<Arc<CdcBinlog>>,
     cdc_notify: Arc<Notify>,
 ) {
-    let staged: Arc<Mutex<Vec<RowChange>>> = Arc::new(Mutex::new(Vec::new()));
-    install_cdc_hooks(conn, &staged, cdc_enabled);
+    let capture = Arc::new(Mutex::new(HookCapture::new(cdc_binlog.as_ref())));
+    install_cdc_hooks(conn, &capture);
 
     let mut rt = WriterRuntime::new(
         conn,
-        staged,
+        capture,
         &cfg,
         sink,
         stats,
         tx_owners,
-        cdc_enabled,
+        cdc_binlog,
         cdc_notify,
     );
     loop {
