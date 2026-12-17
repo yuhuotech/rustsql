@@ -6,12 +6,17 @@ use crate::router::{
     AdminCommand, DbAdminCommand, RouteDecision, parse_cluster_admin_sql, parse_db_admin_sql,
     route_sql,
 };
-use crate::sqlite_util::{open_sqlite_conn, with_internal_meta_access};
+use crate::sqlite_util::{
+    BG_WAL_CHECKPOINT_THRESHOLD_BYTES, BG_WAL_IDLE_CHECKPOINT_BYTES,
+    DEFAULT_JOURNAL_SIZE_LIMIT_BYTES, WalCheckpointStats, open_sqlite_conn, wal_checkpoint,
+    with_internal_meta_access,
+};
 use crate::writer::{WriterHandle, read_max_committed_seq};
 use parking_lot::{Mutex, RwLock};
 use rustsql_common::{
     CdcBatch, CdcStatus, ColumnMeta, Config, DatabaseStats, EffectiveCdcConfig, EngineHint,
     EngineKind, QueryParams, QueryResult, Result, RustSqlError, ServerStats, SqlValue,
+    SqliteConfig,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,6 +28,8 @@ use tracing::{debug, info, warn};
 
 pub struct Database {
     pub name: String,
+    db_path: PathBuf,
+    sqlite_cfg: SqliteConfig,
     pub writer: WriterHandle,
     pub readers: Arc<ReaderPool>,
     pub columnar: Arc<ColumnarStore>,
@@ -34,6 +41,128 @@ pub struct Database {
     olap_queries: AtomicU64,
     stop_signal: Arc<(std::sync::Mutex<bool>, Condvar)>,
     bg_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// Asynchronous lazy WAL checkpointer executed on `rustsql-bg-<db>` so synchronous `COMMIT`
+/// on the single writer thread never stalls on `fsync()`/`ftruncate()` during bursty writes.
+/// Holds zero file descriptors while idle.
+pub(crate) struct BgWalCheckpointer {
+    db_path: PathBuf,
+    wal_path: PathBuf,
+    ckpt_cfg: SqliteConfig,
+    threshold_bytes: u64,
+    idle_bytes: u64,
+    idle_delay: Duration,
+    shrink_limit_bytes: u64,
+    last_checked_batches: u64,
+    last_checked_len: u64,
+    last_ckpt_at: Instant,
+    pending_idle_ckpt: bool,
+    pending_shrink: bool,
+}
+
+impl BgWalCheckpointer {
+    pub(crate) fn new(db_path: PathBuf, sqlite_cfg: &SqliteConfig) -> Self {
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+        let mut ckpt_cfg = sqlite_cfg.clone();
+        ckpt_cfg.mmap_size_mb = 0;
+        ckpt_cfg.cache_size_kb = 2048;
+        Self {
+            db_path,
+            wal_path,
+            ckpt_cfg,
+            threshold_bytes: BG_WAL_CHECKPOINT_THRESHOLD_BYTES,
+            idle_bytes: BG_WAL_IDLE_CHECKPOINT_BYTES,
+            idle_delay: Duration::from_secs(30),
+            shrink_limit_bytes: DEFAULT_JOURNAL_SIZE_LIMIT_BYTES as u64,
+            last_checked_batches: 0,
+            last_checked_len: 0,
+            last_ckpt_at: Instant::now(),
+            pending_idle_ckpt: false,
+            pending_shrink: false,
+        }
+    }
+
+    pub(crate) fn maybe_checkpoint(
+        &mut self,
+        current_batches: u64,
+    ) -> Result<Option<WalCheckpointStats>> {
+        let len = std::fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0);
+        if len == 0 {
+            self.pending_idle_ckpt = false;
+            self.pending_shrink = false;
+            self.last_checked_batches = current_batches;
+            self.last_checked_len = 0;
+            return Ok(None);
+        }
+
+        let wal_changed =
+            current_batches != self.last_checked_batches || len != self.last_checked_len;
+        let run_shrink =
+            !wal_changed && self.pending_shrink && len > self.shrink_limit_bytes;
+        let run_now = if run_shrink
+            || (len >= self.threshold_bytes && (wal_changed || self.pending_idle_ckpt))
+        {
+            true
+        } else if wal_changed && len >= self.idle_bytes {
+            self.pending_idle_ckpt = true;
+            self.last_checked_batches = current_batches;
+            self.last_checked_len = len;
+            false
+        } else {
+            !wal_changed
+                && self.pending_idle_ckpt
+                && self.last_ckpt_at.elapsed() >= self.idle_delay
+        };
+
+        if !run_now {
+            return Ok(None);
+        }
+
+        let conn = open_sqlite_conn(&self.db_path, &self.ckpt_cfg, false)?;
+        let stats = wal_checkpoint(&conn, "PASSIVE")?;
+        self.last_ckpt_at = Instant::now();
+        self.pending_idle_ckpt = stats.busy || stats.checkpointed_frames < stats.log_frames;
+
+        // If an earlier burst left `-wal` larger than `journal_size_limit` and PASSIVE finished
+        // checkpointing all frames, shrink via brief TRUNCATE once writes pause.
+        if !self.pending_idle_ckpt && len > self.shrink_limit_bytes {
+            if !wal_changed {
+                let _ = conn.busy_timeout(Duration::from_millis(50));
+                let shrink_res = wal_checkpoint(&conn, "TRUNCATE");
+                self.pending_shrink = shrink_res.map(|s| s.busy).unwrap_or(true);
+            } else {
+                self.pending_shrink = true;
+            }
+        } else if len <= self.shrink_limit_bytes {
+            self.pending_shrink = false;
+        }
+        drop(conn);
+
+        self.last_checked_batches = current_batches;
+        self.last_checked_len = std::fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0);
+        Ok(Some(stats))
+    }
+}
+
+fn checkpoint_wal_on_shutdown(db_path: &std::path::Path, sqlite_cfg: &SqliteConfig) {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_len = std::fs::metadata(PathBuf::from(wal_os))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if wal_len == 0 {
+        return;
+    }
+    let mut ckpt_cfg = sqlite_cfg.clone();
+    ckpt_cfg.mmap_size_mb = 0;
+    ckpt_cfg.cache_size_kb = 2048;
+    if let Ok(conn) = open_sqlite_conn(db_path, &ckpt_cfg, false) {
+        let _ = conn.busy_timeout(Duration::from_millis(200));
+        let _ = wal_checkpoint(&conn, "TRUNCATE");
+    }
 }
 
 impl Database {
@@ -99,19 +228,21 @@ impl Database {
         let olap = Arc::new(OlapEngine::new(olap_cfg)?);
 
         let stop_signal = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
-        let bg_handle = if cfg.columnar.enabled || cdc_cfg.enabled {
+        let bg_handle = {
             let col_bg = Arc::clone(&columnar);
             let col_enabled = cfg.columnar.enabled;
             let cdc_cfg_bg = cdc_cfg.clone();
             let cdc_bg = cdc_binlog.clone();
             let bg_db_name = name.clone();
             let stop_bg = Arc::clone(&stop_signal);
+            let writer_stats = writer.stats_arc();
+            let mut wal_ckpt = BgWalCheckpointer::new(db_path.clone(), &cfg.sqlite);
             let interval = if col_enabled {
                 Duration::from_millis(cfg.columnar.flush_interval_ms.clamp(200, 10_000))
-            } else if cdc_cfg_bg.compress_sealed {
+            } else if cdc_cfg_bg.enabled && cdc_cfg_bg.compress_sealed {
                 Duration::from_secs(cdc_cfg_bg.prune_interval_secs.clamp(1, 5))
             } else {
-                Duration::from_secs(cdc_cfg_bg.prune_interval_secs.clamp(1, 60))
+                Duration::from_secs(2)
             };
             let handle = std::thread::Builder::new()
                 .name(format!("rustsql-bg-{name}"))
@@ -166,6 +297,13 @@ impl Database {
                                 }
                             }
                         }
+                        let cur_batches = writer_stats.write_batches.load(Ordering::Relaxed);
+                        if let Err(e) = wal_ckpt.maybe_checkpoint(cur_batches) {
+                            warn!(
+                                db = %bg_db_name,
+                                "background WAL passive checkpoint failed: {e}"
+                            );
+                        }
                     }
                 })
                 .map_err(|e| {
@@ -174,13 +312,13 @@ impl Database {
                     ))
                 })?;
             Some(handle)
-        } else {
-            None
         };
 
         info!("opened database '{name}' at {}", db_dir.display());
         Ok(Arc::new(Self {
             name,
+            db_path,
+            sqlite_cfg: cfg.sqlite.clone(),
             writer,
             readers,
             columnar,
@@ -560,6 +698,12 @@ impl Database {
             .await;
         }
         self.writer.shutdown().await;
+        let db_path = self.db_path.clone();
+        let sqlite_cfg = self.sqlite_cfg.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            checkpoint_wal_on_shutdown(&db_path, &sqlite_cfg);
+        })
+        .await;
     }
 }
 
@@ -952,4 +1096,100 @@ pub fn sanitize_db_name(name: &str) -> Result<String> {
         )));
     }
     Ok(trimmed.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod wal_checkpoint_tests {
+    use super::*;
+    use crate::sqlite_util::{
+        BG_MANAGED_WAL_AUTOCHECKPOINT_PAGES, DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
+        DEFAULT_WAL_AUTOCHECKPOINT_PAGES, set_wal_autocheckpoint,
+    };
+
+    #[test]
+    fn bg_wal_checkpointer_passive_idle_shrink_and_shutdown_truncate() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("main.db");
+        let cfg = SqliteConfig::default();
+
+        // Verify PRAGMA defaults and error handling on invalid mode
+        let writer = open_sqlite_conn(&db_path, &cfg, false).unwrap();
+        let auto_ckpt: i32 = writer
+            .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+            .unwrap();
+        let jlimit: i64 = writer
+            .query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_ckpt, DEFAULT_WAL_AUTOCHECKPOINT_PAGES);
+        assert_eq!(jlimit, DEFAULT_JOURNAL_SIZE_LIMIT_BYTES);
+        set_wal_autocheckpoint(&writer, BG_MANAGED_WAL_AUTOCHECKPOINT_PAGES).unwrap();
+        let raised: i32 = writer
+            .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raised, BG_MANAGED_WAL_AUTOCHECKPOINT_PAGES);
+        assert!(wal_checkpoint(&writer, "INVALID").is_err());
+
+        writer
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);")
+            .unwrap();
+        // Write ~200 KiB of rows so `-wal` grows clearly above small test thresholds.
+        let payload = "x".repeat(2048);
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 0..120i64 {
+            writer
+                .execute("INSERT INTO t (id, body) VALUES (?1, ?2)", (i, &payload))
+                .unwrap();
+        }
+        writer.execute_batch("COMMIT;").unwrap();
+
+        let wal_path = dir.path().join("main.db-wal");
+        let wal_before = std::fs::metadata(&wal_path).unwrap().len();
+        assert!(wal_before > 64 * 1024, "expected >64 KiB WAL, got {wal_before}");
+
+        let mut ckpt = BgWalCheckpointer::new(db_path.clone(), &cfg);
+        ckpt.threshold_bytes = 64 * 1024;
+        ckpt.idle_bytes = 4 * 1024;
+        ckpt.idle_delay = Duration::from_millis(1);
+        ckpt.shrink_limit_bytes = 32 * 1024;
+
+        // 1. Burst tick (wal_changed=true, len >= threshold): runs PASSIVE and arms pending_shrink
+        let st1 = ckpt.maybe_checkpoint(1).unwrap().expect("expected PASSIVE checkpoint");
+        assert!(!st1.busy);
+        assert!(st1.log_frames > 0);
+        assert_eq!(st1.checkpointed_frames, st1.log_frames);
+        assert!(ckpt.pending_shrink);
+
+        // 2. Next idle tick (wal_changed=false): runs TRUNCATE shrink and resets WAL to 0 bytes
+        let st2 = ckpt.maybe_checkpoint(1).unwrap().expect("expected shrink tick");
+        assert!(!st2.busy);
+        assert!(!ckpt.pending_shrink);
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+
+        // 3. Subsequent idle tick with 0-byte WAL is an O(1) no-op
+        assert!(ckpt.maybe_checkpoint(1).unwrap().is_none());
+
+        // 4. Moderate write (between idle_bytes and threshold_bytes): waits for idle_delay then checkpoints
+        writer
+            .execute("INSERT INTO t (id, body) VALUES (999, ?1)", (&payload,))
+            .unwrap();
+        assert!(ckpt.maybe_checkpoint(2).unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(5));
+        let st3 = ckpt.maybe_checkpoint(2).unwrap().expect("expected idle PASSIVE checkpoint");
+        assert!(!st3.busy);
+        assert!(st3.checkpointed_frames >= 1);
+        // Idle again -> no-op
+        assert!(ckpt.maybe_checkpoint(2).unwrap().is_none());
+
+        // 5. Shutdown helper truncates remaining WAL cleanly
+        writer
+            .execute("INSERT INTO t (id, body) VALUES (1000, ?1)", (&payload,))
+            .unwrap();
+        assert!(std::fs::metadata(&wal_path).unwrap().len() > 0);
+        drop(writer);
+        checkpoint_wal_on_shutdown(&db_path, &cfg);
+        assert_eq!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+            0
+        );
+    }
 }

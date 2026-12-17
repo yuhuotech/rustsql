@@ -4,7 +4,8 @@ mod loop_runner;
 
 use crate::cdc::CdcBinlog;
 use crate::sqlite_util::{
-    introspect_user_tables, map_sqlite_err, open_sqlite_conn, with_internal_meta_access,
+    BG_MANAGED_WAL_AUTOCHECKPOINT_PAGES, introspect_user_tables, map_sqlite_err, open_sqlite_conn,
+    set_wal_autocheckpoint, with_internal_meta_access,
 };
 use flume::Sender;
 use parking_lot::Mutex;
@@ -129,7 +130,7 @@ impl WriterHandle {
         cfg: SqliteConfig,
         sink: Arc<dyn ChangeSink>,
     ) -> Result<Self> {
-        Self::spawn_with_cdc(db_path, cfg, sink, None, Arc::new(Notify::new()))
+        Self::spawn_internal(db_path, cfg, sink, None, Arc::new(Notify::new()), false)
     }
 
     pub fn spawn_with_cdc(
@@ -139,7 +140,21 @@ impl WriterHandle {
         cdc_binlog: Option<Arc<CdcBinlog>>,
         cdc_notify: Arc<Notify>,
     ) -> Result<Self> {
+        Self::spawn_internal(db_path, cfg, sink, cdc_binlog, cdc_notify, true)
+    }
+
+    fn spawn_internal(
+        db_path: PathBuf,
+        cfg: SqliteConfig,
+        sink: Arc<dyn ChangeSink>,
+        cdc_binlog: Option<Arc<CdcBinlog>>,
+        cdc_notify: Arc<Notify>,
+        bg_wal_checkpoint: bool,
+    ) -> Result<Self> {
         let mut conn = open_sqlite_conn(&db_path, &cfg, false)?;
+        if bg_wal_checkpoint {
+            set_wal_autocheckpoint(&conn, BG_MANAGED_WAL_AUTOCHECKPOINT_PAGES)?;
+        }
         init_internal_meta(&conn)?;
 
         let (tx, rx) = flume::bounded::<WriterCmd>(4096);
@@ -357,6 +372,10 @@ impl WriterHandle {
             self.stats.write_batches.load(Ordering::Relaxed),
             self.stats.write_ops.load(Ordering::Relaxed),
         )
+    }
+
+    pub(crate) fn stats_arc(&self) -> Arc<WriterStats> {
+        Arc::clone(&self.stats)
     }
 }
 

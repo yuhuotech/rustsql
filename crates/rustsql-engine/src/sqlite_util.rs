@@ -12,6 +12,25 @@ use std::time::Instant;
 /// Maximum SQLite string/blob allocation size (64 MiB, aligned with wire protocol `MAX_PAYLOAD_LEN`)
 /// to prevent single-query OOM DoS via `zeroblob()`/`randomblob()`/`printf()` on compact nodes.
 pub(crate) const MAX_SQLITE_VALUE_BYTES: usize = 64 * 1024 * 1024;
+/// Default synchronous WAL autocheckpoint threshold (16,000 × 4 KiB ≈ 64 MiB) for standalone connections.
+pub const DEFAULT_WAL_AUTOCHECKPOINT_PAGES: i32 = 16_000;
+/// High safety-valve synchronous WAL autocheckpoint threshold (65,536 × 4 KiB ≈ 256 MiB) when
+/// `Database` performs asynchronous background `PASSIVE` checkpointing off the writer thread.
+pub const BG_MANAGED_WAL_AUTOCHECKPOINT_PAGES: i32 = 65_536;
+/// Cap persistent `-wal` file size after reset (64 MiB) so bursty transactions do not leave
+/// hundreds of MiB permanently allocated on disk.
+pub const DEFAULT_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+/// Trigger background `PASSIVE` WAL checkpoint once `-wal` reaches 16 MiB and new writes occurred.
+pub const BG_WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+/// Gently checkpoint smaller non-empty `-wal` files (>= 1 MiB) once writes go quiet.
+pub const BG_WAL_IDLE_CHECKPOINT_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpointStats {
+    pub busy: bool,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+}
 
 thread_local! {
     /// Internal guard allowing engine-owned maintenance code to create/update `_rustsql_meta`.
@@ -380,11 +399,40 @@ pub fn apply_pragmas(conn: &Connection, cfg: &SqliteConfig, read_only: bool) -> 
              PRAGMA foreign_keys = ON;\
              PRAGMA mmap_size = {mmap_bytes};\
              PRAGMA cache_size = {cache_kb};\
-             PRAGMA wal_autocheckpoint = 4000;"
+             PRAGMA journal_size_limit = {DEFAULT_JOURNAL_SIZE_LIMIT_BYTES};\
+             PRAGMA wal_autocheckpoint = {DEFAULT_WAL_AUTOCHECKPOINT_PAGES};"
         ))
         .map_err(map_sqlite_err)?;
     }
     Ok(())
+}
+
+/// Adjust `PRAGMA wal_autocheckpoint` on an open read-write SQLite connection.
+pub fn set_wal_autocheckpoint(conn: &Connection, pages: i32) -> Result<()> {
+    conn.execute_batch(&format!("PRAGMA wal_autocheckpoint = {};", pages.max(0)))
+        .map_err(map_sqlite_err)
+}
+
+/// Run `PRAGMA wal_checkpoint(PASSIVE|TRUNCATE)` on an open read-write connection without
+/// blocking writers (for `PASSIVE`) or to shrink an idle WAL file (for `TRUNCATE`).
+pub fn wal_checkpoint(conn: &Connection, mode: &str) -> Result<WalCheckpointStats> {
+    let sql = match mode {
+        "PASSIVE" => "PRAGMA wal_checkpoint(PASSIVE);",
+        "TRUNCATE" => "PRAGMA wal_checkpoint(TRUNCATE);",
+        other => {
+            return Err(RustSqlError::Internal(format!(
+                "unsupported wal_checkpoint mode: {other}"
+            )));
+        }
+    };
+    let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = conn
+        .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(map_sqlite_err)?;
+    Ok(WalCheckpointStats {
+        busy: busy != 0,
+        log_frames,
+        checkpointed_frames,
+    })
 }
 
 /// Execute any SQL statement (SELECT, PRAGMA, EXPLAIN, INSERT/UPDATE/DELETE [RETURNING], DDL)
