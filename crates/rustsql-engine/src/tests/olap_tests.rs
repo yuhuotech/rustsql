@@ -1003,3 +1003,88 @@ async fn olap_indexed_selective_routing_and_utf8_zonemap_stats() {
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_olap_having_aggregate_alias_shadowing_input_columns() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.olap.min_rows_for_olap = 0;
+    let mgr = DatabaseManager::open(cfg).unwrap();
+
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE sku_sales (id INTEGER PRIMARY KEY, sku_code TEXT, qty INTEGER, reject_qty INTEGER, return_qty INTEGER)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    for (id, sku, qty, rej, ret) in [
+        (1, "SKU_A", 10, 0, 0),
+        (2, "SKU_A", 5, 2, 1),
+        (3, "SKU_B", 0, 3, 0),
+        (4, "SKU_C", 0, 0, 0),
+        (5, "SKU_D", -2, 0, 4),
+    ] {
+        mgr.execute(
+            "default",
+            1,
+            &format!(
+                "INSERT INTO sku_sales VALUES ({id}, '{sku}', {qty}, {rej}, {ret})"
+            ),
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+    }
+    mgr.execute(
+        "default",
+        1,
+        "OPTIMIZE TABLE sku_sales",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    let queries = [
+        // Exact production pattern: aggregate aliases share input column names (`qty`, `reject_qty`)
+        "SELECT s.sku_code, COALESCE(SUM(s.qty), 0) AS qty, COALESCE(SUM(s.reject_qty), 0) AS reject_qty \
+         FROM sku_sales s GROUP BY s.sku_code HAVING qty > 0 OR reject_qty > 0 ORDER BY s.sku_code",
+        // Aggregate call in HAVING referencing input column of the same name must NOT double-expand
+        "SELECT sku_code, COALESCE(SUM(reject_qty), 0) AS reject_qty \
+         FROM sku_sales GROUP BY sku_code HAVING SUM(reject_qty) > 0 ORDER BY sku_code",
+        // Arithmetic precedence + scalar function + CASE + BETWEEN over aggregate aliases
+        "SELECT sku_code, SUM(qty) AS qty, SUM(reject_qty) + SUM(return_qty) AS bad_qty \
+         FROM sku_sales GROUP BY sku_code \
+         HAVING ABS(qty) + bad_qty BETWEEN 3 AND 20 AND CASE WHEN bad_qty > 0 THEN 1 ELSE 0 END = 1 \
+         ORDER BY sku_code",
+        // GROUP BY column in HAVING alongside aggregate alias
+        "SELECT sku_code, SUM(qty) AS qty FROM sku_sales GROUP BY sku_code \
+         HAVING sku_code <> 'SKU_C' AND qty >= 0 ORDER BY sku_code",
+        // Subquery inside HAVING must stay untouched while outer alias expands
+        "SELECT sku_code, SUM(qty) AS qty FROM sku_sales GROUP BY sku_code \
+         HAVING qty IN (SELECT qty FROM sku_sales WHERE qty > 0) OR qty > 10 ORDER BY sku_code",
+    ];
+
+    for sql in queries {
+        let (eng_olap, rows_olap) = extract_rows(
+            mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Olap)
+                .await
+                .unwrap_or_else(|e| panic!("forced OLAP failed for `{sql}`: {e}")),
+        );
+        let (_, rows_sql) = extract_rows(
+            mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Sqlite)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(eng_olap, EngineKind::Olap, "expected OLAP for `{sql}`");
+        assert_eq!(rows_olap, rows_sql, "OLAP vs SQLite mismatch for `{sql}`");
+    }
+
+    mgr.shutdown().await;
+}

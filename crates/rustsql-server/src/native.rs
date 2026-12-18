@@ -401,7 +401,7 @@ impl NativeSession {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let batch = match db.cdc_fetch(after_event_id, tables.clone(), eff_limit).await {
+            let batch = match db.cdc_fetch(after_event_id, &tables, eff_limit).await {
                 Ok(b) => b,
                 Err(e) => return send_error(stream, &e, self.allow_zstd).await,
             };
@@ -424,7 +424,7 @@ impl NativeSession {
                 }
                 _ = tokio::time::sleep(remaining) => {
                     // Final check after wait expires before returning empty batch.
-                    let final_batch = match db.cdc_fetch(after_event_id, tables, eff_limit).await {
+                    let final_batch = match db.cdc_fetch(after_event_id, &tables, eff_limit).await {
                         Ok(b) => b,
                         Err(e) => return send_error(stream, &e, self.allow_zstd).await,
                     };

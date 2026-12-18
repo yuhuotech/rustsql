@@ -169,6 +169,10 @@ pub struct CdcBinlog {
     state: RwLock<BinlogState>,
     writer: Mutex<ActiveWriter>,
     compress_lock: Mutex<()>,
+    /// Serializes `meta.json.tmp` -> `meta.json` writes across writer commits, background
+    /// compression, pruning, and shutdown so concurrent renames never race with `ENOENT`
+    /// or let an older snapshot overwrite a newer one.
+    meta_persist_lock: Mutex<()>,
 }
 
 impl CdcBinlog {
@@ -378,6 +382,7 @@ impl CdcBinlog {
             }),
             writer: Mutex::new(active_writer),
             compress_lock: Mutex::new(()),
+            meta_persist_lock: Mutex::new(()),
         };
         binlog.persist_meta_snapshot()?;
         Ok(binlog)
@@ -911,6 +916,64 @@ impl CdcBinlog {
         }
     }
 
+    /// Pure in-memory fast path for `fetch()`: resolves disabled CDC, pruned-gap detection,
+    /// caught-up cursors (`after_event_id >= latest_event_id`), and table filters with zero
+    /// matching segments without spawning a blocking worker or touching disk.
+    pub fn try_fast_fetch(
+        &self,
+        enabled: bool,
+        after_event_id: u64,
+        tables: &[String],
+    ) -> Result<Option<CdcBatch>> {
+        if !enabled {
+            return Err(RustSqlError::Protocol(
+                "CDC is disabled on this server (set [cdc] enabled = true in rustsql.toml)"
+                    .to_string(),
+            ));
+        }
+
+        let st = self.state.read();
+        if st.pruned_through_id > 0 && after_event_id < st.pruned_through_id {
+            return Ok(Some(CdcBatch {
+                db_uuid: st.db_uuid.clone(),
+                latest_event_id: st.latest_event_id,
+                pruned_through_id: st.pruned_through_id,
+                gap_detected: true,
+                has_more: false,
+                events: Vec::new(),
+            }));
+        }
+        if after_event_id >= st.latest_event_id {
+            return Ok(Some(CdcBatch {
+                db_uuid: st.db_uuid.clone(),
+                latest_event_id: st.latest_event_id,
+                pruned_through_id: st.pruned_through_id,
+                gap_detected: false,
+                has_more: false,
+                events: Vec::new(),
+            }));
+        }
+        let filter_set: HashSet<String> = tables
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let has_candidate = st.segments.iter().any(|s| {
+            s.event_count > 0 && s.last_event_id > after_event_id && s.matches_tables(&filter_set)
+        });
+        if !has_candidate {
+            return Ok(Some(CdcBatch {
+                db_uuid: st.db_uuid.clone(),
+                latest_event_id: st.latest_event_id,
+                pruned_through_id: st.pruned_through_id,
+                gap_detected: false,
+                has_more: false,
+                events: Vec::new(),
+            }));
+        }
+        Ok(None)
+    }
+
     /// Stream committed CDC events strictly after `after_event_id` with O(1) table-set segment
     /// skipping and sparse-index seeking across both `.rlog` and seekable `.rlog.zst` segments.
     /// Never holds locks during disk I/O and never touches SQLite.
@@ -1114,6 +1177,7 @@ impl CdcBinlog {
     }
 
     fn persist_meta_snapshot(&self) -> Result<()> {
+        let _persist_guard = self.meta_persist_lock.lock();
         let meta = {
             let st = self.state.read();
             BinlogMetaFile {

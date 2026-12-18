@@ -374,7 +374,7 @@ impl Database {
     pub async fn cdc_fetch(
         &self,
         after_event_id: u64,
-        tables: Vec<String>,
+        tables: &[String],
         limit: u32,
     ) -> Result<CdcBatch> {
         let Some(ref binlog) = self.cdc_binlog else {
@@ -383,11 +383,17 @@ impl Database {
                     .to_string(),
             ));
         };
-        let binlog = Arc::clone(binlog);
         let enabled = self.cdc_cfg.enabled;
-        tokio::task::spawn_blocking(move || binlog.fetch(enabled, after_event_id, &tables, limit))
-            .await
-            .map_err(|e| RustSqlError::Internal(format!("CDC fetch task join error: {e}")))?
+        if let Some(batch) = binlog.try_fast_fetch(enabled, after_event_id, tables)? {
+            return Ok(batch);
+        }
+        let binlog = Arc::clone(binlog);
+        let owned_tables = tables.to_vec();
+        tokio::task::spawn_blocking(move || {
+            binlog.fetch(enabled, after_event_id, &owned_tables, limit)
+        })
+        .await
+        .map_err(|e| RustSqlError::Internal(format!("CDC fetch task join error: {e}")))?
     }
 
     pub async fn execute(

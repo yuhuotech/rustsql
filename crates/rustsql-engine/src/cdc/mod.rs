@@ -1252,4 +1252,205 @@ mod tests {
         assert!(!rem.gap_detected);
         assert_eq!(rem.events.last().unwrap().event_id, 135);
     }
+
+    #[test]
+    fn try_fast_fetch_covers_disabled_gap_caught_up_table_miss_and_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cdc_dir = dir.path().join("cdc");
+        let binlog = CdcBinlog::open_with_options(
+            "orders_db".into(),
+            cdc_dir.clone(),
+            0,
+            1024 * 1024,
+            5,
+            rustsql_common::CdcTableFilter::all(),
+        )
+        .unwrap();
+
+        // Disabled CDC errors immediately without touching disk.
+        assert!(binlog.try_fast_fetch(false, 0, &[]).is_err());
+
+        // Empty binlog caught up at cursor 0.
+        let empty = binlog.try_fast_fetch(true, 0, &[]).unwrap().unwrap();
+        assert!(!empty.gap_detected);
+        assert!(!empty.has_more);
+        assert!(empty.events.is_empty());
+        assert_eq!(empty.latest_event_id, 0);
+
+        // Append 10 events across two segments on table `orders`.
+        let mut stage = TxCdcStage::new(cdc_dir);
+        let mut payload = Vec::new();
+        let mut val_buf = Vec::new();
+        for seq in 1..=2u64 {
+            for i in 0..5i64 {
+                let rowid = seq as i64 * 10 + i;
+                encode_sql_values_into(&[SqlValue::Integer(rowid)], &mut val_buf);
+                encode_staged_payload(
+                    &mut payload,
+                    CdcOp::Insert,
+                    rowid,
+                    0,
+                    "orders",
+                    "[\"id\"]",
+                    None,
+                    Some(&val_buf),
+                    None,
+                );
+                stage.push_payload(&payload, false).unwrap();
+            }
+            let prep = binlog
+                .prepare_append_tx(&mut stage, seq, (seq as i64) * 1_000_000)
+                .unwrap()
+                .unwrap();
+            binlog.publish_tx(prep);
+            stage.reset();
+        }
+
+        // Exact caught-up cursor and future cursor both hit fast path.
+        let at_latest = binlog
+            .try_fast_fetch(true, 10, &["orders".into()])
+            .unwrap()
+            .unwrap();
+        assert!(!at_latest.gap_detected);
+        assert!(at_latest.events.is_empty());
+        assert_eq!(at_latest.latest_event_id, 10);
+
+        let future = binlog.try_fast_fetch(true, 999, &[]).unwrap().unwrap();
+        assert!(future.events.is_empty());
+        assert_eq!(future.latest_event_id, 10);
+
+        // Table filter miss across segments also resolves purely in memory.
+        let miss = binlog
+            .try_fast_fetch(true, 0, &["other_table".into()])
+            .unwrap()
+            .unwrap();
+        assert!(!miss.gap_detected);
+        assert!(miss.events.is_empty());
+        assert_eq!(miss.latest_event_id, 10);
+
+        // Matching table or unfiltered behind latest returns None (needs disk read).
+        assert!(
+            binlog
+                .try_fast_fetch(true, 0, &["ORDERS".into()])
+                .unwrap()
+                .is_none()
+        );
+        assert!(binlog.try_fast_fetch(true, 0, &[]).unwrap().is_none());
+
+        // Prune first 5 events -> cursor < 5 detects gap in memory; cursor == 5 needs disk read.
+        let pruned = binlog.prune(1_000, 0, 0, 2_500_000).unwrap();
+        assert_eq!(pruned, 5);
+        let gap = binlog
+            .try_fast_fetch(true, 2, &["orders".into()])
+            .unwrap()
+            .unwrap();
+        assert!(gap.gap_detected);
+        assert_eq!(gap.pruned_through_id, 5);
+        assert!(gap.events.is_empty());
+        assert!(
+            binlog
+                .try_fast_fetch(true, 5, &["orders".into()])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn concurrent_persist_meta_snapshot_and_compress_never_races() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let cdc_dir = dir.path().join("cdc");
+        let binlog = Arc::new(
+            CdcBinlog::open_with_options(
+                "shared_call".into(),
+                cdc_dir.clone(),
+                0,
+                1024 * 1024,
+                5,
+                rustsql_common::CdcTableFilter::all(),
+            )
+            .unwrap(),
+        );
+
+        let done = Arc::new(AtomicBool::new(false));
+        let b_comp = Arc::clone(&binlog);
+        let done_comp = Arc::clone(&done);
+        let compressor = std::thread::spawn(move || -> Result<usize> {
+            let mut total = 0usize;
+            while !done_comp.load(Ordering::Acquire) {
+                total += b_comp.compress_sealed_segments_with_block_events(1, 5, || false)?;
+                std::thread::yield_now();
+            }
+            total += b_comp.compress_sealed_segments_with_block_events(1, 5, || false)?;
+            Ok(total)
+        });
+
+        let b_flush = Arc::clone(&binlog);
+        let done_flush = Arc::clone(&done);
+        let flusher = std::thread::spawn(move || {
+            while !done_flush.load(Ordering::Acquire) {
+                b_flush.flush_and_sync();
+                std::thread::yield_now();
+            }
+        });
+
+        // Writer commits 40 rotating segments while compressor and flusher concurrently persist meta.json.
+        let mut stage = TxCdcStage::new(cdc_dir.clone());
+        let mut payload = Vec::new();
+        let mut val_buf = Vec::new();
+        for seq in 1..=40u64 {
+            for i in 0..5i64 {
+                let rowid = seq as i64 * 10 + i;
+                encode_sql_values_into(
+                    &[
+                        SqlValue::Integer(rowid),
+                        SqlValue::Text("concurrent meta snapshot stress".into()),
+                    ],
+                    &mut val_buf,
+                );
+                encode_staged_payload(
+                    &mut payload,
+                    CdcOp::Insert,
+                    rowid,
+                    0,
+                    "call_mirror_calls",
+                    "[\"id\",\"note\"]",
+                    None,
+                    Some(&val_buf),
+                    None,
+                );
+                stage.push_payload(&payload, false).unwrap();
+            }
+            let prep = binlog
+                .prepare_append_tx(&mut stage, seq, 1_700_000_000_000 + seq as i64 * 1000)
+                .unwrap()
+                .unwrap();
+            binlog.publish_tx(prep);
+            stage.reset();
+        }
+
+        done.store(true, Ordering::Release);
+        let compressed = compressor.join().unwrap().unwrap();
+        flusher.join().unwrap();
+        assert!(compressed > 0, "expected sealed segments to compress");
+
+        // Verify meta.json is intact and reopening recovers all 200 events cleanly.
+        drop(binlog);
+        let reopened = CdcBinlog::open_with_options(
+            "shared_call".into(),
+            cdc_dir,
+            40,
+            1024 * 1024,
+            5,
+            rustsql_common::CdcTableFilter::all(),
+        )
+        .unwrap();
+        let all = reopened.fetch(true, 0, &[], 500).unwrap();
+        assert_eq!(all.events.len(), 200);
+        assert_eq!(all.latest_event_id, 200);
+    }
 }

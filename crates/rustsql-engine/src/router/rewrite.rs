@@ -291,6 +291,10 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
         self.cte_stack.pop();
 
+        if let SetExpr::Select(sel) = query.body.as_mut() {
+            expand_having_aggregate_aliases(sel);
+        }
+
         if matches!(query.limit_clause, Some(LimitClause::OffsetCommaLimit { .. }))
             && let Some(LimitClause::OffsetCommaLimit { offset, limit }) =
                 query.limit_clause.take()
@@ -451,6 +455,232 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
         }
         ControlFlow::Continue(())
     }
+}
+
+fn is_aggregate_function_name(fname: &str) -> bool {
+    matches!(
+        fname,
+        "count" | "sum" | "avg" | "min" | "max" | "total" | "group_concat" | "string_agg"
+    )
+}
+
+fn expr_contains_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(f) => {
+            if f.over.is_none()
+                && is_aggregate_function_name(&object_name_last_ident(&f.name).to_ascii_lowercase())
+            {
+                return true;
+            }
+            if let FunctionArguments::List(arg_list) = &f.args {
+                for arg in &arg_list.args {
+                    let arg_expr = match arg {
+                        FunctionArg::Unnamed(e)
+                        | FunctionArg::Named { arg: e, .. }
+                        | FunctionArg::ExprNamed { arg: e, .. } => e,
+                    };
+                    if let FunctionArgExpr::Expr(e) = arg_expr
+                        && expr_contains_aggregate(e)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        Expr::Nested(e)
+        | Expr::UnaryOp { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsUnknown(e)
+        | Expr::IsNotUnknown(e)
+        | Expr::InList { expr: e, .. } => expr_contains_aggregate(e),
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            expr_contains_aggregate(left) || expr_contains_aggregate(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_aggregate(expr)
+                || expr_contains_aggregate(low)
+                || expr_contains_aggregate(high)
+        }
+        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
+            expr_contains_aggregate(expr) || expr_contains_aggregate(pattern)
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_contains_aggregate)
+                || conditions.iter().any(|cw| {
+                    expr_contains_aggregate(&cw.condition) || expr_contains_aggregate(&cw.result)
+                })
+                || else_result.as_deref().is_some_and(expr_contains_aggregate)
+        }
+        _ => false,
+    }
+}
+
+fn replace_having_aliases(expr: &mut Expr, agg_aliases: &HashMap<String, Expr>) {
+    match expr {
+        Expr::Identifier(ident) => {
+            let lower = ident.value.to_ascii_lowercase();
+            if let Some(target) = agg_aliases.get(&lower) {
+                *expr = Expr::Nested(Box::new(target.clone()));
+            }
+        }
+        Expr::Function(f) => {
+            // Identifiers inside an aggregate call refer to input table columns, never SELECT aliases.
+            if f.over.is_none()
+                && is_aggregate_function_name(&object_name_last_ident(&f.name).to_ascii_lowercase())
+            {
+                return;
+            }
+            if let FunctionArguments::List(ref mut arg_list) = f.args {
+                for arg in &mut arg_list.args {
+                    let arg_expr = match arg {
+                        FunctionArg::Unnamed(e)
+                        | FunctionArg::Named { arg: e, .. }
+                        | FunctionArg::ExprNamed { arg: e, .. } => e,
+                    };
+                    if let FunctionArgExpr::Expr(e) = arg_expr {
+                        replace_having_aliases(e, agg_aliases);
+                    }
+                }
+            }
+        }
+        Expr::Subquery(_) | Expr::Exists { .. } => {}
+        Expr::InSubquery { expr: inner, .. } => {
+            replace_having_aliases(inner, agg_aliases);
+        }
+        Expr::Nested(e)
+        | Expr::UnaryOp { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsUnknown(e)
+        | Expr::IsNotUnknown(e) => {
+            replace_having_aliases(e, agg_aliases);
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            replace_having_aliases(left, agg_aliases);
+            replace_having_aliases(right, agg_aliases);
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            replace_having_aliases(inner, agg_aliases);
+            replace_having_aliases(low, agg_aliases);
+            replace_having_aliases(high, agg_aliases);
+        }
+        Expr::InList {
+            expr: inner, list, ..
+        } => {
+            replace_having_aliases(inner, agg_aliases);
+            for item in list {
+                replace_having_aliases(item, agg_aliases);
+            }
+        }
+        Expr::Like {
+            expr: inner,
+            pattern,
+            ..
+        }
+        | Expr::ILike {
+            expr: inner,
+            pattern,
+            ..
+        } => {
+            replace_having_aliases(inner, agg_aliases);
+            replace_having_aliases(pattern, agg_aliases);
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(op) = operand.as_deref_mut() {
+                replace_having_aliases(op, agg_aliases);
+            }
+            for cw in conditions {
+                replace_having_aliases(&mut cw.condition, agg_aliases);
+                replace_having_aliases(&mut cw.result, agg_aliases);
+            }
+            if let Some(el) = else_result.as_deref_mut() {
+                replace_having_aliases(el, agg_aliases);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Expand bare aggregate SELECT aliases inside `HAVING` so SQLite/MySQL-legal queries like
+/// `SELECT COALESCE(SUM(s.reject_qty), 0) AS reject_qty ... HAVING reject_qty > 0` work in
+/// DataFusion even when the alias shares the name of an input column.
+fn expand_having_aggregate_aliases(sel: &mut datafusion::sql::sqlparser::ast::Select) {
+    let Some(ref mut having) = sel.having else {
+        return;
+    };
+    let mut group_by_idents: HashSet<String> = HashSet::new();
+    if let datafusion::sql::sqlparser::ast::GroupByExpr::Expressions(exprs, _) = &sel.group_by {
+        for g in exprs {
+            match g {
+                Expr::Identifier(id) => {
+                    group_by_idents.insert(id.value.to_ascii_lowercase());
+                }
+                Expr::CompoundIdentifier(parts) => {
+                    if let Some(last) = parts.last() {
+                        group_by_idents.insert(last.value.to_ascii_lowercase());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut candidate_aliases: HashMap<String, Option<Expr>> = HashMap::new();
+    for item in &sel.projection {
+        if let SelectItem::ExprWithAlias { expr, alias } = item {
+            let key = alias.value.to_ascii_lowercase();
+            if group_by_idents.contains(&key) {
+                continue;
+            }
+            if expr_contains_aggregate(expr) {
+                candidate_aliases
+                    .entry(key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert_with(|| Some(expr.clone()));
+            } else {
+                // Non-aggregate alias with the same name makes expansion ambiguous.
+                candidate_aliases.insert(key, None);
+            }
+        }
+    }
+
+    let agg_aliases: HashMap<String, Expr> = candidate_aliases
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|expr| (k, expr)))
+        .collect();
+    if agg_aliases.is_empty() {
+        return;
+    }
+    replace_having_aliases(having, &agg_aliases);
 }
 
 fn is_boolean_expr(expr: &Expr) -> bool {
