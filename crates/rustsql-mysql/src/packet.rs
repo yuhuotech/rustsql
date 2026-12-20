@@ -296,6 +296,17 @@ pub fn mysql_error_for_rustsql(err: &RustSqlError) -> (u16, &'static [u8; 5]) {
 }
 
 pub fn mysql_type_for_column(col: &ColumnMeta) -> u8 {
+    let decl = col.decl_type.trim().to_ascii_uppercase();
+    let base = decl.split(['(', ' ']).next().unwrap_or("");
+    match base {
+        "DATETIME" | "TIMESTAMP" | "DATE" | "TIME" | "YEAR" | "JSON" | "ENUM" | "SET" | "UUID" => {
+            return MYSQL_TYPE_VAR_STRING;
+        }
+        "BOOL" | "BOOLEAN" | "BIT" => {
+            return MYSQL_TYPE_LONGLONG;
+        }
+        _ => {}
+    }
     match col.affinity {
         ColumnAffinity::Integer => MYSQL_TYPE_LONGLONG,
         ColumnAffinity::Real | ColumnAffinity::Numeric => MYSQL_TYPE_DOUBLE,
@@ -651,5 +662,54 @@ mod tests {
         assert_eq!(parsed_leg.auth_response, b"pw");
         assert!(parsed_leg.database.is_none());
         assert!(parsed_leg.auth_plugin.is_none());
+    }
+
+    #[test]
+    fn mysql_column_types_do_not_advertise_datetime_json_or_mixed_text_as_double() {
+        for decl in [
+            "DATETIME",
+            "DATETIME(6)",
+            "DATE",
+            "TIMESTAMP",
+            "TIME",
+            "JSON",
+            "ENUM('a','b')",
+        ] {
+            let col = ColumnMeta::new("c", decl);
+            assert_eq!(
+                mysql_type_for_column(&col),
+                MYSQL_TYPE_VAR_STRING,
+                "decl_type={decl} must map to MYSQL_TYPE_VAR_STRING, not DOUBLE"
+            );
+        }
+        for decl in ["BOOL", "BOOLEAN", "BIT(1)"] {
+            let col = ColumnMeta::new("flag", decl);
+            assert_eq!(
+                mysql_type_for_column(&col),
+                MYSQL_TYPE_LONGLONG,
+                "decl_type={decl} must map to MYSQL_TYPE_LONGLONG"
+            );
+        }
+
+        // Dynamic SQLite text value inside an INTEGER/NUMERIC column must downgrade in text mode too.
+        let cols = vec![
+            ColumnMeta::new("ts", "DATETIME(6)"),
+            ColumnMeta::new("mixed_int", "INTEGER"),
+            ColumnMeta::new("mixed_num", "DECIMAL(10,2)"),
+        ];
+        let rows = vec![vec![
+            rustsql_common::SqlValue::Text("2026-12-20 10:00:00".to_string()),
+            rustsql_common::SqlValue::Text("not-an-int".to_string()),
+            rustsql_common::SqlValue::Text("123.45".to_string()),
+        ]];
+        let types = crate::binary_result::resolve_text_column_types(&cols, &rows);
+        assert_eq!(
+            types,
+            vec![
+                MYSQL_TYPE_VAR_STRING,
+                MYSQL_TYPE_VAR_STRING,
+                MYSQL_TYPE_VAR_STRING,
+            ]
+        );
     }
 }

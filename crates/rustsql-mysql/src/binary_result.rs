@@ -268,13 +268,14 @@ fn ensure(data: &[u8], pos: usize, need: usize) -> Result<()> {
 }
 
 /// Infer the most accurate MySQL wire column type for a column across its result rows:
-/// - For columns with an explicit SQLite `decl_type`, honors declared affinity (downgrading
-///   to `VAR_STRING` in binary mode if SQLite dynamic typing mixed incompatible values).
+/// - For columns with an explicit SQLite `decl_type`, honors declared affinity while downgrading
+///   to `VAR_STRING` whenever SQLite dynamic typing mixed incompatible values (e.g. text/blob in
+///   an INTEGER/NUMERIC column), so strongly-typed MySQL drivers never fail parsing text/binary rows.
 /// - For untyped expression columns (`decl_type.is_empty()`, e.g. `COUNT(*)`, `SUM()`, `DATEDIFF()`,
 ///   `REGEXP_LIKE()`, `1 + 1`), infers `LONGLONG` / `DOUBLE` / `BLOB` from non-null row values
 ///   so typed drivers (`pymysql`, JDBC, `go-sql-driver/mysql`, `mysql2`) receive native numbers.
 pub fn resolve_text_column_types(columns: &[ColumnMeta], rows: &[Vec<SqlValue>]) -> Vec<u8> {
-    columns
+    let mut types: Vec<u8> = columns
         .iter()
         .enumerate()
         .map(|(col_idx, col)| {
@@ -284,7 +285,33 @@ pub fn resolve_text_column_types(columns: &[ColumnMeta], rows: &[Vec<SqlValue>])
                 crate::packet::mysql_type_for_column(col)
             }
         })
-        .collect()
+        .collect();
+    downgrade_mixed_numeric_columns(&mut types, rows);
+    types
+}
+
+fn downgrade_mixed_numeric_columns(types: &mut [u8], rows: &[Vec<SqlValue>]) {
+    for (col_idx, col_type) in types.iter_mut().enumerate() {
+        if *col_type == MYSQL_TYPE_LONGLONG || *col_type == MYSQL_TYPE_DOUBLE {
+            let mut has_incompatible = false;
+            for row in rows {
+                if let Some(val) = row.get(col_idx) {
+                    match (*col_type, val) {
+                        (_, SqlValue::Null) => {}
+                        (MYSQL_TYPE_LONGLONG, SqlValue::Integer(_)) => {}
+                        (MYSQL_TYPE_DOUBLE, SqlValue::Real(_) | SqlValue::Integer(_)) => {}
+                        _ => {
+                            has_incompatible = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if has_incompatible {
+                *col_type = MYSQL_TYPE_VAR_STRING;
+            }
+        }
+    }
 }
 
 fn infer_untyped_column_wire_type(col_idx: usize, rows: &[Vec<SqlValue>]) -> u8 {
@@ -319,29 +346,7 @@ fn infer_untyped_column_wire_type(col_idx: usize, rows: &[Vec<SqlValue>]) -> u8 
 /// Resolve wire MySQL column types for binary resultsets so mixed SQLite dynamic values
 /// never emit length-encoded strings into a column advertised as fixed-width LONGLONG/DOUBLE.
 pub fn resolve_binary_column_types(columns: &[ColumnMeta], rows: &[Vec<SqlValue>]) -> Vec<u8> {
-    let mut types: Vec<u8> = resolve_text_column_types(columns, rows);
-    for (col_idx, col_type) in types.iter_mut().enumerate() {
-        if *col_type == MYSQL_TYPE_LONGLONG || *col_type == MYSQL_TYPE_DOUBLE {
-            let mut has_incompatible = false;
-            for row in rows {
-                if let Some(val) = row.get(col_idx) {
-                    match (*col_type, val) {
-                        (_, SqlValue::Null) => {}
-                        (MYSQL_TYPE_LONGLONG, SqlValue::Integer(_)) => {}
-                        (MYSQL_TYPE_DOUBLE, SqlValue::Real(_) | SqlValue::Integer(_)) => {}
-                        _ => {
-                            has_incompatible = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if has_incompatible {
-                *col_type = MYSQL_TYPE_VAR_STRING;
-            }
-        }
-    }
-    types
+    resolve_text_column_types(columns, rows)
 }
 
 /// Encode a single row in MySQL Binary Resultset format (for `COM_STMT_EXECUTE`),

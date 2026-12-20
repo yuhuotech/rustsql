@@ -313,11 +313,11 @@ fn read_lenenc_int(b: &[u8]) -> (u64, usize) {
     }
 }
 
-fn parse_col_def_name(pkt: &[u8]) -> String {
+fn parse_col_def_name_and_type(pkt: &[u8]) -> (String, u8) {
     let mut pos = 0usize;
     let mut name = String::new();
-    // catalog, schema, table, org_table, name (5th lenenc string, index 4)
-    for field_idx in 0..5 {
+    // catalog, schema, table, org_table, name, org_name (6 lenenc strings)
+    for field_idx in 0..6 {
         let (len, adv) = read_lenenc_int(&pkt[pos..]);
         pos += adv;
         let end = pos + len as usize;
@@ -326,7 +326,13 @@ fn parse_col_def_name(pkt: &[u8]) -> String {
         }
         pos = end;
     }
-    name
+    // fixed fields: 0x0c (1B) + charset (2B) + col_len (4B) + col_type (1B)
+    let col_type = pkt[pos + 1 + 2 + 4];
+    (name, col_type)
+}
+
+fn parse_col_def_name(pkt: &[u8]) -> String {
+    parse_col_def_name_and_type(pkt).0
 }
 
 async fn spawn_test_mysql_server() -> (std::net::SocketAddr, tempfile::TempDir) {
@@ -1073,6 +1079,31 @@ async fn mysql8_caching_sha2_ddl_dml_upsert_udfs_and_binary_protocol_suite() {
         .await;
     cli.query_ok("CREATE OR REPLACE VIEW `v_pro` AS SELECT id, email, name, score FROM `members` WHERE tier = 'pro'")
         .await;
+
+    // Verify wire ColumnDefinition41 advertises DATETIME(6) & ENUM as VAR_STRING, not DOUBLE
+    cli.send_cmd(
+        COM_QUERY,
+        b"SELECT id, tier, created_at FROM `members` LIMIT 1",
+    )
+    .await;
+    let first = cli.ps.read_packet().await.unwrap().unwrap();
+    let (cc, _) = read_lenenc_int(&first);
+    assert_eq!(cc, 3);
+    let mut col_types = Vec::new();
+    for _ in 0..cc {
+        let pkt = cli.ps.read_packet().await.unwrap().unwrap();
+        col_types.push(parse_col_def_name_and_type(&pkt));
+    }
+    let _eof1 = cli.ps.read_packet().await.unwrap().unwrap();
+    loop {
+        let pkt = cli.ps.read_packet().await.unwrap().unwrap();
+        if pkt[0] == 0xFE && pkt.len() < 9 {
+            break;
+        }
+    }
+    assert_eq!(col_types[0], ("id".to_string(), 0x08)); // MYSQL_TYPE_LONGLONG
+    assert_eq!(col_types[1], ("tier".to_string(), 0xfd)); // MYSQL_TYPE_VAR_STRING
+    assert_eq!(col_types[2], ("created_at".to_string(), 0xfd)); // MYSQL_TYPE_VAR_STRING (not DOUBLE 0x05!)
 
     // -------------------------------------------------------------------------
     // 3. MySQL DML: INSERT IGNORE, Backslash Escapes, ON DUPLICATE KEY UPDATE
