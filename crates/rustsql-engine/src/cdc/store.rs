@@ -193,13 +193,27 @@ impl CdcBinlog {
         cdc_dir: PathBuf,
         db_max_committed_seq: u64,
         table_filter: CdcTableFilter,
+        max_bytes: u64,
+        max_events: u64,
     ) -> Result<Self> {
+        // Scale segment rotation limits down when a database configures a tight byte/event cap
+        // so active segments rotate before exceeding the retention ceiling.
+        let max_seg_bytes = if max_bytes > 0 {
+            DEFAULT_MAX_SEGMENT_BYTES.min((max_bytes / 4).max(64 * 1024))
+        } else {
+            DEFAULT_MAX_SEGMENT_BYTES
+        };
+        let max_seg_events = if max_events > 0 {
+            DEFAULT_MAX_SEGMENT_EVENTS.min((max_events / 4).max(16))
+        } else {
+            DEFAULT_MAX_SEGMENT_EVENTS
+        };
         Self::open_with_options(
             db_name,
             cdc_dir,
             db_max_committed_seq,
-            DEFAULT_MAX_SEGMENT_BYTES,
-            DEFAULT_MAX_SEGMENT_EVENTS,
+            max_seg_bytes,
+            max_seg_events,
             table_filter,
         )
     }
@@ -331,6 +345,15 @@ impl CdcBinlog {
             }
         }
 
+        // Any non-tail recovered segment is historical and immutable; mark it sealed so
+        // compression, pruning, and fast-path reopening apply consistently after crash recovery.
+        if segments.len() > 1 {
+            let last_idx = segments.len() - 1;
+            for seg in &mut segments[..last_idx] {
+                seg.sealed = true;
+            }
+        }
+
         // Remove any fully-pruned sealed segments left behind if crash happened mid-prune
         segments.retain(|s| {
             if s.sealed && s.last_event_id > 0 && s.last_event_id <= pruned_through_id {
@@ -341,6 +364,18 @@ impl CdcBinlog {
                 true
             }
         });
+
+        // If the earliest surviving on-disk event starts past event_id 1 (e.g. a segment file
+        // disappeared before meta.json updated), raise pruned_through_id to first_event_id - 1
+        // so consumers reliably observe gap_detected rather than silently skipping lost events.
+        if let Some(min_surviving_id) = segments
+            .iter()
+            .filter_map(|s| (s.event_count > 0 && s.first_event_id > 0).then_some(s.first_event_id))
+            .min()
+            && min_surviving_id > 1
+        {
+            pruned_through_id = pruned_through_id.max(min_surviving_id - 1);
+        }
 
         let mut next_seg_id = loaded_meta
             .as_ref()
@@ -696,21 +731,23 @@ impl CdcBinlog {
         max_bytes: u64,
         now_ms: i64,
     ) -> Result<u64> {
-        let mut w = self.writer.lock();
-        let (old_pruned, latest_event_id, seg_snapshot) = {
+        // 1. Time-based cutoff outside `writer.lock()` so slow disk/zstd boundary scans
+        //    never stall concurrent OLTP writers.
+        let (snap_old_pruned, snap_latest_id, seg_snapshot) = {
             let st = self.state.read();
             (st.pruned_through_id, st.latest_event_id, st.segments.clone())
         };
-        if latest_event_id == 0 || latest_event_id <= old_pruned {
+        if snap_latest_id == 0 || snap_latest_id <= snap_old_pruned {
             return Ok(0);
         }
 
-        // 1. Time-based cutoff: skip whole segments within retention, whole-expire older ones,
-        //    and scan at most ONE straddling boundary segment (compressed or uncompressed).
-        let cutoff_ts = now_ms.saturating_sub((retention_secs as i64).saturating_mul(1000));
+        let retention_ms = i64::try_from(retention_secs)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000);
+        let cutoff_ts = now_ms.saturating_sub(retention_ms);
         let mut time_cutoff = 0u64;
         for seg in &seg_snapshot {
-            if seg.event_count == 0 || seg.last_event_id <= old_pruned {
+            if seg.event_count == 0 || seg.last_event_id <= snap_old_pruned {
                 continue;
             }
             if seg.max_ts_ms < cutoff_ts {
@@ -732,7 +769,23 @@ impl CdcBinlog {
             }
         }
 
-        // 2. Count-based cutoff: exact O(1) integer subtraction (disabled when max_events == 0).
+        // 2. Acquire writer lock briefly to compute exact count/byte cutoffs on fresh state,
+        //    prepare any replacement active segment BEFORE mutating in-memory state, and commit.
+        let mut w = self.writer.lock();
+        let (old_pruned, latest_event_id, fresh_segs, fresh_next_seg_id) = {
+            let st = self.state.read();
+            (
+                st.pruned_through_id,
+                st.latest_event_id,
+                st.segments.clone(),
+                st.next_seg_id,
+            )
+        };
+        if latest_event_id == 0 || latest_event_id <= old_pruned {
+            return Ok(0);
+        }
+
+        // Count-based cutoff: exact O(1) integer subtraction (disabled when max_events == 0).
         let live_count = latest_event_id.saturating_sub(old_pruned);
         let count_cutoff = if max_events > 0 && live_count > max_events {
             latest_event_id.saturating_sub(max_events)
@@ -740,16 +793,16 @@ impl CdcBinlog {
             0
         };
 
-        // 3. Disk-byte cutoff: evict oldest sealed segments until total disk_bytes <= max_bytes.
+        // Disk-byte cutoff: evict oldest sealed segments until total disk_bytes <= max_bytes.
         let in_flight_floor = w.in_flight_start_seg_id;
-        let active_seg_id_snap = seg_snapshot.last().map(|s| s.seg_id).unwrap_or(0);
-        let mut remaining_bytes: u64 = seg_snapshot
+        let active_seg_id_snap = fresh_segs.last().map(|s| s.seg_id).unwrap_or(0);
+        let mut remaining_bytes: u64 = fresh_segs
             .iter()
             .map(SegmentMeta::effective_disk_bytes)
             .sum();
         let mut byte_cutoff = 0u64;
         if max_bytes > 0 && remaining_bytes > max_bytes {
-            for seg in &seg_snapshot {
+            for seg in &fresh_segs {
                 if remaining_bytes <= max_bytes {
                     break;
                 }
@@ -772,9 +825,28 @@ impl CdcBinlog {
         let newly_pruned = new_pruned.saturating_sub(old_pruned);
         let early_cap_triggered = target_cutoff > time_cutoff;
 
-        // 4. Advance pruned_through_id and unlink every fully-pruned segment file.
+        // Check if active segment needs empty replacement and create it BEFORE taking state.write()
+        // or mutating `st.segments`, so any ENOSPC/EMFILE error leaves the binlog completely intact.
+        let will_rotate_active = in_flight_floor.is_none()
+            && fresh_segs
+                .last()
+                .is_some_and(|active| active.event_count > 0 && active.last_event_id <= new_pruned);
+        let prepared_fresh = if will_rotate_active {
+            let fresh_seg_id = fresh_next_seg_id;
+            create_empty_segment(&self.dir, fresh_seg_id)?;
+            match open_active_writer(&self.dir, fresh_seg_id, SEGMENT_MAGIC.len() as u64) {
+                Ok(new_w) => Some((fresh_seg_id, new_w)),
+                Err(e) => {
+                    let _ = fs::remove_file(segment_path(&self.dir, fresh_seg_id));
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
+        // 3. Atomically update in-memory state and collect old files to unlink AFTER meta.json persists.
         let mut to_unlink: Vec<PathBuf> = Vec::new();
-        let mut rotate_active_empty = false;
         let (post_disk_bytes, post_oldest_age_secs);
 
         {
@@ -797,32 +869,22 @@ impl CdcBinlog {
                 }
             });
 
-            // If ALL events in the active segment are now pruned and no 2PC append is in flight,
-            // unlink & recreate a fresh empty segment so 100% of disk space is reclaimed immediately.
-            if in_flight_floor.is_none()
-                && let Some(active) = st.segments.last()
-                && active.event_count > 0
-                && active.last_event_id <= cur_pruned
-            {
-                rotate_active_empty = true;
-            }
-
-            if rotate_active_empty {
-                let old_active = st.segments.pop().unwrap();
-                let fresh_seg_id = st.next_seg_id;
-                st.next_seg_id += 1;
-                create_empty_segment(&self.dir, fresh_seg_id)?;
-                let new_w =
-                    open_active_writer(&self.dir, fresh_seg_id, SEGMENT_MAGIC.len() as u64)?;
-                w.seg_id = new_w.seg_id;
-                w.writer = new_w.writer;
-                w.file_pos = new_w.file_pos;
-                st.segments.push(SegmentMeta::new_empty(fresh_seg_id));
-                to_unlink.push(segment_file_path(
-                    &self.dir,
-                    old_active.seg_id,
-                    old_active.compressed,
-                ));
+            if let Some((fresh_seg_id, new_w)) = prepared_fresh {
+                if let Some(old_active) = st.segments.pop() {
+                    st.next_seg_id = st.next_seg_id.max(fresh_seg_id + 1);
+                    w.seg_id = new_w.seg_id;
+                    w.writer = new_w.writer;
+                    w.file_pos = new_w.file_pos;
+                    st.segments.push(SegmentMeta::new_empty(fresh_seg_id));
+                    to_unlink.push(segment_file_path(
+                        &self.dir,
+                        old_active.seg_id,
+                        old_active.compressed,
+                    ));
+                } else {
+                    drop(new_w);
+                    let _ = fs::remove_file(segment_path(&self.dir, fresh_seg_id));
+                }
             }
 
             post_disk_bytes = st
@@ -841,12 +903,14 @@ impl CdcBinlog {
                 .unwrap_or(0);
         }
 
+        drop(w);
+        // Crash-safe ordering: persist new pruned_through_id to meta.json BEFORE unlinking files.
+        self.persist_meta_snapshot()?;
+
         let unlinked_segments = to_unlink.len();
         for path in to_unlink {
             let _ = fs::remove_file(path);
         }
-        drop(w);
-        self.persist_meta_snapshot()?;
 
         if early_cap_triggered {
             let reason = if byte_cutoff >= count_cutoff {
@@ -1212,20 +1276,24 @@ impl CdcBinlog {
         created_seg_ids: &[u64],
     ) {
         let _ = w.writer.flush();
-        if w.seg_id != pre_seg_id {
-            if let Ok(reopened) = open_active_writer(dir, pre_seg_id, pre_file_len) {
-                w.seg_id = reopened.seg_id;
-                w.writer = reopened.writer;
-                w.file_pos = reopened.file_pos;
-            }
-            for &sid in created_seg_ids {
+        if w.seg_id != pre_seg_id
+            && let Ok(reopened) = open_active_writer(dir, pre_seg_id, pre_file_len)
+        {
+            w.seg_id = reopened.seg_id;
+            w.writer = reopened.writer;
+            w.file_pos = reopened.file_pos;
+        }
+        for &sid in created_seg_ids {
+            if sid != w.seg_id {
                 let _ = fs::remove_file(segment_path(dir, sid));
             }
         }
-        let f = w.writer.get_mut();
-        let _ = f.set_len(pre_file_len);
-        let _ = f.seek(SeekFrom::Start(pre_file_len));
-        w.file_pos = pre_file_len;
+        if w.seg_id == pre_seg_id {
+            let f = w.writer.get_mut();
+            let _ = f.set_len(pre_file_len);
+            let _ = f.seek(SeekFrom::Start(pre_file_len));
+            w.file_pos = pre_file_len;
+        }
     }
 }
 
@@ -1721,6 +1789,8 @@ fn find_time_cutoff_in_segment(path: &Path, valid_bytes: u64, cutoff_ts: i64) ->
         let ts_ms = i64::from_le_bytes(prefix[16..24].try_into().unwrap());
         if ts_ms < cutoff_ts {
             max_expired_id = max_expired_id.max(ev_id);
+        } else {
+            break;
         }
         let skip = body_len - COMMIT_PREFIX_LEN as u64;
         if skip > 0 {
@@ -1748,6 +1818,8 @@ fn find_time_cutoff_in_compressed_segment(path: &Path, cutoff_ts: i64) -> Result
         let ts_ms = i64::from_le_bytes(prefix[16..24].try_into().unwrap());
         if ts_ms < cutoff_ts {
             max_expired_id = max_expired_id.max(ev_id);
+        } else {
+            break;
         }
         let skip = body_len - COMMIT_PREFIX_LEN as u64;
         if skip > 0 {

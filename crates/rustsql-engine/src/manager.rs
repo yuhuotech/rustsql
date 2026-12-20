@@ -194,6 +194,8 @@ impl Database {
                 db_dir.join("cdc"),
                 db_max_committed_seq,
                 cdc_cfg.table_filter(),
+                cdc_cfg.max_bytes,
+                cdc_cfg.max_events,
             )?))
         } else {
             None

@@ -1453,4 +1453,95 @@ mod tests {
         assert_eq!(all.events.len(), 200);
         assert_eq!(all.latest_event_id, 200);
     }
+
+    #[test]
+    fn binlog_crash_recovery_sealed_pruned_floor_and_u64_max_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let cdc_dir = dir.path().join("cdc");
+        let binlog = CdcBinlog::open_with_options(
+            "orders_db".into(),
+            cdc_dir.clone(),
+            0,
+            1024 * 1024,
+            5,
+            rustsql_common::CdcTableFilter::all(),
+        )
+        .unwrap();
+
+        let mut stage = TxCdcStage::new(cdc_dir.clone());
+        let mut payload = Vec::new();
+        let mut val_buf = Vec::new();
+        for seq in 1..=3u64 {
+            for i in 0..5i64 {
+                let rowid = (seq as i64) * 10 + i;
+                encode_sql_values_into(&[SqlValue::Integer(rowid)], &mut val_buf);
+                encode_staged_payload(
+                    &mut payload,
+                    CdcOp::Insert,
+                    rowid,
+                    0,
+                    "orders",
+                    "[\"id\"]",
+                    None,
+                    Some(&val_buf),
+                    None,
+                );
+                stage.push_payload(&payload, false).unwrap();
+            }
+            let prep = binlog
+                .prepare_append_tx(&mut stage, seq, 1_700_000_000_000 + (seq as i64) * 1000)
+                .unwrap()
+                .unwrap();
+            binlog.publish_tx(prep);
+            stage.reset();
+        }
+
+        // 1. Huge retention_secs (u64::MAX) must NOT overflow negative and wipe the binlog.
+        let pruned_huge = binlog
+            .prune(u64::MAX, 0, 0, 1_700_000_100_000)
+            .unwrap();
+        assert_eq!(pruned_huge, 0, "u64::MAX retention_secs must not wipe events");
+        assert_eq!(binlog.fetch(true, 0, &[], 100).unwrap().events.len(), 15);
+        drop(binlog);
+
+        // 2. Crash recovery without meta.json must mark non-tail recovered segments as sealed
+        //    so background compression actually compresses them.
+        std::fs::remove_file(cdc_dir.join("meta.json")).unwrap();
+        let recovered = CdcBinlog::open_with_options(
+            "orders_db".into(),
+            cdc_dir.clone(),
+            3,
+            1024 * 1024,
+            5,
+            rustsql_common::CdcTableFilter::all(),
+        )
+        .unwrap();
+        let compressed_cnt = recovered.compress_sealed_segments(3, || false).unwrap();
+        assert!(
+            compressed_cnt >= 2,
+            "recovered historical segments must be marked sealed and compressed, got {compressed_cnt}"
+        );
+        drop(recovered);
+
+        // 3. If earliest segment file vanished while meta.json still had pruned_through_id = 0,
+        //    reopening must raise pruned_through_id to first_event_id - 1 so consumers see gap_detected.
+        let seg1_zst = cdc_dir.join("seg_0000000000000001.rlog.zst");
+        assert!(seg1_zst.exists(), "expected compressed segment 1 on disk");
+        std::fs::remove_file(&seg1_zst).unwrap();
+        let after_missing = CdcBinlog::open_with_options(
+            "orders_db".into(),
+            cdc_dir,
+            3,
+            1024 * 1024,
+            5,
+            rustsql_common::CdcTableFilter::all(),
+        )
+        .unwrap();
+        let batch = after_missing.fetch(true, 2, &[], 100).unwrap();
+        assert!(
+            batch.gap_detected,
+            "consumer at cursor 2 must observe gap_detected when events 1..=5 are gone"
+        );
+        assert!(batch.pruned_through_id >= 5);
+    }
 }
