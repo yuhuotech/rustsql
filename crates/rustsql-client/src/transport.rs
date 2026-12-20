@@ -152,11 +152,41 @@ fn build_insecure_tls_config() -> Arc<ClientConfig> {
     Arc::new(cfg)
 }
 
+fn load_ca_bundle_file(path: &Path) -> Result<Arc<ClientConfig>> {
+    let file = File::open(path)
+        .map_err(|e| RustSqlError::Config(format!("failed to open CA bundle '{}': {e}", path.display())))?;
+    let mut reader = BufReader::new(file);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        .filter_map(|r| r.ok())
+        .collect();
+    if certs.is_empty() {
+        return Err(RustSqlError::Config(format!(
+            "no certificates found in CA bundle '{}'",
+            path.display()
+        )));
+    }
+    let mut roots = RootCertStore::empty();
+    let (added, _ignored) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(RustSqlError::Config(format!(
+            "no valid CA certificates found in '{}'",
+            path.display()
+        )));
+    }
+    let cfg = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| RustSqlError::Config(format!("rustls ClientConfig error: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
 /// Best-effort loader for the host OS CA certificate bundle (via `SSL_CERT_FILE` or
 /// standard Unix bundle paths) without introducing extra crate dependencies.
 /// If `SSL_CERT_FILE` is explicitly set and non-empty, ONLY that file is consulted and
 /// any failure to read/parse it returns `Err(RustSqlError::Config)` (fail-closed under both
-/// `tls=require` and `tls=prefer`, never widening trust or silently downgrading to plaintext).
+/// `tls=require` and `tls=prefer`), while still using `add_parsable_certificates` so real
+/// multi-root OS/corporate bundles containing occasional legacy roots load cleanly.
 fn load_system_ca_tls_config() -> Result<Option<Arc<ClientConfig>>> {
     let env_val = std::env::var_os("SSL_CERT_FILE");
     load_system_ca_tls_config_with_env(env_val.as_deref())
@@ -176,31 +206,12 @@ fn load_system_ca_tls_config_with_env(
     if let Some(env_path) = env_path
         && !env_path.is_empty()
     {
-        return build_tls_config_from_ca_pem(env_path).map(Some);
+        return load_ca_bundle_file(Path::new(env_path)).map(Some);
     }
 
     for path in STANDARD_CA_PATHS {
-        let Ok(file) = File::open(path) else {
-            continue;
-        };
-        let mut reader = BufReader::new(file);
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
-            .filter_map(|r| r.ok())
-            .collect();
-        if certs.is_empty() {
-            continue;
-        }
-        let mut roots = RootCertStore::empty();
-        let (added, _ignored) = roots.add_parsable_certificates(certs);
-        if added == 0 {
-            continue;
-        }
-        if let Ok(builder) = ClientConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()
-        {
-            return Ok(Some(Arc::new(
-                builder.with_root_certificates(roots).with_no_client_auth(),
-            )));
+        if let Ok(cfg) = load_ca_bundle_file(Path::new(path)) {
+            return Ok(Some(cfg));
         }
     }
     Ok(None)
@@ -443,5 +454,13 @@ mod tests {
         )))
         .unwrap_err();
         assert!(matches!(env_err, RustSqlError::Config(_)));
+        // Real host CA bundle via SSL_CERT_FILE must load cleanly via add_parsable_certificates.
+        if Path::new("/etc/ssl/cert.pem").exists() {
+            assert!(
+                load_system_ca_tls_config_with_env(Some(std::ffi::OsStr::new("/etc/ssl/cert.pem")))
+                    .unwrap()
+                    .is_some()
+            );
+        }
     }
 }
