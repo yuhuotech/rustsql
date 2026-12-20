@@ -82,6 +82,16 @@ pub struct RustSqlStateMachine {
     snapshot_registry: Arc<SnapshotRegistry>,
 }
 
+fn is_infra_apply_error(err: &RustSqlError) -> bool {
+    match err {
+        RustSqlError::Io(_) | RustSqlError::Internal(_) => true,
+        RustSqlError::Sqlite { code, .. } => {
+            matches!(code & 0xFF, 5 | 6 | 7 | 8 | 10 | 11 | 13 | 14 | 15 | 26)
+        }
+        _ => false,
+    }
+}
+
 impl RustSqlStateMachine {
     pub fn open(mgr: Arc<DatabaseManager>, cluster_dir: PathBuf) -> io::Result<Self> {
         let snapshots_dir = cluster_dir.join("snapshots");
@@ -178,6 +188,14 @@ impl RustSqlStateMachine {
                     .map_err(io_err)?,
                 Err(e) => (0..responders.len()).map(|_| Err(e.clone())).collect(),
             };
+            if let Some(infra_err) = res
+                .iter()
+                .find_map(|r| r.as_ref().err().filter(|e| is_infra_apply_error(e)))
+            {
+                return Err(io_err(format!(
+                    "state machine SQL apply infrastructure failure on db '{db_name}': {infra_err}"
+                )));
+            }
             // Persist last_applied_log_id durably BEFORE releasing sm_op_lock or sending client responses.
             self.persist_applied_async(last_log_id, None).await?;
             res
@@ -418,6 +436,14 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
                             )),
                             EntryPayload::Normal(ClusterCommand::ExecSql { .. }) => unreachable!(),
                         };
+
+                        if let Some(Err(ref e)) = res
+                            && is_infra_apply_error(e)
+                        {
+                            return Err(io_err(format!(
+                                "state machine apply infrastructure failure at log {log_id}: {e}"
+                            )));
+                        }
 
                         self.persist_applied_async(log_id, new_membership).await?;
                         res
@@ -776,6 +802,112 @@ mod tests {
         };
         // Expected: 100 + 25 + 50 + 10 + 1 = 186 (NOT 100 + 2*(25+50+10) + 1 = 271!)
         assert_eq!(amt, 186, "crash recovery replay applied already-committed logs twice");
+        mgr.shutdown().await;
+    }
+
+    #[test]
+    fn is_infra_apply_error_classifies_storage_vs_sql_errors() {
+        assert!(is_infra_apply_error(&RustSqlError::Io("disk full".into())));
+        assert!(is_infra_apply_error(&RustSqlError::Internal("writer dead".into())));
+        assert!(is_infra_apply_error(&RustSqlError::Sqlite {
+            code: 13, // SQLITE_FULL
+            message: "database or disk is full".into(),
+        }));
+        assert!(is_infra_apply_error(&RustSqlError::Sqlite {
+            code: 10 | (1 << 8), // SQLITE_IOERR_READ
+            message: "disk I/O error".into(),
+        }));
+        assert!(!is_infra_apply_error(&RustSqlError::Sqlite {
+            code: 19, // SQLITE_CONSTRAINT
+            message: "UNIQUE constraint failed".into(),
+        }));
+        assert!(!is_infra_apply_error(&RustSqlError::DatabaseNotFound("missing".into())));
+        assert!(!is_infra_apply_error(&RustSqlError::Protocol("unterminated tx".into())));
+    }
+
+    #[tokio::test]
+    async fn unterminated_multi_stmt_tx_returns_error_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.columnar.enabled = false;
+        cfg.sqlite.read_pool_size = 1;
+        let mgr = DatabaseManager::open(cfg).unwrap();
+        let db = mgr.get_db("default").unwrap();
+        let init = db
+            .writer
+            .apply_deterministic_batch(vec![(
+                1,
+                DeterministicSqlItem {
+                    sql: "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);"
+                        .to_string(),
+                    params: QueryParams::None,
+                    wall_time_ms: 1_700_000_000_001,
+                    rng_seed: 1,
+                },
+            )])
+            .await
+            .unwrap();
+        assert!(init[0].is_ok(), "multi-stmt DDL+DML should succeed: {:?}", init[0]);
+
+        let unterminated = db
+            .writer
+            .apply_deterministic_batch(vec![(
+                2,
+                DeterministicSqlItem {
+                    sql: "BEGIN; INSERT INTO t VALUES (2);".to_string(),
+                    params: QueryParams::None,
+                    wall_time_ms: 1_700_000_000_002,
+                    rng_seed: 2,
+                },
+            )])
+            .await
+            .unwrap();
+        assert!(
+            matches!(unterminated[0], Err(RustSqlError::Protocol(_))),
+            "unterminated multi-stmt tx must fail explicitly instead of silently returning Ok: {:?}",
+            unterminated[0]
+        );
+
+        // Writer must remain healthy and row (2) must not be committed.
+        let follow = db
+            .writer
+            .apply_deterministic_batch(vec![(
+                3,
+                DeterministicSqlItem {
+                    sql: "INSERT INTO t VALUES (3)".to_string(),
+                    params: QueryParams::None,
+                    wall_time_ms: 1_700_000_000_003,
+                    rng_seed: 3,
+                },
+            )])
+            .await
+            .unwrap();
+        assert!(follow[0].is_ok());
+
+        let res = mgr
+            .execute(
+                "default",
+                1,
+                "SELECT id FROM t ORDER BY id",
+                QueryParams::None,
+                rustsql_common::EngineHint::Sqlite,
+            )
+            .await
+            .unwrap();
+        match res {
+            QueryResult::Rows { rows, .. } => {
+                let ids: Vec<i64> = rows
+                    .into_iter()
+                    .map(|r| match r[0] {
+                        rustsql_common::SqlValue::Integer(v) => v,
+                        _ => panic!("expected integer"),
+                    })
+                    .collect();
+                assert_eq!(ids, vec![1, 3]);
+            }
+            _ => panic!("expected rows"),
+        }
         mgr.shutdown().await;
     }
 }

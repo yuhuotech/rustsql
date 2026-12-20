@@ -80,6 +80,11 @@ pub(super) enum WriterCmd {
         item: DeterministicSqlItem,
         reply: oneshot::Sender<Result<QueryResult>>,
     },
+    ExecDeterministicTracked {
+        session_id: u64,
+        item: DeterministicSqlItem,
+        reply: oneshot::Sender<(Result<QueryResult>, bool)>,
+    },
     FlushFence {
         reply: oneshot::Sender<()>,
     },
@@ -91,6 +96,7 @@ impl WriterCmd {
             WriterCmd::Exec { reply, .. } | WriterCmd::ExecDeterministic { reply, .. } => {
                 reply.is_closed()
             }
+            WriterCmd::ExecDeterministicTracked { reply, .. } => reply.is_closed(),
             WriterCmd::FlushFence { reply } => reply.is_closed(),
         }
     }
@@ -271,6 +277,37 @@ impl WriterHandle {
         reply_rx
             .await
             .map_err(|_| RustSqlError::Internal("writer dropped reply".to_string()))?
+    }
+
+    /// Execute a single statement inside a cluster Leader preview transaction and also report
+    /// whether SQLite mutated rows (`total_changes` increased, e.g. `INSERT OR FAIL` partial commit).
+    pub async fn exec_deterministic_tracked(
+        &self,
+        session_id: u64,
+        item: DeterministicSqlItem,
+    ) -> (Result<QueryResult>, bool) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send_async(WriterCmd::ExecDeterministicTracked {
+                session_id,
+                item,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return (
+                Err(RustSqlError::Internal("writer channel closed".to_string())),
+                false,
+            );
+        }
+        reply_rx.await.unwrap_or_else(|_| {
+            (
+                Err(RustSqlError::Internal("writer dropped reply".to_string())),
+                false,
+            )
+        })
     }
 
     /// Cleanly roll back an open preview transaction for `session_id` without marking

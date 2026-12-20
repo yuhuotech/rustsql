@@ -1,12 +1,27 @@
-use super::exec::{is_group_committable, record_ddl_table_targets, update_savepoint_marks};
+use super::exec::{
+    first_keyword, is_group_committable, record_ddl_table_targets, update_savepoint_marks,
+};
 use super::loop_runner::WriterRuntime;
 use super::{DeterministicSqlItem, ensure_raft_state_table, persist_last_raft_index};
 use crate::cdc::{PreparedTxAppend, StageMark};
 use crate::det_vfs::with_deterministic_context;
-use crate::sqlite_util::{execute_on_conn, get_schema_version, map_sqlite_err};
+use crate::sqlite_util::{
+    execute_on_conn, get_schema_version, has_multiple_statements, map_sqlite_err,
+    split_sql_statements,
+};
 use rustsql_common::{EngineKind, QueryResult, Result, RustSqlError};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+
+fn is_fatal_sqlite_storage_err(err: &RustSqlError) -> bool {
+    match err {
+        RustSqlError::Io(_) | RustSqlError::Internal(_) => true,
+        RustSqlError::Sqlite { code, .. } => {
+            matches!(code & 0xFF, 5 | 6 | 7 | 8 | 10 | 11 | 13 | 14 | 15 | 26)
+        }
+        _ => false,
+    }
+}
 
 fn idempotent_skip_result() -> Result<QueryResult> {
     Ok(QueryResult::Exec {
@@ -30,7 +45,7 @@ impl WriterRuntime<'_> {
         Ok(())
     }
 
-    fn persist_raft_index_meta(&mut self, log_index: u64) -> Result<()> {
+    pub(super) fn persist_raft_index_meta(&mut self, log_index: u64) -> Result<()> {
         if log_index == 0 {
             return Ok(());
         }
@@ -67,22 +82,70 @@ impl WriterRuntime<'_> {
                 continue;
             }
             if !is_group_committable(&item.sql) {
-                let res = with_deterministic_context(item.wall_time_ms, item.rng_seed, || {
-                    self.execute_standalone(0, &item.sql, &item.params)
-                });
-                // Guard: state-machine apply must never stay wedged inside an unclosed tx.
-                if !self.conn.is_autocommit() {
-                    let _ = self.conn.execute_batch("ROLLBACK");
-                    self.reset_capture_and_refresh_cols();
-                    self.active_tx = None;
-                    self.tx_started_by_begin = false;
-                    self.savepoint_marks.clear();
-                    self.tx_ddl_tables.clear();
-                    self.tx_owners.lock().remove(&0);
-                }
-                if log_index > self.last_raft_index && self.persist_raft_index_meta(log_index).is_ok()
+                let can_wrap_atomic = !has_multiple_statements(&item.sql)
+                    && !matches!(
+                        first_keyword(&item.sql).as_str(),
+                        "VACUUM" | "PRAGMA" | "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
+                    )
+                    || (has_multiple_statements(&item.sql)
+                        && !split_sql_statements(&item.sql).iter().any(|p| {
+                            matches!(
+                                first_keyword(p).as_str(),
+                                "VACUUM"
+                                    | "PRAGMA"
+                                    | "BEGIN"
+                                    | "COMMIT"
+                                    | "END"
+                                    | "ROLLBACK"
+                                    | "SAVEPOINT"
+                                    | "RELEASE"
+                            )
+                        }));
+                let mut res = if can_wrap_atomic
+                    && self.conn.is_autocommit()
+                    && self.conn.execute_batch("BEGIN IMMEDIATE").is_ok()
                 {
-                    self.last_raft_index = log_index;
+                    self.capture.lock().reset_all();
+                    with_deterministic_context(item.wall_time_ms, item.rng_seed, || {
+                        self.execute_wrapped_atomic_dml(
+                            &item.sql,
+                            &item.params,
+                            (log_index > 0).then_some(log_index),
+                        )
+                    })
+                } else {
+                    let r = with_deterministic_context(item.wall_time_ms, item.rng_seed, || {
+                        self.execute_standalone(0, &item.sql, &item.params)
+                    });
+                    // Guard: state-machine apply must never stay wedged inside an unclosed tx,
+                    // and must NOT silently return Ok when rolling back an unterminated batch!
+                    if !self.conn.is_autocommit() {
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                        self.reset_capture_and_refresh_cols();
+                        self.active_tx = None;
+                        self.tx_started_by_begin = false;
+                        self.savepoint_marks.clear();
+                        self.tx_ddl_tables.clear();
+                        self.tx_owners.lock().remove(&0);
+                        Err(RustSqlError::Protocol(
+                            "unterminated transaction in multi-statement batch; issue BEGIN and COMMIT as separate statements or close the transaction within the batch"
+                                .to_string(),
+                        ))
+                    } else {
+                        r
+                    }
+                };
+                if log_index > self.last_raft_index
+                    && !res.as_ref().is_err_and(is_fatal_sqlite_storage_err)
+                {
+                    match self.persist_raft_index_meta(log_index) {
+                        Ok(()) => self.last_raft_index = log_index,
+                        Err(e) => {
+                            res = Err(RustSqlError::Io(format!(
+                                "failed to persist raft log index {log_index}: {e}"
+                            )));
+                        }
+                    }
                 }
                 self.stats.write_batches.fetch_add(1, Ordering::Relaxed);
                 self.stats.write_ops.fetch_add(1, Ordering::Relaxed);
@@ -113,15 +176,10 @@ impl WriterRuntime<'_> {
     ) -> Vec<Result<QueryResult>> {
         self.capture.lock().reset_all();
         if let Err(e) = self.conn.execute_batch("BEGIN IMMEDIATE") {
-            let err_msg = e.to_string();
+            let err_msg = format!("deterministic group commit BEGIN failed: {e}");
             return batch
                 .iter()
-                .map(|_| {
-                    Err(RustSqlError::Sqlite {
-                        code: 1,
-                        message: err_msg.clone(),
-                    })
-                })
+                .map(|_| Err(RustSqlError::Io(err_msg.clone())))
                 .collect();
         }
 
@@ -146,12 +204,22 @@ impl WriterRuntime<'_> {
                 for (prev_idx, prev) in &batch[..i] {
                     out.push(self.replay_single_deterministic(*prev_idx, prev));
                 }
-                if *log_index > self.last_raft_index
-                    && self.persist_raft_index_meta(*log_index).is_ok()
+                let cur_res = if *log_index > self.last_raft_index
+                    && !res.as_ref().is_err_and(is_fatal_sqlite_storage_err)
                 {
-                    self.last_raft_index = *log_index;
-                }
-                out.push(res);
+                    match self.persist_raft_index_meta(*log_index) {
+                        Ok(()) => {
+                            self.last_raft_index = *log_index;
+                            res
+                        }
+                        Err(e) => Err(RustSqlError::Io(format!(
+                            "failed to persist raft log index {log_index}: {e}"
+                        ))),
+                    }
+                } else {
+                    res
+                };
+                out.push(cur_res);
                 for (rem_idx, rem) in &batch[i + 1..] {
                     out.push(self.replay_single_deterministic(*rem_idx, rem));
                 }
@@ -186,12 +254,7 @@ impl WriterRuntime<'_> {
                 self.capture.lock().reset_all();
                 let err_msg = format!("failed to persist commit sequence: {e}");
                 return (0..completed.len())
-                    .map(|_| {
-                        Err(RustSqlError::Sqlite {
-                            code: 1,
-                            message: err_msg.clone(),
-                        })
-                    })
+                    .map(|_| Err(RustSqlError::Io(err_msg.clone())))
                     .collect();
             }
             if has_cdc {
@@ -202,12 +265,7 @@ impl WriterRuntime<'_> {
                         self.capture.lock().reset_all();
                         let err_msg = format!("failed to persist CDC changelog: {e}");
                         return (0..completed.len())
-                            .map(|_| {
-                                Err(RustSqlError::Sqlite {
-                                    code: 1,
-                                    message: err_msg.clone(),
-                                })
-                            })
+                            .map(|_| Err(RustSqlError::Io(err_msg.clone())))
                             .collect();
                     }
                 }
@@ -225,12 +283,7 @@ impl WriterRuntime<'_> {
             self.capture.lock().reset_all();
             let err_msg = format!("failed to persist raft applied index: {e}");
             return (0..completed.len())
-                .map(|_| {
-                    Err(RustSqlError::Sqlite {
-                        code: 1,
-                        message: err_msg.clone(),
-                    })
-                })
+                .map(|_| Err(RustSqlError::Io(err_msg.clone())))
                 .collect();
         }
 
@@ -254,15 +307,13 @@ impl WriterRuntime<'_> {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 self.abort_cdc_commit(prepared_cdc);
                 self.capture.lock().reset_all();
-                let err_msg = format!("deterministic group commit failed: {e}");
-                (0..completed.len())
-                    .map(|_| {
-                        Err(RustSqlError::Sqlite {
-                            code: 1,
-                            message: err_msg.clone(),
-                        })
-                    })
-                    .collect()
+                let mapped = map_sqlite_err(e);
+                let err = if is_fatal_sqlite_storage_err(&mapped) {
+                    RustSqlError::Io(format!("deterministic group commit failed: {mapped}"))
+                } else {
+                    mapped
+                };
+                (0..completed.len()).map(|_| Err(err.clone())).collect()
             }
         }
     }
@@ -278,7 +329,11 @@ impl WriterRuntime<'_> {
         self.capture.lock().reset_all();
         let res = with_deterministic_context(item.wall_time_ms, item.rng_seed, || {
             if self.conn.is_autocommit() && self.conn.execute_batch("BEGIN IMMEDIATE").is_ok() {
-                return self.execute_wrapped_atomic_dml(&item.sql, &item.params);
+                return self.execute_wrapped_atomic_dml(
+                    &item.sql,
+                    &item.params,
+                    (log_index > 0).then_some(log_index),
+                );
             }
             let before_changes = self.conn.total_changes();
             let res = execute_on_conn(self.conn, &item.sql, &item.params);
@@ -305,8 +360,16 @@ impl WriterRuntime<'_> {
             }
             res
         });
-        if log_index > self.last_raft_index && self.persist_raft_index_meta(log_index).is_ok() {
-            self.last_raft_index = log_index;
+        if log_index > self.last_raft_index && !res.as_ref().is_err_and(is_fatal_sqlite_storage_err)
+        {
+            match self.persist_raft_index_meta(log_index) {
+                Ok(()) => self.last_raft_index = log_index,
+                Err(e) => {
+                    return Err(RustSqlError::Io(format!(
+                        "failed to persist raft log index {log_index}: {e}"
+                    )));
+                }
+            }
         }
         res
     }
@@ -344,7 +407,7 @@ impl WriterRuntime<'_> {
                 execute_on_conn(self.conn, &step.sql, &step.params)
             });
             if let Err(err) = res
-                && self.conn.total_changes() == step_before
+                && (self.conn.total_changes() == step_before || is_fatal_sqlite_storage_err(&err))
             {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 self.reset_capture_and_refresh_cols();
@@ -397,10 +460,10 @@ impl WriterRuntime<'_> {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 self.abort_cdc_commit(prepared_cdc);
                 self.reset_capture_and_refresh_cols();
-                return Err(RustSqlError::Sqlite {
-                    code: 1,
-                    message: "failed to persist cluster transaction commit sequence".to_string(),
-                });
+                return Err(RustSqlError::Io(
+                    "failed to persist cluster transaction commit sequence or CDC changelog"
+                        .to_string(),
+                ));
             }
             Some(next)
         } else {
@@ -408,15 +471,14 @@ impl WriterRuntime<'_> {
         };
 
         if log_index > self.last_raft_index
-            && self.persist_raft_index_meta(log_index).is_err()
+            && let Err(e) = self.persist_raft_index_meta(log_index)
         {
             let _ = self.conn.execute_batch("ROLLBACK");
             self.abort_cdc_commit(prepared_cdc);
             self.reset_capture_and_refresh_cols();
-            return Err(RustSqlError::Sqlite {
-                code: 1,
-                message: "failed to persist cluster transaction raft index".to_string(),
-            });
+            return Err(RustSqlError::Io(format!(
+                "failed to persist cluster transaction raft index {log_index}: {e}"
+            )));
         }
 
         if !self.conn.is_autocommit()

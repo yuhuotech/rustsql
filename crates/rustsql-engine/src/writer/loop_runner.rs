@@ -358,6 +358,32 @@ impl<'a> WriterRuntime<'a> {
                 }
                 let _ = reply.send(res);
             }
+            NextEvent::Work(WriterCmd::ExecDeterministicTracked {
+                session_id,
+                item,
+                reply,
+            }) if session_id == owner_sid => {
+                if reply.is_closed() {
+                    return true;
+                }
+                let before_changes = self.conn.total_changes();
+                let res = crate::det_vfs::with_deterministic_context(
+                    item.wall_time_ms,
+                    item.rng_seed,
+                    || self.execute_in_explicit_tx(session_id, &item.sql, &item.params),
+                );
+                let mutated = self.conn.total_changes() > before_changes;
+                self.stats.write_ops.fetch_add(1, Ordering::Relaxed);
+                if self.conn.is_autocommit() {
+                    self.stats.write_batches.fetch_add(1, Ordering::Relaxed);
+                    self.active_tx = None;
+                    self.tx_started_by_begin = false;
+                    self.savepoint_marks.clear();
+                    self.tx_ddl_tables.clear();
+                    self.tx_owners.lock().remove(&owner_sid);
+                }
+                let _ = reply.send((res, mutated));
+            }
             NextEvent::Work(other) => {
                 if !other.is_closed() {
                     const MAX_PARKED_CMDS: usize = 4096;
@@ -372,6 +398,15 @@ impl<'a> WriterRuntime<'a> {
                                     "writer queue saturated while waiting for active explicit transaction"
                                         .to_string(),
                                 )));
+                            }
+                            WriterCmd::ExecDeterministicTracked { reply, .. } => {
+                                let _ = reply.send((
+                                    Err(RustSqlError::Timeout(
+                                        "writer queue saturated while waiting for active explicit transaction"
+                                            .to_string(),
+                                    )),
+                                    false,
+                                ));
                             }
                             WriterCmd::FlushFence { reply } => {
                                 let _ = reply.send(());
@@ -480,6 +515,56 @@ impl<'a> WriterRuntime<'a> {
                 self.stats.write_batches.fetch_add(1, Ordering::Relaxed);
                 self.stats.write_ops.fetch_add(1, Ordering::Relaxed);
                 if reply.send(res).is_err()
+                    && self.active_tx.is_some_and(|(sid, _)| sid == session_id)
+                {
+                    self.rollback_active_tx(session_id, false);
+                }
+            }
+            WriterCmd::ExecDeterministicTracked {
+                session_id,
+                item,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return true;
+                }
+                if self.timed_out_sessions.contains(&session_id) {
+                    let kw = first_keyword(&item.sql);
+                    if kw == "ROLLBACK" {
+                        self.timed_out_sessions.remove(&session_id);
+                        let _ = reply.send((
+                            Ok(QueryResult::Exec {
+                                rows_affected: 0,
+                                last_insert_rowid: 0,
+                                engine: rustsql_common::EngineKind::Sqlite,
+                                elapsed_us: 0,
+                            }),
+                            false,
+                        ));
+                        return true;
+                    } else if kw == "BEGIN" {
+                        self.timed_out_sessions.remove(&session_id);
+                    } else {
+                        let _ = reply.send((
+                            Err(RustSqlError::Timeout(
+                                "explicit transaction timed out and was rolled back; issue ROLLBACK or BEGIN to continue"
+                                    .to_string(),
+                            )),
+                            false,
+                        ));
+                        return true;
+                    }
+                }
+                let before_changes = self.conn.total_changes();
+                let res = crate::det_vfs::with_deterministic_context(
+                    item.wall_time_ms,
+                    item.rng_seed,
+                    || self.execute_standalone(session_id, &item.sql, &item.params),
+                );
+                let mutated = self.conn.total_changes() > before_changes;
+                self.stats.write_batches.fetch_add(1, Ordering::Relaxed);
+                self.stats.write_ops.fetch_add(1, Ordering::Relaxed);
+                if reply.send((res, mutated)).is_err()
                     && self.active_tx.is_some_and(|(sid, _)| sid == session_id)
                 {
                     self.rollback_active_tx(session_id, false);

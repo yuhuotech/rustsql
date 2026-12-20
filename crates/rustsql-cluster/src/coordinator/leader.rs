@@ -34,12 +34,34 @@ fn admin_in_tx_err() -> RustSqlError {
     )
 }
 
+fn strip_trailing_semicolon_tokens(mut toks: Vec<String>) -> Vec<String> {
+    while toks.last().is_some_and(|t| t == ";") {
+        toks.pop();
+    }
+    toks
+}
+
 pub(super) fn is_plain_rollback_single(sql: &str) -> bool {
-    !has_multiple_statements(sql) && leading_kw(sql) == "ROLLBACK" && !is_rollback_to_savepoint(sql)
+    if has_multiple_statements(sql) {
+        return false;
+    }
+    let toks = strip_trailing_semicolon_tokens(lex_sql_head_tokens(sql, 4));
+    (toks.len() == 1 && toks[0].eq_ignore_ascii_case("ROLLBACK"))
+        || (toks.len() == 2
+            && toks[0].eq_ignore_ascii_case("ROLLBACK")
+            && toks[1].eq_ignore_ascii_case("TRANSACTION"))
 }
 
 pub(super) fn is_plain_commit_single(sql: &str) -> bool {
-    !has_multiple_statements(sql) && matches!(leading_kw(sql).as_str(), "COMMIT" | "END")
+    if has_multiple_statements(sql) {
+        return false;
+    }
+    let toks = strip_trailing_semicolon_tokens(lex_sql_head_tokens(sql, 4));
+    (toks.len() == 1
+        && (toks[0].eq_ignore_ascii_case("COMMIT") || toks[0].eq_ignore_ascii_case("END")))
+        || (toks.len() == 2
+            && (toks[0].eq_ignore_ascii_case("COMMIT") || toks[0].eq_ignore_ascii_case("END"))
+            && toks[1].eq_ignore_ascii_case("TRANSACTION"))
 }
 
 impl ClusterCoordinator {
@@ -58,6 +80,10 @@ impl ClusterCoordinator {
                 engine: EngineKind::Sqlite,
                 elapsed_us: 0,
             }));
+        }
+        if is_plain_commit_single(sql) {
+            self.aborted_tx_sessions.lock().remove(&session);
+            return Some(Err(aborted_tx_err()));
         }
         if !has_multiple_statements(sql) && leading_kw(sql) == "BEGIN" {
             self.aborted_tx_sessions.lock().remove(&session);
@@ -123,16 +149,29 @@ impl ClusterCoordinator {
     ) -> ForwardExecReply {
         let in_leader_tx = self.leader_txs.lock().contains_key(&session);
         if in_leader_tx {
-            if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
-                return ForwardExecReply {
-                    result: Err(admin_in_tx_err()),
-                    committed_log_index: 0,
-                    in_tx: true,
-                    forward_to_leader: None,
-                    retryable_not_leader: false,
-                };
+            if !expect_in_tx {
+                // Caller explicitly states it is NOT in a transaction (e.g. a follower rebooted
+                // and reused session_id=1 before the old preview TX expired). Cleanly abort the
+                // orphaned preview TX instead of hijacking the new session's autocommit write!
+                let stale = self.leader_txs.lock().remove(&session);
+                if let Some(old_tx) = stale {
+                    if let Ok(old_db) = self.mgr.get_db(&old_tx.db) {
+                        let _ = old_db.writer.force_rollback_tx(old_tx.writer_sid).await;
+                    }
+                    drop(old_tx._gate_guard);
+                }
+            } else {
+                if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
+                    return ForwardExecReply {
+                        result: Err(admin_in_tx_err()),
+                        committed_log_index: 0,
+                        in_tx: true,
+                        forward_to_leader: None,
+                        retryable_not_leader: false,
+                    };
+                }
+                return self.step_leader_preview_tx(session, sql, params).await;
             }
-            return self.step_leader_preview_tx(session, sql, params).await;
         }
 
         // Prevent a statement meant for a dead/aborted explicit transaction from silently autocommitting!
@@ -590,10 +629,10 @@ impl ClusterCoordinator {
         let writer_sid = tx.writer_sid;
         let kw = leading_kw(sql);
         let is_plain_rollback = is_plain_rollback_single(sql);
-        let is_commit_end = !has_multiple_statements(sql)
-            && (kw == "COMMIT"
-                || kw == "END"
-                || (!tx.started_by_begin && is_top_level_release(sql, &tx.savepoint_names)));
+        let is_commit_end = is_plain_commit_single(sql)
+            || (!tx.started_by_begin
+                && !has_multiple_statements(sql)
+                && is_top_level_release(sql, &tx.savepoint_names));
 
         if is_plain_rollback {
             let item = DeterministicSqlItem {
@@ -603,6 +642,9 @@ impl ClusterCoordinator {
                 rng_seed: generate_rng_seed(),
             };
             let res = db.writer.exec_deterministic(writer_sid, item).await;
+            if db.writer.is_session_in_tx(writer_sid) {
+                return PreviewStepOutcome::StayedInTx(tx, res);
+            }
             return PreviewStepOutcome::ExitedTx(ForwardExecReply {
                 result: res,
                 committed_log_index: 0,
@@ -621,6 +663,9 @@ impl ClusterCoordinator {
                     rng_seed: generate_rng_seed(),
                 };
                 let res = db.writer.exec_deterministic(writer_sid, item).await;
+                if db.writer.is_session_in_tx(writer_sid) {
+                    return PreviewStepOutcome::StayedInTx(tx, res);
+                }
                 return PreviewStepOutcome::ExitedTx(ForwardExecReply {
                     result: res,
                     committed_log_index: 0,
@@ -660,12 +705,17 @@ impl ClusterCoordinator {
             wall_time_ms: current_wall_time_ms(),
             rng_seed: generate_rng_seed(),
         };
-        let res = db.writer.exec_deterministic(writer_sid, item.clone()).await;
+        let (res, mutated) = db
+            .writer
+            .exec_deterministic_tracked(writer_sid, item.clone())
+            .await;
         let still_in_tx = db.writer.is_session_in_tx(writer_sid);
 
-        if res.is_ok() && classify_sql_access(sql) != SqlAccess::ReadOnly {
-            update_tx_savepoints(sql, &mut tx.savepoint_names);
-            if !matches!(kw.as_str(), "SAVEPOINT" | "RELEASE" | "ROLLBACK") {
+        if (res.is_ok() || mutated) && classify_sql_access(sql) != SqlAccess::ReadOnly {
+            if res.is_ok() {
+                update_tx_savepoints(sql, &mut tx.savepoint_names);
+            }
+            if mutated || !matches!(kw.as_str(), "SAVEPOINT" | "RELEASE" | "ROLLBACK") {
                 tx.has_mutations = true;
             }
             tx.steps.push(item);
@@ -885,9 +935,9 @@ fn lex_sql_head_tokens(sql: &str, max_tokens: usize) -> Vec<String> {
             i = (i + 2).min(len);
             continue;
         }
-        // Quoted identifier: "name", `name`, [name]
+        // Quoted identifier / SQLite single-quoted savepoint name: "name", `name`, 'name', [name]
         let b = bytes[i];
-        if b == b'"' || b == b'`' || b == b'[' {
+        if b == b'"' || b == b'`' || b == b'\'' || b == b'[' {
             let close = if b == b'[' { b']' } else { b };
             i += 1;
             let start = i;
@@ -978,14 +1028,19 @@ fn is_rollback_to_savepoint(sql: &str) -> bool {
 }
 
 fn is_top_level_release(sql: &str, savepoints: &[String]) -> bool {
-    let toks = lex_sql_head_tokens(sql, 3);
-    if toks.len() < 2 || !toks[0].eq_ignore_ascii_case("RELEASE") {
+    let toks = strip_trailing_semicolon_tokens(lex_sql_head_tokens(sql, 5));
+    if !toks
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("RELEASE"))
+    {
         return false;
     }
-    let name = if toks.len() >= 3 && toks[1].eq_ignore_ascii_case("SAVEPOINT") {
+    let name = if toks.len() == 3 && toks[1].eq_ignore_ascii_case("SAVEPOINT") {
         &toks[2]
-    } else {
+    } else if toks.len() == 2 {
         &toks[1]
+    } else {
+        return false;
     };
     let lower = name.to_ascii_lowercase();
     savepoints.iter().rposition(|n| n == &lower) == Some(0)
@@ -1064,5 +1119,27 @@ mod tests {
             !is_top_level_release("RELEASE sp1", &dup_sps),
             "releasing inner duplicate savepoint must not commit outer savepoint tx"
         );
+
+        // Single-quoted SQLite savepoint names must be parsed distinctly (never collapsed to "'").
+        assert_eq!(
+            parse_savepoint_name("SAVEPOINT 'sp1'"),
+            Some("sp1".to_string())
+        );
+        let mut sq_sps = Vec::new();
+        update_tx_savepoints("SAVEPOINT 'sp1'", &mut sq_sps);
+        update_tx_savepoints("SAVEPOINT 'sp2'", &mut sq_sps);
+        assert_eq!(sq_sps, vec!["sp1".to_string(), "sp2".to_string()]);
+        assert!(
+            is_top_level_release("RELEASE 'sp1'", &sq_sps),
+            "top-level RELEASE 'sp1' must commit via Raft rather than bypassing locally"
+        );
+        assert!(!is_top_level_release("RELEASE 'sp2'", &sq_sps));
+
+        // Trailing garbage tokens must NOT be treated as valid COMMIT / ROLLBACK / RELEASE.
+        assert!(!is_plain_commit_single("COMMIT GARBAGE"));
+        assert!(!is_plain_rollback_single("ROLLBACK GARBAGE"));
+        assert!(!is_top_level_release("RELEASE 'sp1' GARBAGE", &sq_sps));
+        assert!(is_plain_commit_single("COMMIT TRANSACTION;"));
+        assert!(is_plain_rollback_single("ROLLBACK TRANSACTION ; "));
     }
 }

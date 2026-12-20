@@ -401,7 +401,7 @@ impl WriterRuntime<'_> {
             && self.conn.is_autocommit()
             && self.conn.execute_batch("BEGIN IMMEDIATE").is_ok()
         {
-            return self.execute_wrapped_atomic_dml(sql, params);
+            return self.execute_wrapped_atomic_dml(sql, params, None);
         }
 
         let before_changes = self.conn.total_changes();
@@ -505,34 +505,103 @@ impl WriterRuntime<'_> {
         res
     }
 
-    /// Execute a single DML inside an already-opened `BEGIN IMMEDIATE` transaction so row writes,
-    /// `_rustsql_meta`, and CDC binlog commit atomically (zero `staged.clone()`).
+    /// Execute a single DML/DDL inside an already-opened `BEGIN IMMEDIATE` transaction so row writes,
+    /// `_rustsql_meta`, optional `_rustsql_raft_state`, and CDC binlog commit atomically.
     pub(super) fn execute_wrapped_atomic_dml(
         &mut self,
         sql: &str,
         params: &QueryParams,
+        raft_log_index: Option<u64>,
     ) -> Result<QueryResult> {
         let before_changes = self.conn.total_changes();
-        let res = execute_on_conn(self.conn, sql, params);
-        if self.conn.is_autocommit() {
-            self.capture.lock().reset_all();
-            return res;
-        }
+        let before_meta = self.meta_changes;
+        let mut ddl_targets = HashSet::new();
+        let res = if params.is_empty() && has_multiple_statements(sql) {
+            let start = Instant::now();
+            let mut batch_res: Result<()> = Ok(());
+            for piece in split_sql_statements(sql) {
+                let pre_schema_ver =
+                    get_schema_version(self.conn).unwrap_or(self.last_schema_ver);
+                let (_, pre_cdc_mark) = self.capture.lock().marks();
+                let piece_res = execute_on_conn(self.conn, piece, &QueryParams::None);
+                if self.conn.is_autocommit() {
+                    self.capture.lock().reset_all();
+                    return piece_res;
+                }
+                match piece_res {
+                    Ok(_) => {
+                        let post_schema_ver =
+                            get_schema_version(self.conn).unwrap_or(pre_schema_ver);
+                        if post_schema_ver != pre_schema_ver {
+                            record_ddl_table_targets(piece, &mut ddl_targets);
+                            self.finalize_tx_stmt_cdc(piece, pre_cdc_mark, pre_schema_ver);
+                        } else {
+                            self.patch_unresolved_cdc_if_needed(pre_cdc_mark);
+                        }
+                    }
+                    Err(e) => {
+                        batch_res = Err(e);
+                        break;
+                    }
+                }
+            }
+            batch_res.map(|()| {
+                let user_changes = self
+                    .conn
+                    .total_changes()
+                    .saturating_sub(before_changes)
+                    .saturating_sub(self.meta_changes.saturating_sub(before_meta));
+                QueryResult::Exec {
+                    rows_affected: user_changes,
+                    last_insert_rowid: self.conn.last_insert_rowid(),
+                    engine: rustsql_common::EngineKind::Sqlite,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                }
+            })
+        } else {
+            let pre_schema_ver = get_schema_version(self.conn).unwrap_or(self.last_schema_ver);
+            let res = execute_on_conn(self.conn, sql, params);
+            if self.conn.is_autocommit() {
+                self.capture.lock().reset_all();
+                return res;
+            }
+            let partial_commit = res.is_err() && self.conn.total_changes() > before_changes;
+            if res.is_ok() || partial_commit {
+                let post_schema_ver = get_schema_version(self.conn).unwrap_or(pre_schema_ver);
+                if post_schema_ver != pre_schema_ver {
+                    record_ddl_table_targets(sql, &mut ddl_targets);
+                    self.finalize_tx_stmt_cdc(sql, StageMark::default(), pre_schema_ver);
+                } else {
+                    self.patch_unresolved_cdc_if_needed(StageMark::default());
+                }
+            }
+            res
+        };
         let partial_commit = res.is_err() && self.conn.total_changes() > before_changes;
         if res.is_ok() || partial_commit {
-            self.patch_unresolved_cdc_if_needed(StageMark::default());
             let touched_tables = self.capture.lock().collect_touched_tables();
             let has_cdc = self.capture_has_cdc();
             let mut prepared_cdc: Option<PreparedTxAppend> = None;
-            let candidate_seq = if !touched_tables.is_empty() || has_cdc {
+            let candidate_seq = if !touched_tables.is_empty() || !ddl_targets.is_empty() || has_cdc {
                 let next = self.current_seq + 1;
-                if let Err(e) = self.persist_meta_for_tables(&touched_tables, next) {
+                if !touched_tables.is_empty()
+                    && let Err(e) = self.persist_meta_for_tables(&touched_tables, next)
+                {
                     let _ = self.conn.execute_batch("ROLLBACK");
                     self.capture.lock().reset_all();
-                    return Err(RustSqlError::Sqlite {
-                        code: 1,
-                        message: format!("failed to persist commit sequence: {e}"),
-                    });
+                    return Err(RustSqlError::Io(format!(
+                        "failed to persist commit sequence: {e}"
+                    )));
+                }
+                if !ddl_targets.is_empty() {
+                    let ddl_list: Vec<String> = ddl_targets.iter().cloned().collect();
+                    if let Err(e) = self.persist_meta_for_tables(&ddl_list, next) {
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                        self.capture.lock().reset_all();
+                        return Err(RustSqlError::Io(format!(
+                            "failed to persist DDL commit sequence: {e}"
+                        )));
+                    }
                 }
                 if has_cdc {
                     match self.prepare_cdc_for_commit(next) {
@@ -540,10 +609,9 @@ impl WriterRuntime<'_> {
                         Err(e) => {
                             let _ = self.conn.execute_batch("ROLLBACK");
                             self.capture.lock().reset_all();
-                            return Err(RustSqlError::Sqlite {
-                                code: 1,
-                                message: format!("failed to persist CDC changelog: {e}"),
-                            });
+                            return Err(RustSqlError::Io(format!(
+                                "failed to persist CDC changelog: {e}"
+                            )));
                         }
                     }
                 }
@@ -551,15 +619,34 @@ impl WriterRuntime<'_> {
             } else {
                 None
             };
+            if let Some(log_index) = raft_log_index
+                && log_index > self.last_raft_index
+                && let Err(e) = self.persist_raft_index_meta(log_index)
+            {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                self.abort_cdc_commit(prepared_cdc);
+                self.capture.lock().reset_all();
+                return Err(RustSqlError::Io(format!(
+                    "failed to persist raft log index {log_index}: {e}"
+                )));
+            }
             match self.conn.execute_batch("COMMIT") {
                 Ok(()) => {
                     if let Some(next) = candidate_seq {
                         self.current_seq = next;
                     }
+                    if let Some(log_index) = raft_log_index
+                        && log_index > self.last_raft_index
+                    {
+                        self.last_raft_index = log_index;
+                    }
                     self.finish_cdc_commit(prepared_cdc);
                     let changes = self.take_staged_and_reset_cdc();
                     let _ = self.sync_schema_if_changed();
-                    if !changes.is_empty() {
+                    if !ddl_targets.is_empty() {
+                        let list: Vec<String> = ddl_targets.into_iter().collect();
+                        self.sink.on_force_rebuild_tables(self.conn, Some(&list));
+                    } else if !changes.is_empty() {
                         self.sink.on_commit(self.conn, changes, self.current_seq);
                     }
                     res
@@ -574,6 +661,12 @@ impl WriterRuntime<'_> {
         } else {
             let _ = self.conn.execute_batch("ROLLBACK");
             self.capture.lock().reset_all();
+            if let Some(log_index) = raft_log_index
+                && log_index > self.last_raft_index
+                && self.persist_raft_index_meta(log_index).is_ok()
+            {
+                self.last_raft_index = log_index;
+            }
             res
         }
     }
@@ -734,7 +827,7 @@ impl WriterRuntime<'_> {
         }
         self.capture.lock().reset_all();
         if self.conn.is_autocommit() && self.conn.execute_batch("BEGIN IMMEDIATE").is_ok() {
-            let res = self.execute_wrapped_atomic_dml(sql, params);
+            let res = self.execute_wrapped_atomic_dml(sql, params, None);
             let _ = reply.send(res);
             return;
         }
