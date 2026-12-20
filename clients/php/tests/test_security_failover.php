@@ -259,14 +259,15 @@ assertTrue(
     "tls=prefer MUST NOT downgrade on TLS fatal alert, got {$alertStatus}"
 );
 
-// 8. Hostnames containing 'hostname'/'certificate' hitting TCP/DNS error must NOT be misclassified as code 1007 cert error
+// 8. Real DNS (getaddrinfo) failure on a hostname containing 'hostname'/'certificate' must NOT
+//    be misclassified as code 1007 TLS cert error (would abort multi-host failover).
 $dnsCode = -1;
 try {
-    new WireClient('rustsql://root:pw@no-such-hostname-certificate.invalid:1/default?tls=require&timeout_ms=500');
+    new WireClient('rustsql://root:pw@definitely-nonexistent-certificate-hostname-99999.local:6330/default?tls=require&timeout_ms=500');
 } catch (RustSqlException $e) {
     $dnsCode = $e->rustsqlCode;
 }
-assertTrue($dnsCode !== 1007, "DNS/TCP connect failure on hostname-keyword host must not be classified as code 1007 cert error");
+assertTrue($dnsCode !== 1007, "DNS/TCP connect failure on hostname-keyword host must not be classified as code 1007 cert error, got {$dnsCode}");
 
 // 9. Local SQLite3Stmt::bindParam must immediately reject invalid param names and reflect values in getSQL(true)
 $sqLocal = new \RustSql\SQLite3(':memory:');

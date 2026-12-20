@@ -227,16 +227,23 @@ final class WireClient
         );
         if ($sock === false && $useTls) {
             $combined = trim(($errstr !== '' ? $errstr . ' | ' : '') . implode(' | ', $warnings));
-            // Exclude the generic `Unable to connect to tls://<host>:<port>` warning line when
+            $errstrLower = strtolower($errstr);
+            // Exclude non-TLS transport/DNS warning lines (which embed the hostname) before
             // inspecting SSL/OpenSSL errors so keywords in hostnames (e.g. `hostname`, `timeout`,
-            // `certificate`) can never misclassify TCP/DNS failures as TLS cert errors or timeouts.
-            $sslWarnings = array_filter($warnings, static function (string $w): bool {
-                return !str_contains(strtolower($w), 'unable to connect to tls://');
+            // `certificate`, `x509`) can never misclassify TCP/DNS failures as TLS cert errors.
+            $isDnsError = str_contains($errstrLower, 'php_network_getaddresses')
+                || str_contains($errstrLower, 'getaddrinfo');
+            $sslWarnings = array_filter($warnings, static function (string $w) use (&$isDnsError): bool {
+                $wl = strtolower($w);
+                if (str_contains($wl, 'php_network_getaddresses') || str_contains($wl, 'getaddrinfo')) {
+                    $isDnsError = true;
+                    return false;
+                }
+                return !str_contains($wl, 'unable to connect to tls://');
             });
             $sslDetail = strtolower(implode(' | ', $sslWarnings));
-            $errstrLower = strtolower($errstr);
 
-            $isCertError = ($errno === 0) && (
+            $isCertError = ($errno === 0) && !$isDnsError && (
                 str_contains($sslDetail, 'certificate')
                 || str_contains($sslDetail, 'verify failed')
                 || str_contains($sslDetail, 'self-signed')
@@ -247,12 +254,14 @@ final class WireClient
                 || str_contains($sslDetail, 'unknown ca')
                 || str_contains($sslDetail, 'x509')
             );
-            $isTlsAlert = ($errno === 0) && str_contains($sslDetail, 'alert');
-            $isTimeout = ($errno === 60 || $errno === 110)
+            $isTlsAlert = ($errno === 0) && !$isDnsError && str_contains($sslDetail, 'alert');
+            $isTimeout = !$isDnsError && (
+                ($errno === 60 || $errno === 110)
                 || str_contains($errstrLower, 'timed out')
                 || str_contains($errstrLower, 'timeout')
                 || str_contains($sslDetail, 'timed out')
-                || str_contains($sslDetail, 'timeout');
+                || str_contains($sslDetail, 'timeout')
+            );
 
             $hasOpenSslErr = str_contains($sslDetail, 'ssl operation failed')
                 || str_contains($sslDetail, 'openssl error');
@@ -260,6 +269,7 @@ final class WireClient
             // rejected ClientHello as a plaintext listener (immediate EOF/close or non-TLS record),
             // failing closed on TLS fatal alerts, certificate errors, and timeouts.
             $isPlaintextRejection = ($errno === 0)
+                && !$isDnsError
                 && !$isCertError
                 && !$isTlsAlert
                 && !$isTimeout

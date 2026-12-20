@@ -51,11 +51,17 @@ static void *accept_loop_thread(void *arg) {
         int cfd = accept(ep->listen_fd, NULL, NULL);
         if (cfd < 0) break;
         ep->accept_count++;
-        if (ep->send_tls_alert) {
+        if (ep->send_tls_alert == 1) {
             uint8_t peek[5];
             (void)recv(cfd, peek, sizeof(peek), 0);
             static const uint8_t fatal_alert[7] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28 };
             (void)send(cfd, fatal_alert, sizeof(fatal_alert), 0);
+            close(cfd);
+        } else if (ep->send_tls_alert == 2) {
+            uint8_t peek[5];
+            (void)recv(cfd, peek, sizeof(peek), 0);
+            static const uint8_t close_notify[7] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00 };
+            (void)send(cfd, close_notify, sizeof(close_notify), 0);
             close(cfd);
         } else if (ep->sleep_ms > 0 && n_held < 4) {
             /* Keep connection open without blocking subsequent accepts! */
@@ -159,6 +165,22 @@ int main(void) {
     wake_port(p5);
     pthread_join(t5, NULL);
     close(ep5.listen_fd);
+
+    /* 4. Under tls=prefer, a TLS close_notify alert MUST NOT downgrade to plaintext (accept_count == 1). */
+    uint16_t p6 = 0;
+    mock_ep_t ep6 = { bind_loopback_ephemeral(&p6), 0, 2, 0, 2 };
+    pthread_t t6;
+    CHECK(pthread_create(&t6, NULL, accept_loop_thread, &ep6) == 0);
+    snprintf(dsn, sizeof(dsn),
+             "rustsql://root:root@127.0.0.1:%u/default?tls=prefer&timeout_ms=1000",
+             (unsigned)p6);
+    rc = rustsql_open_ex(dsn, &conn, errbuf, sizeof(errbuf));
+    CHECK(rc != RUSTSQL_OK);
+    CHECK(ep6.accept_count == 1);
+    shutdown(ep6.listen_fd, SHUT_RDWR);
+    wake_port(p6);
+    pthread_join(t6, NULL);
+    close(ep6.listen_fd);
 #endif
     printf("C multi-host failover unit test PASSED!\n");
     return 0;

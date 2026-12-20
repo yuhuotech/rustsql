@@ -427,20 +427,27 @@ static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effect
         long vr = SSL_get_verify_result(c->ssl);
         unsigned long oerr = ERR_peek_error();
         int is_cert_err = (vr != X509_V_OK) ||
-                          (oerr != 0 && ERR_GET_REASON(oerr) == SSL_R_CERTIFICATE_VERIFY_FAILED);
+                          (oerr != 0 &&
+                           ERR_GET_LIB(oerr) == ERR_LIB_SSL &&
+                           ERR_GET_REASON(oerr) == SSL_R_CERTIFICATE_VERIFY_FAILED);
         /* Custom BIO maps SO_RCVTIMEO/SO_SNDTIMEO EAGAIN to BIO_set_retry_{read,write},
          * producing SSL_ERROR_WANT_READ/WRITE in addition to SSL_ERROR_SYSCALL. */
         int is_timeout = (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) ||
                          (ssl_err == SSL_ERROR_SYSCALL &&
                           (saved_errno == ETIMEDOUT || saved_errno == EAGAIN || saved_errno == EWOULDBLOCK));
         /* Allow tls=prefer plaintext fallback ONLY when the peer rejected ClientHello as a
-         * plaintext listener (EOF/reset or non-TLS record header), never on TLS fatal alerts,
-         * certificate verification failures, or timeouts. */
+         * plaintext listener (raw TCP EOF/reset with no OpenSSL error, or ERR_LIB_SSL non-TLS
+         * record header), never on TLS alerts (including close_notify / SSL_ERROR_ZERO_RETURN),
+         * non-SSL crypto errors (e.g. EC_R_BAD_SIGNATURE), cert errors, or timeouts. */
         int is_plaintext_rejection = 0;
         if (!is_cert_err && !is_timeout) {
-            if (ssl_err == SSL_ERROR_ZERO_RETURN || ssl_err == SSL_ERROR_SYSCALL) {
+            if (ssl_err == SSL_ERROR_SYSCALL && oerr == 0 &&
+                (saved_errno == 0 ||
+                 saved_errno == ECONNRESET ||
+                 saved_errno == EPIPE ||
+                 saved_errno == ECONNABORTED)) {
                 is_plaintext_rejection = 1;
-            } else if (ssl_err == SSL_ERROR_SSL && oerr != 0) {
+            } else if (ssl_err == SSL_ERROR_SSL && oerr != 0 && ERR_GET_LIB(oerr) == ERR_LIB_SSL) {
                 int reason = ERR_GET_REASON(oerr);
                 if (reason == SSL_R_WRONG_VERSION_NUMBER ||
                     reason == SSL_R_HTTP_REQUEST ||

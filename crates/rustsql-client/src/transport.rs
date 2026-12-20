@@ -154,9 +154,17 @@ fn build_insecure_tls_config() -> Arc<ClientConfig> {
 
 /// Best-effort loader for the host OS CA certificate bundle (via `SSL_CERT_FILE` or
 /// standard Unix bundle paths) without introducing extra crate dependencies.
-/// If `SSL_CERT_FILE` is explicitly set and non-empty, ONLY that file is consulted
-/// (never widening trust to default OS public CAs if the configured file is unreadable/invalid).
-fn load_system_ca_tls_config() -> Option<Arc<ClientConfig>> {
+/// If `SSL_CERT_FILE` is explicitly set and non-empty, ONLY that file is consulted and
+/// any failure to read/parse it returns `Err(RustSqlError::Config)` (fail-closed under both
+/// `tls=require` and `tls=prefer`, never widening trust or silently downgrading to plaintext).
+fn load_system_ca_tls_config() -> Result<Option<Arc<ClientConfig>>> {
+    let env_val = std::env::var_os("SSL_CERT_FILE");
+    load_system_ca_tls_config_with_env(env_val.as_deref())
+}
+
+fn load_system_ca_tls_config_with_env(
+    env_path: Option<&std::ffi::OsStr>,
+) -> Result<Option<Arc<ClientConfig>>> {
     const STANDARD_CA_PATHS: &[&str] = &[
         "/etc/ssl/cert.pem",
         "/etc/ssl/certs/ca-certificates.crt",
@@ -165,19 +173,14 @@ fn load_system_ca_tls_config() -> Option<Arc<ClientConfig>> {
         "/etc/ssl/ca-bundle.pem",
         "/etc/ssl/certs/ca-bundle.crt",
     ];
-    let candidates: Vec<std::path::PathBuf> = if let Some(env_path) = std::env::var_os("SSL_CERT_FILE")
+    if let Some(env_path) = env_path
         && !env_path.is_empty()
     {
-        vec![std::path::PathBuf::from(env_path)]
-    } else {
-        STANDARD_CA_PATHS
-            .iter()
-            .map(std::path::PathBuf::from)
-            .collect()
-    };
+        return build_tls_config_from_ca_pem(env_path).map(Some);
+    }
 
-    for path in candidates {
-        let Ok(file) = File::open(&path) else {
+    for path in STANDARD_CA_PATHS {
+        let Ok(file) = File::open(path) else {
             continue;
         };
         let mut reader = BufReader::new(file);
@@ -195,12 +198,12 @@ fn load_system_ca_tls_config() -> Option<Arc<ClientConfig>> {
         if let Ok(builder) = ClientConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()
         {
-            return Some(Arc::new(
+            return Ok(Some(Arc::new(
                 builder.with_root_certificates(roots).with_no_client_auth(),
-            ));
+            )));
         }
     }
-    None
+    Ok(None)
 }
 
 fn is_tls_cert_verification_error(err: &std::io::Error) -> bool {
@@ -258,7 +261,7 @@ pub(crate) async fn connect_endpoint(
         (TlsMode::Require, None) => {
             if let Some(ref ca_path) = dsn.ca_pem {
                 Some(build_tls_config_from_ca_pem(ca_path)?)
-            } else if let Some(sys_cfg) = load_system_ca_tls_config() {
+            } else if let Some(sys_cfg) = load_system_ca_tls_config()? {
                 Some(sys_cfg)
             } else {
                 return Err(RustSqlError::Config(
@@ -271,7 +274,7 @@ pub(crate) async fn connect_endpoint(
             if let Some(ref ca_path) = dsn.ca_pem {
                 Some(build_tls_config_from_ca_pem(ca_path)?)
             } else {
-                load_system_ca_tls_config()
+                load_system_ca_tls_config()?
             }
         }
     };
@@ -433,5 +436,12 @@ mod tests {
             rustls::AlertDescription::HandshakeFailure,
         ));
         assert!(!is_plaintext_tls_rejection(&alert_io));
+
+        // Explicit invalid SSL_CERT_FILE must fail closed with Config error (never fall back to OS CAs or plaintext).
+        let env_err = load_system_ca_tls_config_with_env(Some(std::ffi::OsStr::new(
+            "/nonexistent/rustsql_bad_ssl_cert_file.pem",
+        )))
+        .unwrap_err();
+        assert!(matches!(env_err, RustSqlError::Config(_)));
     }
 }
