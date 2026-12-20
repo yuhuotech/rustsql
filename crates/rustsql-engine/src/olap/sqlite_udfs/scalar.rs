@@ -3,14 +3,164 @@ use super::{
     value_as_f64, value_as_i64, value_as_string, value_is_truthy,
 };
 use datafusion::arrow::array::{
-    Array, BooleanArray, Float64Array, Int64Array, StringBuilder, new_empty_array,
+    Array, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray, StringBuilder,
+    StringViewArray, new_empty_array, new_null_array,
 };
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{DataFusionError, Result as DfResult};
+use datafusion::common::{DataFusionError, Result as DfResult, ScalarValue};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
 use std::sync::Arc;
+
+/// Extract a constant integer argument directly from a `ColumnarValue::Scalar` without
+/// materializing a full batch-sized array. Returns `None` when the argument is an array.
+#[inline]
+fn scalar_arg_as_i64(arg: &ColumnarValue) -> Option<Option<i64>> {
+    match arg {
+        ColumnarValue::Scalar(sv) => match sv {
+            ScalarValue::Null => Some(None),
+            ScalarValue::Int64(v) => Some(*v),
+            ScalarValue::Int32(v) => Some(v.map(|x| x as i64)),
+            ScalarValue::Int16(v) => Some(v.map(|x| x as i64)),
+            ScalarValue::Int8(v) => Some(v.map(|x| x as i64)),
+            ScalarValue::UInt64(v) => Some(v.and_then(|x| i64::try_from(x).ok())),
+            ScalarValue::UInt32(v) => Some(v.map(|x| x as i64)),
+            ScalarValue::UInt16(v) => Some(v.map(|x| x as i64)),
+            ScalarValue::UInt8(v) => Some(v.map(|x| x as i64)),
+            ScalarValue::Float64(v) => Some(v.map(|x| x as i64)),
+            ScalarValue::Float32(v) => Some(v.map(|x| x as i64)),
+            ScalarValue::Boolean(v) => Some(v.map(|b| if b { 1 } else { 0 })),
+            ScalarValue::Utf8(v) | ScalarValue::LargeUtf8(v) | ScalarValue::Utf8View(v) => {
+                Some(v.as_deref().and_then(|s| s.trim().parse::<i64>().ok()))
+            }
+            _ => None,
+        },
+        ColumnarValue::Array(_) => None,
+    }
+}
+
+/// Zero-allocation SQLite-exact substring slice (`SUBSTR(X, Y [, Z])`).
+#[inline]
+fn sqlite_substr_slice(s: &str, start_y: i64, len_z: Option<i64>) -> &str {
+    if s.is_ascii() {
+        let total = s.len() as i64;
+        let p0 = if start_y > 0 {
+            start_y - 1
+        } else if start_y == 0 {
+            -1
+        } else {
+            total.saturating_add(start_y)
+        };
+        let (raw_start, raw_end) = match len_z {
+            None => (p0, total),
+            Some(z) if z >= 0 => (p0, p0.saturating_add(z)),
+            Some(z) => (p0.saturating_add(z), p0),
+        };
+        let lo = raw_start.clamp(0, total) as usize;
+        let hi = raw_end.clamp(0, total) as usize;
+        return if lo < hi { &s[lo..hi] } else { "" };
+    }
+
+    // Non-ASCII UTF-8 path: zero heap allocations via char_indices byte offsets.
+    if start_y >= 0 && len_z.is_none_or(|z| z >= 0) {
+        let p0 = if start_y > 0 { start_y - 1 } else { -1 };
+        let lo = p0.max(0) as usize;
+        let hi_opt = len_z.map(|z| p0.saturating_add(z).max(0) as usize);
+        if let Some(hi) = hi_opt
+            && lo >= hi
+        {
+            return "";
+        }
+        let mut byte_lo = None;
+        let mut byte_hi = s.len();
+        for (char_idx, (byte_idx, _)) in s.char_indices().enumerate() {
+            if char_idx == lo {
+                byte_lo = Some(byte_idx);
+                if hi_opt.is_none() {
+                    return &s[byte_idx..];
+                }
+            }
+            if let Some(hi) = hi_opt
+                && char_idx == hi
+            {
+                byte_hi = byte_idx;
+                break;
+            }
+        }
+        return match byte_lo {
+            Some(bl) if bl < byte_hi => &s[bl..byte_hi],
+            _ => "",
+        };
+    }
+
+    let total = s.chars().count() as i64;
+    let p0 = if start_y > 0 {
+        start_y - 1
+    } else if start_y == 0 {
+        -1
+    } else {
+        total.saturating_add(start_y)
+    };
+    let (raw_start, raw_end) = match len_z {
+        None => (p0, total),
+        Some(z) if z >= 0 => (p0, p0.saturating_add(z)),
+        Some(z) => (p0.saturating_add(z), p0),
+    };
+    let lo = raw_start.clamp(0, total) as usize;
+    let hi = raw_end.clamp(0, total) as usize;
+    if lo >= hi {
+        return "";
+    }
+    let mut byte_lo = s.len();
+    let mut byte_hi = s.len();
+    for (char_idx, (byte_idx, _)) in s.char_indices().enumerate() {
+        if char_idx == lo {
+            byte_lo = byte_idx;
+        }
+        if char_idx == hi {
+            byte_hi = byte_idx;
+            break;
+        }
+    }
+    if byte_lo < byte_hi {
+        &s[byte_lo..byte_hi]
+    } else {
+        ""
+    }
+}
+
+/// Zero-allocation slice helper for MySQL `LEFT(s, count)` / `RIGHT(s, count)`.
+#[inline]
+fn left_right_slice(s: &str, count: i64, is_left: bool) -> &str {
+    if count <= 0 {
+        return "";
+    }
+    let cnt = count as usize;
+    if s.is_ascii() {
+        if cnt >= s.len() {
+            return s;
+        }
+        return if is_left {
+            &s[..cnt]
+        } else {
+            &s[s.len() - cnt..]
+        };
+    }
+    if is_left {
+        match s.char_indices().nth(cnt) {
+            Some((byte_idx, _)) => &s[..byte_idx],
+            None => s,
+        }
+    } else {
+        let total = s.chars().count();
+        let skip = total.saturating_sub(cnt);
+        match s.char_indices().nth(skip) {
+            Some((byte_idx, _)) => &s[byte_idx..],
+            None => "",
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 1. IFNULL(a, b)
@@ -47,13 +197,18 @@ impl ScalarUDFImpl for IfNullUdf {
         }
         let arrays = to_arrays(&args)?;
         let a = strict_cast(&arrays[0], target_dt)?;
-        let b = strict_cast(&arrays[1], target_dt)?;
-        let n = a.len();
-        let mut mask = Vec::with_capacity(n);
-        for i in 0..n {
-            mask.push(!a.is_null(i));
+        // Fast path: when LHS has zero NULLs, return it zero-copy without allocating a mask.
+        if a.null_count() == 0 {
+            return Ok(ColumnarValue::Array(a));
         }
-        let bool_arr = BooleanArray::from(mask);
+        let b = strict_cast(&arrays[1], target_dt)?;
+        if a.null_count() == a.len() {
+            return Ok(ColumnarValue::Array(b));
+        }
+        let bool_arr = match a.nulls() {
+            Some(nulls) => BooleanArray::new(nulls.inner().clone(), None),
+            None => return Ok(ColumnarValue::Array(a)),
+        };
         let out = datafusion::arrow::compute::kernels::zip::zip(&bool_arr, &a, &b)?;
         Ok(ColumnarValue::Array(out))
     }
@@ -186,13 +341,64 @@ impl ScalarUDFImpl for InstrUdf {
         Ok(DataType::Int64)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let n = args.number_rows;
+        if n == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(&DataType::Int64)));
+        }
+        // Fast path: string array haystack + constant string scalar needle (zero per-row String alloc).
+        if let (ColumnarValue::Array(hay_arr), ColumnarValue::Scalar(needle_sv)) =
+            (&args.args[0], &args.args[1])
+            && !is_binary_dt(hay_arr.data_type())
+        {
+            let needle_opt: Option<&str> = match needle_sv {
+                ScalarValue::Null => {
+                    return Ok(ColumnarValue::Array(new_null_array(&DataType::Int64, n)));
+                }
+                ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s) | ScalarValue::Utf8View(s) => {
+                    match s.as_deref() {
+                        Some(v) => Some(v),
+                        None => {
+                            return Ok(ColumnarValue::Array(new_null_array(&DataType::Int64, n)));
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if let Some(needle) = needle_opt {
+                let compute_pos = |hay: &str| -> i64 {
+                    if needle.is_empty() {
+                        1
+                    } else if let Some(byte_idx) = hay.find(needle) {
+                        if hay.is_ascii() {
+                            byte_idx as i64 + 1
+                        } else {
+                            hay[..byte_idx].chars().count() as i64 + 1
+                        }
+                    } else {
+                        0
+                    }
+                };
+                if let Some(sa) = hay_arr.as_any().downcast_ref::<StringArray>() {
+                    let out: Int64Array = sa.iter().map(|opt| opt.map(compute_pos)).collect();
+                    return Ok(ColumnarValue::Array(Arc::new(out)));
+                }
+                if let Some(sa) = hay_arr.as_any().downcast_ref::<StringViewArray>() {
+                    let out: Int64Array = sa.iter().map(|opt| opt.map(compute_pos)).collect();
+                    return Ok(ColumnarValue::Array(Arc::new(out)));
+                }
+                if let Some(sa) = hay_arr.as_any().downcast_ref::<LargeStringArray>() {
+                    let out: Int64Array = sa.iter().map(|opt| opt.map(compute_pos)).collect();
+                    return Ok(ColumnarValue::Array(Arc::new(out)));
+                }
+            }
+        }
+
         let arrays = to_arrays(&args)?;
         if is_binary_dt(arrays[0].data_type()) || is_binary_dt(arrays[1].data_type()) {
             return Err(DataFusionError::Execution(
                 "instr on BLOB routed to SQLite".to_string(),
             ));
         }
-        let n = arrays[0].len();
         let mut out = Vec::with_capacity(n);
         for row in 0..n {
             match (value_as_string(&arrays[0], row), value_as_string(&arrays[1], row)) {
@@ -200,7 +406,11 @@ impl ScalarUDFImpl for InstrUdf {
                     if needle.is_empty() {
                         out.push(Some(1i64));
                     } else if let Some(byte_idx) = hay.find(&needle) {
-                        let char_pos = hay[..byte_idx].chars().count() as i64 + 1;
+                        let char_pos = if hay.is_ascii() {
+                            byte_idx as i64 + 1
+                        } else {
+                            hay[..byte_idx].chars().count() as i64 + 1
+                        };
                         out.push(Some(char_pos));
                     } else {
                         out.push(Some(0i64));
@@ -240,18 +450,83 @@ impl ScalarUDFImpl for SqliteSubstrUdf {
         Ok(DataType::Utf8)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
-        let arrays = to_arrays(&args)?;
-        if arrays.len() < 2 || arrays.len() > 3 {
+        if args.args.len() < 2 || args.args.len() > 3 {
             return Err(DataFusionError::Execution(
                 "substr requires 2 or 3 arguments".to_string(),
             ));
         }
-        if is_binary_dt(arrays[0].data_type()) {
+        if is_binary_dt(&args.args[0].data_type()) {
             return Err(DataFusionError::Execution(
                 "substr on BLOB routed to SQLite".to_string(),
             ));
         }
         let n = args.number_rows;
+        if n == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(&DataType::Utf8)));
+        }
+
+        // Fast path: constant start_y (and optional constant len_z) over a string array.
+        // Zero per-row heap allocations (eliminates Vec<char> + String allocations on 10M+ rows).
+        if let Some(const_start_opt) = scalar_arg_as_i64(&args.args[1]) {
+            let const_len_res: Option<Option<i64>> = if args.args.len() == 3 {
+                scalar_arg_as_i64(&args.args[2])
+            } else {
+                Some(None)
+            };
+            if let Some(const_len_opt) = const_len_res {
+                let Some(start_y) = const_start_opt else {
+                    return Ok(ColumnarValue::Array(new_null_array(&DataType::Utf8, n)));
+                };
+                if args.args.len() == 3 && const_len_opt.is_none() {
+                    return Ok(ColumnarValue::Array(new_null_array(&DataType::Utf8, n)));
+                }
+                let est_per_row = const_len_opt
+                    .map(|z| z.unsigned_abs().min(64) as usize)
+                    .unwrap_or(16);
+
+                if let ColumnarValue::Array(src_arr) = &args.args[0] {
+                    if let Some(sa) = src_arr.as_any().downcast_ref::<StringArray>() {
+                        let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+                        for opt_s in sa.iter() {
+                            match opt_s {
+                                Some(s) => {
+                                    b.append_value(sqlite_substr_slice(s, start_y, const_len_opt))
+                                }
+                                None => b.append_null(),
+                            }
+                        }
+                        return Ok(ColumnarValue::Array(Arc::new(b.finish())));
+                    }
+                    if let Some(sa) = src_arr.as_any().downcast_ref::<StringViewArray>() {
+                        let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+                        for opt_s in sa.iter() {
+                            match opt_s {
+                                Some(s) => {
+                                    b.append_value(sqlite_substr_slice(s, start_y, const_len_opt))
+                                }
+                                None => b.append_null(),
+                            }
+                        }
+                        return Ok(ColumnarValue::Array(Arc::new(b.finish())));
+                    }
+                    if let Some(sa) = src_arr.as_any().downcast_ref::<LargeStringArray>() {
+                        let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+                        for opt_s in sa.iter() {
+                            match opt_s {
+                                Some(s) => {
+                                    b.append_value(sqlite_substr_slice(s, start_y, const_len_opt))
+                                }
+                                None => b.append_null(),
+                            }
+                        }
+                        return Ok(ColumnarValue::Array(Arc::new(b.finish())));
+                    }
+                }
+            }
+        }
+
+        // General fallback (dynamic start/len arrays or numeric-as-string input).
+        let arrays = to_arrays(&args)?;
         let mut b = StringBuilder::with_capacity(n, n * 16);
         for row in 0..n {
             let (Some(s), Some(start_y)) =
@@ -269,28 +544,7 @@ impl ScalarUDFImpl for SqliteSubstrUdf {
             } else {
                 None
             };
-            let chars: Vec<char> = s.chars().collect();
-            let total = chars.len() as i64;
-            let p0 = if start_y > 0 {
-                start_y - 1
-            } else if start_y == 0 {
-                -1
-            } else {
-                total.saturating_add(start_y)
-            };
-            let (raw_start, raw_end) = match len_z {
-                None => (p0, total),
-                Some(z) if z >= 0 => (p0, p0.saturating_add(z)),
-                Some(z) => (p0.saturating_add(z), p0),
-            };
-            let lo = raw_start.clamp(0, total) as usize;
-            let hi = raw_end.clamp(0, total) as usize;
-            if lo < hi {
-                let slice: String = chars[lo..hi].iter().collect();
-                b.append_value(slice);
-            } else {
-                b.append_value("");
-            }
+            b.append_value(sqlite_substr_slice(&s, start_y, len_z));
         }
         Ok(ColumnarValue::Array(Arc::new(b.finish())))
     }
@@ -570,8 +824,50 @@ impl ScalarUDFImpl for MysqlLeftRightUdf {
         Ok(DataType::Utf8)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
-        let arrays = to_arrays(&args)?;
         let n = args.number_rows;
+        if n == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(&DataType::Utf8)));
+        }
+        if let (ColumnarValue::Array(src_arr), Some(const_cnt_opt)) =
+            (&args.args[0], scalar_arg_as_i64(&args.args[1]))
+        {
+            let Some(cnt) = const_cnt_opt else {
+                return Ok(ColumnarValue::Array(new_null_array(&DataType::Utf8, n)));
+            };
+            let est_per_row = cnt.clamp(0, 64) as usize;
+            if let Some(sa) = src_arr.as_any().downcast_ref::<StringArray>() {
+                let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+                for opt_s in sa.iter() {
+                    match opt_s {
+                        Some(s) => b.append_value(left_right_slice(s, cnt, self.is_left)),
+                        None => b.append_null(),
+                    }
+                }
+                return Ok(ColumnarValue::Array(Arc::new(b.finish())));
+            }
+            if let Some(sa) = src_arr.as_any().downcast_ref::<StringViewArray>() {
+                let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+                for opt_s in sa.iter() {
+                    match opt_s {
+                        Some(s) => b.append_value(left_right_slice(s, cnt, self.is_left)),
+                        None => b.append_null(),
+                    }
+                }
+                return Ok(ColumnarValue::Array(Arc::new(b.finish())));
+            }
+            if let Some(sa) = src_arr.as_any().downcast_ref::<LargeStringArray>() {
+                let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+                for opt_s in sa.iter() {
+                    match opt_s {
+                        Some(s) => b.append_value(left_right_slice(s, cnt, self.is_left)),
+                        None => b.append_null(),
+                    }
+                }
+                return Ok(ColumnarValue::Array(Arc::new(b.finish())));
+            }
+        }
+
+        let arrays = to_arrays(&args)?;
         let mut b = StringBuilder::with_capacity(n, n * 16);
         for row in 0..n {
             let (Some(s), Some(count)) = (
@@ -581,17 +877,7 @@ impl ScalarUDFImpl for MysqlLeftRightUdf {
                 b.append_null();
                 continue;
             };
-            if count <= 0 {
-                b.append_value("");
-            } else if self.is_left {
-                let taken: String = s.chars().take(count as usize).collect();
-                b.append_value(taken);
-            } else {
-                let chars: Vec<char> = s.chars().collect();
-                let start = chars.len().saturating_sub(count as usize);
-                let taken: String = chars[start..].iter().collect();
-                b.append_value(taken);
-            }
+            b.append_value(left_right_slice(&s, count, self.is_left));
         }
         Ok(ColumnarValue::Array(Arc::new(b.finish())))
     }

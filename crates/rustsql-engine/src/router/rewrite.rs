@@ -1139,7 +1139,7 @@ pub(super) fn analyze_and_rewrite_for_olap(
         // Keep selective B-tree index equality lookups (and PK point/entity lookups) on SQLite's
         // O(log N) reader pool rather than forcing full columnar scans + multi-table hash joins.
         if let Some(ref driving) = largest_table
-            && has_selective_indexed_filter(query, driving, max_rows, store)
+            && has_selective_indexed_filter(query, driving, max_rows, is_analytical, store)
         {
             return None;
         }
@@ -1154,6 +1154,56 @@ pub(super) fn analyze_and_rewrite_for_olap(
 }
 
 const INDEX_EQUALITY_OLAP_CUTOFF_ROWS: u64 = 500_000;
+const INDEX_LIMIT_SQLITE_MAX_ROWS: u64 = 1_000;
+const INDEX_LIMIT_SQLITE_MAX_OFFSET: u64 = 10_000;
+
+fn parse_non_neg_u64_literal(expr: &Expr) -> Option<u64> {
+    match expr {
+        Expr::Nested(inner) => parse_non_neg_u64_literal(inner),
+        Expr::Value(val_with_span) => match &val_with_span.value {
+            Value::Number(s, _) => s.parse::<u64>().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// True when the query has an explicit small `LIMIT <= max_limit` (and bounded `OFFSET`),
+/// making a secondary-index B-tree lookup on SQLite O(log N + K) regardless of table size.
+fn query_has_small_limit(query: &Query, max_limit: u64) -> bool {
+    match &query.limit_clause {
+        Some(LimitClause::LimitOffset { limit, offset, .. }) => {
+            let Some(lim_expr) = limit else {
+                return false;
+            };
+            let Some(lim) = parse_non_neg_u64_literal(lim_expr) else {
+                return false;
+            };
+            if lim > max_limit {
+                return false;
+            }
+            if let Some(off) = offset {
+                let Some(off_val) = parse_non_neg_u64_literal(&off.value) else {
+                    return false;
+                };
+                if off_val > INDEX_LIMIT_SQLITE_MAX_OFFSET {
+                    return false;
+                }
+            }
+            true
+        }
+        Some(LimitClause::OffsetCommaLimit { offset, limit }) => {
+            let Some(lim) = parse_non_neg_u64_literal(limit) else {
+                return false;
+            };
+            let Some(off_val) = parse_non_neg_u64_literal(offset) else {
+                return false;
+            };
+            lim <= max_limit && off_val <= INDEX_LIMIT_SQLITE_MAX_OFFSET
+        }
+        None => false,
+    }
+}
 
 fn is_literal_expr(expr: &Expr) -> bool {
     match expr {
@@ -1180,7 +1230,7 @@ fn extract_col_ref(expr: &Expr) -> Option<(Option<String>, String)> {
     }
 }
 
-fn collect_conjunctive_eq_cols(expr: &Expr, out: &mut Vec<(Option<String>, String)>) {
+fn collect_conjunctive_eq_cols(expr: &Expr, out: &mut Vec<(Option<String>, String, bool)>) {
     match expr {
         Expr::Nested(inner) => collect_conjunctive_eq_cols(inner, out),
         Expr::BinaryOp { left, op, right } => match op {
@@ -1189,14 +1239,14 @@ fn collect_conjunctive_eq_cols(expr: &Expr, out: &mut Vec<(Option<String>, Strin
                 collect_conjunctive_eq_cols(right, out);
             }
             BinaryOperator::Eq => {
-                if let Some(col) = extract_col_ref(left)
+                if let Some((qual, col)) = extract_col_ref(left)
                     && is_literal_expr(right)
                 {
-                    out.push(col);
-                } else if let Some(col) = extract_col_ref(right)
+                    out.push((qual, col, true));
+                } else if let Some((qual, col)) = extract_col_ref(right)
                     && is_literal_expr(left)
                 {
-                    out.push(col);
+                    out.push((qual, col, true));
                 }
             }
             _ => {}
@@ -1206,8 +1256,8 @@ fn collect_conjunctive_eq_cols(expr: &Expr, out: &mut Vec<(Option<String>, Strin
             list,
             negated: false,
         } if !list.is_empty() && list.len() <= 16 && list.iter().all(is_literal_expr) => {
-            if let Some(col) = extract_col_ref(expr) {
-                out.push(col);
+            if let Some((qual, col)) = extract_col_ref(expr) {
+                out.push((qual, col, false));
             }
         }
         _ => {}
@@ -1240,6 +1290,7 @@ fn has_selective_indexed_filter(
     query: &Query,
     driving_table: &str,
     driving_rows: u64,
+    is_analytical: bool,
     store: &ColumnarStore,
 ) -> bool {
     let SetExpr::Select(sel) = query.body.as_ref() else {
@@ -1263,10 +1314,11 @@ fn has_selective_indexed_filter(
         .map(|f| f.name().to_ascii_lowercase());
     let driving_lower = driving_table.to_ascii_lowercase();
     let alias_map = collect_from_aliases(sel);
+    let non_agg_small_limit = !is_analytical && query_has_small_limit(query, INDEX_LIMIT_SQLITE_MAX_ROWS);
 
     let mut eq_cols = Vec::new();
     collect_conjunctive_eq_cols(selection, &mut eq_cols);
-    for (qual, col) in eq_cols {
+    for (qual, col, is_direct_eq) in eq_cols {
         let targets_driving = match qual {
             Some(ref q) => alias_map.get(q).is_some_and(|t| t == &driving_lower),
             None => alias_map.values().all(|t| t == &driving_lower)
@@ -1281,6 +1333,11 @@ fn has_selective_indexed_filter(
         }
         // Leading column of a SQLite B-tree index on tables up to 500k rows.
         if driving_rows <= INDEX_EQUALITY_OLAP_CUTOFF_ROWS && snap.indexed_columns.contains(&col) {
+            return true;
+        }
+        // Non-analytical selective index lookup with small LIMIT (e.g. "latest 50 orders of
+        // customer X") stays O(log N + K) on SQLite even on 10M+ row tables.
+        if non_agg_small_limit && is_direct_eq && snap.indexed_columns.contains(&col) {
             return true;
         }
     }
@@ -1304,4 +1361,100 @@ fn is_simple_point_lookup(query: &Query) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::columnar::ColumnarStore;
+    use datafusion::sql::sqlparser::ast::Statement;
+    use datafusion::sql::sqlparser::dialect::SQLiteDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+    use rusqlite::Connection;
+    use rustsql_common::ColumnarConfig;
+
+    fn parse_query(sql: &str) -> Query {
+        let mut stmts = Parser::parse_sql(&SQLiteDialect {}, sql).unwrap();
+        match stmts.remove(0) {
+            Statement::Query(q) => *q,
+            other => panic!("expected Query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn selective_indexed_small_limit_routes_to_sqlite_even_at_10m_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _rustsql_meta (
+                table_name TEXT PRIMARY KEY,
+                committed_seq INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE orders (
+                order_id INTEGER PRIMARY KEY,
+                dt TEXT NOT NULL,
+                ts_ms INTEGER NOT NULL,
+                customer_id INTEGER NOT NULL,
+                region_id INTEGER NOT NULL,
+                status INTEGER NOT NULL,
+                pay_cents INTEGER NOT NULL
+            );
+            CREATE INDEX idx_orders_cust ON orders(customer_id, ts_ms);
+            CREATE INDEX idx_orders_dt_reg ON orders(dt, region_id);",
+        )
+        .unwrap();
+        let store = ColumnarStore::open(
+            "test".to_string(),
+            dir.path().to_path_buf(),
+            ColumnarConfig::default(),
+            &conn,
+        )
+        .unwrap();
+
+        // Q10: non-analytical indexed equality + LIMIT 50 on 10M rows -> SQLite (true)
+        let q10 = parse_query(
+            "SELECT order_id, dt, status, pay_cents FROM orders \
+             WHERE customer_id = 42 AND dt >= '2026-06-01' \
+             ORDER BY ts_ms DESC, order_id DESC LIMIT 50",
+        );
+        assert!(has_selective_indexed_filter(&q10, "orders", 10_000_000, false, &store));
+
+        // Same query with OFFSET 500, LIMIT 100 -> still SQLite (true)
+        let q10_off = parse_query(
+            "SELECT order_id FROM orders WHERE customer_id = 42 LIMIT 100 OFFSET 500",
+        );
+        assert!(has_selective_indexed_filter(&q10_off, "orders", 10_000_000, false, &store));
+
+        // Large LIMIT (> 1000) or huge OFFSET (> 10000) on 10M rows -> stay OLAP (false)
+        let q_big_lim = parse_query("SELECT order_id FROM orders WHERE customer_id = 42 LIMIT 5000");
+        assert!(!has_selective_indexed_filter(&q_big_lim, "orders", 10_000_000, false, &store));
+        let q_big_off = parse_query(
+            "SELECT order_id FROM orders WHERE customer_id = 42 LIMIT 50 OFFSET 50000",
+        );
+        assert!(!has_selective_indexed_filter(&q_big_off, "orders", 10_000_000, false, &store));
+
+        // Analytical query (GROUP BY / SUM) on indexed column at 10M rows -> stay OLAP (false)
+        let q_agg = parse_query(
+            "SELECT status, SUM(pay_cents) FROM orders WHERE customer_id = 42 GROUP BY status LIMIT 50",
+        );
+        assert!(!has_selective_indexed_filter(&q_agg, "orders", 10_000_000, true, &store));
+
+        // Q12: non-indexed status + non-leading region_id IN (...) -> stay OLAP (false)
+        let q12 = parse_query(
+            "SELECT order_id, pay_cents FROM orders \
+             WHERE status = 30 AND region_id IN (1, 5, 9) \
+             ORDER BY pay_cents DESC LIMIT 100",
+        );
+        assert!(!has_selective_indexed_filter(&q12, "orders", 10_000_000, false, &store));
+
+        // IN-list on secondary index at 10M rows (not direct Eq) -> stay OLAP (false)
+        let q_in = parse_query(
+            "SELECT order_id FROM orders WHERE customer_id IN (1, 2, 3) LIMIT 50",
+        );
+        assert!(!has_selective_indexed_filter(&q_in, "orders", 10_000_000, false, &store));
+
+        // Single-column PK lookup always stays on SQLite regardless of row count or LIMIT
+        let q_pk = parse_query("SELECT * FROM orders WHERE order_id = 12345");
+        assert!(has_selective_indexed_filter(&q_pk, "orders", 10_000_000, false, &store));
+    }
 }

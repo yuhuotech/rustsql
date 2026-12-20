@@ -324,6 +324,25 @@ impl ColumnarTable {
         if batch.num_rows() == 0 {
             return Ok(());
         }
+        let batch_rows = batch.num_rows() as u64;
+        let batch_bytes = batch.get_array_memory_size();
+        if let Some(writer) = active_writer.as_ref()
+            && writer.row_count() > 0
+            && (writer.row_count().saturating_add(batch_rows) > target_seg_rows
+                || writer.approx_bytes().saturating_add(batch_bytes)
+                    > TARGET_SEGMENT_UNCOMPRESSED_BYTES)
+        {
+            let finished = active_writer.take().unwrap();
+            let (meta, seg_path, rowids) = finished.finish()?;
+            segments.push(Arc::new(SegmentEntry::new(
+                meta,
+                seg_path,
+                Arc::new(RoaringTreemap::new()),
+                Some(Arc::new(rowids)),
+                None,
+                Arc::clone(&self.budget),
+            )));
+        }
         if active_writer.is_none() {
             let seg_id = self.alloc_seg_id();
             *active_writer = Some(StreamingSegmentWriter::try_new(
@@ -568,6 +587,16 @@ impl ColumnarTable {
                     }
                     if batch.num_rows() == 0 {
                         return Ok(());
+                    }
+                    let batch_rows = batch.num_rows() as u64;
+                    let batch_bytes = batch.get_array_memory_size();
+                    if let Some(writer) = active_writer.as_ref()
+                        && writer.row_count() > 0
+                        && (writer.row_count().saturating_add(batch_rows) > target_seg_rows
+                            || writer.approx_bytes().saturating_add(batch_bytes)
+                                > TARGET_SEGMENT_UNCOMPRESSED_BYTES)
+                    {
+                        flush_writer(&mut active_writer, &mut new_segments, &mut written_paths)?;
                     }
                     if active_writer.is_none() {
                         let seg_id = self.alloc_seg_id();

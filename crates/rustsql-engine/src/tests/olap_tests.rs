@@ -1344,3 +1344,247 @@ async fn test_olap_vs_sqlite_semantic_parity_and_router_hardening() {
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn phase1_per_column_cache_eviction_exact_stats_zonemap_and_zero_alloc_udfs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.olap.min_rows_for_olap = 1;
+    cfg.columnar.flush_max_rows = 256;
+    cfg.columnar.cache_memory_mb = 2; // Tight budget to exercise per-column caching & eviction
+    let mgr = DatabaseManager::open(cfg).unwrap();
+
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE fact (
+            id INTEGER PRIMARY KEY,
+            dt TEXT,
+            region_id INTEGER,
+            status INTEGER,
+            qty INTEGER,
+            amt REAL,
+            all_null_i INTEGER,
+            txt TEXT,
+            payload TEXT
+        )",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE dim_reg (region_id INTEGER PRIMARY KEY, rname TEXT)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "INSERT INTO dim_reg VALUES (1, 'North'), (2, 'South'), (3, 'East'), (4, 'West')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // Insert 400 rows (including negative values, NULLs, ASCII + UTF-8/emoji strings, wide payload)
+    let mut vals = Vec::new();
+    for i in 1..=400i64 {
+        let dt = match i % 4 {
+            0 => "2026-01-15",
+            1 => "2026-04-20",
+            2 => "2026-09-25",
+            _ => "2026-11-30",
+        };
+        let reg = (i % 4) + 1;
+        let st = if i % 10 == 0 { "NULL".to_string() } else { format!("{}", ((i % 5) + 1) * 10) };
+        let qty = if i % 20 == 0 { "NULL".to_string() } else { format!("{}", i - 50) };
+        let amt = if i % 15 == 0 { "NULL".to_string() } else { format!("{}.25", i) };
+        let txt = match i % 5 {
+            0 => "NULL".to_string(),
+            1 => "'2026-09-25_alpha'".to_string(),
+            2 => "'你好世界🚀RustSQL'".to_string(),
+            3 => "'promo_7_match'".to_string(),
+            _ => "'abc'".to_string(),
+        };
+        let payload = format!("'pad_{i:04}_{}'", "x".repeat(256));
+        vals.push(format!("({i}, '{dt}', {reg}, {st}, {qty}, {amt}, NULL, {txt}, {payload})"));
+    }
+    let insert_sql = format!("INSERT INTO fact VALUES {}", vals.join(","));
+    mgr.execute("default", 1, &insert_sql, QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+
+    // Flush & compact into clean Parquet segments so ColumnMinMax (null_count, sum_i64) is populated.
+    mgr.execute("default", 1, "OPTIMIZE TABLE fact", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+    mgr.execute("default", 1, "OPTIMIZE TABLE dim_reg", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+
+    // Reopen cleanly from disk so RAM cache starts completely cold.
+    mgr.shutdown().await;
+    let mut cfg2 = Config::default();
+    cfg2.server.data_dir = dir.path().to_path_buf();
+    cfg2.olap.min_rows_for_olap = 1;
+    cfg2.columnar.cache_memory_mb = 2;
+    let mgr = DatabaseManager::open(cfg2).unwrap();
+
+    // 1. Query only `qty` -> must populate ONLY `qty` in per-column cache (leaving `payload` uncached).
+    let (eng_q1, rows_q1) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT COUNT(*), COUNT(qty), SUM(qty), MIN(qty), MAX(qty), COUNT(all_null_i), SUM(all_null_i) FROM fact",
+            QueryParams::None,
+            EngineHint::Olap,
+        )
+        .await
+        .unwrap(),
+    );
+    let (_, rows_q1_sql) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT COUNT(*), COUNT(qty), SUM(qty), MIN(qty), MAX(qty), COUNT(all_null_i), SUM(all_null_i) FROM fact",
+            QueryParams::None,
+            EngineHint::Sqlite,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(eng_q1, EngineKind::Olap);
+    assert_eq!(rows_q1, rows_q1_sql, "exact stats aggregate must match SQLite 100%");
+
+    // Touch `region_id` and `qty` via GROUP BY so those columns populate cache; verify inline hit
+    // on cached columns while `payload` remains uncached.
+    let _ = mgr
+        .execute(
+            "default",
+            2,
+            "SELECT region_id, SUM(qty) FROM fact GROUP BY region_id",
+            QueryParams::None,
+            EngineHint::Olap,
+        )
+        .await
+        .unwrap();
+    let db = mgr.get_db("default").unwrap();
+    let snap = db.columnar.get_table("fact").unwrap().snapshot();
+    assert!(!snap.segments.is_empty());
+    let seg0 = &snap.segments[0];
+    let qty_idx = snap.olap_schema.index_of("qty").unwrap();
+    let payload_idx = snap.olap_schema.index_of("payload").unwrap();
+    assert!(
+        seg0.try_open_cached_iter(&snap.olap_schema, &[qty_idx], 1024)
+            .is_some(),
+        "queried column `qty` must hit inline per-column cache"
+    );
+    assert!(
+        seg0.try_open_cached_iter(&snap.olap_schema, &[payload_idx], 1024)
+            .is_none(),
+        "unqueried column `payload` must NOT be loaded into per-column cache"
+    );
+    // Verify sum_i64 and null_count metadata were persisted accurately on segment write.
+    let qty_stat = seg0.meta.col_stats.get("qty").unwrap();
+    assert!(qty_stat.sum_i64.is_some());
+    assert!(qty_stat.null_count.is_some());
+
+    // 2. Comprehensive SQLite parity across ZoneMap (IN, BETWEEN, IS NULL, IS NOT NULL, prefix LIKE),
+    //    JOIN with Statistics, and zero-alloc UDFs (SUBSTR, LEFT, RIGHT, INSTR, IFNULL).
+    let parity_queries = [
+        // ZoneMap predicates
+        "SELECT COUNT(*), SUM(qty) FROM fact WHERE region_id IN (1, 3)",
+        "SELECT COUNT(*), SUM(qty) FROM fact WHERE region_id IN (99, 100)",
+        "SELECT COUNT(*), SUM(qty) FROM fact WHERE dt BETWEEN '2026-04-01' AND '2026-09-30'",
+        "SELECT COUNT(*) FROM fact WHERE all_null_i IS NOT NULL",
+        "SELECT COUNT(*) FROM fact WHERE all_null_i IS NULL",
+        "SELECT COUNT(*) FROM fact WHERE status IS NULL",
+        "SELECT COUNT(*) FROM fact WHERE status IS NOT NULL",
+        "SELECT COUNT(*) FROM fact WHERE dt LIKE '2026-09%'",
+        "SELECT COUNT(*) FROM fact WHERE dt LIKE '2099-%'",
+        // JOIN using Statistics / CollectLeft broadcast
+        "SELECT d.rname, COUNT(*), SUM(f.qty) FROM fact f JOIN dim_reg d ON f.region_id = d.region_id WHERE f.status IS NOT NULL GROUP BY d.rname ORDER BY d.rname",
+        // Zero-alloc SUBSTR edge cases (ASCII, UTF-8/emoji, start=0, negative start, negative len, omitted len, numeric)
+        "SELECT id, SUBSTR(dt, 1, 7), SUBSTR(txt, 1, 4), SUBSTR(txt, 0, 3), SUBSTR(txt, -4, 3), SUBSTR(txt, 4, -2), SUBSTR(txt, 3), SUBSTR(id, 1, 2) FROM fact WHERE id <= 25 ORDER BY id",
+        // Zero-alloc LEFT / RIGHT / INSTR / IFNULL (mixed nulls, zero nulls, all nulls)
+        "SELECT id, LEFT(txt, 4), RIGHT(txt, 4), LEFT(txt, 0), RIGHT(txt, -3), INSTR(txt, '世界'), INSTR(txt, 'promo'), INSTR(txt, ''), IFNULL(status, -1), IFNULL(id, -1), IFNULL(all_null_i, 777) FROM fact WHERE id <= 25 ORDER BY id",
+    ];
+    for sql in parity_queries {
+        let (eng, olap_rows) = extract_rows(
+            mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Olap)
+                .await
+                .unwrap_or_else(|e| panic!("OLAP error on `{sql}`: {e}")),
+        );
+        let (_, sql_rows) = extract_rows(
+            mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Sqlite)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(eng, EngineKind::Olap, "expected OLAP for `{sql}`");
+        assert_eq!(olap_rows, sql_rows, "parity mismatch on `{sql}`");
+    }
+
+    // 3. Mutate table (DELETE + UPDATE + INSERT delta + ALTER TABLE ADD COLUMN) and verify
+    //    Statistics never serve stale cached aggregates and inline per-column cache handles
+    //    deletes & missing evolved columns accurately.
+    mgr.execute("default", 1, "DELETE FROM fact WHERE id <= 10", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "UPDATE fact SET qty = 9999 WHERE id = 11",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "INSERT INTO fact VALUES (401, '2026-12-01', 2, 30, 500, 12.5, NULL, 'delta_row', 'p')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "ALTER TABLE fact ADD COLUMN evolved_col INTEGER",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    for sql in [
+        "SELECT COUNT(*), COUNT(qty), SUM(qty), MIN(qty), MAX(qty) FROM fact",
+        "SELECT COUNT(*), COUNT(evolved_col), SUM(evolved_col) FROM fact",
+        "SELECT region_id, SUM(qty) FROM fact GROUP BY region_id ORDER BY region_id",
+    ] {
+        // Run twice so second run exercises warm inline cache with deleted RoaringTreemap & known_missing_cols.
+        for _ in 0..2 {
+            let (_, olap_rows) = extract_rows(
+                mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Olap)
+                    .await
+                    .unwrap(),
+            );
+            let (_, sql_rows) = extract_rows(
+                mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Sqlite)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(olap_rows, sql_rows, "post-mutation parity mismatch on `{sql}`");
+        }
+    }
+
+    mgr.shutdown().await;
+}

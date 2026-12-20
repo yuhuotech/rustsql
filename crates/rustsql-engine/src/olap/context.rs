@@ -51,9 +51,23 @@ impl OlapEngine {
             .build_arc()
             .map_err(|e| RustSqlError::Olap(format!("failed to build DataFusion runtime: {e}")))?;
 
-        let session_cfg = SessionConfig::new()
+        let mut session_cfg = SessionConfig::new()
             .with_target_partitions(target_partitions)
-            .with_batch_size(16384);
+            .with_batch_size(16384)
+            .with_collect_statistics(true)
+            .with_repartition_aggregations(true)
+            .with_repartition_joins(true)
+            .with_repartition_windows(true);
+        {
+            let opt = &mut session_cfg.options_mut().optimizer;
+            // Allow medium dimension tables (up to 512K rows / 16 MiB) to use CollectLeft
+            // broadcast HashJoin instead of repartitioning multi-million-row fact tables.
+            opt.hash_join_single_partition_threshold = 16 * 1024 * 1024;
+            opt.hash_join_single_partition_threshold_rows = 512 * 1024;
+            opt.enable_dynamic_filter_pushdown = true;
+            opt.enable_topk_dynamic_filter_pushdown = true;
+            opt.enable_join_dynamic_filter_pushdown = true;
+        }
         let base_ctx = SessionContext::new_with_config_rt(session_cfg, runtime_env);
         let (scalar_udfs, agg_udfs) = build_sqlite_udfs();
         for u in scalar_udfs {

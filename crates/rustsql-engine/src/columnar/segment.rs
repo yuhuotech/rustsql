@@ -2,7 +2,7 @@ use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
     new_null_array,
 };
-use datafusion::arrow::compute::filter_record_batch;
+use datafusion::arrow::compute::{concat, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::arrow::arrow_reader::{
@@ -10,24 +10,22 @@ use datafusion::parquet::arrow::arrow_reader::{
 };
 use datafusion::parquet::basic::{Compression, ZstdLevel};
 use datafusion::parquet::file::properties::WriterProperties;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use roaring::RoaringTreemap;
 use rustsql_common::{Result, RustSqlError};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 pub const ROWID_COL_NAME: &str = "__rustsql_rowid__";
 
-/// Hard per-segment RAM cache limits so wide high-entropy segments stream via column pruning
-/// instead of blowing heap memory with full-width decodes. Kept above
-/// `TARGET_SEGMENT_UNCOMPRESSED_BYTES` (128 MiB) so normal target-sized segments cache cleanly
-/// instead of repeatedly decoding and aborting.
+/// Per-column RAM cache cap so narrow analytical columns stay hot in memory even on wide
+/// tables while giant BLOB/JSON columns bypass RAM caching and stream directly from Parquet.
+pub const MAX_CACHED_COLUMN_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CACHED_SEGMENT_BYTES: usize = 160 * 1024 * 1024;
-pub const MAX_CACHED_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CACHED_ROWS: u64 = 262_144;
 
 /// Streaming read / write bounds.
@@ -53,6 +51,12 @@ pub struct ColumnMinMax {
     pub min_str: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_str: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub null_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum_i64: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum_f64: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,11 +69,19 @@ pub struct SegmentManifestEntry {
     pub col_stats: HashMap<String, ColumnMinMax>,
 }
 
-/// Shared memory budget tracker for physical-machine hot columnar segment cache.
+#[derive(Debug)]
+struct EvictionEntry {
+    slot: Weak<SegmentColumnCache>,
+    col_key: String,
+}
+
+/// Shared memory budget tracker with lock-free read-hit Clock (second-chance) eviction
+/// for per-column hot Arrow arrays.
 #[derive(Debug)]
 pub struct SegmentCacheBudget {
     used_bytes: AtomicUsize,
     max_bytes: usize,
+    eviction_queue: Mutex<VecDeque<EvictionEntry>>,
 }
 
 impl SegmentCacheBudget {
@@ -77,7 +89,12 @@ impl SegmentCacheBudget {
         Arc::new(Self {
             used_bytes: AtomicUsize::new(0),
             max_bytes: (max_mb as usize).saturating_mul(1024 * 1024),
+            eviction_queue: Mutex::new(VecDeque::new()),
         })
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     pub fn try_reserve(&self, bytes: usize) -> bool {
@@ -104,6 +121,71 @@ impl SegmentCacheBudget {
         }
     }
 
+    /// Reserve `bytes`, evicting cold cached columns via Clock second-chance when full.
+    /// Never holds `eviction_queue` while touching a `SegmentColumnCache` lock.
+    pub fn reserve_with_eviction(&self, bytes: usize) -> bool {
+        if self.max_bytes == 0 || bytes > self.max_bytes {
+            return false;
+        }
+        if self.try_reserve(bytes) {
+            return true;
+        }
+
+        // Bound work per miss to avoid spinning under heavy concurrent pressure.
+        let mut requeue: Vec<EvictionEntry> = Vec::new();
+        let mut reserved = false;
+        for _ in 0..128 {
+            let entry = {
+                let mut q = self.eviction_queue.lock();
+                q.pop_front()
+            };
+            let Some(entry) = entry else {
+                break;
+            };
+            let Some(slot) = entry.slot.upgrade() else {
+                // Segment already dropped; drop stale queue entry.
+                continue;
+            };
+            let mut should_requeue = false;
+            let evicted_col = {
+                let mut cols = slot.cols.write();
+                if let Some(existing) = cols.get(&entry.col_key) {
+                    if existing.accessed.swap(false, Ordering::Relaxed) {
+                        should_requeue = true;
+                        None
+                    } else {
+                        cols.remove(&entry.col_key)
+                    }
+                } else {
+                    None
+                }
+            };
+            drop(evicted_col);
+            if should_requeue {
+                requeue.push(entry);
+            }
+            if self.try_reserve(bytes) {
+                reserved = true;
+                break;
+            }
+        }
+        if !requeue.is_empty() {
+            let mut q = self.eviction_queue.lock();
+            for e in requeue {
+                q.push_back(e);
+            }
+        }
+        reserved
+    }
+
+    fn record_cached_column(&self, slot: &Arc<SegmentColumnCache>, col_key: String) {
+        let mut q = self.eviction_queue.lock();
+        q.push_back(EvictionEntry {
+            slot: Arc::downgrade(slot),
+            col_key,
+        });
+    }
+
     pub fn remaining_bytes(&self) -> usize {
         self.max_bytes
             .saturating_sub(self.used_bytes.load(Ordering::Acquire))
@@ -122,47 +204,105 @@ impl SegmentCacheBudget {
     }
 }
 
-/// Shared ref-counted cached RecordBatch so `SegmentEntry::with_deleted` can clone
-/// the `Arc<CachedBatch>` without double-charging `SegmentCacheBudget`.
+/// Ref-counted single cached Arrow column array for one segment.
+/// Automatically returns its reserved bytes to `SegmentCacheBudget` on Drop.
 #[derive(Debug)]
-struct CachedBatch {
-    batch: Arc<RecordBatch>,
+struct CachedColumn {
+    array: ArrayRef,
     bytes: usize,
+    accessed: AtomicBool,
     budget: Arc<SegmentCacheBudget>,
 }
 
-impl Drop for CachedBatch {
+impl CachedColumn {
+    #[inline]
+    fn touch(&self) {
+        if !self.accessed.load(Ordering::Relaxed) {
+            self.accessed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for CachedColumn {
     fn drop(&mut self) {
         self.budget.release(self.bytes);
     }
 }
 
-/// Shared per-physical-segment cache slot with a non-blocking singleflight flag so concurrent
-/// OLAP queries never duplicate full-segment decodes on the same cold Parquet file, plus a
-/// sticky rejection bit when a segment exceeds `MAX_CACHED_SEGMENT_BYTES` so subsequent queries
-/// go straight to column-pruned streaming without full-width decode-and-discard thrashing.
+/// Shared per-physical-segment column cache so `SegmentEntry::with_deleted` clones share
+/// cached columns without re-decoding or double-charging `SegmentCacheBudget`.
 #[derive(Debug)]
-struct SegmentCacheSlot {
-    batch: RwLock<Option<Arc<CachedBatch>>>,
-    filling: AtomicBool,
-    cache_rejected: AtomicBool,
+struct SegmentColumnCache {
+    /// Keyed by lowercase column name (including `__rustsql_rowid__` when needed for deletes).
+    cols: RwLock<HashMap<String, Arc<CachedColumn>>>,
+    /// Columns currently being decoded from Parquet by a reader thread (per-column singleflight).
+    filling: Mutex<HashSet<String>>,
+    /// Columns rejected from RAM cache because they exceeded `MAX_CACHED_COLUMN_BYTES`.
+    rejected: RwLock<HashSet<String>>,
+    /// Lowercase column names confirmed absent from this segment's Parquet file (e.g. added via
+    /// later `ALTER TABLE ADD COLUMN`) so warm hits do not re-open the Parquet file.
+    known_missing_cols: RwLock<HashSet<String>>,
 }
 
-impl SegmentCacheSlot {
-    fn new(initial: Option<Arc<CachedBatch>>) -> Arc<Self> {
+impl SegmentColumnCache {
+    fn new() -> Arc<Self> {
         Arc::new(Self {
-            batch: RwLock::new(initial),
-            filling: AtomicBool::new(false),
-            cache_rejected: AtomicBool::new(false),
+            cols: RwLock::new(HashMap::new()),
+            filling: Mutex::new(HashSet::new()),
+            rejected: RwLock::new(HashSet::new()),
+            known_missing_cols: RwLock::new(HashSet::new()),
         })
+    }
+
+    fn insert_column(
+        self: &Arc<Self>,
+        col_key: String,
+        array: ArrayRef,
+        budget: &Arc<SegmentCacheBudget>,
+    ) -> bool {
+        let bytes = array.get_array_memory_size();
+        if bytes > MAX_CACHED_COLUMN_BYTES {
+            self.rejected.write().insert(col_key);
+            return false;
+        }
+        if !budget.reserve_with_eviction(bytes) {
+            return false;
+        }
+        let cached = Arc::new(CachedColumn {
+            array,
+            bytes,
+            accessed: AtomicBool::new(true),
+            budget: Arc::clone(budget),
+        });
+        let inserted = {
+            let mut guard = self.cols.write();
+            if guard.contains_key(&col_key) {
+                false
+            } else {
+                guard.insert(col_key.clone(), cached);
+                true
+            }
+        };
+        if inserted {
+            budget.record_cached_column(self, col_key);
+        }
+        inserted
     }
 }
 
-struct FillingGuard<'a>(&'a AtomicBool);
+struct FillingColsGuard<'a> {
+    filling: &'a Mutex<HashSet<String>>,
+    claimed: Vec<String>,
+}
 
-impl Drop for FillingGuard<'_> {
+impl Drop for FillingColsGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if !self.claimed.is_empty() {
+            let mut guard = self.filling.lock();
+            for k in &self.claimed {
+                guard.remove(k);
+            }
+        }
     }
 }
 
@@ -220,8 +360,8 @@ pub struct SegmentEntry {
     /// Exact set of encoded rowids contained in this segment (populated eagerly on write/compact,
     /// or lazily loaded from only `__rustsql_rowid__` after cold restart when a delete hits [min, max]).
     rowids: OnceLock<Arc<RoaringTreemap>>,
-    /// Shared hot in-memory decoded RecordBatch (full storage_schema) + singleflight guard.
-    cache_slot: Arc<SegmentCacheSlot>,
+    /// Shared per-column hot RAM cache + per-column singleflight guard.
+    col_cache: Arc<SegmentColumnCache>,
     budget: Arc<SegmentCacheBudget>,
 }
 
@@ -235,21 +375,16 @@ impl SegmentEntry {
         budget: Arc<SegmentCacheBudget>,
     ) -> Self {
         let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let cached = initial_cache.and_then(|batch| {
-            let sz = batch.get_array_memory_size();
-            if meta.row_count <= MAX_CACHED_ROWS
-                && sz <= MAX_CACHED_SEGMENT_BYTES
-                && budget.try_reserve(sz)
-            {
-                Some(Arc::new(CachedBatch {
-                    batch,
-                    bytes: sz,
-                    budget: Arc::clone(&budget),
-                }))
-            } else {
-                None
+        let col_cache = SegmentColumnCache::new();
+        if let Some(batch) = initial_cache
+            && budget.max_bytes() > 0
+        {
+            let schema = batch.schema();
+            for (idx, field) in schema.fields().iter().enumerate() {
+                let col_key = field.name().to_ascii_lowercase();
+                let _ = col_cache.insert_column(col_key, Arc::clone(batch.column(idx)), &budget);
             }
-        });
+        }
         let rowids = OnceLock::new();
         if let Some(r) = initial_rowids {
             let _ = rowids.set(r);
@@ -262,7 +397,7 @@ impl SegmentEntry {
             file_guard,
             deleted,
             rowids,
-            cache_slot: SegmentCacheSlot::new(cached),
+            col_cache,
             budget,
         }
     }
@@ -272,7 +407,7 @@ impl SegmentEntry {
     }
 
     pub fn is_cached(&self) -> bool {
-        self.cache_slot.batch.read().is_some()
+        !self.col_cache.cols.read().is_empty()
     }
 
     /// Schedule the backing Parquet file to be unlinked once all in-flight readers drop this segment.
@@ -292,7 +427,7 @@ impl SegmentEntry {
             file_guard: Arc::clone(&self.file_guard),
             deleted: new_deleted,
             rowids,
-            cache_slot: Arc::clone(&self.cache_slot),
+            col_cache: Arc::clone(&self.col_cache),
             budget: Arc::clone(&self.budget),
         }
     }
@@ -302,10 +437,20 @@ impl SegmentEntry {
         if let Some(r) = self.rowids.get() {
             return Ok(Arc::clone(r));
         }
-        if let Some(cached) = self.cache_slot.batch.read().as_ref() {
-            let map = Arc::new(extract_rowids_from_batch(&cached.batch)?);
-            let _ = self.rowids.set(Arc::clone(&map));
-            return Ok(map);
+        if let Some(rid_col) = self.col_cache.cols.read().get(ROWID_COL_NAME).cloned() {
+            rid_col.touch();
+            let arr = rid_col
+                .array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| RustSqlError::Olap("invalid __rustsql_rowid__ array".to_string()))?;
+            let mut map = RoaringTreemap::new();
+            for i in 0..arr.len() {
+                map.insert(encode_rowid(arr.value(i)));
+            }
+            let arc = Arc::new(map);
+            let _ = self.rowids.set(Arc::clone(&arc));
+            return Ok(arc);
         }
         // Cold path: project ONLY `__rustsql_rowid__` from Parquet file
         let file = File::open(&self.path).map_err(|e| {
@@ -356,31 +501,99 @@ impl SegmentEntry {
         }
     }
 
+    /// Zero-I/O inline fast path: returns `Some(...)` if all projected columns (plus
+    /// `__rustsql_rowid__` when deletes exist) are already resident in the per-column RAM cache
+    /// or require no disk reads. Callers can drive the returned iterator directly without
+    /// acquiring scan permits or hopping onto `spawn_blocking`.
+    pub fn try_open_cached_iter(
+        &self,
+        target_user_schema: &SchemaRef,
+        projection: &[usize],
+        max_batch_rows: usize,
+    ) -> Option<Result<ProjectedSegmentIter>> {
+        let live = self.live_rows();
+        if live == 0 {
+            return Some(Ok(ProjectedSegmentIter::empty()));
+        }
+        let chunk_rows = max_batch_rows.max(1024);
+        let has_deletes = !self.deleted.is_empty();
+
+        if projection.is_empty() && !has_deletes {
+            return Some(Ok(ProjectedSegmentIter {
+                inner: ProjectedIterKind::EmptyProjection {
+                    remaining: live as usize,
+                    chunk_rows,
+                    schema: Arc::new(Schema::empty()),
+                },
+            }));
+        }
+
+        let cols_guard = self.col_cache.cols.read();
+        let missing_guard = self.col_cache.known_missing_cols.read();
+
+        let rowid_col = if has_deletes {
+            let c = cols_guard.get(ROWID_COL_NAME)?;
+            c.touch();
+            Some(Arc::clone(&c.array))
+        } else {
+            None
+        };
+
+        let mut sources = Vec::with_capacity(projection.len());
+        let mut out_fields = Vec::with_capacity(projection.len());
+        for &idx in projection {
+            let field = target_user_schema.field(idx);
+            let key = field.name().to_ascii_lowercase();
+            out_fields.push(Arc::new(field.clone()));
+            if let Some(cached) = cols_guard.get(&key) {
+                cached.touch();
+                sources.push(CachedColSource::Array(Arc::clone(&cached.array)));
+            } else if missing_guard.contains(&key) {
+                sources.push(CachedColSource::MissingNull(field.data_type().clone()));
+            } else {
+                return None;
+            }
+        }
+        drop(missing_guard);
+        drop(cols_guard);
+
+        let total_rows = rowid_col
+            .as_ref()
+            .map(|a| a.len())
+            .or_else(|| {
+                sources.iter().find_map(|s| match s {
+                    CachedColSource::Array(a) => Some(a.len()),
+                    CachedColSource::MissingNull(_) => None,
+                })
+            })
+            .unwrap_or(self.meta.row_count as usize);
+
+        Some(Ok(ProjectedSegmentIter::cached_cols(
+            Arc::new(Schema::new(out_fields)),
+            sources,
+            rowid_col,
+            total_rows,
+            Arc::clone(&self.deleted),
+            chunk_rows,
+        )))
+    }
+
     /// Open a pull-based incremental iterator yielding projected, delete-filtered batches one at a
-    /// time. Callers can drive it lazily on demand so unpolled partitions hold zero buffers and
-    /// concurrent multi-table JOINs can never deadlock on scan permits.
+    /// time. Decodes ONLY the missing projected columns from Parquet, populates the per-column
+    /// hot RAM cache for columns within `MAX_CACHED_COLUMN_BYTES`, and falls back to strict O(1)
+    /// Parquet streaming for oversized wide columns.
     pub fn open_projected_iter(
         &self,
         target_user_schema: SchemaRef,
         projection: Vec<usize>,
         max_batch_rows: usize,
     ) -> Result<ProjectedSegmentIter> {
-        if self.live_rows() == 0 {
-            return Ok(ProjectedSegmentIter::empty());
+        if let Some(res) = self.try_open_cached_iter(&target_user_schema, &projection, max_batch_rows)
+        {
+            return res;
         }
         let chunk_rows = max_batch_rows.max(1024);
-
-        // Fast path: hot RAM cache hit -> zero-copy sliced projection + optional Roaring filter
-        let cached_opt = self.cache_slot.batch.read().clone();
-        if let Some(cached) = cached_opt {
-            return Ok(ProjectedSegmentIter::cached(
-                Arc::clone(&cached.batch),
-                target_user_schema,
-                projection,
-                Arc::clone(&self.deleted),
-                chunk_rows,
-            ));
-        }
+        let has_deletes = !self.deleted.is_empty();
 
         // Cold path: open Parquet segment from disk
         let file = File::open(&self.path).map_err(|e| {
@@ -390,89 +603,234 @@ impl SegmentEntry {
             .metadata()
             .map(|m| m.len())
             .unwrap_or(self.file_bytes);
-        let has_deletes = !self.deleted.is_empty();
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| RustSqlError::Olap(format!("parquet open error: {e}")))?;
+        let file_schema = builder.schema().clone();
+        let parquet_schema = builder.parquet_schema();
 
-        // Attempt full-segment RAM cache fill ONLY for bounded hot segments, guarded by a
-        // non-blocking singleflight flag so concurrent queries never duplicate full-width decodes.
-        let remaining_budget = self.budget.remaining_bytes();
-        let estimated_uncompressed = (file_len as usize).saturating_mul(3);
-        let cache_eligible = !self.cache_slot.cache_rejected.load(Ordering::Acquire)
-            && self.meta.row_count <= MAX_CACHED_ROWS
-            && file_len <= MAX_CACHED_FILE_BYTES as u64
-            && remaining_budget > 0
-            && estimated_uncompressed <= remaining_budget.min(MAX_CACHED_SEGMENT_BYTES);
+        // Partition requested columns into: already cached, confirmed absent, and missing from cache.
+        let mut cached_map: HashMap<String, ArrayRef> = HashMap::new();
+        let mut missing_to_read: Vec<(usize, String)> = Vec::new();
+        let mut seen_file_indices: HashSet<usize> = HashSet::new();
+        let mut newly_known_missing: Vec<String> = Vec::new();
 
-        if cache_eligible
-            && self
-                .cache_slot
-                .filling
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
         {
-            let _fill_guard = FillingGuard(&self.cache_slot.filling);
-            let already_cached = self.cache_slot.batch.read().clone();
-            if let Some(cached) = already_cached {
-                return Ok(ProjectedSegmentIter::cached(
-                    Arc::clone(&cached.batch),
-                    target_user_schema,
-                    projection,
-                    Arc::clone(&self.deleted),
-                    chunk_rows,
-                ));
+            let cols_guard = self.col_cache.cols.read();
+            if has_deletes {
+                if let Some(c) = cols_guard.get(ROWID_COL_NAME) {
+                    c.touch();
+                    cached_map.insert(ROWID_COL_NAME.to_string(), Arc::clone(&c.array));
+                } else if let Ok(rid_idx) = file_schema.index_of(ROWID_COL_NAME) {
+                    seen_file_indices.insert(rid_idx);
+                    missing_to_read.push((rid_idx, ROWID_COL_NAME.to_string()));
+                }
             }
+            for &target_col_idx in &projection {
+                let col_name = target_user_schema.field(target_col_idx).name();
+                let key = col_name.to_ascii_lowercase();
+                if cached_map.contains_key(&key) {
+                    continue;
+                }
+                if let Some(c) = cols_guard.get(&key) {
+                    c.touch();
+                    cached_map.insert(key, Arc::clone(&c.array));
+                } else if let Some(file_idx) = find_col_index_ci(&file_schema, col_name) {
+                    if seen_file_indices.insert(file_idx) {
+                        missing_to_read.push((file_idx, key));
+                    }
+                } else {
+                    newly_known_missing.push(key);
+                }
+            }
+        }
 
-            if let Ok(cloned) = file.try_clone()
-                && let Ok(builder) = ParquetRecordBatchReaderBuilder::try_new(cloned)
-            {
-                let file_schema = builder.schema().clone();
+        if !newly_known_missing.is_empty() {
+            let mut m = self.col_cache.known_missing_cols.write();
+            for k in newly_known_missing {
+                m.insert(k);
+            }
+        }
+
+        // Fast-path when no Parquet columns need decoding from disk (e.g. only newly added NULL
+        // columns or all file columns were already in RAM cache).
+        if missing_to_read.is_empty() {
+            if cached_map.is_empty() && !has_deletes {
+                let remaining = self.live_rows() as usize;
+                if remaining == 0 {
+                    return Ok(ProjectedSegmentIter::empty());
+                }
+                if projection.is_empty() {
+                    return Ok(ProjectedSegmentIter {
+                        inner: ProjectedIterKind::EmptyProjection {
+                            remaining,
+                            chunk_rows,
+                            schema: Arc::new(Schema::empty()),
+                        },
+                    });
+                }
+                let out_fields: Vec<Field> = projection
+                    .iter()
+                    .map(|&idx| target_user_schema.field(idx).clone())
+                    .collect();
+                let out_schema = Arc::new(Schema::new(out_fields.clone()));
+                return Ok(ProjectedSegmentIter {
+                    inner: ProjectedIterKind::NullProjection {
+                        remaining,
+                        chunk_rows,
+                        fields: out_fields,
+                        schema: out_schema,
+                    },
+                });
+            }
+            return Ok(build_cached_cols_iter(
+                &target_user_schema,
+                &projection,
+                &cached_map,
+                self.meta.row_count as usize,
+                Arc::clone(&self.deleted),
+                chunk_rows,
+            ));
+        }
+
+        missing_to_read.sort_unstable_by_key(|(idx, _)| *idx);
+
+        // Determine if all missing columns are eligible for per-column RAM caching.
+        // If any requested column was previously rejected (> 64 MiB), stream directly from Parquet
+        // without trying to materialize the oversized column in RAM.
+        let any_rejected = {
+            let rej = self.col_cache.rejected.read();
+            missing_to_read.iter().any(|(_, k)| rej.contains(k))
+        };
+        let can_populate_cache = !any_rejected && self.budget.max_bytes() > 0;
+
+        if can_populate_cache {
+            // Non-blocking per-column singleflight claim: if another reader is already decoding
+            // the same columns, fall through to streaming so we never block across threads.
+            let claimed: Vec<String> = {
+                let mut fguard = self.col_cache.filling.lock();
+                if missing_to_read.iter().all(|(_, k)| !fguard.contains(k)) {
+                    let mut v = Vec::with_capacity(missing_to_read.len());
+                    for (_, k) in &missing_to_read {
+                        fguard.insert(k.clone());
+                        v.push(k.clone());
+                    }
+                    v
+                } else {
+                    Vec::new()
+                }
+            };
+
+            if !claimed.is_empty() {
+                let _fill_guard = FillingColsGuard {
+                    filling: &self.col_cache.filling,
+                    claimed,
+                };
+
+                // Re-check if columns were populated just before we acquired the singleflight claim.
+                let still_missing: Vec<(usize, String)> = {
+                    let cols_guard = self.col_cache.cols.read();
+                    let mut rem = Vec::new();
+                    for (file_idx, key) in &missing_to_read {
+                        if let Some(c) = cols_guard.get(key) {
+                            c.touch();
+                            cached_map.insert(key.clone(), Arc::clone(&c.array));
+                        } else {
+                            rem.push((*file_idx, key.clone()));
+                        }
+                    }
+                    rem
+                };
+
+                if still_missing.is_empty() {
+                    return Ok(build_cached_cols_iter(
+                        &target_user_schema,
+                        &projection,
+                        &cached_map,
+                        self.meta.row_count as usize,
+                        Arc::clone(&self.deleted),
+                        chunk_rows,
+                    ));
+                }
+
+                let file_indices: Vec<usize> = still_missing.iter().map(|(i, _)| *i).collect();
+                let mask = datafusion::parquet::arrow::ProjectionMask::roots(
+                    parquet_schema,
+                    file_indices,
+                );
                 let read_rows = adaptive_batch_rows(file_len, self.meta.row_count, chunk_rows);
-                if let Ok(reader) = builder.with_batch_size(read_rows).build() {
-                    let mut raw_batches = Vec::new();
-                    let mut accum_bytes = 0usize;
-                    let mut aborted_for_size = false;
+                // Clone file handle first so if a column exceeds MAX_CACHED_COLUMN_BYTES we can
+                // fall back cleanly to O(1) streaming without re-opening the path.
+                let fallback_file = File::open(&self.path).ok();
+                if let Ok(reader) = builder
+                    .with_projection(mask)
+                    .with_batch_size(read_rows)
+                    .build()
+                {
+                    let num_cols = still_missing.len();
+                    let mut col_chunks: Vec<Vec<ArrayRef>> = vec![Vec::new(); num_cols];
+                    let mut col_bytes: Vec<usize> = vec![0; num_cols];
+                    let mut oversized_col: Option<String> = None;
+
                     for b in reader {
                         let batch = b
                             .map_err(|e| RustSqlError::Olap(format!("parquet read error: {e}")))?;
-                        accum_bytes = accum_bytes.saturating_add(batch.get_array_memory_size());
-                        if accum_bytes > MAX_CACHED_SEGMENT_BYTES {
-                            aborted_for_size = true;
+                        for (c_pos, (_, key)) in still_missing.iter().enumerate() {
+                            let arr = Arc::clone(batch.column(c_pos));
+                            col_bytes[c_pos] =
+                                col_bytes[c_pos].saturating_add(arr.get_array_memory_size());
+                            if col_bytes[c_pos] > MAX_CACHED_COLUMN_BYTES {
+                                oversized_col = Some(key.clone());
+                                break;
+                            }
+                            col_chunks[c_pos].push(arr);
+                        }
+                        if oversized_col.is_some() {
                             break;
                         }
-                        raw_batches.push(batch);
                     }
-                    if aborted_for_size {
-                        self.cache_slot.cache_rejected.store(true, Ordering::Release);
-                    }
-                    if !aborted_for_size && !raw_batches.is_empty() {
-                        let combined = if raw_batches.len() == 1 {
-                            raw_batches.pop().unwrap()
-                        } else {
-                            datafusion::arrow::compute::concat_batches(&file_schema, &raw_batches)
-                                .map_err(|e| {
-                                    RustSqlError::Olap(format!("concat_batches error: {e}"))
-                                })?
-                        };
-                        drop(raw_batches);
-                        let sz = combined.get_array_memory_size();
-                        let arc_batch = Arc::new(combined);
-                        if sz > MAX_CACHED_SEGMENT_BYTES {
-                            self.cache_slot.cache_rejected.store(true, Ordering::Release);
-                        } else if self.budget.try_reserve(sz) {
-                            let mut guard = self.cache_slot.batch.write();
-                            if guard.is_none() {
-                                *guard = Some(Arc::new(CachedBatch {
-                                    batch: Arc::clone(&arc_batch),
-                                    bytes: sz,
-                                    budget: Arc::clone(&self.budget),
-                                }));
-                            } else {
-                                self.budget.release(sz);
-                            }
+
+                    if let Some(bad_key) = oversized_col {
+                        self.col_cache.rejected.write().insert(bad_key);
+                        drop(col_chunks);
+                        if let Some(f) = fallback_file {
+                            return open_parquet_stream_iter(
+                                f,
+                                file_len,
+                                self.meta.row_count,
+                                target_user_schema,
+                                projection,
+                                Arc::clone(&self.deleted),
+                                chunk_rows,
+                            );
                         }
-                        return Ok(ProjectedSegmentIter::cached(
-                            arc_batch,
-                            target_user_schema,
-                            projection,
+                    } else {
+                        for ((_, key), mut chunks) in
+                            still_missing.into_iter().zip(col_chunks)
+                        {
+                            if chunks.is_empty() {
+                                continue;
+                            }
+                            let combined: ArrayRef = if chunks.len() == 1 {
+                                chunks.pop().unwrap()
+                            } else {
+                                let refs: Vec<&dyn Array> =
+                                    chunks.iter().map(|a| a.as_ref()).collect();
+                                concat(&refs).map_err(|e| {
+                                    RustSqlError::Olap(format!("arrow concat column error: {e}"))
+                                })?
+                            };
+                            let _ = self.col_cache.insert_column(
+                                key.clone(),
+                                Arc::clone(&combined),
+                                &self.budget,
+                            );
+                            cached_map.insert(key, combined);
+                        }
+                        return Ok(build_cached_cols_iter(
+                            &target_user_schema,
+                            &projection,
+                            &cached_map,
+                            self.meta.row_count as usize,
                             Arc::clone(&self.deleted),
                             chunk_rows,
                         ));
@@ -481,78 +839,20 @@ impl SegmentEntry {
             }
         }
 
-        // True streaming column-pruned Parquet read (decode ONLY needed columns, batch by batch)
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-            .map_err(|e| RustSqlError::Olap(format!("parquet open error: {e}")))?;
-        let file_schema = builder.schema().clone();
-        let parquet_schema = builder.parquet_schema();
-
-        let mut needed_file_indices = Vec::new();
-        if has_deletes
-            && let Ok(idx) = file_schema.index_of(ROWID_COL_NAME)
-        {
-            needed_file_indices.push(idx);
-        }
-        for &target_col_idx in &projection {
-            let col_name = target_user_schema.field(target_col_idx).name();
-            if let Some(file_idx) = find_col_index_ci(&file_schema, col_name)
-                && !needed_file_indices.contains(&file_idx)
-            {
-                needed_file_indices.push(file_idx);
-            }
-        }
-        needed_file_indices.sort_unstable();
-
-        // Fast-path when no Parquet columns need decoding from disk (e.g. cold `SELECT COUNT(*)`
-        // or selecting only newly added NULL columns with no deletes).
-        if needed_file_indices.is_empty() && !has_deletes {
-            let remaining = self.live_rows() as usize;
-            if remaining == 0 {
-                return Ok(ProjectedSegmentIter::empty());
-            }
-            if projection.is_empty() {
-                return Ok(ProjectedSegmentIter {
-                    inner: ProjectedIterKind::EmptyProjection {
-                        remaining,
-                        chunk_rows,
-                        schema: Arc::new(Schema::empty()),
-                    },
-                });
-            }
-            let out_fields: Vec<Field> = projection
-                .iter()
-                .map(|&idx| target_user_schema.field(idx).clone())
-                .collect();
-            let out_schema = Arc::new(Schema::new(out_fields.clone()));
-            return Ok(ProjectedSegmentIter {
-                inner: ProjectedIterKind::NullProjection {
-                    remaining,
-                    chunk_rows,
-                    fields: out_fields,
-                    schema: out_schema,
-                },
-            });
-        }
-
-        let mask = datafusion::parquet::arrow::ProjectionMask::roots(
-            parquet_schema,
-            needed_file_indices,
-        );
-        let read_rows = adaptive_batch_rows(file_len, self.meta.row_count, chunk_rows);
-        let reader = builder
-            .with_projection(mask)
-            .with_batch_size(read_rows)
-            .build()
-            .map_err(|e| RustSqlError::Olap(format!("parquet projected reader error: {e}")))?;
-
-        Ok(ProjectedSegmentIter {
-            inner: ProjectedIterKind::ParquetStream {
-                reader,
-                target_schema: target_user_schema,
-                projection,
-                deleted: Arc::clone(&self.deleted),
-            },
-        })
+        // True streaming column-pruned Parquet read (O(1) RAM fallback for rejected wide columns,
+        // cache_memory_mb == 0, or concurrent singleflight followers).
+        let stream_file = File::open(&self.path).map_err(|e| {
+            RustSqlError::Io(format!("failed to open segment {}: {e}", self.path.display()))
+        })?;
+        open_parquet_stream_iter(
+            stream_file,
+            file_len,
+            self.meta.row_count,
+            target_user_schema,
+            projection,
+            Arc::clone(&self.deleted),
+            chunk_rows,
+        )
     }
 
     /// Stream projected batches aligned to `target_user_schema`, filtering out deleted rowids.
@@ -616,22 +916,15 @@ impl SegmentEntry {
         let chunk_rows = max_batch_rows.max(1024);
         let all_indices: Vec<usize> = (0..target_storage_schema.fields().len()).collect();
 
-        let cached_opt = self.cache_slot.batch.read().clone();
-        if let Some(cached) = cached_opt {
-            let total = cached.batch.num_rows();
-            let mut offset = 0usize;
-            while offset < total {
-                let len = chunk_rows.min(total - offset);
-                let slice = cached.batch.slice(offset, len);
-                let aligned = align_and_filter_batch(
-                    &slice,
-                    target_storage_schema,
-                    &all_indices,
-                    &self.deleted,
-                )?;
-                offset += len;
-                if aligned.num_rows() > 0 {
-                    on_batch(aligned)?;
+        // Fast path: if all storage columns happen to be cached, stream directly from RAM
+        // without touching disk (does not populate cache on misses).
+        if let Some(iter_res) =
+            self.try_open_cached_iter(target_storage_schema, &all_indices, chunk_rows)
+        {
+            let mut iter = iter_res?;
+            while let Some(batch) = iter.next_batch()? {
+                if batch.num_rows() > 0 {
+                    on_batch(batch)?;
                 }
             }
             return Ok(());
@@ -678,6 +971,135 @@ impl SegmentEntry {
     }
 }
 
+fn open_parquet_stream_iter(
+    file: File,
+    file_len: u64,
+    row_count: u64,
+    target_user_schema: SchemaRef,
+    projection: Vec<usize>,
+    deleted: Arc<RoaringTreemap>,
+    chunk_rows: usize,
+) -> Result<ProjectedSegmentIter> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|e| RustSqlError::Olap(format!("parquet open error: {e}")))?;
+    let file_schema = builder.schema().clone();
+    let parquet_schema = builder.parquet_schema();
+    let has_deletes = !deleted.is_empty();
+
+    let mut needed_file_indices = Vec::new();
+    if has_deletes
+        && let Ok(idx) = file_schema.index_of(ROWID_COL_NAME)
+    {
+        needed_file_indices.push(idx);
+    }
+    for &target_col_idx in &projection {
+        let col_name = target_user_schema.field(target_col_idx).name();
+        if let Some(file_idx) = find_col_index_ci(&file_schema, col_name)
+            && !needed_file_indices.contains(&file_idx)
+        {
+            needed_file_indices.push(file_idx);
+        }
+    }
+    needed_file_indices.sort_unstable();
+
+    if needed_file_indices.is_empty() && !has_deletes {
+        let remaining = row_count.saturating_sub(deleted.len()) as usize;
+        if remaining == 0 {
+            return Ok(ProjectedSegmentIter::empty());
+        }
+        if projection.is_empty() {
+            return Ok(ProjectedSegmentIter {
+                inner: ProjectedIterKind::EmptyProjection {
+                    remaining,
+                    chunk_rows,
+                    schema: Arc::new(Schema::empty()),
+                },
+            });
+        }
+        let out_fields: Vec<Field> = projection
+            .iter()
+            .map(|&idx| target_user_schema.field(idx).clone())
+            .collect();
+        let out_schema = Arc::new(Schema::new(out_fields.clone()));
+        return Ok(ProjectedSegmentIter {
+            inner: ProjectedIterKind::NullProjection {
+                remaining,
+                chunk_rows,
+                fields: out_fields,
+                schema: out_schema,
+            },
+        });
+    }
+
+    let mask =
+        datafusion::parquet::arrow::ProjectionMask::roots(parquet_schema, needed_file_indices);
+    let read_rows = adaptive_batch_rows(file_len, row_count, chunk_rows);
+    let reader = builder
+        .with_projection(mask)
+        .with_batch_size(read_rows)
+        .build()
+        .map_err(|e| RustSqlError::Olap(format!("parquet projected reader error: {e}")))?;
+
+    Ok(ProjectedSegmentIter {
+        inner: ProjectedIterKind::ParquetStream {
+            reader,
+            target_schema: target_user_schema,
+            projection,
+            deleted,
+        },
+    })
+}
+
+fn build_cached_cols_iter(
+    target_user_schema: &SchemaRef,
+    projection: &[usize],
+    cached_map: &HashMap<String, ArrayRef>,
+    fallback_rows: usize,
+    deleted: Arc<RoaringTreemap>,
+    chunk_rows: usize,
+) -> ProjectedSegmentIter {
+    let rowid_col = if !deleted.is_empty() {
+        cached_map.get(ROWID_COL_NAME).cloned()
+    } else {
+        None
+    };
+    let mut sources = Vec::with_capacity(projection.len());
+    let mut out_fields = Vec::with_capacity(projection.len());
+    for &idx in projection {
+        let field = target_user_schema.field(idx);
+        let key = field.name().to_ascii_lowercase();
+        out_fields.push(Arc::new(field.clone()));
+        if let Some(arr) = cached_map.get(&key) {
+            sources.push(CachedColSource::Array(Arc::clone(arr)));
+        } else {
+            sources.push(CachedColSource::MissingNull(field.data_type().clone()));
+        }
+    }
+    let total_rows = rowid_col
+        .as_ref()
+        .map(|a| a.len())
+        .or_else(|| {
+            sources.iter().find_map(|s| match s {
+                CachedColSource::Array(a) => Some(a.len()),
+                CachedColSource::MissingNull(_) => None,
+            })
+        })
+        .unwrap_or(fallback_rows);
+    ProjectedSegmentIter::cached_cols(
+        Arc::new(Schema::new(out_fields)),
+        sources,
+        rowid_col,
+        total_rows,
+        deleted,
+        chunk_rows,
+    )
+}
+
+enum CachedColSource {
+    Array(ArrayRef),
+    MissingNull(DataType),
+}
+
 /// Pull-based incremental batch iterator over a single `SegmentEntry`.
 pub struct ProjectedSegmentIter {
     inner: ProjectedIterKind,
@@ -685,12 +1107,13 @@ pub struct ProjectedSegmentIter {
 
 enum ProjectedIterKind {
     Empty,
-    CachedSlice {
-        batch: Arc<RecordBatch>,
+    CachedCols {
+        projected_schema: SchemaRef,
+        sources: Vec<CachedColSource>,
+        rowid_col: Option<ArrayRef>,
+        total_rows: usize,
         offset: usize,
         chunk_rows: usize,
-        target_schema: SchemaRef,
-        projection: Vec<usize>,
         deleted: Arc<RoaringTreemap>,
     },
     EmptyProjection {
@@ -719,45 +1142,137 @@ impl ProjectedSegmentIter {
         }
     }
 
-    fn cached(
-        batch: Arc<RecordBatch>,
-        target_schema: SchemaRef,
-        projection: Vec<usize>,
+    fn cached_cols(
+        projected_schema: SchemaRef,
+        sources: Vec<CachedColSource>,
+        rowid_col: Option<ArrayRef>,
+        total_rows: usize,
         deleted: Arc<RoaringTreemap>,
         chunk_rows: usize,
     ) -> Self {
         Self {
-            inner: ProjectedIterKind::CachedSlice {
-                batch,
+            inner: ProjectedIterKind::CachedCols {
+                projected_schema,
+                sources,
+                rowid_col,
+                total_rows,
                 offset: 0,
                 chunk_rows,
-                target_schema,
-                projection,
                 deleted,
             },
         }
+    }
+
+    /// Returns `true` when `next_batch()` is pure in-memory work that performs no disk I/O
+    /// and can be executed inline without `spawn_blocking`.
+    #[inline]
+    pub fn is_in_memory(&self) -> bool {
+        !matches!(self.inner, ProjectedIterKind::ParquetStream { .. })
     }
 
     /// Decode and return the next non-empty projected batch, or `Ok(None)` when exhausted.
     pub fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
         match &mut self.inner {
             ProjectedIterKind::Empty => Ok(None),
-            ProjectedIterKind::CachedSlice {
-                batch,
+            ProjectedIterKind::CachedCols {
+                projected_schema,
+                sources,
+                rowid_col,
+                total_rows,
                 offset,
                 chunk_rows,
-                target_schema,
-                projection,
                 deleted,
             } => {
-                let total = batch.num_rows();
-                while *offset < total {
-                    let len = (*chunk_rows).min(total - *offset);
-                    let slice = batch.slice(*offset, len);
+                while *offset < *total_rows {
+                    let len = (*chunk_rows).min(*total_rows - *offset);
+                    let slice_start = *offset;
                     *offset += len;
-                    let out = align_and_filter_batch(&slice, target_schema, projection, deleted)?;
-                    if out.num_rows() > 0 {
-                        return Ok(Some(out));
+
+                    // Optional Roaring delete mask on just this slice.
+                    let delete_mask = if !deleted.is_empty()
+                        && let Some(rid_arr_ref) = rowid_col.as_ref()
+                    {
+                        let rid_arr = rid_arr_ref
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .ok_or_else(|| {
+                                RustSqlError::Olap("corrupt __rustsql_rowid__ column".to_string())
+                            })?;
+                        let mut keep_any = false;
+                        let mut drop_any = false;
+                        let mut mask_builder =
+                            datafusion::arrow::array::BooleanBuilder::with_capacity(len);
+                        for i in slice_start..slice_start + len {
+                            let keep = !deleted.contains(encode_rowid(rid_arr.value(i)));
+                            keep_any |= keep;
+                            drop_any |= !keep;
+                            mask_builder.append_value(keep);
+                        }
+                        if !keep_any {
+                            continue;
+                        }
+                        if drop_any {
+                            Some(mask_builder.finish())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if sources.is_empty() {
+                        let live_rows = match &delete_mask {
+                            Some(m) => m.true_count(),
+                            None => len,
+                        };
+                        if live_rows == 0 {
+                            continue;
+                        }
+                        let options = datafusion::arrow::array::RecordBatchOptions::new()
+                            .with_row_count(Some(live_rows));
+                        let batch = RecordBatch::try_new_with_options(
+                            Arc::clone(projected_schema),
+                            vec![],
+                            &options,
+                        )
+                        .map_err(|e| {
+                            RustSqlError::Olap(format!("empty-projection RecordBatch error: {e}"))
+                        })?;
+                        return Ok(Some(batch));
+                    }
+
+                    let mut out_cols: Vec<ArrayRef> = Vec::with_capacity(sources.len());
+                    for (col_idx, src) in sources.iter().enumerate() {
+                        let target_dt = projected_schema.field(col_idx).data_type();
+                        let col = match src {
+                            CachedColSource::Array(arr) => {
+                                let sliced = arr.slice(slice_start, len);
+                                if sliced.data_type() == target_dt {
+                                    sliced
+                                } else {
+                                    datafusion::arrow::compute::cast(&sliced, target_dt).map_err(
+                                        |e| RustSqlError::Olap(format!("column cast error: {e}")),
+                                    )?
+                                }
+                            }
+                            CachedColSource::MissingNull(dt) => new_null_array(dt, len),
+                        };
+                        out_cols.push(col);
+                    }
+
+                    let batch = RecordBatch::try_new(Arc::clone(projected_schema), out_cols)
+                        .map_err(|e| {
+                            RustSqlError::Olap(format!("RecordBatch construction error: {e}"))
+                        })?;
+                    let final_batch = if let Some(mask) = delete_mask {
+                        filter_record_batch(&batch, &mask).map_err(|e| {
+                            RustSqlError::Olap(format!("filter_record_batch error: {e}"))
+                        })?
+                    } else {
+                        batch
+                    };
+                    if final_batch.num_rows() > 0 {
+                        return Ok(Some(final_batch));
                     }
                 }
                 Ok(None)
@@ -948,6 +1463,7 @@ pub struct StreamingSegmentWriter {
     max_rowid: i64,
     col_stats: HashMap<String, ColumnMinMax>,
     skipped_str_cols: std::collections::HashSet<String>,
+    tainted_f64_sum_cols: std::collections::HashSet<String>,
     rowids: RoaringTreemap,
     finished: bool,
 }
@@ -993,6 +1509,7 @@ impl StreamingSegmentWriter {
             max_rowid: i64::MIN,
             col_stats: HashMap::new(),
             skipped_str_cols: std::collections::HashSet::new(),
+            tainted_f64_sum_cols: std::collections::HashSet::new(),
             rowids: RoaringTreemap::new(),
             finished: false,
         })
@@ -1011,7 +1528,12 @@ impl StreamingSegmentWriter {
             return Ok(());
         }
         update_rowid_stats(batch, &mut self.min_rowid, &mut self.max_rowid, &mut self.rowids)?;
-        update_col_stats(batch, &mut self.col_stats, &mut self.skipped_str_cols);
+        update_col_stats(
+            batch,
+            &mut self.col_stats,
+            &mut self.skipped_str_cols,
+            &mut self.tainted_f64_sum_cols,
+        );
 
         let writer = self
             .writer
@@ -1132,45 +1654,73 @@ fn update_col_stats(
     batch: &RecordBatch,
     map: &mut HashMap<String, ColumnMinMax>,
     skipped_str_cols: &mut std::collections::HashSet<String>,
+    tainted_f64_sum_cols: &mut std::collections::HashSet<String>,
 ) {
     let schema = batch.schema();
     for (i, field) in schema.fields().iter().enumerate() {
         if field.name() == ROWID_COL_NAME {
             continue;
         }
+        let col = batch.column(i);
+        let batch_nulls = col.null_count() as u64;
         match field.data_type() {
             DataType::Int64 => {
-                if let Some(arr) = batch.column(i).as_any().downcast_ref::<Int64Array>() {
+                if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
                     let mut mn = None;
                     let mut mx = None;
+                    let mut sum: Option<i128> = None;
+                    let mut sum_overflow = false;
                     for row in 0..arr.len() {
                         if !arr.is_null(row) {
                             let v = arr.value(row);
                             mn = Some(mn.map_or(v, |c: i64| c.min(v)));
                             mx = Some(mx.map_or(v, |c: i64| c.max(v)));
+                            if !sum_overflow {
+                                match sum.unwrap_or(0).checked_add(v as i128) {
+                                    Some(next) => sum = Some(next),
+                                    None => {
+                                        sum = None;
+                                        sum_overflow = true;
+                                    }
+                                }
+                            }
                         }
                     }
-                    if let (Some(bmin), Some(bmax)) = (mn, mx) {
-                        map.entry(field.name().clone())
-                            .and_modify(|e| {
+                    map.entry(field.name().clone())
+                        .and_modify(|e| {
+                            e.null_count = Some(e.null_count.unwrap_or(0).saturating_add(batch_nulls));
+                            if let (Some(bmin), Some(bmax)) = (mn, mx) {
                                 e.min_i64 = Some(e.min_i64.map_or(bmin, |c| c.min(bmin)));
                                 e.max_i64 = Some(e.max_i64.map_or(bmax, |c| c.max(bmax)));
-                            })
-                            .or_insert(ColumnMinMax {
-                                min_i64: Some(bmin),
-                                max_i64: Some(bmax),
-                                min_f64: None,
-                                max_f64: None,
-                                min_str: None,
-                                max_str: None,
-                            });
-                    }
+                            }
+                            if sum_overflow {
+                                e.sum_i64 = None;
+                            } else if let Some(bsum) = sum {
+                                e.sum_i64 = match e.sum_i64 {
+                                    Some(prev) => prev.checked_add(bsum),
+                                    None => Some(bsum),
+                                };
+                            }
+                        })
+                        .or_insert(ColumnMinMax {
+                            min_i64: mn,
+                            max_i64: mx,
+                            min_f64: None,
+                            max_f64: None,
+                            min_str: None,
+                            max_str: None,
+                            null_count: Some(batch_nulls),
+                            sum_i64: if sum_overflow { None } else { sum },
+                            sum_f64: None,
+                        });
                 }
             }
             DataType::Float64 => {
-                if let Some(arr) = batch.column(i).as_any().downcast_ref::<Float64Array>() {
+                if let Some(arr) = col.as_any().downcast_ref::<Float64Array>() {
                     let mut mn = None;
                     let mut mx = None;
+                    let mut sum: Option<f64> = None;
+                    let mut sum_bad = false;
                     for row in 0..arr.len() {
                         if !arr.is_null(row) {
                             let v = arr.value(row);
@@ -1178,30 +1728,78 @@ fn update_col_stats(
                                 mn = Some(mn.map_or(v, |c: f64| c.min(v)));
                                 mx = Some(mx.map_or(v, |c: f64| c.max(v)));
                             }
+                            if v.is_finite() && !sum_bad {
+                                let next = sum.unwrap_or(0.0) + v;
+                                if next.is_finite() {
+                                    sum = Some(next);
+                                } else {
+                                    sum = None;
+                                    sum_bad = true;
+                                }
+                            } else {
+                                sum = None;
+                                sum_bad = true;
+                            }
                         }
                     }
-                    if let (Some(bmin), Some(bmax)) = (mn, mx) {
-                        map.entry(field.name().clone())
-                            .and_modify(|e| {
+                    map.entry(field.name().clone())
+                        .and_modify(|e| {
+                            e.null_count = Some(e.null_count.unwrap_or(0).saturating_add(batch_nulls));
+                            if let (Some(bmin), Some(bmax)) = (mn, mx) {
                                 e.min_f64 = Some(e.min_f64.map_or(bmin, |c| c.min(bmin)));
                                 e.max_f64 = Some(e.max_f64.map_or(bmax, |c| c.max(bmax)));
-                            })
-                            .or_insert(ColumnMinMax {
+                            }
+                            if sum_bad || tainted_f64_sum_cols.contains(field.name()) {
+                                tainted_f64_sum_cols.insert(field.name().clone());
+                                e.sum_f64 = None;
+                            } else if let Some(bsum) = sum {
+                                let next = e.sum_f64.unwrap_or(0.0) + bsum;
+                                if next.is_finite() {
+                                    e.sum_f64 = Some(next);
+                                } else {
+                                    tainted_f64_sum_cols.insert(field.name().clone());
+                                    e.sum_f64 = None;
+                                }
+                            }
+                        })
+                        .or_insert_with(|| {
+                            if sum_bad {
+                                tainted_f64_sum_cols.insert(field.name().clone());
+                            }
+                            ColumnMinMax {
                                 min_i64: None,
                                 max_i64: None,
-                                min_f64: Some(bmin),
-                                max_f64: Some(bmax),
+                                min_f64: mn,
+                                max_f64: mx,
                                 min_str: None,
                                 max_str: None,
-                            });
-                    }
+                                null_count: Some(batch_nulls),
+                                sum_i64: None,
+                                sum_f64: if sum_bad { None } else { sum },
+                            }
+                        });
                 }
             }
             DataType::Utf8 => {
                 if skipped_str_cols.contains(field.name()) {
+                    map.entry(field.name().clone())
+                        .and_modify(|e| {
+                            e.null_count = Some(e.null_count.unwrap_or(0).saturating_add(batch_nulls));
+                        })
+                        .or_insert(ColumnMinMax {
+                            min_i64: None,
+                            max_i64: None,
+                            min_f64: None,
+                            max_f64: None,
+                            min_str: None,
+                            max_str: None,
+                            null_count: Some(batch_nulls),
+                            sum_i64: None,
+                            sum_f64: None,
+                        });
                     continue;
                 }
-                if let Some(arr) = batch.column(i).as_any().downcast_ref::<StringArray>() {
+                if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
                     let mut mn: Option<&str> = None;
                     let mut mx: Option<&str> = None;
                     let mut too_wide = false;
@@ -1218,18 +1816,34 @@ fn update_col_stats(
                     }
                     if too_wide {
                         skipped_str_cols.insert(field.name().clone());
-                        if let Some(e) = map.get_mut(field.name()) {
-                            e.min_str = None;
-                            e.max_str = None;
-                        }
-                    } else if let (Some(bmin), Some(bmax)) = (mn, mx) {
                         map.entry(field.name().clone())
                             .and_modify(|e| {
-                                if e.min_str.as_deref().is_none_or(|c| bmin < c) {
-                                    e.min_str = Some(bmin.to_string());
-                                }
-                                if e.max_str.as_deref().is_none_or(|c| bmax > c) {
-                                    e.max_str = Some(bmax.to_string());
+                                e.min_str = None;
+                                e.max_str = None;
+                                e.null_count = Some(e.null_count.unwrap_or(0).saturating_add(batch_nulls));
+                            })
+                            .or_insert(ColumnMinMax {
+                                min_i64: None,
+                                max_i64: None,
+                                min_f64: None,
+                                max_f64: None,
+                                min_str: None,
+                                max_str: None,
+                                null_count: Some(batch_nulls),
+                                sum_i64: None,
+                                sum_f64: None,
+                            });
+                    } else {
+                        map.entry(field.name().clone())
+                            .and_modify(|e| {
+                                e.null_count = Some(e.null_count.unwrap_or(0).saturating_add(batch_nulls));
+                                if let (Some(bmin), Some(bmax)) = (mn, mx) {
+                                    if e.min_str.as_deref().is_none_or(|c| bmin < c) {
+                                        e.min_str = Some(bmin.to_string());
+                                    }
+                                    if e.max_str.as_deref().is_none_or(|c| bmax > c) {
+                                        e.max_str = Some(bmax.to_string());
+                                    }
                                 }
                             })
                             .or_insert(ColumnMinMax {
@@ -1237,16 +1851,66 @@ fn update_col_stats(
                                 max_i64: None,
                                 min_f64: None,
                                 max_f64: None,
-                                min_str: Some(bmin.to_string()),
-                                max_str: Some(bmax.to_string()),
+                                min_str: mn.map(str::to_string),
+                                max_str: mx.map(str::to_string),
+                                null_count: Some(batch_nulls),
+                                sum_i64: None,
+                                sum_f64: None,
                             });
                     }
                 }
             }
             DataType::Binary => {
-                let _ = batch.column(i).as_any().downcast_ref::<BinaryArray>();
+                let _ = col.as_any().downcast_ref::<BinaryArray>();
+                map.entry(field.name().clone())
+                    .and_modify(|e| {
+                        e.null_count = Some(e.null_count.unwrap_or(0).saturating_add(batch_nulls));
+                    })
+                    .or_insert(ColumnMinMax {
+                        min_i64: None,
+                        max_i64: None,
+                        min_f64: None,
+                        max_f64: None,
+                        min_str: None,
+                        max_str: None,
+                        null_count: Some(batch_nulls),
+                        sum_i64: None,
+                        sum_f64: None,
+                    });
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_eviction_enforces_budget_and_keeps_hot_columns() {
+        // 1 MiB budget; each Int64Array of 60_000 elements is ~480 KiB -> fits 2 columns,
+        // so inserting a 3rd column must evict a cold column while keeping budget bounded.
+        let budget = SegmentCacheBudget::new(1);
+        let cache = SegmentColumnCache::new();
+        let make_arr = |v: i64| -> ArrayRef { Arc::new(Int64Array::from(vec![v; 60_000])) };
+
+        assert!(cache.insert_column("cold_col".to_string(), make_arr(1), &budget));
+        assert!(cache.insert_column("hot_col".to_string(), make_arr(2), &budget));
+        assert!(budget.used_bytes() <= budget.max_bytes());
+
+        // Clear accessed bit on cold_col only, touch hot_col so Clock prefers evicting cold_col.
+        {
+            let cols = cache.cols.read();
+            cols.get("cold_col").unwrap().accessed.store(false, Ordering::Relaxed);
+            cols.get("hot_col").unwrap().touch();
+        }
+
+        assert!(cache.insert_column("new_col".to_string(), make_arr(3), &budget));
+        assert!(budget.used_bytes() <= budget.max_bytes());
+        let cols = cache.cols.read();
+        assert!(cols.get("cold_col").is_none(), "cold column should be evicted first");
+        assert!(cols.get("hot_col").is_some(), "hot column should survive second-chance");
+        assert!(cols.get("new_col").is_some(), "newly inserted column must be cached");
     }
 }
