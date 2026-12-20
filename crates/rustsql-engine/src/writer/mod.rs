@@ -1,3 +1,4 @@
+pub mod bulk_load;
 mod cluster_exec;
 mod exec;
 mod loop_runner;
@@ -32,19 +33,19 @@ pub struct DeterministicSqlItem {
 #[derive(Debug, Clone)]
 pub enum RowChange {
     Insert {
-        table: String,
+        table: Arc<str>,
         rowid: i64,
         values: Vec<SqlValue>,
     },
     Update {
-        table: String,
+        table: Arc<str>,
         old_rowid: i64,
         new_rowid: i64,
         old_values: Option<Vec<SqlValue>>,
         values: Vec<SqlValue>,
     },
     Delete {
-        table: String,
+        table: Arc<str>,
         old_rowid: i64,
         old_values: Option<Vec<SqlValue>>,
     },
@@ -55,7 +56,7 @@ impl RowChange {
         match self {
             Self::Insert { table, .. }
             | Self::Update { table, .. }
-            | Self::Delete { table, .. } => table,
+            | Self::Delete { table, .. } => table.as_ref(),
         }
     }
 }
@@ -67,6 +68,16 @@ pub trait ChangeSink: Send + Sync + 'static {
     fn on_schema_change(&self, conn: &Connection, new_schema_version: i64);
     fn on_optimize_table(&self, conn: &Connection, table: Option<&str>) -> Result<()>;
     fn on_force_rebuild_tables(&self, _conn: &Connection, _tables: Option<&[String]>) {}
+    fn prepare_direct_bulk_load(&self, _table: &str) -> Option<bulk_load::DirectColumnarBulkPlan> {
+        None
+    }
+    fn commit_direct_bulk_load(
+        &self,
+        _output: bulk_load::DirectColumnarBulkOutput,
+        _committed_seq: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 pub struct NoopChangeSink;

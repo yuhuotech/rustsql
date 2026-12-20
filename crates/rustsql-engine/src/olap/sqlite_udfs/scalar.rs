@@ -3,9 +3,11 @@ use super::{
     value_as_f64, value_as_i64, value_as_string, value_is_truthy,
 };
 use datafusion::arrow::array::{
-    Array, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray, StringBuilder,
-    StringViewArray, StringViewBuilder, new_empty_array, new_null_array,
+    Array, BooleanArray, BooleanBufferBuilder, Float64Array, Int64Array, LargeStringArray,
+    StringArray, StringBuilder, StringViewArray, StringViewBuilder, new_empty_array,
+    new_null_array,
 };
+use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result as DfResult, ScalarValue};
 use datafusion::logical_expr::{
@@ -38,6 +40,96 @@ fn scalar_arg_as_i64(arg: &ColumnarValue) -> Option<Option<i64>> {
         },
         ColumnarValue::Array(_) => None,
     }
+}
+
+/// Mask for checking whether all 12 inline bytes of a little-endian Arrow `ByteView`
+/// (`view >> 32`) are pure ASCII (every high bit 0x80 is zero).
+const INLINE_ASCII_MSB_MASK: u128 = 0x8080_8080_8080_8080_8080_8080u128;
+
+/// Precomputed bitmasks retaining the lowest `k` bytes (`0..=12`) of `view >> 32` while zeroing
+/// all trailing padding bytes (required by Arrow `StringViewArray` inline specification).
+const INLINE_LEN_MASKS: [u128; 13] = [
+    0x0000_0000_0000_0000_0000_0000,
+    0x0000_0000_0000_0000_0000_00FF,
+    0x0000_0000_0000_0000_0000_FFFF,
+    0x0000_0000_0000_0000_00FF_FFFF,
+    0x0000_0000_0000_0000_FFFF_FFFF,
+    0x0000_0000_0000_00FF_FFFF_FFFF,
+    0x0000_0000_0000_FFFF_FFFF_FFFF,
+    0x0000_0000_00FF_FFFF_FFFF_FFFF,
+    0x0000_0000_FFFF_FFFF_FFFF_FFFF,
+    0x0000_00FF_FFFF_FFFF_FFFF_FFFF,
+    0x0000_FFFF_FFFF_FFFF_FFFF_FFFF,
+    0x00FF_FFFF_FFFF_FFFF_FFFF_FFFF,
+    0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF,
+];
+
+/// Ultra-fast branchless inline ASCII substring directly on Arrow `StringViewArray` `u128` views.
+/// Returns `Some(StringViewArray)` when every non-null entry in `sa` is inline (`len <= 12`)
+/// and pure ASCII (e.g. ISO dates `'2026-09-15'`), eliminating `StringViewBuilder` completely.
+/// Returns `None` on the first non-inline or non-ASCII entry so the caller falls back cleanly.
+#[cfg(target_endian = "little")]
+fn try_inline_ascii_substr_views(
+    sa: &StringViewArray,
+    start_y: i64,
+    len_z: Option<i64>,
+) -> Option<StringViewArray> {
+    if start_y < 1 {
+        return None;
+    }
+    let start0 = u32::try_from(start_y - 1).ok()?;
+    let max_z: u32 = match len_z {
+        None => 12,
+        Some(z) if (0..=12).contains(&z) => z as u32,
+        Some(_) => return None,
+    };
+    let shift_bits = 32u32.checked_add(start0.checked_mul(8)?)?;
+    if shift_bits >= 128 && start0 < 12 {
+        return None;
+    }
+
+    let views = sa.views();
+    let mut out = Vec::with_capacity(views.len());
+    let nulls = sa.nulls();
+    for (idx, &v) in views.iter().enumerate() {
+        if let Some(nb) = nulls
+            && !nb.is_valid(idx)
+        {
+            out.push(0u128);
+            continue;
+        }
+        let len = v as u32;
+        if len > 12 {
+            return None;
+        }
+        let payload = v >> 32;
+        if (payload & INLINE_ASCII_MSB_MASK) != 0 {
+            return None;
+        }
+        if start0 >= len || max_z == 0 {
+            out.push(0u128);
+        } else {
+            let new_len = (len - start0).min(max_z);
+            let shifted = (payload >> (start0 * 8)) & INLINE_LEN_MASKS[new_len as usize];
+            out.push((new_len as u128) | (shifted << 32));
+        }
+    }
+    // SAFETY: Every non-null entry has `new_len <= 12`, every payload byte is pure ASCII (< 0x80,
+    // thus valid UTF-8), all padding bytes above `4 + new_len` are strictly zeroed by `INLINE_LEN_MASKS`,
+    // and no external data buffers are referenced.
+    let arr = unsafe {
+        StringViewArray::new_unchecked(ScalarBuffer::from(out), vec![].into(), nulls.cloned())
+    };
+    Some(arr)
+}
+
+#[cfg(not(target_endian = "little"))]
+fn try_inline_ascii_substr_views(
+    _sa: &StringViewArray,
+    _start_y: i64,
+    _len_z: Option<i64>,
+) -> Option<StringViewArray> {
+    None
 }
 
 /// Zero-allocation SQLite-exact substring slice (`SUBSTR(X, Y [, Z])`).
@@ -484,6 +576,10 @@ impl ScalarUDFImpl for SqliteSubstrUdf {
 
                 if let ColumnarValue::Array(src_arr) = &args.args[0] {
                     if let Some(sa) = src_arr.as_any().downcast_ref::<StringViewArray>() {
+                        if let Some(fast) = try_inline_ascii_substr_views(sa, start_y, const_len_opt)
+                        {
+                            return Ok(ColumnarValue::Array(Arc::new(fast)));
+                        }
                         let mut b = StringViewBuilder::with_capacity(n);
                         for opt_s in sa.iter() {
                             match opt_s {
@@ -833,6 +929,12 @@ impl ScalarUDFImpl for MysqlLeftRightUdf {
                 return Ok(ColumnarValue::Array(new_null_array(&DataType::Utf8View, n)));
             };
             if let Some(sa) = src_arr.as_any().downcast_ref::<StringViewArray>() {
+                if self.is_left
+                    && (0..=12).contains(&cnt)
+                    && let Some(fast) = try_inline_ascii_substr_views(sa, 1, Some(cnt))
+                {
+                    return Ok(ColumnarValue::Array(Arc::new(fast)));
+                }
                 let mut b = StringViewBuilder::with_capacity(n);
                 for opt_s in sa.iter() {
                     match opt_s {
@@ -1133,6 +1235,9 @@ struct LikeSegment {
     /// Anchor byte from the first literal token when `tokens[0]` is `LikeToken::Literal`,
     /// enabling SIMD `memchr`/`memchr2` pre-filtering before full segment verification.
     first_anchor: Option<(u8, u8)>,
+    /// Optional second byte of `tokens[0]` for 1-instruction pre-rejection of false hits
+    /// (e.g. skipping `'p'` in `"camp_"` or `"app"` before entering full token verification).
+    second_anchor: Option<(u8, u8)>,
 }
 
 impl LikeSegment {
@@ -1161,16 +1266,24 @@ impl LikeSegment {
             tokens.push(LikeToken::Literal(lit_buf));
         }
 
-        let first_anchor = match tokens.first() {
+        let (first_anchor, second_anchor) = match tokens.first() {
             Some(LikeToken::Literal(v)) if !v.is_empty() => {
                 let b0 = v[0];
-                if b0.is_ascii_alphabetic() {
-                    Some((b0.to_ascii_lowercase(), b0.to_ascii_uppercase()))
+                let a0 = if b0.is_ascii_alphabetic() {
+                    (b0.to_ascii_lowercase(), b0.to_ascii_uppercase())
                 } else {
-                    Some((b0, b0))
-                }
+                    (b0, b0)
+                };
+                let a1 = v.get(1).map(|&b1| {
+                    if b1.is_ascii_alphabetic() {
+                        (b1.to_ascii_lowercase(), b1.to_ascii_uppercase())
+                    } else {
+                        (b1, b1)
+                    }
+                });
+                (Some(a0), a1)
             }
-            _ => None,
+            _ => (None, None),
         };
 
         Self {
@@ -1178,6 +1291,7 @@ impl LikeSegment {
             min_bytes,
             char_count,
             first_anchor,
+            second_anchor,
         }
     }
 
@@ -1228,6 +1342,13 @@ impl LikeSegment {
                     memchr::memchr2(b_lo, b_hi, search)?
                 };
                 let cand = cur + rel;
+                if let Some((s_lo, s_hi)) = self.second_anchor {
+                    let b1 = bytes[cand + 1];
+                    if b1 != s_lo && b1 != s_hi {
+                        cur = cand + 1;
+                        continue;
+                    }
+                }
                 if let Some(end) = self.match_at(bytes, cand) {
                     return Some(end);
                 }
@@ -1447,11 +1568,31 @@ impl ScalarUDFImpl for SqliteLikeAsciiUdf {
                 let compiled = CompiledAsciiLike::compile(pat);
                 if let ColumnarValue::Array(hay_arr) = &args.args[0] {
                     if let Some(sa) = hay_arr.as_any().downcast_ref::<StringViewArray>() {
+                        if sa.null_count() == 0 {
+                            let mut bb = BooleanBufferBuilder::new(n);
+                            for i in 0..n {
+                                bb.append(compiled.is_match(sa.value(i)));
+                            }
+                            return Ok(ColumnarValue::Array(Arc::new(BooleanArray::new(
+                                bb.finish(),
+                                None,
+                            ))));
+                        }
                         let out: BooleanArray =
                             sa.iter().map(|opt| opt.map(|s| compiled.is_match(s))).collect();
                         return Ok(ColumnarValue::Array(Arc::new(out)));
                     }
                     if let Some(sa) = hay_arr.as_any().downcast_ref::<StringArray>() {
+                        if sa.null_count() == 0 {
+                            let mut bb = BooleanBufferBuilder::new(n);
+                            for i in 0..n {
+                                bb.append(compiled.is_match(sa.value(i)));
+                            }
+                            return Ok(ColumnarValue::Array(Arc::new(BooleanArray::new(
+                                bb.finish(),
+                                None,
+                            ))));
+                        }
                         let out: BooleanArray =
                             sa.iter().map(|opt| opt.map(|s| compiled.is_match(s))).collect();
                         return Ok(ColumnarValue::Array(Arc::new(out)));
@@ -1534,5 +1675,51 @@ mod like_tests {
         assert!(!CompiledAsciiLike::compile("%_").is_match(""));
         assert!(!CompiledAsciiLike::compile("Ä").is_match("ä"));
         assert!(CompiledAsciiLike::compile("ä").is_match("ä"));
+    }
+
+    #[test]
+    fn inline_ascii_substr_views_validates_arrow_spec_and_fallbacks() {
+        use super::try_inline_ascii_substr_views;
+        use datafusion::arrow::array::{Array, StringViewArray};
+
+        let input = StringViewArray::from(vec![
+            Some("2026-09-15"),
+            None,
+            Some("2025-12-01"),
+            Some("abc"),
+            Some(""),
+        ]);
+
+        // SUBSTR(s, 1, 7) -> inline fast path
+        let ym = try_inline_ascii_substr_views(&input, 1, Some(7)).expect("inline fast path");
+        ym.to_data().validate_full().unwrap();
+        assert_eq!(ym.value(0), "2026-09");
+        assert!(ym.is_null(1));
+        assert_eq!(ym.value(2), "2025-12");
+        assert_eq!(ym.value(3), "abc");
+        assert_eq!(ym.value(4), "");
+
+        // SUBSTR(s, 6, 2) -> middle slice
+        let mm = try_inline_ascii_substr_views(&input, 6, Some(2)).expect("mid inline fast path");
+        mm.to_data().validate_full().unwrap();
+        assert_eq!(mm.value(0), "09");
+        assert!(mm.is_null(1));
+        assert_eq!(mm.value(2), "12");
+        assert_eq!(mm.value(3), "");
+
+        // Out-of-bounds start and zero length
+        let oob = try_inline_ascii_substr_views(&input, 20, Some(5)).expect("oob inline fast path");
+        oob.to_data().validate_full().unwrap();
+        assert_eq!(oob.value(0), "");
+        let zero = try_inline_ascii_substr_views(&input, 1, Some(0)).expect("zero len fast path");
+        zero.to_data().validate_full().unwrap();
+        assert_eq!(zero.value(0), "");
+
+        // Non-inline (> 12 bytes) and non-ASCII inputs must return None so caller falls back cleanly
+        let long_in = StringViewArray::from(vec![Some("short"), Some("this_string_is_longer_than_12")]);
+        assert!(try_inline_ascii_substr_views(&long_in, 1, Some(5)).is_none());
+
+        let utf8_in = StringViewArray::from(vec![Some("2026-09"), Some("你好世界")]);
+        assert!(try_inline_ascii_substr_views(&utf8_in, 1, Some(2)).is_none());
     }
 }

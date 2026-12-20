@@ -595,6 +595,15 @@ pub(super) fn check_sql_permission(user: &UserConfig, sql: &str) -> Result<()> {
             }
             Ok(())
         }
+        SqlAccess::AdminBulkLoad => {
+            if !user.role.is_admin() {
+                return Err(RustSqlError::Permission(format!(
+                    "user '{}' requires admin privilege for server-side COPY FROM / LOAD DATA INFILE",
+                    user.username
+                )));
+            }
+            Ok(())
+        }
         SqlAccess::Forbidden(reason) => Err(RustSqlError::Permission(reason)),
     }
 }

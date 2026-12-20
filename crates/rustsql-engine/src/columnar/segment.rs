@@ -1,14 +1,17 @@
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
-    new_null_array,
+    StringViewBuilder, new_null_array,
 };
 use datafusion::arrow::compute::{concat, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::arrow::arrow_reader::{
-    ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+    ArrowReaderOptions, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, RowSelection,
+    RowSelector,
 };
 use datafusion::parquet::basic::{Compression, ZstdLevel};
+use datafusion::parquet::file::metadata::PageIndexPolicy;
+use datafusion::parquet::file::page_index::column_index::ColumnIndexMetaData;
 use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parking_lot::{Mutex, RwLock};
 use roaring::RoaringTreemap;
@@ -41,6 +44,27 @@ pub fn encode_rowid(id: i64) -> u64 {
     (id as u64) ^ (1u64 << 63)
 }
 
+/// Conservative single-column bound used for Parquet Page Index (8,192-row page) skipping
+/// during cold streaming scans. Any page with missing/incompatible statistics is always kept.
+#[derive(Debug, Clone)]
+pub enum PageFilterBound {
+    Int64 {
+        col_lower: String,
+        min_inc: Option<i64>,
+        max_inc: Option<i64>,
+    },
+    Float64 {
+        col_lower: String,
+        min_inc: Option<f64>,
+        max_inc: Option<f64>,
+    },
+    Utf8 {
+        col_lower: String,
+        min_inc: Option<String>,
+        max_inc: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnMinMax {
     pub min_i64: Option<i64>,
@@ -67,6 +91,10 @@ pub struct SegmentManifestEntry {
     pub min_rowid: i64,
     pub max_rowid: i64,
     pub col_stats: HashMap<String, ColumnMinMax>,
+    /// Physical `ASC NULLS FIRST` sort-key columns when written by `ExternalBatchSorter`.
+    /// Empty for unsorted delta flushes so `output_ordering` is only advertised when provably valid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorted_by_key: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -663,6 +691,23 @@ impl SegmentEntry {
         max_batch_rows: usize,
         row_range: Option<(usize, usize)>,
     ) -> Result<ProjectedSegmentIter> {
+        self.open_projected_iter_range_with_page_filters(
+            target_user_schema,
+            projection,
+            max_batch_rows,
+            row_range,
+            &[],
+        )
+    }
+
+    pub fn open_projected_iter_range_with_page_filters(
+        &self,
+        target_user_schema: SchemaRef,
+        projection: Vec<usize>,
+        max_batch_rows: usize,
+        row_range: Option<(usize, usize)>,
+        page_filters: &[PageFilterBound],
+    ) -> Result<ProjectedSegmentIter> {
         if let Some(res) = self.try_open_cached_iter_range(
             &target_user_schema,
             &projection,
@@ -843,10 +888,7 @@ impl SegmentEntry {
                     parquet_schema,
                     file_indices,
                 );
-                let read_rows = adaptive_batch_rows(file_len, self.meta.row_count, chunk_rows);
-                // Clone file handle first so if a column exceeds MAX_CACHED_COLUMN_BYTES we can
-                // fall back cleanly to O(1) streaming without re-opening the path.
-                let fallback_file = File::open(&self.path).ok();
+                let read_rows = adaptive_batch_rows(file_len, self.meta.row_count, 65_536);
                 if let Ok(reader) = builder
                     .with_projection(mask)
                     .with_batch_size(read_rows)
@@ -878,7 +920,7 @@ impl SegmentEntry {
                     if let Some(bad_key) = oversized_col {
                         self.col_cache.rejected.write().insert(bad_key);
                         drop(col_chunks);
-                        if let Some(f) = fallback_file {
+                        if let Ok(f) = File::open(&self.path) {
                             return open_parquet_stream_iter(
                                 f,
                                 file_len,
@@ -888,6 +930,7 @@ impl SegmentEntry {
                                 Arc::clone(&self.deleted),
                                 chunk_rows,
                                 row_range,
+                                page_filters,
                             );
                         }
                     } else {
@@ -897,7 +940,29 @@ impl SegmentEntry {
                             if chunks.is_empty() {
                                 continue;
                             }
-                            let mut combined: ArrayRef = if chunks.len() == 1 {
+                            let want_utf8_view = key != ROWID_COL_NAME
+                                && *chunks[0].data_type() == DataType::Utf8
+                                && target_user_schema.fields().iter().any(|f| {
+                                    f.name().eq_ignore_ascii_case(&key)
+                                        && *f.data_type() == DataType::Utf8View
+                                });
+                            // Direct single-pass Utf8 chunks -> StringViewArray conversion avoids
+                            // intermediate StringArray `concat` + second `cast` allocation/copy.
+                            let combined: ArrayRef = if want_utf8_view {
+                                let total_rows: usize = chunks.iter().map(|c| c.len()).sum();
+                                let mut svb = StringViewBuilder::with_capacity(total_rows);
+                                for chunk in &chunks {
+                                    if let Some(sa) = chunk.as_any().downcast_ref::<StringArray>() {
+                                        for opt_s in sa.iter() {
+                                            match opt_s {
+                                                Some(s) => svb.append_value(s),
+                                                None => svb.append_null(),
+                                            }
+                                        }
+                                    }
+                                }
+                                Arc::new(svb.finish())
+                            } else if chunks.len() == 1 {
                                 chunks.pop().unwrap()
                             } else {
                                 let refs: Vec<&dyn Array> =
@@ -906,23 +971,6 @@ impl SegmentEntry {
                                     RustSqlError::Olap(format!("arrow concat column error: {e}"))
                                 })?
                             };
-                            // Convert cached TEXT columns once to `Utf8View` when target OLAP
-                            // schema uses `Utf8View` so subsequent queries pay zero cast cost
-                            // and <= 12-byte strings stay inline without pointer chasing.
-                            if key != ROWID_COL_NAME
-                                && *combined.data_type() == DataType::Utf8
-                                && target_user_schema
-                                    .fields()
-                                    .iter()
-                                    .any(|f| {
-                                        f.name().eq_ignore_ascii_case(&key)
-                                            && *f.data_type() == DataType::Utf8View
-                                    })
-                                && let Ok(view_arr) =
-                                    datafusion::arrow::compute::cast(&combined, &DataType::Utf8View)
-                            {
-                                combined = view_arr;
-                            }
                             let _ = self.col_cache.insert_column(
                                 key.clone(),
                                 Arc::clone(&combined),
@@ -958,6 +1006,7 @@ impl SegmentEntry {
             Arc::clone(&self.deleted),
             chunk_rows,
             row_range,
+            page_filters,
         )
     }
 
@@ -1087,9 +1136,16 @@ fn open_parquet_stream_iter(
     deleted: Arc<RoaringTreemap>,
     chunk_rows: usize,
     row_range: Option<(usize, usize)>,
+    page_filters: &[PageFilterBound],
 ) -> Result<ProjectedSegmentIter> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|e| RustSqlError::Olap(format!("parquet open error: {e}")))?;
+    let use_page_index = !page_filters.is_empty() && row_range.is_none();
+    let builder = if use_page_index {
+        let opts = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+        ParquetRecordBatchReaderBuilder::try_new_with_options(file, opts)
+    } else {
+        ParquetRecordBatchReaderBuilder::try_new(file)
+    }
+    .map_err(|e| RustSqlError::Olap(format!("parquet open error: {e}")))?;
     let file_schema = builder.schema().clone();
     let parquet_schema = builder.parquet_schema();
     let has_deletes = !deleted.is_empty();
@@ -1144,12 +1200,25 @@ fn open_parquet_stream_iter(
         });
     }
 
+    let page_selection = if use_page_index {
+        build_page_index_row_selection(builder.metadata(), &file_schema, page_filters)
+    } else {
+        None
+    };
+    if let Some(ref sel) = page_selection
+        && sel.row_count() == 0
+    {
+        return Ok(ProjectedSegmentIter::empty());
+    }
+
     let mask =
         datafusion::parquet::arrow::ProjectionMask::roots(parquet_schema, needed_file_indices);
     let read_rows = adaptive_batch_rows(file_len, row_count, chunk_rows);
-    let reader = builder
-        .with_projection(mask)
-        .with_batch_size(read_rows)
+    let mut b = builder.with_projection(mask).with_batch_size(read_rows);
+    if let Some(sel) = page_selection {
+        b = b.with_row_selection(sel);
+    }
+    let reader = b
         .build()
         .map_err(|e| RustSqlError::Olap(format!("parquet projected reader error: {e}")))?;
 
@@ -1163,6 +1232,157 @@ fn open_parquet_stream_iter(
             row_range,
         },
     })
+}
+
+/// Build a conservative `RowSelection` from Parquet `ColumnIndex` + `OffsetIndex` so cold
+/// streaming reads skip 8,192-row pages provably disjoint from pushed-down range predicates.
+fn build_page_index_row_selection(
+    meta: &datafusion::parquet::file::metadata::ParquetMetaData,
+    file_schema: &Schema,
+    page_filters: &[PageFilterBound],
+) -> Option<RowSelection> {
+    meta.page_index()?;
+
+    let mut combined: Option<RowSelection> = None;
+    let mut any_pruned = false;
+
+    for bound in page_filters {
+        let col_name = match bound {
+            PageFilterBound::Int64 { col_lower, .. }
+            | PageFilterBound::Float64 { col_lower, .. }
+            | PageFilterBound::Utf8 { col_lower, .. } => col_lower.as_str(),
+        };
+        let Some(col_idx) = find_col_index_ci(file_schema, col_name) else {
+            continue;
+        };
+
+        let mut selectors: Vec<RowSelector> = Vec::new();
+        let mut bound_pruned = false;
+        let mut valid = true;
+
+        for rg_idx in 0..meta.num_row_groups() {
+            let rg_rows = meta.row_group(rg_idx).num_rows() as usize;
+            let rg_pi = meta.page_index_for_row_group(rg_idx);
+            let Some(c_idx) = rg_pi.column_index(col_idx) else {
+                selectors.push(RowSelector::select(rg_rows));
+                continue;
+            };
+            let Some(o_idx) = rg_pi.offset_index(col_idx) else {
+                selectors.push(RowSelector::select(rg_rows));
+                continue;
+            };
+            let pages = o_idx.page_locations();
+            if pages.is_empty() {
+                selectors.push(RowSelector::select(rg_rows));
+                continue;
+            }
+            for p_idx in 0..pages.len() {
+                let first_row = pages[p_idx].first_row_index as usize;
+                let next_row = if p_idx + 1 < pages.len() {
+                    pages[p_idx + 1].first_row_index as usize
+                } else {
+                    rg_rows
+                };
+                if next_row < first_row || next_row > rg_rows {
+                    valid = false;
+                    break;
+                }
+                let page_rows = next_row - first_row;
+                if page_rows == 0 {
+                    continue;
+                }
+                let keep = page_might_match_bound(c_idx, p_idx, bound);
+                if keep {
+                    selectors.push(RowSelector::select(page_rows));
+                } else {
+                    selectors.push(RowSelector::skip(page_rows));
+                    bound_pruned = true;
+                }
+            }
+            if !valid {
+                break;
+            }
+        }
+
+        if valid && bound_pruned {
+            any_pruned = true;
+            let sel = RowSelection::from(selectors);
+            combined = Some(match combined {
+                None => sel,
+                Some(prev) => prev.intersection(&sel),
+            });
+        }
+    }
+
+    if any_pruned { combined } else { None }
+}
+
+fn page_might_match_bound(
+    c_idx: &ColumnIndexMetaData,
+    p_idx: usize,
+    bound: &PageFilterBound,
+) -> bool {
+    // Null-only pages cannot satisfy any non-NULL comparison predicate (`>=`, `<=`, `=`).
+    if c_idx.is_null_page(p_idx) {
+        return false;
+    }
+    match (c_idx, bound) {
+        (
+            ColumnIndexMetaData::INT64(idx),
+            PageFilterBound::Int64 {
+                min_inc, max_inc, ..
+            },
+        ) => {
+            if let (Some(&lo), Some(&mx)) = (min_inc.as_ref(), idx.max_value(p_idx))
+                && mx < lo
+            {
+                return false;
+            }
+            if let (Some(&hi), Some(&mn)) = (max_inc.as_ref(), idx.min_value(p_idx))
+                && mn > hi
+            {
+                return false;
+            }
+            true
+        }
+        (
+            ColumnIndexMetaData::DOUBLE(idx),
+            PageFilterBound::Float64 {
+                min_inc, max_inc, ..
+            },
+        ) => {
+            if let (Some(&lo), Some(&mx)) = (min_inc.as_ref(), idx.max_value(p_idx))
+                && mx < lo
+            {
+                return false;
+            }
+            if let (Some(&hi), Some(&mn)) = (max_inc.as_ref(), idx.min_value(p_idx))
+                && mn > hi
+            {
+                return false;
+            }
+            true
+        }
+        (
+            ColumnIndexMetaData::BYTE_ARRAY(idx),
+            PageFilterBound::Utf8 {
+                min_inc, max_inc, ..
+            },
+        ) => {
+            if let (Some(lo), Some(mx)) = (min_inc.as_deref(), idx.max_value(p_idx))
+                && mx < lo.as_bytes()
+            {
+                return false;
+            }
+            if let (Some(hi), Some(mn)) = (max_inc.as_deref(), idx.min_value(p_idx))
+                && mn > hi.as_bytes()
+            {
+                return false;
+            }
+            true
+        }
+        _ => true,
+    }
 }
 
 fn build_cached_cols_iter(
@@ -1615,6 +1835,7 @@ pub struct StreamingSegmentWriter {
     skipped_str_cols: std::collections::HashSet<String>,
     tainted_f64_sum_cols: std::collections::HashSet<String>,
     rowids: RoaringTreemap,
+    sorted_by_key: Vec<String>,
     finished: bool,
 }
 
@@ -1664,8 +1885,13 @@ impl StreamingSegmentWriter {
             skipped_str_cols: std::collections::HashSet::new(),
             tainted_f64_sum_cols: std::collections::HashSet::new(),
             rowids: RoaringTreemap::new(),
+            sorted_by_key: Vec::new(),
             finished: false,
         })
+    }
+
+    pub fn set_sorted_by_key(&mut self, key: Vec<String>) {
+        self.sorted_by_key = key;
     }
 
     pub fn row_count(&self) -> u64 {
@@ -1736,6 +1962,7 @@ impl StreamingSegmentWriter {
             min_rowid,
             max_rowid,
             col_stats: std::mem::take(&mut self.col_stats),
+            sorted_by_key: std::mem::take(&mut self.sorted_by_key),
         };
         let path = std::mem::take(&mut self.final_path);
         let rowids = std::mem::take(&mut self.rowids);

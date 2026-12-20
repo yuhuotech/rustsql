@@ -1,22 +1,29 @@
 use crate::columnar::segment::{
-    ColumnMinMax, DEFAULT_STREAM_BATCH_ROWS, ProjectedSegmentIter, SegmentEntry,
+    ColumnMinMax, DEFAULT_STREAM_BATCH_ROWS, PageFilterBound, ProjectedSegmentIter, SegmentEntry,
     align_and_filter_batch,
 };
 use crate::columnar::table::{DeltaEntry, TableSnapshot};
 use async_trait::async_trait;
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{BooleanArray, RecordBatch};
+use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{ColumnStatistics, DataFusionError, Result as DfResult, ScalarValue, Statistics};
 use datafusion::datasource::TableType;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{
-    Between, BinaryExpr, Expr, Like, Operator, TableProviderFilterPushDown, expr::InList,
+    Between, BinaryExpr, ColumnarValue, Expr, Like, Operator, TableProviderFilterPushDown,
+    expr::InList,
 };
+use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -173,6 +180,11 @@ impl TableProvider for RustSqlTableProvider {
             (n_parts, p_segs, p_deltas)
         };
 
+        let page_filters = Arc::new(extract_page_filter_bounds(filters));
+
+        // Intentionally do NOT advertise `output_ordering` on multi-partition scans: DataFusion
+        // converts parallel partial/final HashAggregate into a single-threaded SortPreservingMerge
+        // + OrderedGroupBy when input ordering matches GROUP BY keys (causing 5x slowdown on Q3).
         let props = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&projected_schema)),
             Partitioning::UnknownPartitioning(num_partitions),
@@ -199,6 +211,8 @@ impl TableProvider for RustSqlTableProvider {
             part_segments,
             part_deltas,
             limit: effective_limit,
+            page_filters,
+            dynamic_filters: Arc::new(Vec::new()),
             scan_permits: Arc::clone(&self.scan_permits),
             properties: props,
             overall_stats,
@@ -213,7 +227,7 @@ struct SegmentSlice {
     range: Option<(usize, usize)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RustSqlColumnarExec {
     table_name: String,
     target_schema: SchemaRef,
@@ -222,6 +236,8 @@ struct RustSqlColumnarExec {
     part_segments: Vec<Vec<SegmentSlice>>,
     part_deltas: Vec<Vec<Arc<DeltaEntry>>>,
     limit: Option<usize>,
+    page_filters: Arc<Vec<PageFilterBound>>,
+    dynamic_filters: Arc<Vec<Arc<dyn PhysicalExpr>>>,
     scan_permits: Arc<tokio::sync::Semaphore>,
     properties: Arc<PlanProperties>,
     overall_stats: Arc<Statistics>,
@@ -296,6 +312,44 @@ impl ExecutionPlan for RustSqlColumnarExec {
         }
     }
 
+    fn handle_child_pushdown_result(
+        &self,
+        phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> DfResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        let count = child_pushdown_result.parent_filters.len();
+        if phase == FilterPushdownPhase::Post && count > 0 {
+            // Capture ONLY true runtime `DynamicFilterPhysicalExpr` predicates (e.g. Top-K
+            // threshold from SortExec or build-side Join bounds) as early batch pruning hints.
+            // Static `FilterExec` predicates are deliberately skipped so they are never evaluated
+            // twice (once here and once in the parent `FilterExec`).
+            let mut next_filters = (*self.dynamic_filters).clone();
+            let mut added = false;
+            for pf in child_pushdown_result.parent_filters {
+                if expr_contains_dynamic_filter(&pf.filter) {
+                    next_filters.push(pf.filter);
+                    added = true;
+                }
+            }
+            if added {
+                let mut updated = self.clone();
+                updated.dynamic_filters = Arc::new(next_filters);
+                return Ok(
+                    FilterPushdownPropagation::with_parent_pushdown_result(vec![
+                        PushedDown::No;
+                        count
+                    ])
+                    .with_updated_node(Arc::new(updated)),
+                );
+            }
+        }
+        Ok(FilterPushdownPropagation::with_parent_pushdown_result(vec![
+            PushedDown::No;
+            count
+        ]))
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -319,6 +373,8 @@ impl ExecutionPlan for RustSqlColumnarExec {
             projection: self.projection.clone(),
             limit: self.limit,
             produced: 0,
+            page_filters: Arc::clone(&self.page_filters),
+            dynamic_filters: Arc::clone(&self.dynamic_filters),
             scan_permits: Arc::clone(&self.scan_permits),
         };
         let projected_schema = Arc::clone(&self.projected_schema);
@@ -382,10 +438,45 @@ struct PartitionScanState {
     projection: Vec<usize>,
     limit: Option<usize>,
     produced: usize,
+    page_filters: Arc<Vec<PageFilterBound>>,
+    dynamic_filters: Arc<Vec<Arc<dyn PhysicalExpr>>>,
     scan_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl PartitionScanState {
+    /// Apply any Post-phase dynamic runtime filters (Top-K / Join bounds) to prune non-matching
+    /// rows before sending batches upstream. Conservative: any evaluation mismatch leaves rows intact.
+    fn apply_dynamic_filters(&self, mut batch: RecordBatch) -> Option<RecordBatch> {
+        if self.dynamic_filters.is_empty() || batch.num_rows() == 0 {
+            return Some(batch);
+        }
+        for pred in self.dynamic_filters.iter() {
+            match pred.evaluate(&batch) {
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))) => {}
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(false))))
+                | Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None))) => return None,
+                Ok(ColumnarValue::Array(arr)) => {
+                    if let Some(bool_arr) = arr.as_any().downcast_ref::<BooleanArray>() {
+                        let tc = bool_arr.true_count();
+                        if tc == 0 {
+                            return None;
+                        }
+                        if tc < batch.num_rows()
+                            && let Ok(filtered) = filter_record_batch(&batch, bool_arr)
+                        {
+                            batch = filtered;
+                            if batch.num_rows() == 0 {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(batch)
+    }
+
     /// Attempt to produce the next batch synchronously without any blocking disk I/O.
     fn try_pull_next_batch_inline(&mut self) -> InlinePull {
         loop {
@@ -401,7 +492,12 @@ impl PartitionScanState {
                     return InlinePull::NeedsBlocking;
                 }
                 match iter.next_batch() {
-                    Ok(Some(batch)) => return InlinePull::Ready(Ok(Some(self.apply_limit(batch)))),
+                    Ok(Some(batch)) => {
+                        let Some(batch) = self.apply_dynamic_filters(batch) else {
+                            continue;
+                        };
+                        return InlinePull::Ready(Ok(Some(self.apply_limit(batch))));
+                    }
                     Ok(None) => {
                         self.active_iter = None;
                         continue;
@@ -447,6 +543,9 @@ impl PartitionScanState {
                         if batch.num_rows() == 0 {
                             continue;
                         }
+                        let Some(batch) = self.apply_dynamic_filters(batch) else {
+                            continue;
+                        };
                         return InlinePull::Ready(Ok(Some(self.apply_limit(batch))));
                     }
                     Err(e) => {
@@ -470,7 +569,12 @@ impl PartitionScanState {
 
             if let Some(iter) = self.active_iter.as_mut() {
                 match iter.next_batch() {
-                    Ok(Some(batch)) => return Ok(Some(self.apply_limit(batch))),
+                    Ok(Some(batch)) => {
+                        let Some(batch) = self.apply_dynamic_filters(batch) else {
+                            continue;
+                        };
+                        return Ok(Some(self.apply_limit(batch)));
+                    }
                     Ok(None) => {
                         self.active_iter = None;
                     }
@@ -484,11 +588,12 @@ impl PartitionScanState {
             if let Some(slice) = self.segs.pop_front() {
                 let iter = slice
                     .seg
-                    .open_projected_iter_range(
+                    .open_projected_iter_range_with_page_filters(
                         Arc::clone(&self.target_schema),
                         self.projection.clone(),
                         DEFAULT_STREAM_BATCH_ROWS,
                         slice.range,
+                        &self.page_filters,
                     )
                     .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                 self.active_iter = Some(iter);
@@ -506,6 +611,9 @@ impl PartitionScanState {
                 if batch.num_rows() == 0 {
                     continue;
                 }
+                let Some(batch) = self.apply_dynamic_filters(batch) else {
+                    continue;
+                };
                 return Ok(Some(self.apply_limit(batch)));
             }
 
@@ -1032,4 +1140,130 @@ fn scalar_as_f64(lit: &ScalarValue) -> Option<f64> {
         ScalarValue::Int32(v) => v.map(|x| x as f64),
         _ => None,
     }
+}
+
+/// Extract conservative single-column inclusive bounds from pushed-down filters for Parquet
+/// Page Index (8,192-row page) skipping on cold streaming scans.
+fn extract_page_filter_bounds(filters: &[Expr]) -> Vec<PageFilterBound> {
+    let mut out = Vec::new();
+    for f in filters {
+        collect_page_bounds_expr(f, &mut out);
+    }
+    out
+}
+
+fn collect_page_bounds_expr(expr: &Expr, out: &mut Vec<PageFilterBound>) {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::And,
+            right,
+        }) => {
+            collect_page_bounds_expr(left, out);
+            collect_page_bounds_expr(right, out);
+        }
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            if let (Expr::Column(col), Expr::Literal(lit, _)) = (left.as_ref(), right.as_ref()) {
+                push_cmp_page_bound(col.name(), *op, lit, out);
+            } else if let (Expr::Literal(lit, _), Expr::Column(col)) =
+                (left.as_ref(), right.as_ref())
+            {
+                let flipped = match op {
+                    Operator::Gt => Operator::Lt,
+                    Operator::GtEq => Operator::LtEq,
+                    Operator::Lt => Operator::Gt,
+                    Operator::LtEq => Operator::GtEq,
+                    other => *other,
+                };
+                push_cmp_page_bound(col.name(), flipped, lit, out);
+            }
+        }
+        Expr::Between(Between {
+            expr: inner,
+            negated: false,
+            low,
+            high,
+        }) => {
+            if let Expr::Column(col) = inner.as_ref() {
+                if let Expr::Literal(lit, _) = low.as_ref() {
+                    push_cmp_page_bound(col.name(), Operator::GtEq, lit, out);
+                }
+                if let Expr::Literal(lit, _) = high.as_ref() {
+                    push_cmp_page_bound(col.name(), Operator::LtEq, lit, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_cmp_page_bound(
+    col_name: &str,
+    op: Operator,
+    lit: &ScalarValue,
+    out: &mut Vec<PageFilterBound>,
+) {
+    let col_lower = col_name.to_ascii_lowercase();
+    if let Some(v) = scalar_as_i64(lit) {
+        let (min_inc, max_inc) = match op {
+            Operator::Eq => (Some(v), Some(v)),
+            Operator::GtEq => (Some(v), None),
+            Operator::Gt => (v.checked_add(1), None),
+            Operator::LtEq => (None, Some(v)),
+            Operator::Lt => (None, v.checked_sub(1)),
+            _ => return,
+        };
+        if min_inc.is_some() || max_inc.is_some() {
+            out.push(PageFilterBound::Int64 {
+                col_lower,
+                min_inc,
+                max_inc,
+            });
+        }
+        return;
+    }
+    if let Some(v) = scalar_as_f64(lit) {
+        if !v.is_finite() {
+            return;
+        }
+        let (min_inc, max_inc) = match op {
+            Operator::Eq => (Some(v), Some(v)),
+            Operator::GtEq | Operator::Gt => (Some(v), None),
+            Operator::LtEq | Operator::Lt => (None, Some(v)),
+            _ => return,
+        };
+        out.push(PageFilterBound::Float64 {
+            col_lower,
+            min_inc,
+            max_inc,
+        });
+        return;
+    }
+    if let Some(s) = scalar_as_str(lit) {
+        let (min_inc, max_inc) = match op {
+            Operator::Eq => (Some(s.to_string()), Some(s.to_string())),
+            Operator::GtEq | Operator::Gt => (Some(s.to_string()), None),
+            Operator::LtEq | Operator::Lt => (None, Some(s.to_string())),
+            _ => return,
+        };
+        out.push(PageFilterBound::Utf8 {
+            col_lower,
+            min_inc,
+            max_inc,
+        });
+    }
+}
+
+/// Returns `true` when `expr` or any descendant is a DataFusion `DynamicFilterPhysicalExpr`.
+fn expr_contains_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    let mut found = false;
+    let _ = expr.apply(|node| {
+        if node.downcast_ref::<DynamicFilterPhysicalExpr>().is_some() {
+            found = true;
+            Ok(TreeNodeRecursion::Stop)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    });
+    found
 }

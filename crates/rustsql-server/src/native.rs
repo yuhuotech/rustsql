@@ -654,6 +654,16 @@ impl NativeSession {
                     return send_error(stream, &err, self.allow_zstd).await;
                 }
             }
+            SqlAccess::AdminBulkLoad => {
+                if !self.user.role.is_admin() {
+                    let err = RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for server-side COPY FROM / LOAD DATA INFILE",
+                        self.user.username
+                    ));
+                    self.log_query_error(sql, &err);
+                    return send_error(stream, &err, self.allow_zstd).await;
+                }
+            }
         }
 
         match self

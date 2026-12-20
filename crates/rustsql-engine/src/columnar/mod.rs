@@ -210,25 +210,35 @@ impl ChangeSink for ColumnarStore {
             return;
         }
 
-        // Group changes by lowercase table name while preserving exact sequence order per table.
-        let mut grouped: HashMap<String, Vec<&RowChange>> = HashMap::new();
-        for ch in &changes {
-            let tbl = match ch {
-                RowChange::Insert { table, .. }
-                | RowChange::Update { table, .. }
-                | RowChange::Delete { table, .. } => table,
-            };
-            grouped
-                .entry(tbl.to_ascii_lowercase())
-                .or_default()
-                .push(ch);
-        }
+        // Fast path: 99%+ of transactions touch a single table — transfer the owned Vec directly
+        // with zero HashMap grouping and zero per-row `Vec<SqlValue>` cloning.
+        let first_tbl = changes[0].table_name();
+        let single_table = changes
+            .iter()
+            .all(|ch| ch.table_name().eq_ignore_ascii_case(first_tbl));
 
         let _barrier = self.snapshot_barrier.write();
         let tables_guard = self.tables.read();
+        if single_table {
+            let tbl_key = first_tbl.to_ascii_lowercase();
+            if let Some(col_tbl) = tables_guard.get(&tbl_key)
+                && let Err(e) = col_tbl.apply_changes(changes, committed_seq)
+            {
+                error!("failed to apply CDC changes to columnar table '{tbl_key}': {e}; falling back to SQLite");
+                col_tbl.mark_not_ready();
+            }
+            return;
+        }
+
+        // Multi-table transaction: partition owned RowChanges by lowercase table name in order.
+        let mut grouped: HashMap<String, Vec<RowChange>> = HashMap::new();
+        for ch in changes {
+            let key = ch.table_name().to_ascii_lowercase();
+            grouped.entry(key).or_default().push(ch);
+        }
         for (tbl_key, tbl_changes) in grouped {
             if let Some(col_tbl) = tables_guard.get(&tbl_key)
-                && let Err(e) = col_tbl.apply_changes(&tbl_changes, committed_seq)
+                && let Err(e) = col_tbl.apply_changes(tbl_changes, committed_seq)
             {
                 error!("failed to apply CDC changes to columnar table '{tbl_key}': {e}; falling back to SQLite");
                 col_tbl.mark_not_ready();
@@ -356,6 +366,34 @@ impl ChangeSink for ColumnarStore {
 
     fn on_optimize_table(&self, _conn: &Connection, table: Option<&str>) -> Result<()> {
         self.optimize(table)
+    }
+
+    fn prepare_direct_bulk_load(
+        &self,
+        table: &str,
+    ) -> Option<crate::writer::bulk_load::DirectColumnarBulkPlan> {
+        if !self.cfg.enabled {
+            return None;
+        }
+        let tbl = self.get_table(table)?;
+        tbl.prepare_direct_bulk_load()
+    }
+
+    fn commit_direct_bulk_load(
+        &self,
+        output: crate::writer::bulk_load::DirectColumnarBulkOutput,
+        committed_seq: u64,
+    ) -> Result<bool> {
+        if !self.cfg.enabled {
+            output.cleanup_files();
+            return Ok(false);
+        }
+        let _barrier = self.snapshot_barrier.write();
+        let Some(tbl) = self.get_table(&output.table_key) else {
+            output.cleanup_files();
+            return Ok(false);
+        };
+        tbl.commit_direct_bulk_load(output, committed_seq)
     }
 
     fn on_force_rebuild_tables(&self, conn: &Connection, tables: Option<&[String]>) {
@@ -502,7 +540,7 @@ mod tests {
         store.on_commit(
             &conn,
             vec![RowChange::Insert {
-                table: "ok_tbl".to_string(),
+                table: "ok_tbl".into(),
                 rowid: 1,
                 values: vec![SqlValue::Integer(1)], // missing column `v`
             }],

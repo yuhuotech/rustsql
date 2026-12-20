@@ -686,6 +686,9 @@ impl QueryBackend for ClusterCoordinator {
                 self.mgr.execute(db_name, session_id, sql, params, hint).await
             }
             SqlAccess::Forbidden(reason) => Err(RustSqlError::Permission(reason)),
+            SqlAccess::AdminBulkLoad => Err(RustSqlError::Protocol(
+                "server-side COPY FROM / LOAD DATA INFILE is only supported in standalone mode; use parameterized batch INSERT in cluster mode".to_string(),
+            )),
             SqlAccess::Write | SqlAccess::AdminDb { .. } | SqlAccess::AdminCluster => {
                 self.dispatch_write(db_name, session_id, sql, params, hint)
                     .await

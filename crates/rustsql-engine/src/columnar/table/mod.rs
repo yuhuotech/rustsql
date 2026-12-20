@@ -174,7 +174,7 @@ impl ColumnarTable {
 
     /// Synchronously apply committed row changes from the Writer thread into memory DeltaBuffer.
     /// Guarantees read-your-writes strong consistency for OLAP queries immediately on commit.
-    pub fn apply_changes(&self, changes: &[&RowChange], committed_seq: u64) -> Result<()> {
+    pub fn apply_changes(&self, changes: Vec<RowChange>, committed_seq: u64) -> Result<()> {
         let _guard = self.mutate_lock.lock();
         let old = self.snapshot.load_full();
         if committed_seq > 0 && committed_seq <= old.flushed_seq {
@@ -207,165 +207,249 @@ impl ColumnarTable {
             return Ok(());
         }
 
-        let mut deleted_old_rowids = RoaringTreemap::new();
-        let mut final_inserts: HashMap<i64, Vec<SqlValue>> = HashMap::new();
-        let mut insert_order: Vec<i64> = Vec::new();
-
-        for ch in changes {
-            match ch {
-                RowChange::Insert { rowid, values, .. } => {
-                    let eff_id = if old.has_rowid {
-                        *rowid
-                    } else {
-                        compute_pk_rowid(values, &old.pk_col_indices)
-                    };
-                    if !final_inserts.contains_key(&eff_id) {
-                        deleted_old_rowids.insert(encode_rowid(eff_id));
-                        insert_order.push(eff_id);
-                    }
-                    final_inserts.insert(eff_id, values.clone());
-                }
-                RowChange::Update {
-                    old_rowid,
-                    new_rowid,
-                    old_values,
-                    values,
-                    ..
-                } => {
-                    let eff_old = if old.has_rowid {
-                        *old_rowid
-                    } else if let Some(ov) = old_values {
-                        compute_pk_rowid(ov, &old.pk_col_indices)
-                    } else {
-                        compute_pk_rowid(values, &old.pk_col_indices)
-                    };
-                    let eff_new = if old.has_rowid {
-                        *new_rowid
-                    } else {
-                        compute_pk_rowid(values, &old.pk_col_indices)
-                    };
-                    if final_inserts.remove(&eff_old).is_none() {
-                        deleted_old_rowids.insert(encode_rowid(eff_old));
-                    }
-                    if !final_inserts.contains_key(&eff_new) {
-                        deleted_old_rowids.insert(encode_rowid(eff_new));
-                        insert_order.push(eff_new);
-                    }
-                    final_inserts.insert(eff_new, values.clone());
-                }
-                RowChange::Delete {
-                    old_rowid,
-                    old_values,
-                    ..
-                } => {
-                    let eff_old = if old.has_rowid {
-                        *old_rowid
-                    } else if let Some(ov) = old_values {
-                        compute_pk_rowid(ov, &old.pk_col_indices)
-                    } else {
-                        *old_rowid
-                    };
-                    if final_inserts.remove(&eff_old).is_none() {
-                        deleted_old_rowids.insert(encode_rowid(eff_old));
+        // Fast zero-clone, zero-HashMap path for pure strictly-ascending `INSERT` batches on
+        // rowid tables (covers bulk loads & T5 batch inserts with O(1) non-overlapping segment skip).
+        let is_pure_ascending_inserts = old.has_rowid
+            && !changes.is_empty()
+            && {
+                let mut prev: Option<i64> = None;
+                let mut ok = true;
+                for ch in &changes {
+                    match ch {
+                        RowChange::Insert { rowid, .. } => {
+                            if prev.is_some_and(|p| *rowid <= p) {
+                                ok = false;
+                                break;
+                            }
+                            prev = Some(*rowid);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
-            }
-        }
+                ok
+            };
 
         let mut new_segments = old.segments.clone();
         let mut new_deltas = old.deltas.clone();
+        let mut new_dirty = old.dirty_columns.clone();
 
-        if !deleted_old_rowids.is_empty() {
-            if deleted_old_rowids.len() <= 256 {
-                // Fast zero-allocation point-probe path for OLTP single-row / small-batch writes.
-                // Avoids allocating a RoaringTreemap intersection against every sorted segment
-                // whose `min_rowid..=max_rowid` spans overlap after sort-key compaction.
-                let mut remaining_seg: Vec<u64> = deleted_old_rowids.iter().collect();
-                let mut hits_buf: Vec<u64> = Vec::new();
-                for seg in &mut new_segments {
-                    if remaining_seg.is_empty() {
-                        break;
-                    }
-                    let seg_min = encode_rowid(seg.meta.min_rowid);
-                    let seg_max = encode_rowid(seg.meta.max_rowid);
-                    let may_overlap = remaining_seg
-                        .iter()
-                        .any(|&enc| enc >= seg_min && enc <= seg_max && !seg.deleted.contains(enc));
-                    if !may_overlap {
-                        continue;
-                    }
-                    let seg_rowids = seg.rowids()?;
-                    hits_buf.clear();
-                    let mut i = 0;
-                    while i < remaining_seg.len() {
-                        let enc = remaining_seg[i];
-                        if enc >= seg_min
-                            && enc <= seg_max
-                            && !seg.deleted.contains(enc)
-                            && seg_rowids.contains(enc)
-                        {
-                            hits_buf.push(enc);
-                            // For rowid tables, a live rowid exists in at most one segment/delta.
-                            if old.has_rowid {
-                                remaining_seg.swap_remove(i);
-                                continue;
-                            }
-                        }
-                        i += 1;
-                    }
-                    if !hits_buf.is_empty() {
-                        let mut next_del = (*seg.deleted).clone();
-                        for &enc in &hits_buf {
-                            next_del.insert(enc);
-                        }
-                        *seg = Arc::new(seg.with_deleted(Arc::new(next_del)));
-                    }
+        if is_pure_ascending_inserts {
+            let mut rows_vec: Vec<(i64, Vec<SqlValue>)> = Vec::with_capacity(changes.len());
+            for ch in changes {
+                if let RowChange::Insert { rowid, values, .. } = ch {
+                    rows_vec.push((rowid, values));
                 }
+            }
+            let min_enc = encode_rowid(rows_vec[0].0);
+            let max_enc = encode_rowid(rows_vec[rows_vec.len() - 1].0);
 
-                // For rowid tables, any rowid already matched as live in a segment cannot also
-                // be live in an in-memory delta; for WITHOUT ROWID tables probe all targets.
-                let mut remaining_delta: Vec<u64> = if old.has_rowid {
-                    remaining_seg
-                } else {
-                    deleted_old_rowids.iter().collect()
+            let (batch, rowids) = build_storage_batch(
+                &old.storage_schema,
+                &old.column_affinities,
+                &rows_vec,
+                &mut new_dirty,
+            )?;
+
+            // Only touch existing segments/deltas whose rowid range actually overlaps [min_enc, max_enc].
+            for seg in &mut new_segments {
+                let seg_min = encode_rowid(seg.meta.min_rowid);
+                let seg_max = encode_rowid(seg.meta.max_rowid);
+                if max_enc < seg_min || min_enc > seg_max {
+                    continue;
+                }
+                let seg_rowids = seg.rowids()?;
+                let exact_hits = seg_rowids.as_ref() & &rowids;
+                if !exact_hits.is_empty() && !exact_hits.is_subset(&seg.deleted) {
+                    let mut next_del = (*seg.deleted).clone();
+                    next_del |= exact_hits;
+                    *seg = Arc::new(seg.with_deleted(Arc::new(next_del)));
+                }
+            }
+            for delta in &mut new_deltas {
+                let (Some(d_min), Some(d_max)) = (delta.rowids.min(), delta.rowids.max()) else {
+                    continue;
                 };
-                for delta in &mut new_deltas {
-                    if remaining_delta.is_empty() {
-                        break;
-                    }
-                    hits_buf.clear();
-                    let mut i = 0;
-                    while i < remaining_delta.len() {
-                        let enc = remaining_delta[i];
-                        if !delta.deleted.contains(enc) && delta.rowids.contains(enc) {
-                            hits_buf.push(enc);
-                            if old.has_rowid {
-                                remaining_delta.swap_remove(i);
-                                continue;
-                            }
+                if max_enc < d_min || min_enc > d_max {
+                    continue;
+                }
+                let intersection = &delta.rowids & &rowids;
+                if !intersection.is_empty() {
+                    let mut next_del = (*delta.deleted).clone();
+                    next_del |= intersection;
+                    *delta = Arc::new(DeltaEntry {
+                        batch: Arc::clone(&delta.batch),
+                        rowids: delta.rowids.clone(),
+                        deleted: Arc::new(next_del),
+                    });
+                }
+            }
+
+            new_deltas.push(Arc::new(DeltaEntry {
+                batch: Arc::new(batch),
+                rowids,
+                deleted: Arc::new(RoaringTreemap::new()),
+            }));
+        } else {
+            let mut deleted_old_rowids = RoaringTreemap::new();
+            let mut final_inserts: HashMap<i64, Vec<SqlValue>> = HashMap::new();
+            let mut insert_order: Vec<i64> = Vec::new();
+
+            for ch in changes {
+                match ch {
+                    RowChange::Insert { rowid, values, .. } => {
+                        let eff_id = if old.has_rowid {
+                            rowid
+                        } else {
+                            compute_pk_rowid(&values, &old.pk_col_indices)
+                        };
+                        if !final_inserts.contains_key(&eff_id) {
+                            deleted_old_rowids.insert(encode_rowid(eff_id));
+                            insert_order.push(eff_id);
                         }
-                        i += 1;
+                        final_inserts.insert(eff_id, values);
                     }
-                    if !hits_buf.is_empty() {
-                        let mut next_del = (*delta.deleted).clone();
-                        for &enc in &hits_buf {
-                            next_del.insert(enc);
+                    RowChange::Update {
+                        old_rowid,
+                        new_rowid,
+                        old_values,
+                        values,
+                        ..
+                    } => {
+                        let eff_old = if old.has_rowid {
+                            old_rowid
+                        } else if let Some(ref ov) = old_values {
+                            compute_pk_rowid(ov, &old.pk_col_indices)
+                        } else {
+                            compute_pk_rowid(&values, &old.pk_col_indices)
+                        };
+                        let eff_new = if old.has_rowid {
+                            new_rowid
+                        } else {
+                            compute_pk_rowid(&values, &old.pk_col_indices)
+                        };
+                        if final_inserts.remove(&eff_old).is_none() {
+                            deleted_old_rowids.insert(encode_rowid(eff_old));
                         }
-                        *delta = Arc::new(DeltaEntry {
-                            batch: Arc::clone(&delta.batch),
-                            rowids: delta.rowids.clone(),
-                            deleted: Arc::new(next_del),
-                        });
+                        if !final_inserts.contains_key(&eff_new) {
+                            deleted_old_rowids.insert(encode_rowid(eff_new));
+                            insert_order.push(eff_new);
+                        }
+                        final_inserts.insert(eff_new, values);
+                    }
+                    RowChange::Delete {
+                        old_rowid,
+                        old_values,
+                        ..
+                    } => {
+                        let eff_old = if old.has_rowid {
+                            old_rowid
+                        } else if let Some(ref ov) = old_values {
+                            compute_pk_rowid(ov, &old.pk_col_indices)
+                        } else {
+                            old_rowid
+                        };
+                        if final_inserts.remove(&eff_old).is_none() {
+                            deleted_old_rowids.insert(encode_rowid(eff_old));
+                        }
                     }
                 }
-            } else {
-                for seg in &mut new_segments {
-                    let seg_min = encode_rowid(seg.meta.min_rowid);
-                    let seg_max = encode_rowid(seg.meta.max_rowid);
-                    let range_overlaps = deleted_old_rowids
-                        .iter()
-                        .any(|enc| enc >= seg_min && enc <= seg_max && !seg.deleted.contains(enc));
-                    if range_overlaps {
+            }
+
+            if !deleted_old_rowids.is_empty() {
+                if deleted_old_rowids.len() <= 256 {
+                    // Fast zero-allocation point-probe path for OLTP single-row / small-batch writes.
+                    // Avoids allocating a RoaringTreemap intersection against every sorted segment
+                    // whose `min_rowid..=max_rowid` spans overlap after sort-key compaction.
+                    let mut remaining_seg: Vec<u64> = deleted_old_rowids.iter().collect();
+                    let mut hits_buf: Vec<u64> = Vec::new();
+                    for seg in &mut new_segments {
+                        if remaining_seg.is_empty() {
+                            break;
+                        }
+                        let seg_min = encode_rowid(seg.meta.min_rowid);
+                        let seg_max = encode_rowid(seg.meta.max_rowid);
+                        let may_overlap = remaining_seg.iter().any(|&enc| {
+                            enc >= seg_min && enc <= seg_max && !seg.deleted.contains(enc)
+                        });
+                        if !may_overlap {
+                            continue;
+                        }
+                        let seg_rowids = seg.rowids()?;
+                        hits_buf.clear();
+                        let mut i = 0;
+                        while i < remaining_seg.len() {
+                            let enc = remaining_seg[i];
+                            if enc >= seg_min
+                                && enc <= seg_max
+                                && !seg.deleted.contains(enc)
+                                && seg_rowids.contains(enc)
+                            {
+                                hits_buf.push(enc);
+                                // For rowid tables, a live rowid exists in at most one segment/delta.
+                                if old.has_rowid {
+                                    remaining_seg.swap_remove(i);
+                                    continue;
+                                }
+                            }
+                            i += 1;
+                        }
+                        if !hits_buf.is_empty() {
+                            let mut next_del = (*seg.deleted).clone();
+                            for &enc in &hits_buf {
+                                next_del.insert(enc);
+                            }
+                            *seg = Arc::new(seg.with_deleted(Arc::new(next_del)));
+                        }
+                    }
+
+                    // For rowid tables, any rowid already matched as live in a segment cannot also
+                    // be live in an in-memory delta; for WITHOUT ROWID tables probe all targets.
+                    let mut remaining_delta: Vec<u64> = if old.has_rowid {
+                        remaining_seg
+                    } else {
+                        deleted_old_rowids.iter().collect()
+                    };
+                    for delta in &mut new_deltas {
+                        if remaining_delta.is_empty() {
+                            break;
+                        }
+                        hits_buf.clear();
+                        let mut i = 0;
+                        while i < remaining_delta.len() {
+                            let enc = remaining_delta[i];
+                            if !delta.deleted.contains(enc) && delta.rowids.contains(enc) {
+                                hits_buf.push(enc);
+                                if old.has_rowid {
+                                    remaining_delta.swap_remove(i);
+                                    continue;
+                                }
+                            }
+                            i += 1;
+                        }
+                        if !hits_buf.is_empty() {
+                            let mut next_del = (*delta.deleted).clone();
+                            for &enc in &hits_buf {
+                                next_del.insert(enc);
+                            }
+                            *delta = Arc::new(DeltaEntry {
+                                batch: Arc::clone(&delta.batch),
+                                rowids: delta.rowids.clone(),
+                                deleted: Arc::new(next_del),
+                            });
+                        }
+                    }
+                } else {
+                    let del_min = deleted_old_rowids.min().unwrap_or(u64::MAX);
+                    let del_max = deleted_old_rowids.max().unwrap_or(0);
+                    for seg in &mut new_segments {
+                        let seg_min = encode_rowid(seg.meta.min_rowid);
+                        let seg_max = encode_rowid(seg.meta.max_rowid);
+                        if del_max < seg_min || del_min > seg_max {
+                            continue;
+                        }
                         let seg_rowids = seg.rowids()?;
                         let exact_hits = seg_rowids.as_ref() & &deleted_old_rowids;
                         if !exact_hits.is_empty() && !exact_hits.is_subset(&seg.deleted) {
@@ -374,42 +458,49 @@ impl ColumnarTable {
                             *seg = Arc::new(seg.with_deleted(Arc::new(next_del)));
                         }
                     }
-                }
 
-                for delta in &mut new_deltas {
-                    let intersection = &delta.rowids & &deleted_old_rowids;
-                    if !intersection.is_empty() {
-                        let mut next_del = (*delta.deleted).clone();
-                        next_del |= intersection;
-                        *delta = Arc::new(DeltaEntry {
-                            batch: Arc::clone(&delta.batch),
-                            rowids: delta.rowids.clone(),
-                            deleted: Arc::new(next_del),
-                        });
+                    for delta in &mut new_deltas {
+                        let (Some(d_min), Some(d_max)) = (delta.rowids.min(), delta.rowids.max())
+                        else {
+                            continue;
+                        };
+                        if del_max < d_min || del_min > d_max {
+                            continue;
+                        }
+                        let intersection = &delta.rowids & &deleted_old_rowids;
+                        if !intersection.is_empty() {
+                            let mut next_del = (*delta.deleted).clone();
+                            next_del |= intersection;
+                            *delta = Arc::new(DeltaEntry {
+                                batch: Arc::clone(&delta.batch),
+                                rowids: delta.rowids.clone(),
+                                deleted: Arc::new(next_del),
+                            });
+                        }
                     }
                 }
             }
-        }
 
-        let mut new_dirty = old.dirty_columns.clone();
-        if !final_inserts.is_empty() {
-            let mut rows_vec: Vec<(i64, Vec<SqlValue>)> = Vec::with_capacity(final_inserts.len());
-            for rid in insert_order {
-                if let Some(vals) = final_inserts.remove(&rid) {
-                    rows_vec.push((rid, vals));
+            if !final_inserts.is_empty() {
+                let mut rows_vec: Vec<(i64, Vec<SqlValue>)> =
+                    Vec::with_capacity(final_inserts.len());
+                for rid in insert_order {
+                    if let Some(vals) = final_inserts.remove(&rid) {
+                        rows_vec.push((rid, vals));
+                    }
                 }
+                let (batch, rowids) = build_storage_batch(
+                    &old.storage_schema,
+                    &old.column_affinities,
+                    &rows_vec,
+                    &mut new_dirty,
+                )?;
+                new_deltas.push(Arc::new(DeltaEntry {
+                    batch: Arc::new(batch),
+                    rowids,
+                    deleted: Arc::new(RoaringTreemap::new()),
+                }));
             }
-            let (batch, rowids) = build_storage_batch(
-                &old.storage_schema,
-                &old.column_affinities,
-                &rows_vec,
-                &mut new_dirty,
-            )?;
-            new_deltas.push(Arc::new(DeltaEntry {
-                batch: Arc::new(batch),
-                rowids,
-                deleted: Arc::new(RoaringTreemap::new()),
-            }));
         }
 
         let next = TableSnapshot {
@@ -628,7 +719,7 @@ mod tests {
             rowid: 2,
             values: vec![SqlValue::Integer(2), SqlValue::Text("b".into())],
         };
-        tbl.apply_changes(&[&ins1, &ins2], 1).unwrap();
+        tbl.apply_changes(vec![ins1, ins2], 1).unwrap();
 
         // Update rowid 1 -> rowid 2 without an explicit prior Delete for rowid 2
         let upd = RowChange::Update {
@@ -638,7 +729,7 @@ mod tests {
             old_values: None,
             values: vec![SqlValue::Integer(2), SqlValue::Text("replaced".into())],
         };
-        tbl.apply_changes(&[&upd], 2).unwrap();
+        tbl.apply_changes(vec![upd], 2).unwrap();
 
         let snap = tbl.snapshot();
         // Delta 0 originally held rowids 1 and 2; BOTH must now be marked deleted so only Delta 1's rowid 2 is live.
@@ -691,7 +782,7 @@ mod tests {
             rowid: 1,
             values: vec![SqlValue::Integer(1), SqlValue::Text("x".into())],
         };
-        tbl.apply_changes(&[&ins], 1).unwrap();
+        tbl.apply_changes(vec![ins], 1).unwrap();
         tbl.mark_dropped_and_drain();
         let _ = std::fs::remove_dir_all(&tbl_dir);
 
@@ -751,8 +842,7 @@ mod tests {
                 values: vec![SqlValue::Integer(id), SqlValue::Text("2026-01-01".into())],
             })
             .collect();
-        let odd_refs: Vec<&RowChange> = odd_changes.iter().collect();
-        tbl.apply_changes(&odd_refs, 1).unwrap();
+        tbl.apply_changes(odd_changes, 1).unwrap();
         assert!(tbl.flush_deltas(true).unwrap());
 
         let even_changes: Vec<RowChange> = (2..=100i64)
@@ -763,8 +853,7 @@ mod tests {
                 values: vec![SqlValue::Integer(id), SqlValue::Text("2026-02-01".into())],
             })
             .collect();
-        let even_refs: Vec<&RowChange> = even_changes.iter().collect();
-        tbl.apply_changes(&even_refs, 2).unwrap();
+        tbl.apply_changes(even_changes, 2).unwrap();
         assert!(tbl.flush_deltas(true).unwrap());
 
         let snap0 = tbl.snapshot();
@@ -780,7 +869,7 @@ mod tests {
             old_values: None,
             values: vec![SqlValue::Integer(51), SqlValue::Text("2026-03-01".into())],
         };
-        tbl.apply_changes(&[&upd1], 3).unwrap();
+        tbl.apply_changes(vec![upd1], 3).unwrap();
         let snap1 = tbl.snapshot();
         assert!(snap1.segments[0].deleted.contains(encode_rowid(51)));
         assert!(!snap1.segments[1].deleted.contains(encode_rowid(51)));
@@ -793,7 +882,7 @@ mod tests {
             old_values: None,
             values: vec![SqlValue::Integer(51), SqlValue::Text("2026-04-01".into())],
         };
-        tbl.apply_changes(&[&upd2], 4).unwrap();
+        tbl.apply_changes(vec![upd2], 4).unwrap();
         let snap2 = tbl.snapshot();
         assert!(snap2.deltas[0].deleted.contains(encode_rowid(51)));
         assert!(!snap2.deltas[1].deleted.contains(encode_rowid(51)));
@@ -805,7 +894,7 @@ mod tests {
             old_rowid: 52,
             old_values: None,
         };
-        tbl.apply_changes(&[&del52], 5).unwrap();
+        tbl.apply_changes(vec![del52], 5).unwrap();
         let snap3 = tbl.snapshot();
         assert!(snap3.segments[1].deleted.contains(encode_rowid(52)));
         assert_eq!(snap3.total_live_rows(), 99);

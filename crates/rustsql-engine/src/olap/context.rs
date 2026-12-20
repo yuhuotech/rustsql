@@ -10,17 +10,33 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::{
     CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
-    MemorySchemaProvider,
+    MemorySchemaProvider, TableProvider,
 };
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{ParamValues, ScalarValue};
+use datafusion::dataframe::DataFrame;
+use datafusion::datasource::provider_as_source;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
+use parking_lot::Mutex;
 use rustsql_common::{
     ColumnMeta, EngineKind, OlapConfig, QueryResult, Result, RustSqlError, SqlValue,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
+
+const MAX_LOGICAL_PLAN_CACHE_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PlanCacheKey {
+    sql: String,
+    /// `(lower_table_name, schema_version, dirty_col_count)` guarantees instant cache
+    /// invalidation on any DDL or dynamic dirty-column type promotion.
+    table_versions: Vec<(String, u64, usize)>,
+}
 
 /// High-throughput multi-core DataFusion OLAP engine bound to a database's `ColumnarStore`.
 pub struct OlapEngine {
@@ -28,6 +44,7 @@ pub struct OlapEngine {
     base_ctx: SessionContext,
     target_partitions: usize,
     scan_permits: Arc<tokio::sync::Semaphore>,
+    plan_cache: Mutex<HashMap<PlanCacheKey, LogicalPlan>>,
 }
 
 impl OlapEngine {
@@ -78,7 +95,7 @@ impl OlapEngine {
         }
 
         let scan_permits = Arc::new(tokio::sync::Semaphore::new(
-            target_partitions.saturating_mul(2).clamp(4, 16),
+            target_partitions.saturating_mul(2).clamp(4, 32),
         ));
 
         Ok(Self {
@@ -86,7 +103,69 @@ impl OlapEngine {
             base_ctx,
             target_partitions,
             scan_permits,
+            plan_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Build or retrieve a schema-version-pinned `LogicalPlan` template, swapping every
+    /// `TableScan` source to the current point-in-time `RustSqlTableProvider` snapshot.
+    /// Eliminates repeated SQL parsing & `SqlToRel` binding while preserving 100% live snapshots,
+    /// fresh exact `Statistics`, and ZoneMap pruning on every execution.
+    async fn build_bound_dataframe(
+        &self,
+        ctx: &SessionContext,
+        sql: &str,
+        cache_key: Option<PlanCacheKey>,
+        providers_by_lower: &HashMap<String, Arc<RustSqlTableProvider>>,
+        df_params: &[ScalarValue],
+    ) -> Result<DataFrame> {
+        let state = ctx.state();
+        let cached_plan = cache_key
+            .as_ref()
+            .and_then(|k| self.plan_cache.lock().get(k).cloned());
+
+        let base_plan = if let Some(template) = cached_plan {
+            template
+                .transform_down(|node| match node {
+                    LogicalPlan::TableScan(mut scan) => {
+                        let key = scan.table_name.table().to_ascii_lowercase();
+                        if let Some(prov) = providers_by_lower.get(&key) {
+                            let dyn_prov: Arc<dyn TableProvider> =
+                                Arc::<RustSqlTableProvider>::clone(prov);
+                            scan.source = provider_as_source(dyn_prov);
+                            Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+                        } else {
+                            Ok(Transformed::no(LogicalPlan::TableScan(scan)))
+                        }
+                    }
+                    other => Ok(Transformed::no(other)),
+                })
+                .map_err(|e| RustSqlError::Olap(format!("LogicalPlan rebind error: {e}")))?
+                .data
+        } else {
+            let plan = state
+                .create_logical_plan(sql)
+                .await
+                .map_err(|e| RustSqlError::Olap(format!("DataFusion plan error: {e}")))?;
+            if let Some(key) = cache_key {
+                let mut guard = self.plan_cache.lock();
+                if guard.len() >= MAX_LOGICAL_PLAN_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(key, plan.clone());
+            }
+            plan
+        };
+
+        let mut df = DataFrame::new(state, base_plan);
+        if !df_params.is_empty() {
+            let param_values =
+                ParamValues::List(df_params.iter().cloned().map(Into::into).collect());
+            df = df
+                .with_param_values(param_values)
+                .map_err(|e| RustSqlError::Olap(format!("DataFusion param bind error: {e}")))?;
+        }
+        Ok(df)
     }
 
     /// Spawn a lightweight per-query `SessionContext` sharing the pre-built optimizer,
@@ -131,8 +210,9 @@ impl OlapEngine {
 
         // Acquire all table snapshots atomically under the store snapshot barrier to prevent
         // cross-table torn reads during concurrent multi-table commits.
-        let mut orig_case_map: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
+        let mut orig_case_map: HashMap<String, String> = HashMap::new();
+        let mut providers_by_lower: HashMap<String, Arc<RustSqlTableProvider>> = HashMap::new();
+        let mut table_versions: Vec<(String, u64, usize)> = Vec::new();
         {
             let _snap_guard = store.snapshot_read_guard();
             if referenced_tables.is_empty() {
@@ -143,11 +223,13 @@ impl OlapEngine {
                                 .entry(f.name().to_ascii_lowercase())
                                 .or_insert_with(|| f.name().clone());
                         }
+                        let lower = name.to_ascii_lowercase();
                         let provider = Arc::new(RustSqlTableProvider::new(
                             snap,
                             self.target_partitions,
                             Arc::clone(&self.scan_permits),
                         ));
+                        providers_by_lower.insert(lower, Arc::clone(&provider));
                         let _ = ctx.register_table(name, provider);
                     }
                 }
@@ -169,29 +251,36 @@ impl OlapEngine {
                             .entry(f.name().to_ascii_lowercase())
                             .or_insert_with(|| f.name().clone());
                     }
+                    let lower = tbl_name.to_ascii_lowercase();
+                    table_versions.push((
+                        lower.clone(),
+                        snap.schema_version as u64,
+                        snap.dirty_columns.len(),
+                    ));
                     let provider = Arc::new(RustSqlTableProvider::new(
                         snap,
                         self.target_partitions,
                         Arc::clone(&self.scan_permits),
                     ));
+                    providers_by_lower.insert(lower.clone(), Arc::clone(&provider));
                     // Register under lowercase key (DataFusion normalizes SQL identifiers to lowercase)
-                    ctx.register_table(tbl_name.to_ascii_lowercase(), provider)
+                    ctx.register_table(lower, provider)
                         .map_err(|e| RustSqlError::Olap(format!("register table error: {e}")))?;
                 }
             }
         }
 
-        let mut df = ctx
-            .sql(sql)
-            .await
-            .map_err(|e| RustSqlError::Olap(format!("DataFusion plan error: {e}")))?;
-        if !df_params.is_empty() {
-            let param_values =
-                ParamValues::List(df_params.iter().cloned().map(Into::into).collect());
-            df = df
-                .with_param_values(param_values)
-                .map_err(|e| RustSqlError::Olap(format!("DataFusion param bind error: {e}")))?;
-        }
+        let cache_key = if !table_versions.is_empty() {
+            Some(PlanCacheKey {
+                sql: sql.to_string(),
+                table_versions,
+            })
+        } else {
+            None
+        };
+        let df = self
+            .build_bound_dataframe(&ctx, sql, cache_key, &providers_by_lower, df_params)
+            .await?;
 
         let schema = df.schema().as_arrow().clone();
         let batches = df
@@ -258,6 +347,8 @@ impl OlapEngine {
         let start = Instant::now();
         let ctx = self.new_query_ctx();
 
+        let mut providers_by_lower: HashMap<String, Arc<RustSqlTableProvider>> = HashMap::new();
+        let mut table_versions: Vec<(String, u64, usize)> = Vec::new();
         {
             let _snap_guard = store.snapshot_read_guard();
             for tbl_name in referenced_tables {
@@ -272,27 +363,34 @@ impl OlapEngine {
                         "table '{tbl_name}' columnar index is rebuilding"
                     )));
                 }
+                let lower = tbl_name.to_ascii_lowercase();
+                table_versions.push((
+                    lower.clone(),
+                    snap.schema_version as u64,
+                    snap.dirty_columns.len(),
+                ));
                 let provider = Arc::new(RustSqlTableProvider::new(
                     snap,
                     self.target_partitions,
                     Arc::clone(&self.scan_permits),
                 ));
-                ctx.register_table(tbl_name.to_ascii_lowercase(), provider)
+                providers_by_lower.insert(lower.clone(), Arc::clone(&provider));
+                ctx.register_table(lower, provider)
                     .map_err(|e| RustSqlError::Olap(format!("register table error: {e}")))?;
             }
         }
 
-        let mut df = ctx
-            .sql(sql)
-            .await
-            .map_err(|e| RustSqlError::Olap(format!("DataFusion plan error: {e}")))?;
-        if !df_params.is_empty() {
-            let param_values =
-                ParamValues::List(df_params.iter().cloned().map(Into::into).collect());
-            df = df
-                .with_param_values(param_values)
-                .map_err(|e| RustSqlError::Olap(format!("DataFusion param bind error: {e}")))?;
-        }
+        let cache_key = if !table_versions.is_empty() {
+            Some(PlanCacheKey {
+                sql: sql.to_string(),
+                table_versions,
+            })
+        } else {
+            None
+        };
+        let df = self
+            .build_bound_dataframe(&ctx, sql, cache_key, &providers_by_lower, df_params)
+            .await?;
         let schema = Arc::new(df.schema().as_arrow().clone());
         let batches = df
             .collect()

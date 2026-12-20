@@ -197,6 +197,12 @@ impl WriterRuntime<'_> {
     }
 
     fn execute_single_in_tx(&mut self, sql: &str, params: &QueryParams) -> Result<QueryResult> {
+        if super::bulk_load::is_bulk_load_statement(sql) {
+            return Err(RustSqlError::Protocol(
+                "COPY FROM / LOAD DATA INFILE cannot run inside an active explicit transaction"
+                    .to_string(),
+            ));
+        }
         let was_in_tx = !self.conn.is_autocommit();
         let may_commit = was_in_tx
             && (is_commit_sql(sql)
@@ -349,6 +355,125 @@ impl WriterRuntime<'_> {
         res
     }
 
+    fn execute_bulk_load_tx(
+        &mut self,
+        spec: &super::bulk_load::BulkLoadSpec,
+    ) -> Result<QueryResult> {
+        let start = Instant::now();
+        if !self.conn.is_autocommit() {
+            return Err(RustSqlError::Protocol(
+                "COPY FROM / LOAD DATA INFILE cannot run inside an active transaction".to_string(),
+            ));
+        }
+        // Only offer direct columnar Parquet bypass when CDC is disabled (so CDC events are
+        // never skipped). `stream_csv_into_sqlite` additionally checks triggers & full columns.
+        let direct_plan = if self.cdc_binlog.is_none() {
+            self.sink.prepare_direct_bulk_load(&spec.table)
+        } else {
+            None
+        };
+
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(map_sqlite_err)?;
+
+        let load_res = super::bulk_load::stream_csv_into_sqlite(
+            self.conn,
+            spec,
+            direct_plan,
+            &self.bulk_suspend,
+        );
+
+        let (rows_loaded, last_rowid, direct_out) = match load_res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                self.capture.lock().reset_all();
+                return Err(e);
+            }
+        };
+
+        if rows_loaded == 0 {
+            let _ = self.conn.execute_batch("COMMIT");
+            self.capture.lock().reset_all();
+            if let Some(out) = direct_out {
+                out.cleanup_files();
+            }
+            return Ok(super::bulk_load::build_bulk_load_result(0, last_rowid, start));
+        }
+
+        let next_seq = self.current_seq + 1;
+        let tbl_lower = spec.table.to_ascii_lowercase();
+        let mut meta_tables = self.capture.lock().collect_touched_tables();
+        if !meta_tables.iter().any(|t| t.eq_ignore_ascii_case(&tbl_lower)) {
+            meta_tables.push(tbl_lower.clone());
+        }
+
+        if let Err(e) = self.persist_meta_for_tables(&meta_tables, next_seq) {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.capture.lock().reset_all();
+            if let Some(out) = direct_out {
+                out.cleanup_files();
+            }
+            return Err(e);
+        }
+
+        let mut prepared_cdc = None;
+        if self.cdc_binlog.is_some() && self.capture_has_cdc() {
+            self.patch_unresolved_cdc_if_needed(StageMark::default());
+            match self.prepare_cdc_for_commit(next_seq) {
+                Ok(p) => prepared_cdc = p,
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    self.capture.lock().reset_all();
+                    if let Some(out) = direct_out {
+                        out.cleanup_files();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        if let Err(e) = self.conn.execute_batch("COMMIT").map_err(map_sqlite_err) {
+            self.abort_cdc_commit(prepared_cdc.take());
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.capture.lock().reset_all();
+            if let Some(out) = direct_out {
+                out.cleanup_files();
+            }
+            return Err(e);
+        }
+
+        self.current_seq = next_seq;
+        self.finish_cdc_commit(prepared_cdc.take());
+        let changes = self.take_staged_and_reset_cdc();
+        let _ = self.sync_schema_if_changed();
+
+        if let Some(out) = direct_out {
+            let need_rebuild = out.saw_dirty_type;
+            let key = out.table_key.clone();
+            if need_rebuild {
+                out.cleanup_files();
+                self.sink.on_force_rebuild_tables(self.conn, Some(&[key]));
+            } else {
+                match self.sink.commit_direct_bulk_load(out, self.current_seq) {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        self.sink.on_force_rebuild_tables(self.conn, Some(&[key]));
+                    }
+                }
+            }
+        } else if !changes.is_empty() {
+            self.sink.on_commit(self.conn, changes, self.current_seq);
+        }
+
+        Ok(super::bulk_load::build_bulk_load_result(
+            rows_loaded,
+            last_rowid,
+            start,
+        ))
+    }
+
     pub(super) fn execute_standalone(
         &mut self,
         session_id: u64,
@@ -397,6 +522,10 @@ impl WriterRuntime<'_> {
         params: &QueryParams,
     ) -> Result<QueryResult> {
         self.capture.lock().reset_all();
+
+        if let Some(spec) = super::bulk_load::parse_bulk_load_sql(sql)? {
+            return self.execute_bulk_load_tx(&spec);
+        }
 
         if is_atomic_dml_candidate(sql)
             && self.conn.is_autocommit()

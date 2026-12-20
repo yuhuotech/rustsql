@@ -132,6 +132,35 @@ pub fn route_sql(
         return RouteDecision::Writer;
     }
 
+    if crate::writer::bulk_load::is_bulk_load_statement(clean) {
+        return RouteDecision::Writer;
+    }
+
+    // Fast O(1) routing for unambiguous single-statement writes / DDL / tx control so large
+    // multi-row `INSERT INTO ... VALUES (...)` batches skip redundant `sqlparser` AST building.
+    let lead_kw = access::leading_keyword(clean);
+    if matches!(
+        lead_kw.as_str(),
+        "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "REPLACE"
+            | "BEGIN"
+            | "COMMIT"
+            | "END"
+            | "ROLLBACK"
+            | "SAVEPOINT"
+            | "RELEASE"
+            | "CREATE"
+            | "DROP"
+            | "ALTER"
+            | "REINDEX"
+            | "VACUUM"
+            | "ANALYZE"
+    ) {
+        return RouteDecision::Writer;
+    }
+
     let effective_hint = parse_engine_hint(trimmed, hint);
 
     let dialect = SQLiteDialect {};

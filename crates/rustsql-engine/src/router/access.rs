@@ -40,6 +40,7 @@ pub enum SqlAccess {
     Write,
     AdminDb { target: String },
     AdminCluster,
+    AdminBulkLoad,
     Forbidden(String),
 }
 
@@ -112,6 +113,10 @@ fn strip_sql_comments_preserve_versioned(sql: &str) -> String {
 /// Parse `CREATE DATABASE|SCHEMA [IF NOT EXISTS] <db> [CHARACTER SET ... COLLATE ...]`
 /// and `DROP DATABASE|SCHEMA [IF EXISTS] <db>` safely after stripping SQL comments.
 pub fn parse_db_admin_sql(sql: &str) -> Option<DbAdminCommand> {
+    let kw0 = leading_keyword(sql);
+    if kw0 != "CREATE" && kw0 != "DROP" {
+        return None;
+    }
     if has_multiple_statements(sql) {
         return None;
     }
@@ -237,6 +242,9 @@ fn unquote_literal(s: &str) -> String {
 /// - `ALTER CLUSTER REMOVE NODE <id>`
 /// - `ALTER CLUSTER TRANSFER LEADER TO <id>`
 pub fn parse_cluster_admin_sql(sql: &str) -> Option<ClusterAdminCommand> {
+    if leading_keyword(sql) != "ALTER" {
+        return None;
+    }
     if has_multiple_statements(sql) {
         return None;
     }
@@ -367,12 +375,35 @@ pub fn classify_sql_access(sql: &str) -> SqlAccess {
     if trimmed.is_empty() {
         return SqlAccess::ReadOnly;
     }
-    for part in split_sql_statements(trimmed) {
+    let parts = split_sql_statements(trimmed);
+    for &part in &parts {
         if let Some(reason) = check_forbidden_statement(part) {
             return SqlAccess::Forbidden(reason);
         }
     }
-    if has_multiple_statements(trimmed) {
+    if parts.len() > 1 {
+        return SqlAccess::Write;
+    }
+    let clean = strip_leading_comments(trimmed);
+    if crate::writer::bulk_load::is_bulk_load_statement(clean) {
+        return SqlAccess::AdminBulkLoad;
+    }
+    let kw = leading_keyword(clean);
+    // Fast O(1) path for unambiguous single-statement DML / transaction control: avoids
+    // copying & AST-parsing multi-hundred-KB bulk `INSERT INTO ... VALUES (...), (...)` SQL.
+    if matches!(
+        kw.as_str(),
+        "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "REPLACE"
+            | "BEGIN"
+            | "COMMIT"
+            | "END"
+            | "ROLLBACK"
+            | "SAVEPOINT"
+            | "RELEASE"
+    ) {
         return SqlAccess::Write;
     }
     if let Some(cmd) = parse_db_admin_sql(trimmed) {
@@ -385,7 +416,6 @@ pub fn classify_sql_access(sql: &str) -> SqlAccess {
     if parse_cluster_admin_sql(trimmed).is_some() {
         return SqlAccess::AdminCluster;
     }
-    let clean = strip_leading_comments(trimmed);
     if let Some(admin) = parse_admin_command(clean) {
         return match admin {
             AdminCommand::ShowRustSqlStatus
@@ -425,7 +455,6 @@ pub fn classify_sql_access(sql: &str) -> SqlAccess {
         };
     }
 
-    let kw = leading_keyword(clean);
     match kw.as_str() {
         "SELECT" | "VALUES" | "SHOW" => SqlAccess::ReadOnly,
         "EXPLAIN" => {

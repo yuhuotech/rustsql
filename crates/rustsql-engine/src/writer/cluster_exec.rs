@@ -641,6 +641,7 @@ mod tests {
         let mut rt = WriterRuntime::new(
             &conn,
             capture,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             &SqliteConfig::default(),
             Arc::new(NoopChangeSink),
             Arc::new(WriterStats {

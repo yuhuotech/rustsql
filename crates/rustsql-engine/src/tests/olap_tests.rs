@@ -1994,3 +1994,533 @@ async fn phase2_sorted_compaction_morsel_utf8view_and_simd_like() {
     assert!(snap_reopened.explicit_sort_key);
     mgr2.shutdown().await;
 }
+
+#[tokio::test]
+async fn phase3_page_index_plan_cache_ordering_and_dynamic_filters() {
+    use crate::columnar::segment::{PageFilterBound, SegmentCacheBudget, SegmentEntry};
+    use datafusion::arrow::array::Array;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.olap.min_rows_for_olap = 1;
+    cfg.columnar.flush_max_rows = 8_000;
+    cfg.columnar.cache_memory_mb = 32;
+    let mgr = DatabaseManager::open(cfg).unwrap();
+
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE p3_sales (id INTEGER PRIMARY KEY, dt TEXT, region_id INTEGER, amount INTEGER, channel TEXT)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // Load 20,000 rows via CSV COPY (also validates >2 Parquet 8,192-row pages in one sorted segment).
+    let csv_path = dir.path().join("p3_sales.csv");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&csv_path).unwrap();
+        writeln!(f, "id,dt,region_id,amount,channel").unwrap();
+        for i in 1..=20_000i64 {
+            let day = ((i * 37) % 300) + 1;
+            let month = (day - 1) / 30 + 1;
+            let dom = (day - 1) % 30 + 1;
+            let dt = format!("2026-{month:02}-{dom:02}");
+            let reg = (i % 10) + 1;
+            let amt = ((i * 9973) % 100_000) + 1;
+            let ch = match i % 4 {
+                0 => "web",
+                1 => "app",
+                2 => "mini",
+                _ => "store",
+            };
+            writeln!(f, "{i},{dt},{reg},{amt},{ch}").unwrap();
+        }
+    }
+
+    let copy_sql = format!(
+        "COPY p3_sales FROM '{}' WITH (FORMAT csv, HEADER true)",
+        csv_path.display()
+    );
+    let copy_res = mgr
+        .execute("default", 1, &copy_sql, QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+    match copy_res {
+        rustsql_common::QueryResult::Exec { rows_affected, .. } => assert_eq!(rows_affected, 20_000),
+        other => panic!("expected Exec, got {other:?}"),
+    }
+
+    mgr.execute(
+        "default",
+        1,
+        "CREATE INDEX idx_p3_dt_reg ON p3_sales(dt, region_id)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute("default", 1, "OPTIMIZE TABLE p3_sales", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+
+    // 1. Verify sorted_by_key persisted on compacted segment and Parquet Page Index pruning works
+    //    accurately on cold streaming reads (0-byte cache budget).
+    let db = mgr.get_db("default").unwrap();
+    let snap = db.columnar.get_table("p3_sales").unwrap().snapshot();
+    assert_eq!(snap.segments.len(), 1);
+    assert_eq!(
+        snap.segments[0].meta.sorted_by_key,
+        vec!["dt".to_string(), "region_id".to_string()]
+    );
+
+    let cold_seg = SegmentEntry::new(
+        snap.segments[0].meta.clone(),
+        snap.segments[0].path.clone(),
+        Arc::clone(&snap.segments[0].deleted),
+        None,
+        None,
+        SegmentCacheBudget::new(0),
+    );
+    let bounds = vec![PageFilterBound::Utf8 {
+        col_lower: "dt".to_string(),
+        min_inc: Some("2026-05-10".to_string()),
+        max_inc: Some("2026-05-15".to_string()),
+    }];
+    let mut it = cold_seg
+        .open_projected_iter_range_with_page_filters(
+            Arc::clone(&snap.olap_schema),
+            vec![1],
+            4096,
+            None,
+            &bounds,
+        )
+        .unwrap();
+    let mut cold_scanned_rows = 0usize;
+    let mut cold_matched_rows = 0usize;
+    while let Some(b) = it.next_batch().unwrap() {
+        cold_scanned_rows += b.num_rows();
+        let arr = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringViewArray>()
+            .unwrap();
+        for i in 0..b.num_rows() {
+            if !arr.is_null(i) {
+                let s = arr.value(i);
+                if ("2026-05-10"..="2026-05-15").contains(&s) {
+                    cold_matched_rows += 1;
+                }
+            }
+        }
+    }
+    // Page index must prune most of the 20,000 rows while retaining 100% of matching rows.
+    assert!(
+        cold_scanned_rows < 15_000,
+        "expected Parquet Page Index to prune disjoint 8192-row pages (scanned {cold_scanned_rows}/20000)"
+    );
+    let (_, sql_cnt) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT COUNT(*) FROM p3_sales WHERE dt >= '2026-05-10' AND dt <= '2026-05-15'",
+            QueryParams::None,
+            EngineHint::Sqlite,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(sql_cnt, vec![vec![SqlValue::Integer(cold_matched_rows as i64)]]);
+
+    // 2. Verify LogicalPlan cache serves live snapshot updates, Top-K dynamic filter pushdown,
+    //    provable output_ordering queries, and invalidates cleanly on ALTER TABLE ADD COLUMN.
+    let queries = [
+        "SELECT SUBSTR(dt, 1, 7) AS ym, channel, COUNT(*), SUM(amount) FROM p3_sales GROUP BY 1, 2 ORDER BY 1, 2",
+        "SELECT id, dt, amount FROM p3_sales WHERE region_id IN (1, 3, 5) ORDER BY amount DESC, id ASC LIMIT 25",
+        "SELECT dt, COUNT(*), SUM(amount) FROM p3_sales GROUP BY dt ORDER BY dt ASC LIMIT 30",
+        "SELECT id, dt FROM p3_sales ORDER BY dt DESC, id DESC LIMIT 20",
+    ];
+    for sql in queries {
+        // Run twice: first builds LogicalPlan template, second hits LogicalPlan cache.
+        for _ in 0..2 {
+            let (eng, olap_rows) = extract_rows(
+                mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Olap)
+                    .await
+                    .unwrap(),
+            );
+            let (_, sql_rows) = extract_rows(
+                mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Sqlite)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(eng, EngineKind::Olap);
+            assert_eq!(olap_rows, sql_rows, "parity mismatch for `{sql}`");
+        }
+    }
+
+    // Mutate with an out-of-order delta + ALTER TABLE ADD COLUMN: cached plan must immediately
+    // reflect the new row and invalidate on schema change without stale ordering or schema errors.
+    mgr.execute(
+        "default",
+        1,
+        "INSERT INTO p3_sales VALUES (20001, '2025-01-01', 1, 9999999, 'vip')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    let (_, olap_top) = extract_rows(
+        mgr.execute("default", 2, queries[1], QueryParams::None, EngineHint::Olap)
+            .await
+            .unwrap(),
+    );
+    let (_, sql_top) = extract_rows(
+        mgr.execute("default", 2, queries[1], QueryParams::None, EngineHint::Sqlite)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(olap_top, sql_top);
+    assert_eq!(olap_top[0][0], SqlValue::Integer(20001));
+
+    let (_, olap_ord) = extract_rows(
+        mgr.execute("default", 2, queries[2], QueryParams::None, EngineHint::Olap)
+            .await
+            .unwrap(),
+    );
+    let (_, sql_ord) = extract_rows(
+        mgr.execute("default", 2, queries[2], QueryParams::None, EngineHint::Sqlite)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(olap_ord, sql_ord);
+    assert_eq!(olap_ord[0][0], SqlValue::Text("2025-01-01".to_string()));
+
+    mgr.execute(
+        "default",
+        1,
+        "ALTER TABLE p3_sales ADD COLUMN extra_tag TEXT",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    let (_, olap_evolved) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT COUNT(*), COUNT(extra_tag) FROM p3_sales",
+            QueryParams::None,
+            EngineHint::Olap,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        olap_evolved,
+        vec![vec![SqlValue::Integer(20001), SqlValue::Integer(0)]]
+    );
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase4_bulk_load_copy_load_data_acid_rollback_triggers_cdc_and_rbac() {
+    use crate::router::{SqlAccess, classify_sql_access};
+    use std::io::Write;
+
+    assert_eq!(
+        classify_sql_access("COPY orders FROM '/tmp/x.csv' (HEADER true)"),
+        SqlAccess::AdminBulkLoad
+    );
+    assert_eq!(
+        classify_sql_access("LOAD DATA INFILE '/tmp/x.csv' INTO TABLE orders"),
+        SqlAccess::AdminBulkLoad
+    );
+    assert_eq!(
+        classify_sql_access("INSERT INTO orders VALUES (1, 'a'), (2, 'b')"),
+        SqlAccess::Write
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.olap.min_rows_for_olap = 1;
+    let mgr = DatabaseManager::open(cfg.clone()).unwrap();
+
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE bl_items (id INTEGER PRIMARY KEY, name TEXT, score REAL, note TEXT DEFAULT 'def_note')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // 1. MySQL LOAD DATA INFILE with quotes, escaped quotes, NULL (\N), and IGNORE 1 LINES (direct fast path).
+    let csv1 = dir.path().join("items1.csv");
+    {
+        let mut f = std::fs::File::create(&csv1).unwrap();
+        writeln!(f, "id,name,score,note").unwrap();
+        writeln!(f, "1,\"alpha, inc\",12.5,\"say \"\"ok\"\"\"").unwrap();
+        writeln!(f, "2,beta,\\N,\\N").unwrap();
+        writeln!(f, "3,gamma,99.0,plain").unwrap();
+    }
+    let load_sql = format!(
+        "LOAD DATA INFILE '{}' INTO TABLE bl_items FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '\"' LINES TERMINATED BY '\\n' IGNORE 1 LINES",
+        csv1.display()
+    );
+    mgr.execute("default", 1, &load_sql, QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+
+    let (eng, olap_rows) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT id, name, score, note FROM bl_items ORDER BY id",
+            QueryParams::None,
+            EngineHint::Olap,
+        )
+        .await
+        .unwrap(),
+    );
+    let (_, sql_rows) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT id, name, score, note FROM bl_items ORDER BY id",
+            QueryParams::None,
+            EngineHint::Sqlite,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(eng, EngineKind::Olap);
+    assert_eq!(olap_rows, sql_rows);
+    assert_eq!(olap_rows[0][1], SqlValue::Text("alpha, inc".to_string()));
+    assert_eq!(olap_rows[0][3], SqlValue::Text("say \"ok\"".to_string()));
+    assert_eq!(olap_rows[1][2], SqlValue::Null);
+    assert_eq!(olap_rows[1][3], SqlValue::Null);
+
+    // 2. ACID rollback on PK constraint violation mid-file: zero partial rows in SQLite OR columnar.
+    let csv_bad = dir.path().join("items_bad.csv");
+    {
+        let mut f = std::fs::File::create(&csv_bad).unwrap();
+        writeln!(f, "id,name,score,note").unwrap();
+        writeln!(f, "10,good_row,1.0,ok").unwrap();
+        writeln!(f, "1,duplicate_pk,2.0,boom").unwrap();
+    }
+    let bad_sql = format!(
+        "COPY bl_items FROM '{}' WITH (FORMAT csv, HEADER true)",
+        csv_bad.display()
+    );
+    assert!(
+        mgr.execute("default", 1, &bad_sql, QueryParams::None, EngineHint::Auto)
+            .await
+            .is_err()
+    );
+    let (_, cnt_olap) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT COUNT(*) FROM bl_items",
+            QueryParams::None,
+            EngineHint::Olap,
+        )
+        .await
+        .unwrap(),
+    );
+    let (_, cnt_sql) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT COUNT(*) FROM bl_items",
+            QueryParams::None,
+            EngineHint::Sqlite,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(cnt_olap, vec![vec![SqlValue::Integer(3)]]);
+    assert_eq!(cnt_sql, vec![vec![SqlValue::Integer(3)]]);
+
+    // 3. Partial-column COPY must fall back cleanly so DEFAULT 'def_note' populates accurately.
+    let csv_partial = dir.path().join("items_partial.csv");
+    {
+        let mut f = std::fs::File::create(&csv_partial).unwrap();
+        writeln!(f, "4,delta,5.5").unwrap();
+    }
+    let partial_sql = format!(
+        "COPY bl_items (id, name, score) FROM '{}' (FORMAT csv, HEADER false)",
+        csv_partial.display()
+    );
+    mgr.execute("default", 1, &partial_sql, QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+    let (_, row4) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT id, note FROM bl_items WHERE id = 4",
+            QueryParams::None,
+            EngineHint::Olap,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        row4,
+        vec![vec![SqlValue::Integer(4), SqlValue::Text("def_note".to_string())]]
+    );
+
+    // 4. Table with TRIGGER must automatically disable direct bypass and fire triggers reliably.
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE bl_audit (item_id INTEGER)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TRIGGER trg_bl_ins AFTER INSERT ON bl_items BEGIN INSERT INTO bl_audit VALUES (NEW.id); END",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    let csv_trg = dir.path().join("items_trg.csv");
+    {
+        let mut f = std::fs::File::create(&csv_trg).unwrap();
+        writeln!(f, "5,epsilon,7.5,triggered").unwrap();
+    }
+    let trg_sql = format!(
+        "COPY bl_items FROM '{}' WITH (FORMAT csv, HEADER false)",
+        csv_trg.display()
+    );
+    mgr.execute("default", 1, &trg_sql, QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+    let (_, audit_rows) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT item_id FROM bl_audit",
+            QueryParams::None,
+            EngineHint::Sqlite,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(audit_rows, vec![vec![SqlValue::Integer(5)]]);
+
+    // 5. Mixed dynamic type into typed column triggers safe post-commit rebuild with SQLite parity.
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE bl_dirty (id INTEGER PRIMARY KEY, qty INTEGER)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    let csv_dirty = dir.path().join("dirty.csv");
+    {
+        let mut f = std::fs::File::create(&csv_dirty).unwrap();
+        writeln!(f, "1,10").unwrap();
+        writeln!(f, "2,not_an_int").unwrap();
+    }
+    let dirty_sql = format!(
+        "COPY bl_dirty FROM '{}' (FORMAT csv, HEADER false)",
+        csv_dirty.display()
+    );
+    mgr.execute("default", 1, &dirty_sql, QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+    let (_, dirty_auto) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT id, qty FROM bl_dirty ORDER BY id",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    let (_, dirty_sql_rows) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT id, qty FROM bl_dirty ORDER BY id",
+            QueryParams::None,
+            EngineHint::Sqlite,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(dirty_auto, dirty_sql_rows);
+
+    // 6. COPY inside active explicit transaction is explicitly rejected.
+    mgr.execute("default", 9, "BEGIN", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+    assert!(
+        mgr.execute("default", 9, &dirty_sql, QueryParams::None, EngineHint::Auto)
+            .await
+            .is_err()
+    );
+    mgr.execute("default", 9, "ROLLBACK", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+
+    mgr.shutdown().await;
+
+    // 7. CDC-enabled DB must capture every bulk-loaded row in CDC binlog (never bypassed).
+    let cdc_dir = tempfile::tempdir().unwrap();
+    let mut cdc_cfg = Config::default();
+    cdc_cfg.server.data_dir = cdc_dir.path().to_path_buf();
+    cdc_cfg.cdc.enabled = true;
+    let cdc_mgr = DatabaseManager::open(cdc_cfg).unwrap();
+    cdc_mgr
+        .execute(
+            "default",
+            1,
+            "CREATE TABLE bl_cdc (id INTEGER PRIMARY KEY, v TEXT)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+    let csv_cdc = cdc_dir.path().join("cdc.csv");
+    {
+        let mut f = std::fs::File::create(&csv_cdc).unwrap();
+        writeln!(f, "1,one").unwrap();
+        writeln!(f, "2,two").unwrap();
+    }
+    let cdc_sql = format!("COPY bl_cdc FROM '{}' (FORMAT csv)", csv_cdc.display());
+    cdc_mgr
+        .execute("default", 1, &cdc_sql, QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+    let batch = cdc_mgr
+        .get_db("default")
+        .unwrap()
+        .cdc_fetch(0, &["bl_cdc".to_string()], 100)
+        .await
+        .unwrap();
+    let insert_events = batch
+        .events
+        .iter()
+        .filter(|e| matches!(e.op, rustsql_common::CdcOp::Insert))
+        .count();
+    assert_eq!(insert_events, 2, "CDC must capture all bulk-loaded inserts");
+    cdc_mgr.shutdown().await;
+}

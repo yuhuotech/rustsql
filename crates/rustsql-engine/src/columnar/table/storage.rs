@@ -297,6 +297,7 @@ impl ColumnarTable {
             buf.clear();
         }
         if let Some(s) = sorter.take() {
+            let applied_sort_key = sort_key.clone();
             s.finish_streaming(
                 || false,
                 |sorted_batch| {
@@ -306,6 +307,7 @@ impl ColumnarTable {
                         &mut active_writer,
                         &mut segments,
                         target_seg_rows,
+                        &applied_sort_key,
                     )
                 },
             )?;
@@ -372,6 +374,91 @@ impl ColumnarTable {
         (self.cfg.flush_max_rows.saturating_mul(4)).clamp(131_072, 262_144) as u64
     }
 
+    /// Prepare a direct streaming Parquet write plan for server-side `COPY FROM` / `LOAD DATA`.
+    /// Flushes any pending in-memory deltas first so `flushed_seq` stays contiguous after commit.
+    pub fn prepare_direct_bulk_load(
+        self: &Arc<Self>,
+    ) -> Option<crate::writer::bulk_load::DirectColumnarBulkPlan> {
+        if self.is_dropped() {
+            return None;
+        }
+        let snap = self.snapshot.load_full();
+        if !snap.columnar_ready || !snap.has_rowid {
+            return None;
+        }
+        if !snap.deltas.is_empty() && self.flush_deltas(true).is_err() {
+            return None;
+        }
+        let fresh = self.snapshot.load_full();
+        if !fresh.columnar_ready || !fresh.deltas.is_empty() {
+            return None;
+        }
+        let tbl_clone = Arc::clone(self);
+        Some(crate::writer::bulk_load::DirectColumnarBulkPlan {
+            table_key: fresh.table_name.to_ascii_lowercase(),
+            dir: self.dir.clone(),
+            compression: self.cfg.compression.clone(),
+            storage_schema: Arc::clone(&fresh.storage_schema),
+            column_affinities: fresh.column_affinities.clone(),
+            target_seg_rows: self.target_segment_rows(),
+            alloc_seg_id: Box::new(move || tbl_clone.alloc_seg_id()),
+        })
+    }
+
+    /// Atomically attach directly-written Parquet segments to the table snapshot and persist
+    /// `manifest.json` right after SQLite commits a `COPY FROM` / `LOAD DATA` transaction.
+    pub fn commit_direct_bulk_load(
+        &self,
+        output: crate::writer::bulk_load::DirectColumnarBulkOutput,
+        committed_seq: u64,
+    ) -> Result<bool> {
+        let _guard = self.mutate_lock.lock();
+        if self.is_dropped() {
+            output.cleanup_files();
+            return Ok(false);
+        }
+        let old = self.snapshot.load_full();
+        if !old.columnar_ready || !old.deltas.is_empty() {
+            output.cleanup_files();
+            return Ok(false);
+        }
+        let written_paths: Vec<PathBuf> = output.segments.iter().map(|(_, p, _)| p.clone()).collect();
+        let added = crate::writer::bulk_load::materialize_direct_segments(output, &self.budget);
+        let mut new_segments = old.segments.clone();
+        new_segments.extend(added);
+
+        let next = TableSnapshot {
+            table_name: old.table_name.clone(),
+            has_rowid: old.has_rowid,
+            pk_col_indices: old.pk_col_indices.clone(),
+            schema_fingerprint: old.schema_fingerprint.clone(),
+            schema_version: old.schema_version,
+            user_schema: Arc::clone(&old.user_schema),
+            olap_schema: Arc::clone(&old.olap_schema),
+            storage_schema: Arc::clone(&old.storage_schema),
+            column_affinities: old.column_affinities.clone(),
+            dirty_columns: old.dirty_columns.clone(),
+            indexed_columns: old.indexed_columns.clone(),
+            sort_key: old.sort_key.clone(),
+            explicit_sort_key: old.explicit_sort_key,
+            segments: new_segments,
+            deltas: Vec::new(),
+            next_seg_id: self.next_seg_id.load(Ordering::Acquire),
+            committed_seq,
+            flushed_seq: committed_seq,
+            columnar_ready: true,
+            last_flush: Instant::now(),
+        };
+        if let Err(e) = persist_manifest(&self.dir, &next) {
+            for p in written_paths {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
+        self.snapshot.store(Arc::new(next));
+        Ok(true)
+    }
+
     fn write_sorted_segment_batch(
         &self,
         storage_schema: &datafusion::arrow::datatypes::SchemaRef,
@@ -379,6 +466,7 @@ impl ColumnarTable {
         active_writer: &mut Option<StreamingSegmentWriter>,
         segments: &mut Vec<Arc<SegmentEntry>>,
         target_seg_rows: u64,
+        sorted_by_key: &[String],
     ) -> Result<()> {
         if batch.num_rows() == 0 {
             return Ok(());
@@ -404,12 +492,16 @@ impl ColumnarTable {
         }
         if active_writer.is_none() {
             let seg_id = self.alloc_seg_id();
-            *active_writer = Some(StreamingSegmentWriter::try_new(
+            let mut w = StreamingSegmentWriter::try_new(
                 &self.dir,
                 seg_id,
                 Arc::clone(storage_schema),
                 &self.cfg.compression,
-            )?);
+            )?;
+            if !sorted_by_key.is_empty() {
+                w.set_sorted_by_key(sorted_by_key.to_vec());
+            }
+            *active_writer = Some(w);
         }
         let writer = active_writer.as_mut().unwrap();
         writer.write_batch(batch)?;
@@ -449,6 +541,7 @@ impl ColumnarTable {
             active_writer,
             segments,
             target_seg_rows,
+            &[],
         )
     }
 
@@ -664,6 +757,11 @@ impl ColumnarTable {
         };
 
         let mut aborted_by_drop = false;
+        let applied_sort_key: Vec<String> = if !sort_indices.is_empty() {
+            old.sort_key.clone()
+        } else {
+            Vec::new()
+        };
         let stream_res: Result<()> = (|| {
             let mut emit_to_writer = |batch: &datafusion::arrow::array::RecordBatch| -> Result<()> {
                 if batch.num_rows() == 0 {
@@ -681,12 +779,16 @@ impl ColumnarTable {
                 }
                 if active_writer.is_none() {
                     let seg_id = self.alloc_seg_id();
-                    active_writer = Some(StreamingSegmentWriter::try_new(
+                    let mut w = StreamingSegmentWriter::try_new(
                         &self.dir,
                         seg_id,
                         Arc::clone(&old.storage_schema),
                         &self.cfg.compression,
-                    )?);
+                    )?;
+                    if !applied_sort_key.is_empty() {
+                        w.set_sorted_by_key(applied_sort_key.clone());
+                    }
+                    active_writer = Some(w);
                 }
                 let writer = active_writer.as_mut().unwrap();
                 writer.write_batch(batch)?;

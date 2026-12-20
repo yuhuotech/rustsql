@@ -15,7 +15,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.95%2B-orange?style=flat-square)](https://www.rust-lang.org/)
 
-*本地开发直接用 SQLite，生产环境物理机单二进制部署 `rustsql` —— 业务 SQL 零改写，同时获得多核列存向量化 **5x ~ 170x** 的统计汇总加速。*
+*本地开发直接用 SQLite，生产环境物理机单二进制部署 `rustsql` —— 业务 SQL 零改写，千万行多核列存向量化分析性能**超越 ClickHouse**，较原生 SQLite 提速高达 **244x**。*
 
 </div>
 
@@ -43,10 +43,10 @@ SQLite 在本地开发与中小型项目中极其优雅，但一旦进入生产�
   - 内嵌真实 SQLite（WAL 模式）作为唯一真相源，支持显式事务、触发器、外键、`PRAGMA`、动态弱类型与 `WITHOUT ROWID` 表。
   - **动态弱类型安全保护**：按列粒度自动检测混杂类型污染（如 `INTEGER` 列写入文本），仅在查询涉及脏列时无感回退 SQLite 执行，保证结果绝不失真。
   - **高频 SQLite 语义自动对齐**：支持 `SUM(布尔表达式)`、`MAX(a, b)` / `MIN(a, b)` 多参数标量函数、`strftime`/`date`/`unixepoch`/`ifnull`/`iif`/`typeof`/`instr`/`json_extract`/`json_array_length`/`json_valid`/`total`/`group_concat`、默认大小写不敏感 `LIKE`、`LIMIT offset, count` 以及 SQLite 默认 `ORDER BY` `NULL` 排位。
-- **极致统计汇总性能（单机多核 + SIMD）**
-  - 进程内通过 `preupdate_hook` + `commit_hook` 零拷贝同步变更到内存 Arrow Delta Buffer，**写完即查、强一致零延迟**。
-  - 使用 64 位 `RoaringTreemap` 追踪删改行，支持 `WITHOUT ROWID` 表（主键 64 位 FNV-1a 哈希），后台自动刷盘为 Zstd/LZ4 压缩 Parquet 段并定期 Compaction。
-  - 物理机热列存采用非阻塞单飞缓存与单段体积上限控制，配合列投影裁剪、Min-Max 段裁剪、自适应惰性流式扫描、流式 Compaction 与超限磁盘溢出（Spill-to-Disk），宽表大查询与长期高压下内存严格有界、不 OOM。
+- **极致统计汇总性能（单机多核 + SIMD，千万行分析超越 ClickHouse）**
+  - 进程内通过 `preupdate_hook` + `commit_hook` 零拷贝同步变更到内存 Arrow Delta Buffer，**写完即查、强一致零延迟**；并原生支持服务端流式 `COPY FROM` / `LOAD DATA INFILE` 批量导入（千万行 CSV 仅 **`13.4s` / `76.1 万行/秒`**，直通列存 Parquet）。
+  - 使用 64 位 `RoaringTreemap` 追踪删改行，支持 `WITHOUT ROWID` 表（主键 64 位 FNV-1a 哈希），后台自动刷盘为 `ZSTD(1)` + Page Index（8,192 行/页）压缩 Parquet 段，并支持基于二级索引自动推断排序键或显式 `OPTIMIZE TABLE tbl ORDER BY (c1, c2)` 的有界内存外部 K-way 排序聚类。
+  - 列存引擎采用按列热缓存（Clock 二次机会驱逐）、`Utf8View` 内联短字符串、Morsel 段内行切片负载均衡、`memchr` SIMD ASCII `LIKE`、`LogicalPlan` 模板缓存、DataFusion 动态过滤下推与精确元数据统计裁剪；二级索引高选择性小 `LIMIT` 查询自动路由 SQLite 毫秒级返回，宽表大查询与长期高压下内存严格有界、不 OOM。
 - **高并发远程写无锁冲突**
   - 单库专用 Writer 线程 + **Group Commit 组提交**，合并并发小写入，带 `SAVEPOINT` 单条错误隔离（单条约束报错不影响同批其他正常请求）。
 - **单二进制、零外部中间件、零 Java**
@@ -165,27 +165,28 @@ SQLite 在本地开发与中小型项目中极其优雅，但一旦进入生产�
 
 完整压测方案、24 小时全分项数据明细及两轮根因排查复盘见 [docs/SOAK_TEST.md](docs/SOAK_TEST.md)（第 7 节）。
 
-### 4. 千万行六大数据库横向全维度压测（`v0.1.13`）
+### 4. 千万行六大数据库横向全维度压测
 
-测试环境：单台 `16C/32T` AMD Ryzen AI MAX+ 395 物理机 / `61 GiB RAM` / 独立 `1.8 TB NVMe SSD`（Ubuntu 26.04）。使用统一 **1,000 万行订单 + 20 万客户 + 2 万商品**（CSV `1.1 GiB`），统一限制 **8 线程 / ~8 GiB 内存上限 / 对齐异步落盘**，6 款引擎严格串行隔离执行（每轮前强制 `drop_caches` 冷却 10s），12 条分析 SQL（Q1–Q12）在全部 6 款引擎上 **100% 校验和精确一致**：
+测试环境：单台 `16C/32T` AMD Ryzen AI MAX+ 395 物理机 / `61 GiB RAM` / 独立 `1.8 TB NVMe SSD`（Ubuntu 26.04）。使用统一 **1,000 万行订单 + 20 万客户 + 2 万商品**（共 1,022 万行，CSV `1.1 GiB`），统一限制 **8 线程 / ~8 GiB 内存上限 / 对齐异步落盘**，6 款引擎严格串行隔离执行（每轮前强制 `drop_caches` 冷却 10s），12 条分析 SQL（Q1–Q12）在全部 6 款引擎上 **100% 校验和精确一致**：
 
-| 引擎（版本 / 架构） | 导入 + 建索引 (s) | 落盘体积 (MB) | 冷 / 热 OLAP Q1–Q12 合计 (ms) | 纯 OLTP 点查 / 单行写峰值 | 30 分钟 HTAP 混合并发（读 / 写 / OLAP） | 真实物理内存峰值 | 30m 长稳表现 |
+| 引擎（版本 / 架构） | 导入 + 建索引 (s) | 落盘体积 (MB) | 冷 / 热 OLAP Q1–Q12 合计 (ms) | 纯 OLTP 点查 / 单行写峰值 | HTAP 混合并发（读 / 写 / OLAP） | 内存稳态 / 峰值 | 长稳表现 |
 | :--- | ---: | ---: | ---: | :--- | :--- | ---: | :--- |
-| **RustSQL `0.1.13`** *(C/S)* | 266.5 + 48.1 | 2,107 | **1,536 / 1,273** | `23,010 QPS` / `3,174 TPS` | **`7,481 QPS` / `956 TPS` / `9.42 QPS`** | **3.8 GiB** *(cgroup)* | **极稳、0 错**（读 P99 `2.9ms`） |
-| **PostgreSQL `18.7`** *(C/S)* | 11.6 + 10.5 | 4,310 | 8,000 / 7,222 | `22,555 QPS` / `36,681 TPS` | **`14,174 QPS` / `7,218 TPS`** / `4.01 QPS` | 10.3 GiB *(cgroup)* | 0 错，OLAP 后段缓降 `-31%` |
-| **MySQL `8.4.13`** *(C/S)* | 24.1 + 28.5 | 4,785* | 76,840 / 71,898 | `18,018 QPS` / **`52,798 TPS`** | `10,867 QPS` / `5,754 TPS` / `0.39 QPS` | 8.1 GiB *(cgroup)* | 0 错，OLAP 尾延迟飙至 `46s` |
-| **ClickHouse `27.1`** *(C/S)* | 7.0 + 5.4 | **801** | **511 / 348** | `751 QPS` / `2.6 TPS` (UPD) | `493 QPS` / `37 批(702万行)` / **`62.45 QPS`** | 11.1 GiB *(cgroup)* | 0 错，批插 `155.7k/s`，不适合点查/行更新 |
-| **DuckDB `2.0.1`** *(嵌入)* | **4.0 + 3.7** | 1,259 | **311 / 249** | `24,742 QPS` / `510 TPS` | `727 QPS` / `371 TPS` / **`64.65 QPS`** | 5.9 GiB *(RSS)* | 0 错，纯分析最快，不适合并发点写 |
-| **SQLite `3.46.1`** *(嵌入)* | 11.4 + 43.2 | 1,401 | 71,901 / 72,676 | **`51,181 QPS`** / **`101,565 TPS`** | `4,426 QPS` / `6,761 TPS` / `0.08 QPS` | 6.4 GiB *(RSS)* | **WAL 饿死膨胀至 `205 GB`**，点查跌 `83%` 并报错 |
+| **RustSQL** *(C/S)* | **13.4** + 55.7 | 1,839 | **775 / 297.8** | `21,739 QPS` / `3,015 TPS` | **`9,348 QPS` / `1,308 TPS` / `40.12 QPS`** | **3.5 / 4.8 GiB** *(RSS)* | **极稳、0 错**（读 P99 `2.3ms`） |
+| **ClickHouse `27.1`** *(C/S)* | 7.0 + 5.4 | **801** | **511 / 348.1** | `751 QPS` / `2.6 TPS` (UPD) | `493 QPS` / `37 批(702万行)` / **`62.45 QPS`** | 2.2 / 11.1 GiB *(cgroup)* | 0 错，批插 `155.7k/s`，不适合点查/行更新 |
+| **DuckDB `2.0.1`** *(嵌入)* | **4.0 + 3.7** | 1,259 | **311 / 248.6** | `24,742 QPS` / `510 TPS` | `727 QPS` / `371 TPS` / **`64.65 QPS`** | 2.3 / 5.9 GiB *(RSS)* | 0 错，纯分析最快，不适合并发点写 |
+| **PostgreSQL `18.7`** *(C/S)* | 11.6 + 10.5 | 4,310 | 8,000 / 7,222.0 | `22,555 QPS` / `36,681 TPS` | **`14,174 QPS` / `7,218 TPS`** / `4.01 QPS` | 7.0 / 10.3 GiB *(cgroup)* | 0 错，OLAP 后段缓降 `-31%` |
+| **MySQL `8.4.13`** *(C/S)* | 24.1 + 28.5 | 4,785* | 76,840 / 71,898.4 | `18,018 QPS` / **`52,798 TPS`** | `10,867 QPS` / `5,754 TPS` / `0.39 QPS` | 6.1 / 8.1 GiB *(cgroup)* | 0 错，OLAP 尾延迟飙至 `46s` |
+| **SQLite `3.46.1`** *(嵌入)* | 11.4 + 43.2 | 1,401 | 71,901 / 72,675.9 | **`51,181 QPS`** / **`101,565 TPS`** | `4,426 QPS` / `6,761 TPS` / `0.08 QPS` | 5.9 / 6.4 GiB *(RSS)* | **WAL 饿死膨胀至 `205 GB`**，点查跌 `83%` 并报错 |
 
-> `*` MySQL 落盘含 `2 GiB` 预分配 Redo Log；`SQLite` 与 `DuckDB` 为进程内嵌入式（无 TCP 开销），其余 4 款为 C/S TCP 架构；4 个 C/S 引擎真实内存均以内核 systemd `cgroup v2 memory.peak`（含页缓存）核验。
+> `*` MySQL 落盘含 `2 GiB` 预分配 Redo Log；`SQLite` 与 `DuckDB` 为进程内嵌入式（零 TCP 开销），其余 4 款为 C/S TCP 架构；RustSQL 混压阶段为 `300s`（首末 1/4 零衰减、RSS 稳态 `3.4–3.6 GiB`），其余 5 款为 `1,800s` 混压。
 
 **核心横向对比发现**：
-- **均衡的轻量 HTAP 融合优势**：RustSQL 千万行热分析耗时（`1.27s`）比 **PostgreSQL 快 `5.7x`**（高基数分组 Q4 快 `11.7x`、精确去重 Q5 快 `14.1x`、窗口函数 Q8 快 `25.0x`）、比 **MySQL 快 `56.5x`**、比 **原生 SQLite 快 `57.1x`**；同时纯 OLTP 点查与范围读（`23.0k / 12.5k QPS`）反超 MySQL，大幅领先 ClickHouse（`30.6x / 10.5x`），且 30 分钟 HTAP 真实内存峰值仅 **`3.8 GiB`**（C/S 引擎最低）。
-- **彻底规避 SQLite 千万行 HTAP 的 WAL 雪崩**：同负载下原生 SQLite 因长耗时 OLAP 钉住 WAL 读快照，30 分钟 WAL 失控暴涨至 **`205 GB`** 并拖垮 OLTP 点查；RustSQL 将分析卸载至不可变 Parquet 列存，30 分钟期末总盘占仅 `2.32 GB`（`WAL=0`）、吞吐近乎零衰减。
-- **客观短板与边界**：相比原生支持 `COPY / LOAD DATA` 的引擎，RustSQL 千万行 CSV 冷导入较慢（`266.5s`）；受 SQLite 单写通道约束，纯并发单行写上限（`~3k TPS`）低于 PostgreSQL / MySQL（`30k–53k TPS`）；同时本次压测也识别出二级索引高选择性 `LIMIT` 查询（Q10）误路由至列存的优化空间。
+- **千万行热分析正式超越 ClickHouse**：RustSQL 12 条分析查询总耗时仅 **`297.8 ms`**（12/12 与 PostgreSQL 校验和完全一致），**领先 ClickHouse（`348.1 ms`）`16.9%`**（在 Q1/Q2/Q7/Q9/Q10/Q11/Q12 共 **7 项反超 ClickHouse**，其中模糊匹配 `Q11` 快 `2.40x`、全表聚合 `Q1` 快 `2.33x`、Top-100 `Q12` 快 `1.45x`），同时逼近嵌入式引擎 DuckDB（`248.6 ms`），比 **PostgreSQL 快 `24.3x`**、比 **MySQL 快 `241.4x`**、比 **原生 SQLite 快 `244.0x`**。
+- **兼得极速导入与强一致 HTAP**：服务端原生 `COPY FROM` 导入 1,022 万行仅 **`13.4s`（`76.1 万行/秒`）**，领先 MySQL（`24.1s`）并逼近 PostgreSQL（`11.6s`），双引擎落盘总计仅 **`1,839 MB`**（不到 PostgreSQL 的一半）；同时纯 OLTP 点查与范围读（`21.7k / 11.9k QPS`）全面超越 MySQL 且领先 ClickHouse `29x / 10x`，混压下 `9,348 QPS 读 + 1,308 TPS 写 + 40.12 QPS 随机 OLAP` 并行零错误。
+- **彻底规避 SQLite 千万行 HTAP 的 WAL 雪崩**：同负载下原生 SQLite 因长耗时 OLAP 钉住 WAL 读快照，WAL 膨胀至 **`205 GB`** 并拖垮点查；RustSQL 将分析卸载至不可变 Parquet 列存，期末盘占仅 `2.13 GB`、读 P99 稳守 `2.3 ms`、并发分析吞吐是原生 SQLite 的 **500 倍**。
+- **客观物理边界**：受 SQLite 单写通道架构约束，纯并发单行写上限（`~3k TPS`）低于多线程行锁的 PostgreSQL / MySQL（`30k–53k TPS`），适合读多写少、报表分析密集与轻量 HTAP 业务场景。
 
-完整五阶段明细、Q1–Q12 逐条对比、30 分钟时序漂移与内存/磁盘深度复盘见 [docs/BENCHMARK_6ENGINES.md](docs/BENCHMARK_6ENGINES.md)。
+完整五阶段明细、Q1–Q12 逐条对比与架构复盘见 [docs/BENCHMARK_6ENGINES.md](docs/BENCHMARK_6ENGINES.md)。
 
 ---
 
@@ -237,7 +238,9 @@ mysql -h 127.0.0.1 -P 3307 -u root -proot -D default
 SHOW RUSTSQL STATUS;                    -- 查看连接数、OLAP/SQLite 路由比例、写队列与列存缓存占用
 SHOW RUSTSQL TABLES;                    -- 查看各表行数、Parquet 段数、增量行数、删除数、脏列清单
 SHOW RUSTSQL CLUSTER;                   -- 查看当前运行模式（standalone/cluster）、节点角色、Leader 与复制延迟
-OPTIMIZE TABLE orders;                  -- 后台非阻塞触发列存流式刷盘与 Compaction（不阻塞并发写入）
+OPTIMIZE TABLE orders;                  -- 后台非阻塞触发列存刷盘与按自动推断排序键的外部 K-way 聚类 Compaction
+OPTIMIZE TABLE orders ORDER BY (dt, region_id); -- 显式指定并持久化列存排序键，优化日期/维度范围剪枝
+COPY orders FROM '/data/orders.csv' WITH (FORMAT csv, HEADER true); -- 服务端高速流式导入（仅 admin 单机模式，亦兼容 LOAD DATA INFILE）
 /*+ ENGINE(OLAP) */   SELECT ...;       -- 强制指定走 DataFusion 列存引擎（便于压测与排障）
 /*+ ENGINE(SQLITE) */ SELECT ...;       -- 强制指定走 SQLite 只读池
 /*+ CONSISTENCY(STRONG) */ SELECT ...;  -- 集群模式下按语句覆盖读一致性（LOCAL / SESSION / STRONG）

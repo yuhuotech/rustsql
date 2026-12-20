@@ -17,7 +17,7 @@ use rustsql_common::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
 use tracing::{debug, error, warn};
@@ -39,6 +39,7 @@ pub(super) struct HookCapture {
     pub(super) cdc_filter: CdcTableFilter,
     pub(super) schema_cols: CdcColumnCache,
     last_tbl_raw: String,
+    last_tbl_arc: Arc<str>,
     last_tbl_lower: String,
     last_tbl_cdc_included: bool,
     before_buf: Vec<u8>,
@@ -56,6 +57,7 @@ impl HookCapture {
                 .unwrap_or_else(CdcTableFilter::all),
             schema_cols: HashMap::new(),
             last_tbl_raw: String::new(),
+            last_tbl_arc: Arc::from(""),
             last_tbl_lower: String::new(),
             last_tbl_cdc_included: true,
             before_buf: Vec::new(),
@@ -125,6 +127,7 @@ impl HookCapture {
 pub(super) struct WriterRuntime<'a> {
     pub(super) conn: &'a Connection,
     pub(super) capture: Arc<Mutex<HookCapture>>,
+    pub(super) bulk_suspend: Arc<AtomicBool>,
     /// `(savepoint_name, staged_len, cdc_stage_mark)`
     pub(super) savepoint_marks: Vec<(String, usize, StageMark)>,
     pub(super) tx_ddl_tables: HashSet<String>,
@@ -153,6 +156,7 @@ impl<'a> WriterRuntime<'a> {
     pub(super) fn new(
         conn: &'a Connection,
         capture: Arc<Mutex<HookCapture>>,
+        bulk_suspend: Arc<AtomicBool>,
         cfg: &SqliteConfig,
         sink: Arc<dyn ChangeSink>,
         stats: Arc<WriterStats>,
@@ -172,6 +176,7 @@ impl<'a> WriterRuntime<'a> {
             last_schema_ver: get_schema_version(conn).unwrap_or(0),
             conn,
             capture,
+            bulk_suspend,
             savepoint_marks: Vec::new(),
             tx_ddl_tables: HashSet::new(),
             timed_out_sessions: HashSet::new(),
@@ -652,11 +657,17 @@ impl<'a> WriterRuntime<'a> {
     }
 }
 
-fn install_cdc_hooks(conn: &mut Connection, capture: &Arc<Mutex<HookCapture>>) {
+fn install_cdc_hooks(
+    conn: &mut Connection,
+    capture: &Arc<Mutex<HookCapture>>,
+    bulk_suspend: &Arc<AtomicBool>,
+) {
     let cap_pre = Arc::clone(capture);
+    let suspend_pre = Arc::clone(bulk_suspend);
     if let Err(e) = conn.preupdate_hook(Some(
         move |_action, db_name: &str, tbl_name: &str, case: &PreUpdateCase| {
-            if db_name != "main"
+            if suspend_pre.load(Ordering::Relaxed)
+                || db_name != "main"
                 || tbl_name.starts_with("_rustsql_")
                 || tbl_name.starts_with("sqlite_")
             {
@@ -667,6 +678,7 @@ fn install_cdc_hooks(conn: &mut Connection, capture: &Arc<Mutex<HookCapture>>) {
             if cap.last_tbl_raw != tbl_name {
                 cap.last_tbl_raw.clear();
                 cap.last_tbl_raw.push_str(tbl_name);
+                cap.last_tbl_arc = Arc::from(tbl_name);
                 cap.last_tbl_lower.clear();
                 cap.last_tbl_lower.push_str(&tbl_name.to_ascii_lowercase());
                 cap.last_tbl_cdc_included = cap.cdc_filter.matches(tbl_name);
@@ -713,7 +725,7 @@ fn install_cdc_hooks(conn: &mut Connection, capture: &Arc<Mutex<HookCapture>>) {
                             .unwrap_or(SqlValue::Null);
                         values.push(v);
                     }
-                    let table = cap.last_tbl_raw.clone();
+                    let table = Arc::clone(&cap.last_tbl_arc);
                     cap.staged.push(RowChange::Insert {
                         table,
                         rowid: acc.get_new_row_id(),
@@ -749,7 +761,7 @@ fn install_cdc_hooks(conn: &mut Connection, capture: &Arc<Mutex<HookCapture>>) {
                     } else {
                         None
                     };
-                    let table = cap.last_tbl_raw.clone();
+                    let table = Arc::clone(&cap.last_tbl_arc);
                     cap.staged.push(RowChange::Update {
                         table,
                         old_rowid,
@@ -774,7 +786,7 @@ fn install_cdc_hooks(conn: &mut Connection, capture: &Arc<Mutex<HookCapture>>) {
                     } else {
                         None
                     };
-                    let table = cap.last_tbl_raw.clone();
+                    let table = Arc::clone(&cap.last_tbl_arc);
                     cap.staged.push(RowChange::Delete {
                         table,
                         old_rowid,
@@ -809,11 +821,13 @@ pub(super) fn run_writer_loop(
     cdc_notify: Arc<Notify>,
 ) {
     let capture = Arc::new(Mutex::new(HookCapture::new(cdc_binlog.as_ref())));
-    install_cdc_hooks(conn, &capture);
+    let bulk_suspend = Arc::new(AtomicBool::new(false));
+    install_cdc_hooks(conn, &capture, &bulk_suspend);
 
     let mut rt = WriterRuntime::new(
         conn,
         capture,
+        bulk_suspend,
         &cfg,
         sink,
         stats,
