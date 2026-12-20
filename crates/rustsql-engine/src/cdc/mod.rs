@@ -1690,4 +1690,125 @@ mod tests {
         );
         mgr.shutdown().await;
     }
+
+    #[test]
+    fn cdc_large_valid_frame_above_64mib_survives_fetch_compression_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let binlog_dir = dir.path().join("cdc_large");
+        let binlog = CdcBinlog::open_with_limits(
+            binlog_dir.clone(),
+            10,
+            128 * 1024 * 1024,
+            1000,
+        )
+        .unwrap();
+
+        // Simulate an UPDATE carrying a 33 MiB before + 33 MiB after blob (> 64 MiB total frame)
+        // followed by a normal small event on another table in the same segment.
+        let mut stage = TxCdcStage::new(binlog_dir.clone());
+        let big_blob = vec![0u8; 33 * 1024 * 1024];
+        let encoded_big = encode_sql_values(&[
+            SqlValue::Integer(1),
+            SqlValue::Blob(big_blob),
+        ]);
+        let mut payload = Vec::new();
+        encode_staged_payload(
+            &mut payload,
+            CdcOp::Update,
+            1,
+            1,
+            "blobs",
+            r#"["id","data"]"#,
+            Some(&encoded_big),
+            Some(&encoded_big),
+            None,
+        );
+        stage.push_payload(&payload, false).unwrap();
+        let encoded_small_42 = encode_sql_values(&[SqlValue::Integer(42)]);
+        let mut small_payload = Vec::new();
+        encode_staged_payload(
+            &mut small_payload,
+            CdcOp::Insert,
+            42,
+            0,
+            "orders",
+            r#"["id"]"#,
+            None,
+            Some(&encoded_small_42),
+            None,
+        );
+        stage.push_payload(&small_payload, false).unwrap();
+
+        let prep = binlog
+            .prepare_append_tx(&mut stage, 1, 1_700_000_000_000)
+            .unwrap()
+            .unwrap();
+        binlog.publish_tx(prep);
+
+        // Filtered fetch for unrelated small table must NOT brick on the >64 MiB frame.
+        let orders_batch = binlog
+            .fetch(true, 0, &["orders".to_string()], 100)
+            .unwrap();
+        assert_eq!(orders_batch.events.len(), 1);
+        assert_eq!(orders_batch.events[0].table, "orders");
+
+        let encoded_small_43 = encode_sql_values(&[SqlValue::Integer(43)]);
+        let mut p3 = Vec::new();
+        encode_staged_payload(
+            &mut p3,
+            CdcOp::Insert,
+            43,
+            0,
+            "orders",
+            r#"["id"]"#,
+            None,
+            Some(&encoded_small_43),
+            None,
+        );
+        let mut stage2 = TxCdcStage::new(binlog_dir.clone());
+        stage2.push_payload(&p3, false).unwrap();
+        let prep2 = binlog
+            .prepare_append_tx(&mut stage2, 2, 1_700_000_001_000)
+            .unwrap()
+            .unwrap();
+        binlog.publish_tx(prep2);
+
+        // Reopen with smaller segment limit so pushing one more event seals seg 1, then compress & recover.
+        drop(binlog);
+        let binlog2 = CdcBinlog::open_with_limits(
+            binlog_dir.clone(),
+            10,
+            64 * 1024 * 1024,
+            1000,
+        )
+        .unwrap();
+        let mut stage3 = TxCdcStage::new(binlog_dir.clone());
+        stage3.push_payload(&p3, false).unwrap();
+        let prep3 = binlog2
+            .prepare_append_tx(&mut stage3, 3, 1_700_000_002_000)
+            .unwrap()
+            .unwrap();
+        binlog2.publish_tx(prep3);
+        let compressed = binlog2.compress_sealed_segments(1, || false).unwrap();
+        assert!(compressed >= 1, "segment with >64 MiB frame must compress cleanly");
+        drop(binlog2);
+
+        // Remove meta.json so compressed recovery runs from scratch: must NOT truncate >64 MiB frame!
+        let _ = std::fs::remove_file(binlog_dir.join("meta.json"));
+        let recovered = CdcBinlog::open_with_limits(
+            binlog_dir,
+            10,
+            64 * 1024 * 1024,
+            1000,
+        )
+        .unwrap();
+        let after_rec = recovered
+            .fetch(true, 0, &["orders".to_string()], 100)
+            .unwrap();
+        assert_eq!(
+            after_rec.events.len(),
+            3,
+            "compressed crash recovery must keep all 3 orders events after >64 MiB frame"
+        );
+    }
 }

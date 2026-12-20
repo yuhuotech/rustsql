@@ -18,6 +18,11 @@ const META_SYNC_COMMITS: u64 = 256;
 const META_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const FRAME_HDR_LEN: usize = 8; // [body_len: u32 LE][crc32: u32 LE]
 const COMMIT_PREFIX_LEN: usize = 24; // [event_id: u64 LE][committed_seq: u64 LE][ts_ms: i64 LE]
+/// Symmetric upper bound for a single on-disk CDC frame body (256 MiB).
+/// Must exceed 2 * MAX_SQLITE_VALUE_BYTES (128 MiB for UPDATE before+after of a 64 MiB value
+/// plus column/table metadata) so valid SQLite writes can never brick fetch() or get truncated
+/// as corrupt tails during crash recovery.
+const MAX_CDC_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SegmentMeta {
@@ -473,8 +478,14 @@ impl CdcBinlog {
         let mut last_tbl_lower = String::new();
 
         let append_res = stage.for_each_payload(|payload| {
+            let body_len_usize = COMMIT_PREFIX_LEN.saturating_add(payload.len());
+            if body_len_usize > MAX_CDC_FRAME_BYTES {
+                return Err(RustSqlError::Io(format!(
+                    "CDC event frame size ({body_len_usize} bytes) exceeds maximum allowed ({MAX_CDC_FRAME_BYTES} bytes)"
+                )));
+            }
             // Rotate segment when current active segment already has events and exceeds limit
-            let frame_bytes = (FRAME_HDR_LEN + COMMIT_PREFIX_LEN + payload.len()) as u64;
+            let frame_bytes = (FRAME_HDR_LEN + body_len_usize) as u64;
             if cur_seg.event_count > 0
                 && (cur_seg.valid_bytes + frame_bytes > self.max_segment_bytes
                     || cur_seg.event_count >= self.max_segment_events)
@@ -1103,7 +1114,6 @@ impl CdcBinlog {
             )
         };
 
-        const MAX_CDC_FRAME_BYTES: usize = 64 * 1024 * 1024;
         const MAX_CDC_BATCH_WIRE_BYTES: usize = 48 * 1024 * 1024;
 
         let mut events: Vec<CdcEvent> = Vec::with_capacity(eff_limit.min(1024));
@@ -1613,7 +1623,7 @@ fn recover_segment(
         let body_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
         let frame_end = valid_pos + FRAME_HDR_LEN as u64 + body_len as u64;
-        if frame_end > file_len || body_len < COMMIT_PREFIX_LEN + 19 {
+        if frame_end > file_len || !(COMMIT_PREFIX_LEN + 19..=MAX_CDC_FRAME_BYTES).contains(&body_len) {
             break;
         }
         body.resize(body_len, 0);
@@ -1701,7 +1711,7 @@ fn recover_compressed_segment(
         }
         let body_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-        if !(COMMIT_PREFIX_LEN + 19..=64 * 1024 * 1024).contains(&body_len) {
+        if !(COMMIT_PREFIX_LEN + 19..=MAX_CDC_FRAME_BYTES).contains(&body_len) {
             hit_corrupt_tail = true;
             break;
         }
