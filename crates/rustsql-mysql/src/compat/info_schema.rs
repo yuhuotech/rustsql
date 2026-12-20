@@ -724,12 +724,13 @@ fn populate_database_metadata(
                 if origin.eq_ignore_ascii_case("pk") {
                     continue;
                 }
+                let display_idx = super::ddl::unscope_index_display_name(&idx_name);
                 if is_unique != 0 {
                     mem.execute(
                         "INSERT INTO TABLE_CONSTRAINTS VALUES (
                             'def', ?, ?, ?, ?, 'UNIQUE', 'YES'
                         )",
-                        rusqlite::params![db_name, idx_name, db_name, tbl.name],
+                        rusqlite::params![db_name, display_idx, db_name, tbl.name],
                     )
                     .map_err(map_sqlite_err)?;
                 }
@@ -755,7 +756,7 @@ fn populate_database_metadata(
                                     tbl.name,
                                     non_unique,
                                     db_name,
-                                    idx_name,
+                                    display_idx,
                                     seqno + 1,
                                     col_name,
                                 ],

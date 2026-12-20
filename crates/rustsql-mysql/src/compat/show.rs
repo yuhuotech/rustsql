@@ -198,6 +198,11 @@ fn extract_show_create_target(sql: &str) -> String {
     tokens.get(idx).copied().unwrap_or("").to_string()
 }
 
+fn is_internal_hidden_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("_rustsql_") || lower.starts_with("sqlite_")
+}
+
 async fn show_create_table(
     mgr: &DatabaseManager,
     current_db: &str,
@@ -208,6 +213,13 @@ async fn show_create_table(
     let rest = extract_show_create_target(sql);
     let (tbl, target_db) = parse_qualified_table(&rest, current_db);
     check_db_access(user, &target_db)?;
+    let columns = vec![
+        ColumnMeta::new("Table", "TEXT"),
+        ColumnMeta::new("Create Table", "TEXT"),
+    ];
+    if is_internal_hidden_name(&tbl) {
+        return Ok(rows_result(columns, vec![], start));
+    }
     let db = mgr.get_db(&target_db)?;
     let res = db
         .readers
@@ -221,14 +233,7 @@ async fn show_create_table(
         QueryResult::Rows { rows, .. } => rows,
         _ => vec![],
     };
-    Ok(rows_result(
-        vec![
-            ColumnMeta::new("Table", "TEXT"),
-            ColumnMeta::new("Create Table", "TEXT"),
-        ],
-        rows,
-        start,
-    ))
+    Ok(rows_result(columns, rows, start))
 }
 
 async fn show_create_view(
@@ -241,6 +246,15 @@ async fn show_create_view(
     let rest = extract_show_create_target(sql);
     let (view_name, target_db) = parse_qualified_table(&rest, current_db);
     check_db_access(user, &target_db)?;
+    let columns = vec![
+        ColumnMeta::new("View", "TEXT"),
+        ColumnMeta::new("Create View", "TEXT"),
+        ColumnMeta::new("character_set_client", "TEXT"),
+        ColumnMeta::new("collation_connection", "TEXT"),
+    ];
+    if is_internal_hidden_name(&view_name) {
+        return Ok(rows_result(columns, vec![], start));
+    }
     let db = mgr.get_db(&target_db)?;
     let res = db
         .readers
@@ -263,16 +277,7 @@ async fn show_create_view(
             ]);
         }
     }
-    Ok(rows_result(
-        vec![
-            ColumnMeta::new("View", "TEXT"),
-            ColumnMeta::new("Create View", "TEXT"),
-            ColumnMeta::new("character_set_client", "TEXT"),
-            ColumnMeta::new("collation_connection", "TEXT"),
-        ],
-        rows,
-        start,
-    ))
+    Ok(rows_result(columns, rows, start))
 }
 
 async fn show_create_trigger(
@@ -285,6 +290,18 @@ async fn show_create_trigger(
     let rest = extract_show_create_target(sql);
     let (trig_name, target_db) = parse_qualified_table(&rest, current_db);
     check_db_access(user, &target_db)?;
+    let columns = vec![
+        ColumnMeta::new("Trigger", "TEXT"),
+        ColumnMeta::new("sql_mode", "TEXT"),
+        ColumnMeta::new("SQL Original Statement", "TEXT"),
+        ColumnMeta::new("character_set_client", "TEXT"),
+        ColumnMeta::new("collation_connection", "TEXT"),
+        ColumnMeta::new("Database Collation", "TEXT"),
+        ColumnMeta::new("Created", "TEXT"),
+    ];
+    if is_internal_hidden_name(&trig_name) {
+        return Ok(rows_result(columns, vec![], start));
+    }
     let db = mgr.get_db(&target_db)?;
     let res = db
         .readers
@@ -310,19 +327,7 @@ async fn show_create_trigger(
             ]);
         }
     }
-    Ok(rows_result(
-        vec![
-            ColumnMeta::new("Trigger", "TEXT"),
-            ColumnMeta::new("sql_mode", "TEXT"),
-            ColumnMeta::new("SQL Original Statement", "TEXT"),
-            ColumnMeta::new("character_set_client", "TEXT"),
-            ColumnMeta::new("collation_connection", "TEXT"),
-            ColumnMeta::new("Database Collation", "TEXT"),
-            ColumnMeta::new("Created", "TEXT"),
-        ],
-        rows,
-        start,
-    ))
+    Ok(rows_result(columns, rows, start))
 }
 
 fn show_create_database(
@@ -1358,6 +1363,26 @@ pub(crate) async fn show_columns_for_table(
     start: Instant,
 ) -> Result<QueryResult> {
     check_db_access(user, db_name)?;
+    let mut columns = vec![
+        ColumnMeta::new("Field", "TEXT"),
+        ColumnMeta::new("Type", "TEXT"),
+    ];
+    if full {
+        columns.push(ColumnMeta::new("Collation", "TEXT"));
+    }
+    columns.extend([
+        ColumnMeta::new("Null", "TEXT"),
+        ColumnMeta::new("Key", "TEXT"),
+        ColumnMeta::new("Default", "TEXT"),
+        ColumnMeta::new("Extra", "TEXT"),
+    ]);
+    if full {
+        columns.push(ColumnMeta::new("Privileges", "TEXT"));
+        columns.push(ColumnMeta::new("Comment", "TEXT"));
+    }
+    if is_internal_hidden_name(table) {
+        return Ok(rows_result(columns, vec![], start));
+    }
     let db = mgr.get_db(db_name)?;
     let escaped = table.replace('"', "\"\"");
     let res = db
@@ -1395,24 +1420,6 @@ pub(crate) async fn show_columns_for_table(
         }
     }
 
-    let mut columns = vec![
-        ColumnMeta::new("Field", "TEXT"),
-        ColumnMeta::new("Type", "TEXT"),
-    ];
-    if full {
-        columns.push(ColumnMeta::new("Collation", "TEXT"));
-    }
-    columns.extend([
-        ColumnMeta::new("Null", "TEXT"),
-        ColumnMeta::new("Key", "TEXT"),
-        ColumnMeta::new("Default", "TEXT"),
-        ColumnMeta::new("Extra", "TEXT"),
-    ]);
-    if full {
-        columns.push(ColumnMeta::new("Privileges", "TEXT"));
-        columns.push(ColumnMeta::new("Comment", "TEXT"));
-    }
-
     Ok(rows_result(columns, rows, start))
 }
 
@@ -1422,54 +1429,6 @@ async fn show_indexes_for_table(
     table: &str,
     start: Instant,
 ) -> Result<QueryResult> {
-    let db = mgr.get_db(db_name)?;
-    let escaped = table.replace('"', "\"\"");
-    let idx_list = db
-        .readers
-        .query(format!("PRAGMA index_list(\"{escaped}\")"), QueryParams::None)
-        .await?;
-
-    let mut rows = Vec::new();
-    if let QueryResult::Rows { rows: idxs, .. } = idx_list {
-        for idx in idxs {
-            let idx_name = idx
-                .get(1)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let unique = idx.get(2).and_then(|v| v.as_i64()).unwrap_or(0) != 0;
-            let idx_escaped = idx_name.replace('"', "\"\"");
-            let cols = db
-                .readers
-                .query(
-                    format!("PRAGMA index_info(\"{idx_escaped}\")"),
-                    QueryParams::None,
-                )
-                .await?;
-            if let QueryResult::Rows { rows: c_rows, .. } = cols {
-                for c in c_rows {
-                    let seqno = c.first().and_then(|v| v.as_i64()).unwrap_or(0) + 1;
-                    let col_name = c.get(2).cloned().unwrap_or(SqlValue::Null);
-                    rows.push(vec![
-                        SqlValue::Text(table.to_string()),
-                        SqlValue::Integer(if unique { 0 } else { 1 }),
-                        SqlValue::Text(idx_name.clone()),
-                        SqlValue::Integer(seqno),
-                        col_name,
-                        SqlValue::Text("A".into()),
-                        SqlValue::Integer(0),
-                        SqlValue::Null,
-                        SqlValue::Null,
-                        SqlValue::Text("YES".into()),
-                        SqlValue::Text("BTREE".into()),
-                        SqlValue::Text(String::new()),
-                        SqlValue::Text(String::new()),
-                    ]);
-                }
-            }
-        }
-    }
-
     let columns = [
         "Table",
         "Non_unique",
@@ -1488,6 +1447,103 @@ async fn show_indexes_for_table(
     .into_iter()
     .map(|n| ColumnMeta::new(n, "TEXT"))
     .collect();
+    if is_internal_hidden_name(table) {
+        return Ok(rows_result(columns, vec![], start));
+    }
+
+    let db = mgr.get_db(db_name)?;
+    let escaped = table.replace('"', "\"\"");
+    let mut rows = Vec::new();
+
+    // Synthesize `PRIMARY` rows from `PRAGMA table_info` so `INTEGER PRIMARY KEY` (which SQLite
+    // omits from `PRAGMA index_list`) is visible in `SHOW INDEX` just like MySQL.
+    if let Ok(QueryResult::Rows { rows: col_rows, .. }) = db
+        .readers
+        .query(format!("PRAGMA table_info(\"{escaped}\")"), QueryParams::None)
+        .await
+    {
+        let mut pk_cols: Vec<(i64, String, bool)> = col_rows
+            .into_iter()
+            .filter_map(|r| {
+                let pk_ord = r.get(5).and_then(SqlValue::as_i64).unwrap_or(0);
+                if pk_ord <= 0 {
+                    return None;
+                }
+                let name = r.get(1).and_then(SqlValue::as_str)?.to_string();
+                let not_null = r.get(3).and_then(SqlValue::as_i64).unwrap_or(0) != 0;
+                Some((pk_ord, name, not_null))
+            })
+            .collect();
+        pk_cols.sort_by_key(|(ord, _, _)| *ord);
+        for (pk_ord, col_name, not_null) in pk_cols {
+            rows.push(vec![
+                SqlValue::Text(table.to_string()),
+                SqlValue::Integer(0),
+                SqlValue::Text("PRIMARY".into()),
+                SqlValue::Integer(pk_ord),
+                SqlValue::Text(col_name),
+                SqlValue::Text("A".into()),
+                SqlValue::Integer(0),
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Text(if not_null { "" } else { "YES" }.into()),
+                SqlValue::Text("BTREE".into()),
+                SqlValue::Text(String::new()),
+                SqlValue::Text(String::new()),
+            ]);
+        }
+    }
+
+    let idx_list = db
+        .readers
+        .query(format!("PRAGMA index_list(\"{escaped}\")"), QueryParams::None)
+        .await?;
+
+    if let QueryResult::Rows { rows: idxs, .. } = idx_list {
+        for idx in idxs {
+            let idx_name = idx
+                .get(1)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let unique = idx.get(2).and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+            let origin = idx.get(3).and_then(|v| v.as_str()).unwrap_or("");
+            if origin.eq_ignore_ascii_case("pk") {
+                // Already emitted as `PRIMARY` above from `PRAGMA table_info`.
+                continue;
+            }
+            let display_name = super::ddl::unscope_index_display_name(&idx_name).to_string();
+            let idx_escaped = idx_name.replace('"', "\"\"");
+            let cols = db
+                .readers
+                .query(
+                    format!("PRAGMA index_info(\"{idx_escaped}\")"),
+                    QueryParams::None,
+                )
+                .await?;
+            if let QueryResult::Rows { rows: c_rows, .. } = cols {
+                for c in c_rows {
+                    let seqno = c.first().and_then(|v| v.as_i64()).unwrap_or(0) + 1;
+                    let col_name = c.get(2).cloned().unwrap_or(SqlValue::Null);
+                    rows.push(vec![
+                        SqlValue::Text(table.to_string()),
+                        SqlValue::Integer(if unique { 0 } else { 1 }),
+                        SqlValue::Text(display_name.clone()),
+                        SqlValue::Integer(seqno),
+                        col_name,
+                        SqlValue::Text("A".into()),
+                        SqlValue::Integer(0),
+                        SqlValue::Null,
+                        SqlValue::Null,
+                        SqlValue::Text("YES".into()),
+                        SqlValue::Text("BTREE".into()),
+                        SqlValue::Text(String::new()),
+                        SqlValue::Text(String::new()),
+                    ]);
+                }
+            }
+        }
+    }
 
     Ok(rows_result(columns, rows, start))
 }

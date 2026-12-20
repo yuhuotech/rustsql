@@ -57,12 +57,12 @@ pub(super) async fn normalize_mysql_ddl_and_upsert(
             }
         }
         "DROP" => {
-            if let Some(stmts) = normalize_drop_index(trimmed) {
+            if let Some(stmts) = normalize_drop_index(mgr, target_db, trimmed).await? {
                 return Ok(DdlRewriteResult::Statements(stmts));
             }
         }
         "ALTER" => {
-            if let Some(res) = normalize_alter_table(trimmed) {
+            if let Some(res) = normalize_alter_table_async(mgr, target_db, trimmed).await? {
                 return Ok(res);
             }
         }
@@ -137,6 +137,59 @@ fn unquote_ident_raw(raw: &str) -> String {
 
 fn quote_sqlite_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Encode a MySQL table-scoped index name into a database-unique SQLite physical index name
+/// using length-prefixed encoding so two tables can share `UNIQUE KEY uk_code` without colliding,
+/// and `unscope_index_display_name` remains reversible even after `ALTER TABLE RENAME TO`.
+pub(super) fn scoped_index_physical_name(table: &str, idx_name: &str) -> String {
+    let tbl = table.to_ascii_lowercase();
+    format!("__rsidx_{}_{}__{}", tbl.len(), tbl, idx_name)
+}
+
+/// Decode a physical SQLite index name produced by `scoped_index_physical_name` back to its
+/// MySQL display name; passes legacy/unscoped index names through unchanged.
+pub(super) fn unscope_index_display_name(physical: &str) -> &str {
+    if let Some(rest) = physical.strip_prefix("__rsidx_")
+        && let Some((len_str, after_len)) = rest.split_once('_')
+        && let Ok(tbl_len) = len_str.parse::<usize>()
+        && after_len.len() > tbl_len + 2
+        && after_len.is_char_boundary(tbl_len)
+        && after_len[tbl_len..].starts_with("__")
+    {
+        return &after_len[tbl_len + 2..];
+    }
+    physical
+}
+
+async fn resolve_table_index_physical_name(
+    mgr: &DatabaseManager,
+    target_db: &str,
+    table_name: &str,
+    logical_idx_name: &str,
+) -> Result<Option<String>> {
+    let Ok(db) = mgr.get_db(target_db) else {
+        return Ok(None);
+    };
+    let res = db
+        .readers
+        .query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND lower(tbl_name) = lower(?)"
+                .to_string(),
+            QueryParams::Positional(vec![SqlValue::Text(table_name.to_string())]),
+        )
+        .await?;
+    if let QueryResult::Rows { rows, .. } = res {
+        for r in rows {
+            if let Some(phys) = r.first().and_then(SqlValue::as_str)
+                && (phys.eq_ignore_ascii_case(logical_idx_name)
+                    || unscope_index_display_name(phys).eq_ignore_ascii_case(logical_idx_name))
+            {
+                return Ok(Some(phys.to_string()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn leading_word_upper(s: &str) -> String {
@@ -641,11 +694,12 @@ fn extract_inline_index_to_create(
             .unwrap_or_else(|| "col".to_string());
         format!("idx_{tbl_unquoted}_{first_col}_{}", *anon_counter)
     });
+    let phys_idx_name = scoped_index_physical_name(tbl_unquoted, &final_idx_name);
 
     let unique_kw = if is_unique { "UNIQUE " } else { "" };
     Some(format!(
         "CREATE {unique_kw}INDEX IF NOT EXISTS {} ON {tbl_raw} ({clean_cols})",
-        quote_sqlite_ident(&final_idx_name)
+        quote_sqlite_ident(&phys_idx_name)
     ))
 }
 
@@ -778,6 +832,12 @@ fn clean_mysql_column_def(itoks: &[Tok], merge_table_pk: bool) -> String {
         }
         if t.is_word("CHARSET") {
             i = (i + 2).min(itoks.len());
+            continue;
+        }
+        if t.is_word("BINARY") {
+            out.push(Tok::Word("COLLATE".into()));
+            out.push(Tok::Word("BINARY".into()));
+            i += 1;
             continue;
         }
         if t.is_word("COLLATE") && i + 1 < itoks.len() {
@@ -963,8 +1023,30 @@ fn normalize_create_view(sql: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Normalize MySQL `DROP INDEX [IF EXISTS] <idx> ON <tbl> [options]` -> `DROP INDEX [IF EXISTS] <idx>`.
-fn normalize_drop_index(sql: &str) -> Option<Vec<String>> {
+/// Normalize MySQL `DROP INDEX [IF EXISTS] <idx> ON <tbl> [options]` -> `DROP INDEX [IF EXISTS] <phys_idx>`.
+async fn normalize_drop_index(
+    mgr: &DatabaseManager,
+    target_db: &str,
+    sql: &str,
+) -> Result<Option<Vec<String>>> {
+    let Some((if_exists, idx_unquoted, idx_raw, tbl_unquoted)) = parse_drop_index_on(sql) else {
+        return Ok(None);
+    };
+    let resolved =
+        resolve_table_index_physical_name(mgr, target_db, &tbl_unquoted, &idx_unquoted).await?;
+    let target_sql = match resolved {
+        Some(phys) => quote_sqlite_ident(&phys),
+        None if if_exists => quote_sqlite_ident(&scoped_index_physical_name(
+            &tbl_unquoted,
+            &idx_unquoted,
+        )),
+        None => idx_raw,
+    };
+    let ie = if if_exists { "IF EXISTS " } else { "" };
+    Ok(Some(vec![format!("DROP INDEX {ie}{target_sql}")]))
+}
+
+fn parse_drop_index_on(sql: &str) -> Option<(bool, String, String, String)> {
     let toks = tokenize_top_level(sql);
     if !(toks.first()?.is_word("DROP") && toks.get(1)?.is_word("INDEX")) {
         return None;
@@ -977,13 +1059,47 @@ fn normalize_drop_index(sql: &str) -> Option<Vec<String>> {
         if_exists = true;
         pos += 2;
     }
-    let idx_raw = toks.get(pos)?.raw_text();
+    let idx_tok = toks.get(pos)?;
+    let idx_raw = idx_tok.raw_text().to_string();
+    let idx_unquoted = idx_tok.ident_unquoted()?;
     pos += 1;
     if toks.get(pos).is_some_and(|t| t.is_word("ON")) {
-        let ie = if if_exists { "IF EXISTS " } else { "" };
-        return Some(vec![format!("DROP INDEX {ie}{idx_raw}")]);
+        let tbl_unquoted = toks.get(pos + 1)?.ident_unquoted()?;
+        return Some((if_exists, idx_unquoted, idx_raw, tbl_unquoted));
     }
     None
+}
+
+async fn normalize_alter_table_async(
+    mgr: &DatabaseManager,
+    target_db: &str,
+    sql: &str,
+) -> Result<Option<DdlRewriteResult>> {
+    let toks = tokenize_top_level(sql);
+    if toks.first().is_some_and(|t| t.is_word("ALTER"))
+        && toks.get(1).is_some_and(|t| t.is_word("TABLE"))
+        && let Some(tbl_unquoted) = toks.get(2).and_then(Tok::ident_unquoted)
+    {
+        let rest = &toks[3..];
+        if rest.len() >= 3
+            && rest[0].is_word("DROP")
+            && (rest[1].is_word("INDEX") || rest[1].is_word("KEY"))
+            && !rest.iter().any(|t| t.raw_text() == ",")
+            && let Some(idx_unquoted) = rest[2].ident_unquoted()
+        {
+            let resolved =
+                resolve_table_index_physical_name(mgr, target_db, &tbl_unquoted, &idx_unquoted)
+                    .await?;
+            let target_phys = resolved.unwrap_or_else(|| {
+                scoped_index_physical_name(&tbl_unquoted, &idx_unquoted)
+            });
+            return Ok(Some(DdlRewriteResult::Statements(vec![format!(
+                "DROP INDEX IF EXISTS {}",
+                quote_sqlite_ident(&target_phys)
+            )])));
+        }
+    }
+    Ok(normalize_alter_table(sql))
 }
 
 /// Normalize common MySQL `ALTER TABLE` variants into SQLite equivalents.
@@ -1008,15 +1124,18 @@ fn normalize_alter_table(sql: &str) -> Option<DdlRewriteResult> {
         )]));
     }
 
-    // 2. `ALTER TABLE tbl DROP INDEX|KEY idx_name` -> `DROP INDEX IF EXISTS idx_name`
+    // 2. `ALTER TABLE tbl DROP INDEX|KEY idx_name` -> `DROP INDEX IF EXISTS "<scoped>"`
     if rest.len() >= 3
         && rest[0].is_word("DROP")
         && (rest[1].is_word("INDEX") || rest[1].is_word("KEY"))
         && !rest.iter().any(|t| t.raw_text() == ",")
     {
-        let idx_raw = rest[2].raw_text();
+        let target = rest[2]
+            .ident_unquoted()
+            .map(|n| quote_sqlite_ident(&scoped_index_physical_name(&tbl_unquoted, &n)))
+            .unwrap_or_else(|| rest[2].raw_text().to_string());
         return Some(DdlRewriteResult::Statements(vec![format!(
-            "DROP INDEX IF EXISTS {idx_raw}"
+            "DROP INDEX IF EXISTS {target}"
         )]));
     }
 
@@ -1079,10 +1198,11 @@ fn normalize_alter_table(sql: &str) -> Option<DdlRewriteResult> {
                         .unwrap_or_else(|| "col".to_string());
                     format!("idx_{tbl_unquoted}_{first_col}")
                 });
+                let phys_name = scoped_index_physical_name(&tbl_unquoted, &final_name);
                 let uniq = if is_unique { "UNIQUE " } else { "" };
                 return Some(DdlRewriteResult::Statements(vec![format!(
                     "CREATE {uniq}INDEX IF NOT EXISTS {} ON {tbl_raw} ({clean_cols})",
-                    quote_sqlite_ident(&final_name)
+                    quote_sqlite_ident(&phys_name)
                 )]));
             }
         }
@@ -1223,18 +1343,50 @@ async fn normalize_insert_on_duplicate_key_update(
         _ => Vec::new(),
     };
 
-    let conflict_cols =
+    let conflict_key_sets =
         resolve_upsert_conflict_columns(mgr, target_db, &tbl_name, &insert_cols).await?;
     let rewritten_assignments = rewrite_upsert_assignments(raw_assignments, row_alias.as_deref());
-    let conflict_csv = conflict_cols
-        .iter()
-        .map(|c| quote_sqlite_ident(c))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let disambiguated_prefix = maybe_disambiguate_insert_select_for_upsert(insert_prefix, &prefix_toks);
 
-    Ok(Some(format!(
-        "{insert_prefix} ON CONFLICT({conflict_csv}) DO UPDATE SET {rewritten_assignments}"
-    )))
+    let mut out = disambiguated_prefix;
+    for key_cols in conflict_key_sets {
+        let conflict_csv = key_cols
+            .iter()
+            .map(|c| quote_sqlite_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            " ON CONFLICT({conflict_csv}) DO UPDATE SET {rewritten_assignments}"
+        ));
+    }
+
+    Ok(Some(out))
+}
+
+/// SQLite parses `INSERT INTO t SELECT ... FROM s ON CONFLICT` ambiguously as a JOIN `ON` clause
+/// unless `WHERE` / `GROUP` / `HAVING` / `WINDOW` / `ORDER` / `LIMIT` follows the trailing `FROM`.
+fn maybe_disambiguate_insert_select_for_upsert(prefix: &str, prefix_toks: &[Tok]) -> String {
+    let has_select = prefix_toks.iter().any(|t| t.is_word("SELECT"));
+    if !has_select {
+        return prefix.to_string();
+    }
+    let Some(last_from_idx) = prefix_toks.iter().rposition(|t| t.is_word("FROM")) else {
+        return prefix.to_string();
+    };
+    let tail = &prefix_toks[last_from_idx + 1..];
+    let has_disambiguator = tail.iter().any(|t| {
+        t.is_word("WHERE")
+            || t.is_word("GROUP")
+            || t.is_word("HAVING")
+            || t.is_word("WINDOW")
+            || t.is_word("ORDER")
+            || t.is_word("LIMIT")
+    });
+    if has_disambiguator {
+        prefix.to_string()
+    } else {
+        format!("{prefix} WHERE true")
+    }
 }
 
 fn find_on_duplicate_key_update_span(sql: &str) -> Option<(usize, usize)> {
@@ -1451,15 +1603,15 @@ fn find_line_comment_outside_quotes(line: &str) -> Option<usize> {
     None
 }
 
-/// Inspect SQLite table metadata via the database's pooled reader to choose the exact
-/// `ON CONFLICT(...)` target columns: prefers the primary key (or first UNIQUE index) whose
-/// columns are all supplied in `insert_cols`.
+/// Inspect SQLite table metadata via the database's pooled reader to collect ALL candidate
+/// `ON CONFLICT(...)` targets (PK + non-partial UNIQUE indexes) whose columns are supplied in
+/// `insert_cols`, enabling chained multi-key `ON CONFLICT` upserts matching MySQL behavior.
 async fn resolve_upsert_conflict_columns(
     mgr: &DatabaseManager,
     target_db: &str,
     table_name: &str,
     insert_cols: &[String],
-) -> Result<Vec<String>> {
+) -> Result<Vec<Vec<String>>> {
     let db = mgr.get_db(target_db)?;
     let escaped_tbl = table_name.replace('"', "\"\"");
 
@@ -1543,16 +1695,19 @@ async fn resolve_upsert_conflict_columns(
     }
 
     if !insert_cols.is_empty() {
-        for key in &candidate_keys {
-            if key
-                .iter()
-                .all(|kc| insert_cols.iter().any(|ic| ic.eq_ignore_ascii_case(kc)))
-            {
-                return Ok(key.clone());
-            }
+        let matched: Vec<Vec<String>> = candidate_keys
+            .iter()
+            .filter(|key| {
+                key.iter()
+                    .all(|kc| insert_cols.iter().any(|ic| ic.eq_ignore_ascii_case(kc)))
+            })
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            return Ok(matched);
         }
     }
-    Ok(candidate_keys.into_iter().next().unwrap())
+    Ok(candidate_keys)
 }
 
 /// Rewrite `VALUES(col)` and MySQL 8.0 `<row_alias>.col` references inside
@@ -1565,9 +1720,28 @@ fn rewrite_upsert_assignments(assignments: &str, row_alias: Option<&str>) -> Str
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
 
     while i < n {
         let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            push_char_at(assignments, &mut i, &mut out);
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                out.push_str("*/");
+                i += 2;
+                continue;
+            }
+            push_char_at(assignments, &mut i, &mut out);
+            continue;
+        }
         if in_single {
             if b == b'\'' {
                 if i + 1 < n && bytes[i + 1] == b'\'' {
@@ -1592,6 +1766,18 @@ fn rewrite_upsert_assignments(assignments: &str, row_alias: Option<&str>) -> Str
                 in_backtick = false;
             }
             push_char_at(assignments, &mut i, &mut out);
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            out.push_str("--");
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            out.push_str("/*");
+            i += 2;
             continue;
         }
         match b {
@@ -1682,9 +1868,29 @@ fn find_keyword_byte_pos(sql: &str, kw: &str) -> Option<usize> {
     let n = bytes.len();
     let kw_len = kw.len();
     let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
     let mut i = 0usize;
     while i < n {
         let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if in_single {
             if b == b'\'' {
                 if i + 1 < n && bytes[i + 1] == b'\'' {
@@ -1696,10 +1902,55 @@ fn find_keyword_byte_pos(sql: &str, kw: &str) -> Option<usize> {
             i += 1;
             continue;
         }
-        if b == b'\'' {
-            in_single = true;
+        if in_double {
+            if b == b'"' {
+                if i + 1 < n && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
             i += 1;
             continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
         }
         let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
         if left_ok
@@ -1767,10 +2018,10 @@ mod tests {
         assert!(!ct.contains("ENGINE"));
         assert!(!ct.contains("AUTO_INCREMENT"));
         assert!(!ct.contains("UNSIGNED"));
-        assert_eq!(stmts[1], "CREATE INDEX IF NOT EXISTS \"idx_user\" ON `orders` (`user_id`)");
-        assert_eq!(stmts[2], "CREATE UNIQUE INDEX IF NOT EXISTS \"uk_code\" ON `orders` (`code`)");
-        assert_eq!(stmts[3], "CREATE INDEX IF NOT EXISTS \"idx_orders_status_1\" ON `orders` (`status`)");
-        assert_eq!(stmts[4], "CREATE INDEX IF NOT EXISTS \"ft_tags\" ON `orders` (`tags`)");
+        assert_eq!(stmts[1], "CREATE INDEX IF NOT EXISTS \"__rsidx_6_orders__idx_user\" ON `orders` (`user_id`)");
+        assert_eq!(stmts[2], "CREATE UNIQUE INDEX IF NOT EXISTS \"__rsidx_6_orders__uk_code\" ON `orders` (`code`)");
+        assert_eq!(stmts[3], "CREATE INDEX IF NOT EXISTS \"__rsidx_6_orders__idx_orders_status_1\" ON `orders` (`status`)");
+        assert_eq!(stmts[4], "CREATE INDEX IF NOT EXISTS \"__rsidx_6_orders__ft_tags\" ON `orders` (`tags`)");
 
         // Native SQLite WITHOUT ROWID / STRICT preserved; CTAS skipped
         let native = normalize_create_table("CREATE TABLE kv (k TEXT PRIMARY KEY, v BLOB) WITHOUT ROWID STRICT").unwrap();
@@ -1798,8 +2049,8 @@ mod tests {
         .unwrap();
         assert_eq!(idx, vec!["CREATE INDEX idx_ft ON articles (title, body)"]);
 
-        let drop = normalize_drop_index("DROP INDEX IF EXISTS idx_ft ON articles ALGORITHM=INPLACE").unwrap();
-        assert_eq!(drop, vec!["DROP INDEX IF EXISTS idx_ft"]);
+        let drop = parse_drop_index_on("DROP INDEX IF EXISTS idx_ft ON articles ALGORITHM=INPLACE").unwrap();
+        assert_eq!(drop, (true, "idx_ft".to_string(), "idx_ft".to_string(), "articles".to_string()));
 
         assert_eq!(
             normalize_alter_table("ALTER TABLE users ADD COLUMN bio VARCHAR(200) CHARACTER SET utf8mb4 COMMENT 'b' AFTER name"),
@@ -1810,13 +2061,13 @@ mod tests {
         assert_eq!(
             normalize_alter_table("ALTER TABLE users ADD UNIQUE INDEX uk_mail USING BTREE (email(64))"),
             Some(DdlRewriteResult::Statements(vec![
-                "CREATE UNIQUE INDEX IF NOT EXISTS \"uk_mail\" ON users (email)".to_string()
+                "CREATE UNIQUE INDEX IF NOT EXISTS \"__rsidx_5_users__uk_mail\" ON users (email)".to_string()
             ]))
         );
         assert_eq!(
             normalize_alter_table("ALTER TABLE users DROP KEY uk_mail"),
             Some(DdlRewriteResult::Statements(vec![
-                "DROP INDEX IF EXISTS uk_mail".to_string()
+                "DROP INDEX IF EXISTS \"__rsidx_5_users__uk_mail\"".to_string()
             ]))
         );
         assert_eq!(
@@ -1868,7 +2119,7 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. PK-targeted upsert with VALUES(col)
+        // 1. Both PK and UNIQUE(email) supplied -> chained ON CONFLICT clauses cover both keys!
         let r1 = normalize_mysql_ddl_and_upsert(
             &mgr,
             "default",
@@ -1879,7 +2130,7 @@ mod tests {
         assert_eq!(
             r1,
             DdlRewriteResult::Statements(vec![
-                "INSERT INTO users (id, email, name) VALUES (1, 'a@b.com', 'Alice') ON CONFLICT(\"id\") DO UPDATE SET name = excluded.name".to_string()
+                "INSERT INTO users (id, email, name) VALUES (1, 'a@b.com', 'Alice') ON CONFLICT(\"id\") DO UPDATE SET name = excluded.name ON CONFLICT(\"email\") DO UPDATE SET name = excluded.name".to_string()
             ])
         );
 
@@ -1948,7 +2199,7 @@ mod tests {
         assert!(stmts[0].contains("DOUBLE PRECISION DEFAULT 0.5"));
         assert_eq!(
             stmts[1],
-            "CREATE UNIQUE INDEX IF NOT EXISTS \"uk_ab\" ON \"tmp_items\" (\"b\", c)"
+            "CREATE UNIQUE INDEX IF NOT EXISTS \"__rsidx_9_tmp_items__uk_ab\" ON \"tmp_items\" (\"b\", c)"
         );
 
         // CREATE VIEW with MySQL ALGORITHM/DEFINER but WITHOUT OR REPLACE
@@ -1979,13 +2230,13 @@ mod tests {
         assert_eq!(
             normalize_alter_table("ALTER TABLE items ADD INDEX (rank)"),
             Some(DdlRewriteResult::Statements(vec![
-                "CREATE INDEX IF NOT EXISTS \"idx_items_rank\" ON items (rank)".to_string()
+                "CREATE INDEX IF NOT EXISTS \"__rsidx_5_items__idx_items_rank\" ON items (rank)".to_string()
             ]))
         );
         assert_eq!(
             normalize_alter_table("ALTER TABLE items ADD FULLTEXT KEY ft_c USING BTREE (c)"),
             Some(DdlRewriteResult::Statements(vec![
-                "CREATE INDEX IF NOT EXISTS \"ft_c\" ON items (c)".to_string()
+                "CREATE INDEX IF NOT EXISTS \"__rsidx_5_items__ft_c\" ON items (c)".to_string()
             ]))
         );
     }
@@ -1995,5 +2246,229 @@ mod tests {
         let (prefix, alias) = strip_trailing_mysql_row_alias("INSERT INTO t VALUES (1) 中a");
         assert_eq!(prefix, "INSERT INTO t VALUES (1) 中a");
         assert!(alias.is_none());
+    }
+
+    #[tokio::test]
+    async fn fix15a_scoped_indexes_multi_key_upsert_insert_select_view_binary_and_show_hiding() {
+        use super::super::{CompatOutcome, intercept_mysql_compat};
+        use rustsql_common::{UserConfig, UserRole};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.columnar.enabled = false;
+        let mgr = DatabaseManager::open(cfg).unwrap();
+        let backend: Arc<dyn QueryBackend> = StandaloneBackend::new(Arc::clone(&mgr));
+        let admin = UserConfig {
+            username: "root".into(),
+            password_hash: String::new(),
+            role: UserRole::Admin,
+            databases: vec!["*".into()],
+        };
+
+        // 1. Two tables with the SAME inline UNIQUE KEY name `uk_code` must BOTH enforce uniqueness!
+        let stmts_a = normalize_create_table(
+            "CREATE TABLE tbl_a (id BIGINT AUTO_INCREMENT PRIMARY KEY, code VARCHAR(64) BINARY NOT NULL, UNIQUE KEY uk_code (code))",
+        )
+        .unwrap();
+        assert!(
+            stmts_a[0].contains("COLLATE BINARY"),
+            "VARCHAR(64) BINARY must preserve binary collation: {}",
+            stmts_a[0]
+        );
+        for s in &stmts_a {
+            backend
+                .execute("default", 1, s, QueryParams::None, EngineHint::Auto)
+                .await
+                .unwrap();
+        }
+        let stmts_b = normalize_create_table(
+            "CREATE TABLE tbl_b (id BIGINT AUTO_INCREMENT PRIMARY KEY, code VARCHAR(64) NOT NULL, UNIQUE KEY uk_code (code))",
+        )
+        .unwrap();
+        for s in &stmts_b {
+            backend
+                .execute("default", 1, s, QueryParams::None, EngineHint::Auto)
+                .await
+                .unwrap();
+        }
+        backend
+            .execute(
+                "default",
+                1,
+                "INSERT INTO tbl_b (code) VALUES ('DUP')",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .execute(
+                    "default",
+                    1,
+                    "INSERT INTO tbl_b (code) VALUES ('DUP')",
+                    QueryParams::None,
+                    EngineHint::Auto,
+                )
+                .await
+                .is_err(),
+            "tbl_b UNIQUE KEY uk_code must NOT be silently dropped by tbl_a's uk_code"
+        );
+
+        // 2. SHOW INDEX must unmap display name back to `uk_code` AND include INTEGER PRIMARY KEY `PRIMARY`
+        let idx_res = intercept_mysql_compat(
+            &backend,
+            "default",
+            &admin,
+            1,
+            "SHOW INDEX FROM tbl_b",
+            &QueryParams::None,
+        )
+        .await
+        .unwrap();
+        let CompatOutcome::Handled(QueryResult::Rows { rows, .. }) = idx_res else {
+            panic!("expected SHOW INDEX rows");
+        };
+        let key_names: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| r.get(2).and_then(SqlValue::as_str))
+            .collect();
+        assert!(
+            key_names.contains(&"PRIMARY"),
+            "SHOW INDEX must include INTEGER PRIMARY KEY: {key_names:?}"
+        );
+        assert!(
+            key_names.contains(&"uk_code"),
+            "SHOW INDEX must unscope physical index name back to uk_code: {key_names:?}"
+        );
+
+        // Dropping `uk_code` on tbl_b must drop tbl_b's index while keeping tbl_a's `uk_code` intact!
+        let DdlRewriteResult::Statements(drop_b) =
+            normalize_mysql_ddl_and_upsert(&mgr, "default", "ALTER TABLE tbl_b DROP INDEX uk_code")
+                .await
+                .unwrap()
+        else {
+            panic!("expected drop index rewrite");
+        };
+        backend
+            .execute("default", 1, &drop_b[0], QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+        backend
+            .execute(
+                "default",
+                1,
+                "INSERT INTO tbl_a (code) VALUES ('KEEP')",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .execute(
+                    "default",
+                    1,
+                    "INSERT INTO tbl_a (code) VALUES ('KEEP')",
+                    QueryParams::None,
+                    EngineHint::Auto,
+                )
+                .await
+                .is_err(),
+            "dropping tbl_b's uk_code must NOT drop tbl_a's uk_code"
+        );
+
+        // 3. Multi-key ON DUPLICATE KEY UPDATE must handle conflicts on BOTH PK and secondary UNIQUE key
+        backend
+            .execute(
+                "default",
+                1,
+                "CREATE TABLE u_multi (id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT)",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        backend
+            .execute(
+                "default",
+                1,
+                "INSERT INTO u_multi VALUES (1, 'a@x', 'A')",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        let DdlRewriteResult::Statements(up_stmts) = normalize_mysql_ddl_and_upsert(
+            &mgr,
+            "default",
+            "INSERT INTO u_multi (id, email, name) VALUES (2, 'a@x', 'A2') ON DUPLICATE KEY UPDATE /* VALUES(id) */ name = VALUES(name)",
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected rewritten upsert");
+        };
+        backend
+            .execute("default", 1, &up_stmts[0], QueryParams::None, EngineHint::Auto)
+            .await
+            .expect("multi-key upsert conflicting on secondary UNIQUE email must update instead of failing");
+
+        // 4. INSERT ... SELECT ... FROM ... ON DUPLICATE KEY UPDATE must disambiguate `ON` with WHERE true
+        let DdlRewriteResult::Statements(ins_sel) = normalize_mysql_ddl_and_upsert(
+            &mgr,
+            "default",
+            "INSERT INTO u_multi (id, email, name) SELECT id, email, 'A3' FROM u_multi ON DUPLICATE KEY UPDATE name = VALUES(name)",
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected rewritten INSERT SELECT upsert");
+        };
+        backend
+            .execute("default", 1, &ins_sel[0], QueryParams::None, EngineHint::Auto)
+            .await
+            .expect("INSERT ... SELECT ... ON DUPLICATE KEY UPDATE must succeed");
+
+        // 5. CREATE VIEW with backticked DEFINER `view` or comment mentioning VIEW
+        let view_stmts = normalize_create_view(
+            "CREATE /* VIEW note */ OR REPLACE DEFINER=`view`@`%` VIEW `v_real` AS SELECT 1",
+        )
+        .unwrap();
+        assert_eq!(
+            view_stmts,
+            vec![
+                "DROP VIEW IF EXISTS `v_real`".to_string(),
+                "CREATE VIEW `v_real` AS SELECT 1".to_string(),
+            ]
+        );
+
+        // 6. SHOW CREATE TABLE / SHOW COLUMNS / SHOW INDEX must hide internal `_rustsql_*` tables
+        for hide_sql in [
+            "SHOW CREATE TABLE _rustsql_meta",
+            "SHOW COLUMNS FROM _rustsql_meta",
+            "SHOW INDEX FROM _rustsql_meta",
+        ] {
+            let out = intercept_mysql_compat(
+                &backend,
+                "default",
+                &admin,
+                1,
+                hide_sql,
+                &QueryParams::None,
+            )
+            .await
+            .unwrap();
+            let CompatOutcome::Handled(QueryResult::Rows { rows, .. }) = out else {
+                panic!("expected Handled rows for {hide_sql}");
+            };
+            assert!(
+                rows.is_empty(),
+                "internal _rustsql_meta must be hidden in `{hide_sql}`, got {rows:?}"
+            );
+        }
+
+        mgr.shutdown().await;
     }
 }
