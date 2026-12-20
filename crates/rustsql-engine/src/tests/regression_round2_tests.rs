@@ -281,7 +281,8 @@ async fn regression_round2_engine_olap_writer_and_security() {
     assert!(mgr.execute("default", 1, "ATTACH DATABASE ':memory:' AS leaked", QueryParams::None, EngineHint::Sqlite).await.is_err());
     assert!(mgr.execute("default", 1, "DELETE FROM _rustsql_meta", QueryParams::None, EngineHint::Sqlite).await.is_err());
     assert!(mgr.execute("default", 2, "PRAGMA table_info('sem_t')", QueryParams::None, EngineHint::Sqlite).await.is_ok());
-    assert!(mgr.prepare_stmt_info("default", "PRAGMA journal_mode = WAL").await.is_ok());
+    assert!(mgr.prepare_stmt_info("default", "PRAGMA user_version = 1").await.is_ok());
+    assert!(mgr.prepare_stmt_info("default", "PRAGMA journal_mode = WAL").await.is_err());
 
     // 8. ENG2-11: CREATE DATABASE without IF NOT EXISTS fails if DB already exists
     assert!(mgr.execute("default", 1, "CREATE DATABASE default", QueryParams::None, EngineHint::Auto).await.is_err());
@@ -356,6 +357,93 @@ async fn regression_round2_engine_olap_writer_and_security() {
         fk_rows.iter().any(|r| r.get(2) == Some(&SqlValue::Text("fk_parent".into()))),
         "PRAGMA foreign_key_list must see newly created FK on pooled readers, got {fk_rows:?}"
     );
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn security_writer_pragma_and_internal_rename_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    let mgr = DatabaseManager::open(cfg).unwrap();
+
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE victim (id INTEGER PRIMARY KEY, v TEXT)",
+        QueryParams::None,
+        EngineHint::Sqlite,
+    )
+    .await
+    .unwrap();
+
+    // Dangerous PRAGMAs must be rejected even on the shared write connection.
+    for dangerous in [
+        "PRAGMA writable_schema = ON",
+        "PRAGMA query_only = ON",
+        "PRAGMA max_page_count = 1",
+        "PRAGMA journal_mode = DELETE",
+        "PRAGMA synchronous = OFF",
+        "PRAGMA locking_mode = EXCLUSIVE",
+        "PRAGMA busy_timeout = 0",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+        "PRAGMA wal_autocheckpoint = 0",
+    ] {
+        assert!(
+            mgr.execute("default", 1, dangerous, QueryParams::None, EngineHint::Sqlite)
+                .await
+                .is_err(),
+            "dangerous write PRAGMA must be rejected: {dangerous}"
+        );
+    }
+
+    // Safe user PRAGMAs remain usable on writer and reader connections.
+    for safe in [
+        "PRAGMA foreign_keys = ON",
+        "PRAGMA user_version = 7",
+        "PRAGMA user_version",
+        "PRAGMA journal_mode",
+        "PRAGMA table_info('victim')",
+        "PRAGMA optimize",
+    ] {
+        assert!(
+            mgr.execute("default", 1, safe, QueryParams::None, EngineHint::Sqlite)
+                .await
+                .is_ok(),
+            "safe PRAGMA must still succeed: {safe}"
+        );
+    }
+
+    // Renaming a user table into the internal `_rustsql_*` namespace must be blocked at both
+    // router classification and engine execution layers.
+    for rename_sql in [
+        "ALTER TABLE victim RENAME TO _rustsql_raft_state",
+        "ALTER TABLE victim RENAME TO \"_RUSTSQL_hijack\"",
+        "ALTER TABLE victim RENAME TO `_rustsql_meta`",
+    ] {
+        assert!(
+            matches!(router::classify_sql_access(rename_sql), router::SqlAccess::Forbidden(_)),
+            "classify_sql_access must forbid internal rename: {rename_sql}"
+        );
+        assert!(
+            mgr.execute("default", 1, rename_sql, QueryParams::None, EngineHint::Sqlite)
+                .await
+                .is_err(),
+            "engine must reject internal rename: {rename_sql}"
+        );
+    }
+
+    // Shared writer connection remains healthy and writable after rejected attacks.
+    mgr.execute(
+        "default",
+        2,
+        "INSERT INTO victim VALUES (1, 'ok')",
+        QueryParams::None,
+        EngineHint::Sqlite,
+    )
+    .await
+    .unwrap();
 
     mgr.shutdown().await;
 }

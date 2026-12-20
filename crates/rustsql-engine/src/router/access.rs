@@ -261,6 +261,11 @@ fn check_forbidden_statement(stmt_sql: &str) -> Option<String> {
                 return Some("VACUUM INTO is prohibited for security isolation".to_string());
             }
         }
+        "ALTER" if crate::sqlite_util::targets_internal_rename(clean) => {
+            return Some(
+                "renaming objects into the internal _rustsql_* namespace is prohibited".to_string(),
+            );
+        }
         _ => {}
     }
     None

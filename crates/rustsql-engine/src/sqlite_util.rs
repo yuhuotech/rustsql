@@ -279,16 +279,25 @@ pub fn harden_sqlite_conn(conn: &mut Connection, read_only: bool) -> Result<()> 
             AuthAction::Pragma {
                 pragma_name,
                 pragma_value,
-            } if read_only => {
+            } => {
+                if !read_only
+                    && (ALLOW_INTERNAL_META.with(|c| c.get())
+                        || ALLOW_INTERNAL_VACUUM.with(|c| c.get()))
+                {
+                    return Authorization::Allow;
+                }
                 let lower = pragma_name.to_ascii_lowercase();
                 if pragma_value.is_some() {
-                    if is_introspection_pragma_name(&lower) {
+                    if is_introspection_pragma_name(&lower)
+                        || (!read_only && is_safe_writer_pragma_name(&lower))
+                    {
                         Authorization::Allow
                     } else {
                         Authorization::Deny
                     }
                 } else if is_introspection_pragma_name(&lower)
                     || is_read_setting_pragma_name(&lower)
+                    || (!read_only && is_safe_writer_pragma_name(&lower))
                 {
                     Authorization::Allow
                 } else {
@@ -362,12 +371,112 @@ pub fn is_read_setting_pragma_name(lower: &str) -> bool {
             | "query_only"
             | "temp_store"
             | "mmap_size"
+            | "journal_size_limit"
             | "wal_autocheckpoint"
             | "max_page_count"
             | "auto_vacuum"
             | "data_version"
             | "read_uncommitted"
     )
+}
+
+pub fn is_safe_writer_pragma_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "foreign_keys" | "user_version" | "application_id" | "optimize" | "shrink_memory"
+    )
+}
+
+/// Detect `ALTER TABLE <old> RENAME TO <new>` targeting the internal `_rustsql_*` namespace.
+/// SQLite's `AuthAction::AlterTable` only exposes the old table name, so we also guard the target.
+pub fn targets_internal_rename(stmt_sql: &str) -> bool {
+    let bytes = stmt_sql.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut tokens: Vec<String> = Vec::with_capacity(8);
+
+    while i < n && tokens.len() < 8 {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
+        if b == b'"' || b == b'`' || b == b'\'' || b == b'[' {
+            let close = if b == b'[' { b']' } else { b };
+            i += 1;
+            let mut val = String::new();
+            while i < n {
+                if bytes[i] == close {
+                    if close != b']' && i + 1 < n && bytes[i + 1] == close {
+                        val.push(close as char);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch = stmt_sql[i..].chars().next().unwrap();
+                val.push(ch);
+                i += ch.len_utf8();
+            }
+            tokens.push(val);
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80 {
+            let start = i;
+            while i < n
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80)
+            {
+                i += 1;
+            }
+            tokens.push(stmt_sql[start..i].to_string());
+            continue;
+        }
+        if b == b'.' {
+            tokens.push(".".to_string());
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    if tokens.len() < 5
+        || !tokens[0].eq_ignore_ascii_case("ALTER")
+        || !tokens[1].eq_ignore_ascii_case("TABLE")
+    {
+        return false;
+    }
+    // Skip `<old_table>` or `<schema>.<old_table>`
+    let mut idx = 3;
+    if tokens.get(idx).map(String::as_str) == Some(".") {
+        idx += 2;
+    }
+    if tokens
+        .get(idx)
+        .is_some_and(|t| t.eq_ignore_ascii_case("RENAME"))
+        && tokens
+            .get(idx + 1)
+            .is_some_and(|t| t.eq_ignore_ascii_case("TO"))
+        && let Some(target) = tokens.get(idx + 2)
+    {
+        return is_internal_meta_ident(target);
+    }
+    false
 }
 
 pub fn apply_pragmas(conn: &Connection, cfg: &SqliteConfig, read_only: bool) -> Result<()> {
@@ -409,8 +518,10 @@ pub fn apply_pragmas(conn: &Connection, cfg: &SqliteConfig, read_only: bool) -> 
 
 /// Adjust `PRAGMA wal_autocheckpoint` on an open read-write SQLite connection.
 pub fn set_wal_autocheckpoint(conn: &Connection, pages: i32) -> Result<()> {
-    conn.execute_batch(&format!("PRAGMA wal_autocheckpoint = {};", pages.max(0)))
-        .map_err(map_sqlite_err)
+    with_internal_meta_access(|| {
+        conn.execute_batch(&format!("PRAGMA wal_autocheckpoint = {};", pages.max(0)))
+            .map_err(map_sqlite_err)
+    })
 }
 
 /// Run `PRAGMA wal_checkpoint(PASSIVE|TRUNCATE)` on an open read-write connection without
@@ -425,9 +536,11 @@ pub fn wal_checkpoint(conn: &Connection, mode: &str) -> Result<WalCheckpointStat
             )));
         }
     };
-    let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = conn
-        .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map_err(map_sqlite_err)?;
+    let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+        with_internal_meta_access(|| {
+            conn.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(map_sqlite_err)
+        })?;
     Ok(WalCheckpointStats {
         busy: busy != 0,
         log_frames,
@@ -449,6 +562,12 @@ pub fn execute_on_conn(
     if params.is_empty() && has_multiple_statements(trimmed) {
         let before = conn.total_changes();
         for piece in split_sql_statements(trimmed) {
+            if !ALLOW_INTERNAL_META.with(|c| c.get()) && targets_internal_rename(piece) {
+                return Err(RustSqlError::Permission(
+                    "renaming objects into the internal _rustsql_* namespace is prohibited"
+                        .to_string(),
+                ));
+            }
             if is_plain_vacuum_statement(piece) {
                 with_internal_vacuum_access(conn, || conn.execute_batch(piece))
                     .map_err(map_sqlite_err)?;
@@ -463,6 +582,12 @@ pub fn execute_on_conn(
             engine: EngineKind::Sqlite,
             elapsed_us: start.elapsed().as_micros() as u64,
         });
+    }
+
+    if !ALLOW_INTERNAL_META.with(|c| c.get()) && targets_internal_rename(trimmed) {
+        return Err(RustSqlError::Permission(
+            "renaming objects into the internal _rustsql_* namespace is prohibited".to_string(),
+        ));
     }
 
     if params.is_empty() && is_plain_vacuum_statement(trimmed) {
