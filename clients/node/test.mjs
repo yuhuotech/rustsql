@@ -393,15 +393,24 @@ await runExhaustiveSuite(":memory:", false);
 
 // FIX-06a DSN & inspect redaction regressions
 {
+  const { default: tls } = await import("node:tls");
+  const validCa = path.join(os.tmpdir(), `rustsql_valid_ca_${process.pid}.pem`);
   const dummyCa = path.join(os.tmpdir(), `rustsql_dummy_ca_${process.pid}.pem`);
+  fs.writeFileSync(validCa, tls.rootCertificates[0]);
   fs.writeFileSync(dummyCa, "DUMMY");
   try {
     const { parseDsn } = await import("./wire.mjs");
-    const cfgImplicit = parseDsn(`rustsql://127.0.0.1/default?ca_pem=${encodeURIComponent(dummyCa)}`);
+    const cfgImplicit = parseDsn(`rustsql://127.0.0.1/default?ca_pem=${encodeURIComponent(validCa)}`);
     assert.equal(cfgImplicit.useTls, true, "ca_pem without explicit tls must default to useTls=true");
     const cfgExplicitOff = parseDsn(`rustsql://127.0.0.1/default?tls=off&ca_pem=${encodeURIComponent(dummyCa)}`);
-    assert.equal(cfgExplicitOff.useTls, false, "explicit tls=off must be respected");
+    assert.equal(cfgExplicitOff.useTls, false, "explicit tls=off must be respected without validating ca_pem");
+    assert.throws(
+      () => parseDsn(`rustsql://127.0.0.1/default?ca_pem=${encodeURIComponent(dummyCa)}`),
+      (err) => err && err.code === 1007,
+      "non-PEM ca_pem must be rejected with code 1007 before dialing"
+    );
   } finally {
+    fs.rmSync(validCa, { force: true });
     fs.rmSync(dummyCa, { force: true });
   }
   const unopened = new DatabaseSync("rustsql://root:supersecretpw@127.0.0.1:6330/default", { open: false });
