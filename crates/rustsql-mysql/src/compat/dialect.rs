@@ -463,7 +463,7 @@ fn rewrite_date_add_sub_args(inner: &str, sign: i64) -> Option<String> {
             format!("(({val_expr}) * {factor})")
         };
         Some(format!(
-            "datetime({base_expr}, (CASE WHEN {scaled} >= 0 THEN '+' ELSE '' END) || {scaled} || ' {sqlite_unit}')"
+            "datetime({base_expr}, MYSQL_DATE_ADD_MOD({scaled}, '{sqlite_unit}'))"
         ))
     }
 }
@@ -1288,14 +1288,39 @@ pub(super) fn rewrite_mysql_group_concat_separator(sql: &str) -> String {
 
 pub(super) fn find_matching_paren(sql: &str, open_idx: usize) -> Option<usize> {
     let bytes = sql.as_bytes();
+    let n = bytes.len();
     let mut depth = 0usize;
     let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
     let mut i = open_idx;
-    while i < bytes.len() {
+    while i < n {
         let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if in_single {
+            if b == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
             if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                if i + 1 < n && bytes[i + 1] == b'\'' {
                     i += 2;
                     continue;
                 }
@@ -1304,8 +1329,51 @@ pub(super) fn find_matching_paren(sql: &str, open_idx: usize) -> Option<usize> {
             i += 1;
             continue;
         }
+        if in_double {
+            if b == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                if i + 1 < n && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'#' {
+            in_line_comment = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
@@ -1318,6 +1386,157 @@ pub(super) fn find_matching_paren(sql: &str, open_idx: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Split a MySQL multi-statement `COM_QUERY` string on top-level semicolons while respecting
+/// MySQL backslash escapes (`\'`, `\"`), `''`/`""`/`` `` `` quotes, `--`/`#`/`/* */` comments,
+/// and `CREATE TRIGGER ... BEGIN ... END` bodies.
+pub(crate) fn split_mysql_statements(sql: &str) -> Vec<&str> {
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut in_trigger_body = false;
+    let mut prev_word = String::new();
+    let mut saw_create_trigger = false;
+
+    while i < n {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < n && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                if i + 1 < n && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'#' {
+            in_line_comment = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+                continue;
+            }
+            b';' if !in_trigger_body => {
+                let piece = sql[start..i].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = i + 1;
+                saw_create_trigger = false;
+                prev_word.clear();
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let wstart = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let w = &sql[wstart..i];
+            if w.eq_ignore_ascii_case("TRIGGER")
+                && (prev_word.eq_ignore_ascii_case("CREATE")
+                    || prev_word.eq_ignore_ascii_case("TEMP")
+                    || prev_word.eq_ignore_ascii_case("TEMPORARY"))
+            {
+                saw_create_trigger = true;
+            } else if saw_create_trigger && w.eq_ignore_ascii_case("BEGIN") {
+                in_trigger_body = true;
+            } else if in_trigger_body && w.eq_ignore_ascii_case("END") {
+                in_trigger_body = false;
+            }
+            prev_word.clear();
+            prev_word.push_str(w);
+            continue;
+        }
+        i += 1;
+    }
+    let tail = sql[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
 }
 
 fn rewrite_group_concat_inner(inner: &str) -> String {
@@ -1607,7 +1826,7 @@ mod tests {
         );
         let dyn_sql = rewrite_mysql_dialect_sql("SELECT DATE_ADD(created_at, INTERVAL n HOUR) FROM t");
         assert!(dyn_sql.contains("datetime(created_at,"));
-        assert!(dyn_sql.contains("' hours'"));
+        assert!(dyn_sql.contains("'hours'"));
     }
 
     #[test]
@@ -1744,6 +1963,29 @@ mod tests {
                 10,
             ),
             "-- DATABASE()\n/* USER() */ SELECT 'app', 'app', 'alice@%', 7, 42, 3, 10, 'DATABASE()', \"a\", `b`"
+        );
+    }
+
+    #[test]
+    fn fix15b_date_add_placeholder_count_and_find_matching_paren_comments() {
+        let add_q = rewrite_mysql_dialect_sql("SELECT DATE_ADD(ts, INTERVAL ? DAY) FROM t");
+        assert_eq!(
+            add_q.matches('?').count(),
+            1,
+            "DATE_ADD with dynamic `?` placeholder must not duplicate `?`: {add_q}"
+        );
+        let sub_q = rewrite_mysql_dialect_sql("SELECT DATE_SUB(ts, INTERVAL ? WEEK) FROM t");
+        assert_eq!(
+            sub_q.matches('?').count(),
+            1,
+            "DATE_SUB with dynamic `?` placeholder must not duplicate `?`: {sub_q}"
+        );
+
+        let tricky = "(')' /* ) */ -- )\n# )\n\" ) \" ` ) ` 1)";
+        assert_eq!(
+            find_matching_paren(tricky, 0),
+            Some(tricky.len() - 1),
+            "find_matching_paren must ignore parens in quotes and --/#//* */ comments"
         );
     }
 }

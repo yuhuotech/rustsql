@@ -6,7 +6,7 @@ use crate::binary_result::{
 use crate::compat::{
     CompatOutcome, MysqlExecPlan, SessionMetrics, intercept_mysql_compat_with_metrics,
     is_virtual_info_schema_query, prepare_mysql_exec_plan, prepare_virtual_info_schema_stmt,
-    show_columns_for_table, substitute_session_functions,
+    show_columns_for_table, split_mysql_statements, substitute_session_functions,
 };
 use crate::packet::{
     COM_FIELD_LIST, COM_INIT_DB, COM_PING, COM_QUERY, COM_QUIT, COM_REFRESH, COM_RESET_CONNECTION,
@@ -22,7 +22,6 @@ use rustsql_common::{
 };
 use rustsql_engine::QueryBackend;
 use rustsql_engine::manager::sanitize_db_name;
-use rustsql_engine::sqlite_util::split_sql_statements;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -316,7 +315,7 @@ impl MysqlSession {
         debug!(session_id = self.session_id, db = %self.current_db, "mysql COM_QUERY: {sql}");
 
         if self.client_multi_statements {
-            let stmts = split_sql_statements(&sql);
+            let stmts = split_mysql_statements(&sql);
             if stmts.len() > 1 {
                 for (idx, stmt) in stmts.iter().enumerate() {
                     let prev_db = self.current_db.clone();
@@ -404,8 +403,19 @@ impl MysqlSession {
             .await
             .map_err(|e| RustSqlError::Internal(format!("information_schema prepare error: {e}")))?
         } else {
-            match prepare_mysql_exec_plan(self.backend.local_manager(), &self.current_db, &sql)
-                .await
+            let with_session = substitute_session_functions(
+                &sql,
+                &self.current_db,
+                &self.user.username,
+                self.session_id,
+                self.metrics,
+            );
+            match prepare_mysql_exec_plan(
+                self.backend.local_manager(),
+                &self.current_db,
+                &with_session,
+            )
+            .await
             {
                 Ok(MysqlExecPlan::Statements {
                     target_db,

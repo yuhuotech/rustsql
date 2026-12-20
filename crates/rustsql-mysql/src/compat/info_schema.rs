@@ -615,11 +615,10 @@ fn populate_database_metadata(
     if !db_path.exists() {
         return Ok(());
     }
-    let Ok(conn) =
+    let conn =
         Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-    else {
-        return Ok(());
-    };
+            .map_err(map_sqlite_err)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
 
     let table_rows_map: std::collections::HashMap<String, u64> = mgr
         .get_db(db_name)
@@ -632,9 +631,7 @@ fn populate_database_metadata(
         })
         .unwrap_or_default();
 
-    let Ok(tables) = introspect_user_tables(&conn) else {
-        return Ok(());
-    };
+    let tables = introspect_user_tables(&conn)?;
     for tbl in tables {
         let row_cnt = table_rows_map
             .get(&tbl.name.to_ascii_lowercase())
@@ -941,6 +938,15 @@ fn strip_information_schema_qualifier(sql: &str) -> String {
             continue;
         }
         if in_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push('\\');
+                i += 1;
+                if let Some(ch) = sql[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
             if b == b'\'' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
                     out.push_str("''");
@@ -961,6 +967,12 @@ fn strip_information_schema_qualifier(sql: &str) -> String {
             in_line_comment = true;
             out.push_str("--");
             i += 2;
+            continue;
+        }
+        if b == b'#' {
+            in_line_comment = true;
+            out.push('#');
+            i += 1;
             continue;
         }
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {

@@ -475,6 +475,21 @@ fn register_datetime_functions(
     })
     .map_err(map_sqlite_err)?;
 
+    // Helper for MySQL `DATE_ADD`/`DATE_SUB(base, INTERVAL <expr> <unit>)` so dynamic expressions
+    // and `?` placeholders are evaluated exactly once rather than duplicated in SQL.
+    conn.create_scalar_function("MYSQL_DATE_ADD_MOD", 2, det, |ctx| {
+        let (Some(delta), Some(unit)) = (
+            value_as_opt_i64(ctx.get_raw(0)),
+            value_as_opt_string(ctx.get_raw(1)),
+        ) else {
+            return Ok(None);
+        };
+        let unit_trimmed = unit.trim();
+        let sign_prefix = if delta >= 0 { "+" } else { "" };
+        Ok(Some(format!("{sign_prefix}{delta} {unit_trimmed}")))
+    })
+    .map_err(map_sqlite_err)?;
+
     conn.create_scalar_function("TIMESTAMPDIFF", 3, det, |ctx| {
         let (Some(unit), Some(s1), Some(s2)) = (
             value_as_opt_string(ctx.get_raw(0)),

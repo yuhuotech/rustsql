@@ -21,6 +21,7 @@ use show::handle_show_command;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(crate) use dialect::split_mysql_statements;
 pub(crate) use show::show_columns_for_table;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -159,7 +160,7 @@ pub(crate) fn rewrite_db_qualified_sql(
     let mut i = 0usize;
     let mut paren_depth = 0usize;
     let mut expect_table = false;
-    let mut in_from_depth: Option<usize> = None;
+    let mut in_from_depths: Vec<usize> = Vec::new();
 
     while i < n {
         let b = bytes[i];
@@ -225,10 +226,8 @@ pub(crate) fn rewrite_db_qualified_sql(
         }
         if b == b')' {
             paren_depth = paren_depth.saturating_sub(1);
-            if let Some(d) = in_from_depth
-                && paren_depth < d
-            {
-                in_from_depth = None;
+            while in_from_depths.last().is_some_and(|&d| paren_depth < d) {
+                in_from_depths.pop();
             }
             expect_table = false;
             out.push(')');
@@ -236,7 +235,7 @@ pub(crate) fn rewrite_db_qualified_sql(
             continue;
         }
         if b == b',' {
-            if in_from_depth == Some(paren_depth) {
+            if in_from_depths.last() == Some(&paren_depth) {
                 expect_table = true;
             }
             out.push(',');
@@ -245,7 +244,7 @@ pub(crate) fn rewrite_db_qualified_sql(
         }
         if b == b';' {
             expect_table = false;
-            in_from_depth = None;
+            in_from_depths.clear();
             out.push(';');
             i += 1;
             continue;
@@ -287,19 +286,21 @@ pub(crate) fn rewrite_db_qualified_sql(
                 match kw.as_str() {
                     "FROM" => {
                         expect_table = true;
-                        in_from_depth = Some(paren_depth);
+                        if in_from_depths.last() != Some(&paren_depth) {
+                            in_from_depths.push(paren_depth);
+                        }
                     }
                     "JOIN" | "STRAIGHT_JOIN" => {
                         expect_table = true;
                     }
                     "INTO" | "UPDATE" | "TABLE" | "VIEW" | "TRUNCATE" | "REFERENCES" => {
                         expect_table = true;
-                        if kw != "REFERENCES" {
-                            in_from_depth = None;
+                        if kw != "REFERENCES" && in_from_depths.last() == Some(&paren_depth) {
+                            in_from_depths.pop();
                         }
                     }
                     "ON" => {
-                        expect_table = in_from_depth.is_none();
+                        expect_table = in_from_depths.last() != Some(&paren_depth);
                     }
                     "IF" | "NOT" | "EXISTS" | "OR" | "ROLLBACK" | "ABORT" | "REPLACE"
                     | "FAIL" | "IGNORE" | "ONLY" | "TEMP" | "TEMPORARY" | "LOW_PRIORITY"
@@ -307,8 +308,8 @@ pub(crate) fn rewrite_db_qualified_sql(
                     "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "UNION" | "EXCEPT"
                     | "INTERSECT" | "SET" | "VALUES" | "SELECT" | "RETURNING" | "WINDOW" => {
                         expect_table = false;
-                        if in_from_depth == Some(paren_depth) {
-                            in_from_depth = None;
+                        if in_from_depths.last() == Some(&paren_depth) {
+                            in_from_depths.pop();
                         }
                     }
                     _ => {
@@ -347,6 +348,25 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// Skip the first two whitespace-separated SQL keywords (e.g. `RENAME   \t TABLE `) safely
+/// without slicing by a hardcoded byte offset.
+fn strip_leading_two_keywords(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = skip_ws(bytes, 0);
+    for _ in 0..2 {
+        let start = i;
+        while i < n && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        i = skip_ws(bytes, i);
+    }
+    Some(&s[i..])
 }
 
 /// Parse an identifier (backtick, double-quoted, bracket-quoted, or unquoted ASCII) at `start`.
@@ -628,20 +648,20 @@ pub(crate) async fn intercept_mysql_compat_with_metrics(
             return Ok(CompatOutcome::PassThrough(format!("DELETE FROM {target_tok}")));
         }
     }
-    if upper.starts_with("RENAME TABLE ") {
-        let rest = &clean[13..];
-        if !rest.contains(',')
-            && let Some((lhs, rhs)) = split_ci_once(rest, " TO ")
-        {
-            let (old_tbl, old_db) = parse_qualified_table(lhs.trim(), current_db);
-            let (new_tbl, new_db) = parse_qualified_table(rhs.trim(), &old_db);
-            if old_db.eq_ignore_ascii_case(&new_db) && !old_tbl.is_empty() && !new_tbl.is_empty() {
-                let old_q = old_tbl.replace('`', "``");
-                let new_q = new_tbl.replace('`', "``");
-                return Ok(CompatOutcome::PassThrough(format!(
-                    "ALTER TABLE `{old_db}`.`{old_q}` RENAME TO `{new_q}`"
-                )));
-            }
+    if upper.starts_with("RENAME TABLE ")
+        && let Some(rest) = strip_leading_two_keywords(clean)
+        && !rest.contains(',')
+        && let Some((lhs, rhs)) = split_ci_once(rest, " TO ")
+    {
+        let (old_tbl, old_db) = parse_qualified_table(lhs.trim(), current_db);
+        let (new_tbl, new_db) = parse_qualified_table(rhs.trim(), &old_db);
+        if old_db.eq_ignore_ascii_case(&new_db) && !old_tbl.is_empty() && !new_tbl.is_empty() {
+            let old_db_q = old_db.replace('`', "``");
+            let old_q = old_tbl.replace('`', "``");
+            let new_q = new_tbl.replace('`', "``");
+            return Ok(CompatOutcome::PassThrough(format!(
+                "ALTER TABLE `{old_db_q}`.`{old_q}` RENAME TO `{new_q}`"
+            )));
         }
     }
 
@@ -1777,6 +1797,58 @@ mod tests {
             res.is_err(),
             "runaway SHOW ... WHERE query must return error when interrupted"
         );
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fix15b_nested_from_db_qual_rename_whitespace_and_mysql_splitter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.columnar.enabled = false;
+        let mgr = DatabaseManager::open(cfg).unwrap();
+        mgr.create_database("app", true).await.unwrap();
+
+        // 1. Subquery inside FROM must NOT clobber outer FROM depth for subsequent comma-joined table
+        let (target_db, rewritten) = rewrite_db_qualified_sql(
+            &mgr,
+            "default",
+            "SELECT * FROM (SELECT id FROM app.sub) s, app.orders",
+        )
+        .unwrap();
+        assert_eq!(target_db, "app");
+        assert_eq!(rewritten, "SELECT * FROM (SELECT id FROM sub) s, orders");
+
+        // 2. RENAME TABLE with multi-whitespace/newline must not slice mid-word
+        let backend: Arc<dyn QueryBackend> =
+            rustsql_engine::StandaloneBackend::new(Arc::clone(&mgr));
+        let admin = UserConfig {
+            username: "root".into(),
+            password_hash: String::new(),
+            role: UserRole::Admin,
+            databases: vec!["*".into()],
+        };
+        let out = intercept_mysql_compat(
+            &backend,
+            "app",
+            &admin,
+            1,
+            "RENAME   \t TABLE\n  `app`.`old_t` TO `app`.`new_t`",
+            &QueryParams::None,
+        )
+        .await
+        .unwrap();
+        match out {
+            CompatOutcome::PassThrough(sql) => {
+                assert_eq!(sql, "ALTER TABLE `app`.`old_t` RENAME TO `new_t`");
+            }
+            _ => panic!("expected PassThrough for RENAME TABLE"),
+        }
+
+        // 3. MySQL multi-statement splitter handles `\'` escapes and `#` comments
+        let parts = split_mysql_statements("SELECT 'it\\'s;still_one'; # ignored ; comment\nSELECT 2");
+        assert_eq!(parts, vec!["SELECT 'it\\'s;still_one'", "# ignored ; comment\nSELECT 2"]);
+
         mgr.shutdown().await;
     }
 }

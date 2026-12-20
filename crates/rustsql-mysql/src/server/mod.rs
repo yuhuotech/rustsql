@@ -291,32 +291,16 @@ async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Option<(MysqlAuthMethod, Vec<u8>)>> {
     match resp.auth_plugin.as_deref() {
         Some("caching_sha2_password") => {
-            // If configured user only has a legacy `mysql_sha1:` hash (no SHA-256 digest),
-            // transparently switch the client to `mysql_native_password`.
-            let needs_native_switch = backend
-                .local_manager()
-                .config()
-                .find_user(&resp.username)
-                .is_some_and(|u| u.password_hash.starts_with("mysql_sha1:"));
-            if needs_native_switch {
-                let switch = build_auth_switch_request(scramble);
-                ps.write_packet(&switch).await?;
-                ps.flush().await?;
-                let Some(pkt) = ps
-                    .read_packet_limited(crate::packet::MAX_HANDSHAKE_PACKET)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                return Ok(Some((MysqlAuthMethod::MysqlNative, pkt)));
-            }
             // Client explicitly requesting RSA public key (`0x02`) for full auth:
             if resp.auth_response == [0x02] {
                 if is_tls {
                     ps.write_packet(&build_auth_more_data(AUTH_MORE_PERFORM_FULL_AUTH))
                         .await?;
                     ps.flush().await?;
-                    let Some(pkt) = ps.read_packet().await? else {
+                    let Some(pkt) = ps
+                        .read_packet_limited(crate::packet::MAX_HANDSHAKE_PACKET)
+                        .await?
+                    else {
                         return Ok(None);
                     };
                     return Ok(Some((MysqlAuthMethod::CachingSha2FullPlaintext, pkt)));
@@ -333,9 +317,60 @@ async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
                 return Ok(Some((MysqlAuthMethod::MysqlNative, pkt)));
             }
             let is_empty = resp.auth_response.is_empty() || resp.auth_response == [0x00];
+            if is_empty {
+                return Ok(Some((
+                    MysqlAuthMethod::CachingSha2Fast {
+                        send_fast_auth_ok: false,
+                    },
+                    resp.auth_response.clone(),
+                )));
+            }
+            let cfg = backend.local_manager().config();
+            let fast_auth_ok = cfg.find_user(&resp.username).is_some_and(|u| {
+                verify_caching_sha2_password(&u.password_hash, scramble, &resp.auth_response)
+            });
+            if fast_auth_ok {
+                return Ok(Some((
+                    MysqlAuthMethod::CachingSha2Fast {
+                        send_fast_auth_ok: true,
+                    },
+                    resp.auth_response.clone(),
+                )));
+            }
+            // Fast-auth did not succeed (could be legacy `mysql_sha1:` user, wrong password,
+            // or unknown username). Respond uniformly regardless of whether the username exists
+            // so pre-auth responses never act as a username enumeration oracle.
+            if is_tls {
+                ps.write_packet(&build_auth_more_data(AUTH_MORE_PERFORM_FULL_AUTH))
+                    .await?;
+                ps.flush().await?;
+                let Some(pkt) = ps
+                    .read_packet_limited(crate::packet::MAX_HANDSHAKE_PACKET)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some((MysqlAuthMethod::CachingSha2FullPlaintext, pkt)));
+            }
+            let has_any_legacy_sha1 = cfg
+                .users
+                .iter()
+                .any(|u| u.password_hash.starts_with("mysql_sha1:"));
+            if has_any_legacy_sha1 {
+                let switch = build_auth_switch_request(scramble);
+                ps.write_packet(&switch).await?;
+                ps.flush().await?;
+                let Some(pkt) = ps
+                    .read_packet_limited(crate::packet::MAX_HANDSHAKE_PACKET)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some((MysqlAuthMethod::MysqlNative, pkt)));
+            }
             Ok(Some((
                 MysqlAuthMethod::CachingSha2Fast {
-                    send_fast_auth_ok: !is_empty,
+                    send_fast_auth_ok: true,
                 },
                 resp.auth_response.clone(),
             )))
@@ -376,7 +411,10 @@ async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
             let switch = build_auth_switch_request(scramble);
             ps.write_packet(&switch).await?;
             ps.flush().await?;
-            let Some(pkt) = ps.read_packet().await? else {
+            let Some(pkt) = ps
+                .read_packet_limited(crate::packet::MAX_HANDSHAKE_PACKET)
+                .await?
+            else {
                 return Ok(None);
             };
             Ok(Some((MysqlAuthMethod::MysqlNative, pkt)))

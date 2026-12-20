@@ -877,7 +877,8 @@ async fn mysql8_caching_sha2_ddl_dml_upsert_udfs_and_binary_protocol_suite() {
     assert_eq!(ok_pkt[0], 0x00);
     let mut cli = TestMysqlClient { ps };
 
-    // 1b. Wrong password rejected with MySQL ERR 1045
+    // 1b. Wrong password rejected with MySQL ERR 1045 (and sends identical AuthSwitchRequest
+    //     to legacy_u when server has mysql_sha1: users so usernames cannot be enumerated)
     {
         let mut bad_ps = PacketStream::new(TcpStream::connect(addr).await.unwrap());
         let hs = bad_ps.read_packet().await.unwrap().unwrap();
@@ -890,6 +891,16 @@ async fn mysql8_caching_sha2_ddl_dml_upsert_udfs_and_binary_protocol_suite() {
                 "default",
                 "caching_sha2_password",
             ))
+            .await
+            .unwrap();
+        bad_ps.flush().await.unwrap();
+        let first_pkt = bad_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(
+            first_pkt[0], 0xFE,
+            "wrong password must match legacy_u AuthSwitchRequest to avoid username enumeration"
+        );
+        bad_ps
+            .write_packet(&mysql_native_token("wrong", &sc))
             .await
             .unwrap();
         bad_ps.flush().await.unwrap();
@@ -966,7 +977,8 @@ async fn mysql8_caching_sha2_ddl_dml_upsert_udfs_and_binary_protocol_suite() {
         assert_eq!(rsa_ps.read_packet().await.unwrap().unwrap()[0], 0x00);
     }
 
-    // 1f. Unknown username with caching_sha2_password fails with 1045 (timing-safe dummy path)
+    // 1f. Unknown username with caching_sha2_password produces identical AuthSwitchRequest
+    //     as legacy_u (preventing username enumeration) then fails with 1045
     {
         let mut unk_ps = PacketStream::new(TcpStream::connect(addr).await.unwrap());
         let hs = unk_ps.read_packet().await.unwrap().unwrap();
@@ -979,6 +991,16 @@ async fn mysql8_caching_sha2_ddl_dml_upsert_udfs_and_binary_protocol_suite() {
                 "default",
                 "caching_sha2_password",
             ))
+            .await
+            .unwrap();
+        unk_ps.flush().await.unwrap();
+        let first_pkt = unk_ps.read_packet().await.unwrap().unwrap();
+        assert_eq!(
+            first_pkt[0], 0xFE,
+            "unknown username must match legacy_u AuthSwitchRequest to avoid username enumeration"
+        );
+        unk_ps
+            .write_packet(&mysql_native_token("anything", &sc))
             .await
             .unwrap();
         unk_ps.flush().await.unwrap();
