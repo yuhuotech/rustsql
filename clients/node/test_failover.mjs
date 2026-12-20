@@ -191,3 +191,48 @@ test("Node tls=prefer does not downgrade to plaintext on TLS handshake timeout",
     stalledSrv.close();
   }
 });
+
+test("Node tls=prefer fails closed on TLS fatal alert, pre-validates ca_pem, and ignores hostname keyword in DNS failover", async () => {
+  const { parseDsn } = await import("./wire.mjs");
+
+  // 1. Corrupt/non-PEM ca_pem must fail fast in parseDsn before dialing any endpoint.
+  assert.throws(
+    () => parseDsn("rustsql://root:pw@127.0.0.1:6330/default?tls=require&ca_pem=/etc/hosts"),
+    (err) => err && err.code === 1007
+  );
+
+  // 2. TLS fatal alert under tls=prefer MUST NOT downgrade to plaintext (accepts == 1).
+  let alertAccepts = 0;
+  const alertSrv = net.createServer((socket) => {
+    alertAccepts++;
+    socket.once("data", () => {
+      socket.write(Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]));
+      socket.end();
+    });
+    socket.on("error", () => {});
+  });
+  const pAlert = await listenOnFreePort(alertSrv);
+  try {
+    await assert.rejects(() =>
+      RustSqlClient.connect(`rustsql://root:root@127.0.0.1:${pAlert}/default?tls=prefer&timeout_ms=1000`)
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(alertAccepts, 1, `tls=prefer downgraded after TLS fatal alert (accepts=${alertAccepts})`);
+  } finally {
+    alertSrv.close();
+  }
+
+  // 3. Multi-host failover when endpoint 1 hostname contains 'hostname' and fails DNS (ENOTFOUND)
+  // must NOT be misclassified as a TLS cert error and must succeed via healthy endpoint 2.
+  const healthy = createHealthyMockServer();
+  const pHealthy = await listenOnFreePort(healthy.server);
+  try {
+    const client = await RustSqlClient.connect(
+      `rustsql://root:root@no-such-hostname-999999.invalid:6330,127.0.0.1:${pHealthy}/default?tls=prefer&timeout_ms=1500`
+    );
+    assert.equal(client.database, "default");
+    client.close();
+  } finally {
+    healthy.server.close();
+  }
+});

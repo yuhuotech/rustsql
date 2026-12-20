@@ -227,24 +227,57 @@ final class WireClient
         );
         if ($sock === false && $useTls) {
             $combined = trim(($errstr !== '' ? $errstr . ' | ' : '') . implode(' | ', $warnings));
-            $tlsDetail = strtolower($combined);
-            $isCertError = str_contains($tlsDetail, 'certificate')
-                || str_contains($tlsDetail, 'verify failed')
-                || str_contains($tlsDetail, 'self-signed')
-                || str_contains($tlsDetail, 'self signed')
-                || str_contains($tlsDetail, 'did not match')
-                || str_contains($tlsDetail, 'peer_name')
-                || str_contains($tlsDetail, 'local issuer')
-                || str_contains($tlsDetail, 'unknown ca')
-                || str_contains($tlsDetail, 'hostname')
-                || str_contains($tlsDetail, 'x509');
-            $isTimeout = str_contains($tlsDetail, 'timed out')
-                || str_contains($tlsDetail, 'timeout');
+            // Exclude the generic `Unable to connect to tls://<host>:<port>` warning line when
+            // inspecting SSL/OpenSSL errors so keywords in hostnames (e.g. `hostname`, `timeout`,
+            // `certificate`) can never misclassify TCP/DNS failures as TLS cert errors or timeouts.
+            $sslWarnings = array_filter($warnings, static function (string $w): bool {
+                return !str_contains(strtolower($w), 'unable to connect to tls://');
+            });
+            $sslDetail = strtolower(implode(' | ', $sslWarnings));
+            $errstrLower = strtolower($errstr);
+
+            $isCertError = ($errno === 0) && (
+                str_contains($sslDetail, 'certificate')
+                || str_contains($sslDetail, 'verify failed')
+                || str_contains($sslDetail, 'self-signed')
+                || str_contains($sslDetail, 'self signed')
+                || str_contains($sslDetail, 'did not match')
+                || str_contains($sslDetail, 'peer_name')
+                || str_contains($sslDetail, 'local issuer')
+                || str_contains($sslDetail, 'unknown ca')
+                || str_contains($sslDetail, 'x509')
+            );
+            $isTlsAlert = ($errno === 0) && str_contains($sslDetail, 'alert');
+            $isTimeout = ($errno === 60 || $errno === 110)
+                || str_contains($errstrLower, 'timed out')
+                || str_contains($errstrLower, 'timeout')
+                || str_contains($sslDetail, 'timed out')
+                || str_contains($sslDetail, 'timeout');
+
+            $hasOpenSslErr = str_contains($sslDetail, 'ssl operation failed')
+                || str_contains($sslDetail, 'openssl error');
+            // Strict allowlist for tls=prefer plaintext fallback: only allow when the peer
+            // rejected ClientHello as a plaintext listener (immediate EOF/close or non-TLS record),
+            // failing closed on TLS fatal alerts, certificate errors, and timeouts.
+            $isPlaintextRejection = ($errno === 0)
+                && !$isCertError
+                && !$isTlsAlert
+                && !$isTimeout
+                && (
+                    ($hasOpenSslErr && (
+                        str_contains($sslDetail, 'wrong version number')
+                        || str_contains($sslDetail, 'unexpected eof')
+                        || str_contains($sslDetail, 'http request')
+                        || str_contains($sslDetail, 'packet length too long')
+                        || str_contains($sslDetail, 'unknown protocol')
+                    ))
+                    || (!$hasOpenSslErr && str_contains($sslDetail, 'failed to enable crypto'))
+                );
 
             if ($isCertError) {
                 throw new Exception("RustSQL TLS certificate verification failed ({$errno}): {$combined}", 1007);
             }
-            if ($preferFallback && !$isTimeout) {
+            if ($preferFallback && $isPlaintextRejection) {
                 $errno = 0;
                 $errstr = '';
                 $plainWarnings = [];

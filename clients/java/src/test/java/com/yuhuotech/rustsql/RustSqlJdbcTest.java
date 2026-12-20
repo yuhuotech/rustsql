@@ -92,6 +92,41 @@ public final class RustSqlJdbcTest {
         }
 
         String dsn = System.getenv("RUSTSQL_TEST_DSN");
+        // 0b. Offline tls=prefer fatal-alert downgrade protection check
+        try (java.net.ServerSocket alertSrv = new java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))) {
+            java.util.concurrent.atomic.AtomicInteger alertAccepts = new java.util.concurrent.atomic.AtomicInteger(0);
+            int alertPort = alertSrv.getLocalPort();
+            Thread srvThread = new Thread(() -> {
+                while (!alertSrv.isClosed()) {
+                    try (java.net.Socket s = alertSrv.accept()) {
+                        alertAccepts.incrementAndGet();
+                        byte[] peek = new byte[5];
+                        int ignored = s.getInputStream().read(peek);
+                        s.getOutputStream().write(new byte[]{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28});
+                        s.getOutputStream().flush();
+                    } catch (Exception ignored) {
+                        break;
+                    }
+                }
+            });
+            srvThread.setDaemon(true);
+            srvThread.start();
+            boolean alertFailed = false;
+            try {
+                WireProtocol.connect(
+                        WireProtocol.parseDsn(
+                                "jdbc:rustsql://root:root@127.0.0.1:" + alertPort + "/default?tls=prefer&timeout_ms=1000",
+                                null),
+                        null);
+            } catch (SQLException expected) {
+                alertFailed = true;
+            }
+            Thread.sleep(60);
+            check(alertFailed, "Java tls=prefer must fail on TLS fatal alert");
+            check(alertAccepts.get() == 1,
+                    "Java tls=prefer must NOT downgrade to plaintext after TLS fatal alert, accepts=" + alertAccepts.get());
+        }
+
         if (dsn == null || dsn.isEmpty()) {
             System.out.println("RUSTSQL_TEST_DSN not set, skipping Java JDBC live tests.");
             return;

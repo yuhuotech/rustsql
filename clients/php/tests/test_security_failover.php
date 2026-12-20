@@ -218,4 +218,66 @@ assertTrue(
     "tls=prefer MUST NOT downgrade to plaintext after cert verification failure, got {$downgradeStatus}"
 );
 
+// 7. tls=prefer MUST NOT downgrade to plaintext on TLS fatal alert!
+$alertMock = <<<'PHP'
+<?php
+$s = stream_socket_server('tcp://127.0.0.1:0', $e, $m);
+echo stream_socket_get_name($s, false) . "\n";
+fflush(STDOUT);
+$c1 = @stream_socket_accept($s, 5);
+if ($c1) {
+    @fread($c1, 5);
+    @fwrite($c1, "\x15\x03\x03\x00\x02\x02\x28");
+    @fclose($c1);
+}
+$c2 = @stream_socket_accept($s, 0.5);
+echo ($c2 !== false ? "DOWNGRADED_ON_ALERT\n" : "NO_DOWNGRADE_ON_ALERT\n");
+if ($c2) { fclose($c2); }
+fclose($s);
+PHP;
+$alertProc = proc_open([PHP_BINARY, '-r', substr($alertMock, 6)], [
+    0 => ['pipe', 'r'],
+    1 => ['pipe', 'w'],
+    2 => ['pipe', 'w'],
+], $alertPipes);
+assertTrue(is_resource($alertProc), 'failed to spawn mock TLS alert server');
+$alertAddr = trim((string)fgets($alertPipes[1]));
+$alertThrew = false;
+try {
+    new WireClient("rustsql://root:pw@{$alertAddr}/default?tls=prefer&timeout_ms=2000");
+} catch (RustSqlException) {
+    $alertThrew = true;
+}
+$alertStatus = trim((string)fgets($alertPipes[1]));
+fclose($alertPipes[0]);
+fclose($alertPipes[1]);
+fclose($alertPipes[2]);
+proc_close($alertProc);
+assertTrue($alertThrew, 'tls=prefer against TLS fatal alert must fail');
+assertTrue(
+    $alertStatus === 'NO_DOWNGRADE_ON_ALERT',
+    "tls=prefer MUST NOT downgrade on TLS fatal alert, got {$alertStatus}"
+);
+
+// 8. Hostnames containing 'hostname'/'certificate' hitting TCP/DNS error must NOT be misclassified as code 1007 cert error
+$dnsCode = -1;
+try {
+    new WireClient('rustsql://root:pw@no-such-hostname-certificate.invalid:1/default?tls=require&timeout_ms=500');
+} catch (RustSqlException $e) {
+    $dnsCode = $e->rustsqlCode;
+}
+assertTrue($dnsCode !== 1007, "DNS/TCP connect failure on hostname-keyword host must not be classified as code 1007 cert error");
+
+// 9. Local SQLite3Stmt::bindParam must immediately reject invalid param names and reflect values in getSQL(true)
+$sqLocal = new \RustSql\SQLite3(':memory:');
+$sqLocal->exec('CREATE TABLE lb (id INT, b BLOB)');
+$stLocal = $sqLocal->prepare('SELECT :x');
+$badVal = 123;
+assertTrue($stLocal->bindParam(':typo', $badVal) === false, 'invalid bindParam name must return false');
+$goodVal = 456;
+assertTrue($stLocal->bindParam(':x', $goodVal, SQLITE3_INTEGER) === true, 'valid bindParam must return true');
+assertTrue(str_contains((string)$stLocal->getSQL(true), '456'), 'getSQL(true) must reflect bound param before execute()');
+$stLocal->close();
+$sqLocal->close();
+
 echo "PHP security & failover test suite PASSED!\n";

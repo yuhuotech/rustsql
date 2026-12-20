@@ -157,6 +157,9 @@ class RustSqlStatement implements Statement {
                 conn.ensureTransactionIfNeeded(s);
                 WireProtocol.QueryResponse resp = execDirectQuery(s);
                 if (resp.hasResultSet) {
+                    // Server already executed `s` (e.g. `BEGIN; SELECT 1`); keep client tx state
+                    // synchronized even though JDBC forbids a ResultSet inside executeBatch().
+                    conn.updateTxStateAfterSql(s);
                     throw new SQLException("Batch statement cannot return a ResultSet");
                 }
                 applyResponse(resp, s);

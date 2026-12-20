@@ -90,6 +90,36 @@ from .wire import (
 # ---------------------------------------------------------------------------
 # Connection (100% compatible with sqlite3.Connection)
 # ---------------------------------------------------------------------------
+def _is_plaintext_tls_rejection(exc: BaseException) -> bool:
+    """Strict allowlist for tls=prefer plaintext fallback: ONLY allow fallback when the peer
+    rejected ClientHello as a plaintext listener (EOF/reset or non-TLS record), failing closed
+    on TLS fatal alerts, certificate verification errors, and timeouts."""
+    if isinstance(exc, (ssl.SSLCertVerificationError, TimeoutError, socket.timeout)):
+        return False
+    if isinstance(exc, (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError, EOFError)):
+        return True
+    if isinstance(exc, ssl.SSLError):
+        reason = (getattr(exc, "reason", None) or "").upper()
+        msg = str(exc).lower()
+        if "ALERT" in reason or "alert" in msg:
+            return False
+        if reason in {
+            "WRONG_VERSION_NUMBER",
+            "HTTP_REQUEST",
+            "PACKET_LENGTH_TOO_LONG",
+            "UNKNOWN_PROTOCOL",
+            "UNEXPECTED_EOF_WHILE_READING",
+        }:
+            return True
+        return (
+            "wrong version number" in msg
+            or "unexpected eof" in msg
+            or "packet length too long" in msg
+            or "http request" in msg
+        )
+    return False
+
+
 class Connection:
     Warning = Warning
     Error = Error
@@ -213,8 +243,8 @@ class Connection:
                 except (ssl.SSLCertVerificationError, TimeoutError):
                     # Never silently downgrade tls=prefer on certificate verification failure or handshake timeout.
                     raise
-                except (ssl.SSLError, OSError):
-                    if not cfg.prefer_tls:
+                except (ssl.SSLError, OSError) as tls_exc:
+                    if not cfg.prefer_tls or not _is_plaintext_tls_rejection(tls_exc):
                         raise
                     try:
                         sock.close()

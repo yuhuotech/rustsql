@@ -152,14 +152,9 @@ class Cursor:
                 self.rowcount = -1
                 return self
 
-            it = iter(seq_of_parameters)
-            first_param = next(it, _UNSET)
-            if first_param is _UNSET:
-                self.rowcount = 0 if _is_dml_or_with_dml(sql) else -1
-                return self
-            first_packed = _pack_params(first_param)
-
-            self._conn._maybe_implicit_begin(sql)
+            # Prepare the statement BEFORE opening an implicit BEGIN transaction so invalid SQL
+            # (including with an empty parameter sequence) fails identically to local sqlite3
+            # without leaving a dangling transaction open.
             self._conn._write_frame(MSG_PREPARE, 0, _pack_str(sql))
             mt, _, resp = self._conn._read_frame()
             if mt == MSG_ERROR:
@@ -171,6 +166,14 @@ class Cursor:
             total_affected = 0
             is_dml = _is_dml_or_with_dml(sql)
             try:
+                it = iter(seq_of_parameters)
+                first_param = next(it, _UNSET)
+                if first_param is _UNSET:
+                    self.rowcount = 0 if is_dml else -1
+                    return self
+                first_packed = _pack_params(first_param)
+                self._conn._maybe_implicit_begin(sql)
+
                 exec_hdr = struct.pack(">IB", stmt_id, self._conn._engine_hint)
                 self._conn._write_frame(MSG_EXECUTE, 0, exec_hdr + first_packed)
                 self._read_remote_result(sql, forbid_rows=True)

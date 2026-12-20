@@ -78,8 +78,20 @@ class SQLite3Stmt
     {
         if ($this->local !== null) {
             self::unsetNamedVariants($this->localBoundParams, $param);
-            // Defer local binding to execute() so mutating `$var` to a RustSql\Blob after bindParam()
-            // still binds as SQLITE3_BLOB cleanly.
+            // Bind immediately against native SQLite3Stmt so invalid parameter names/indices
+            // return false right away and getSQL(true) reflects bound values before execute().
+            // Also keep the reference so mutating `$var` to a RustSql\Blob before execute()
+            // still re-binds as SQLITE3_BLOB cleanly.
+            if ($var instanceof Blob) {
+                $ok = $this->local->bindValue($param, $var->data, SQLite3::BLOB);
+            } elseif ($type === 0) {
+                $ok = $this->local->bindParam($param, $var);
+            } else {
+                $ok = $this->local->bindParam($param, $var, $type);
+            }
+            if (!$ok) {
+                return false;
+            }
             $this->localBoundParams[$param] = ['ref' => &$var, 'type' => $type];
             return true;
         }
@@ -140,11 +152,20 @@ class SQLite3Stmt
                 foreach ($this->localBoundParams as $k => $entry) {
                     $val = $entry['ref'];
                     if ($val instanceof Blob) {
-                        $this->local->bindValue($k, $val->data, SQLite3::BLOB);
+                        $ok = $this->local->bindValue($k, $val->data, SQLite3::BLOB);
+                        if (!$ok) {
+                            throw new Exception("Failed to bind Blob parameter '{$k}'");
+                        }
                     } elseif ($entry['type'] === 0) {
-                        $this->local->bindValue($k, $val);
+                        $ok = $this->local->bindValue($k, $val);
+                        if (!$ok) {
+                            throw new Exception("Failed to bind parameter '{$k}'");
+                        }
                     } else {
-                        $this->local->bindValue($k, $val, $entry['type']);
+                        $ok = $this->local->bindValue($k, $val, $entry['type']);
+                        if (!$ok) {
+                            throw new Exception("Failed to bind parameter '{$k}'");
+                        }
                     }
                 }
                 $res = $this->local->execute();

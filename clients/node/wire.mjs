@@ -385,6 +385,26 @@ export function parseDsn(dsn, defaultTimeoutMs = 10000) {
     }
     if (useTls) {
       ca = fs.readFileSync(caPemPath);
+      const pemText = ca.toString("utf8");
+      const certBlocks = pemText.match(
+        /-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g
+      );
+      if (!certBlocks || certBlocks.length === 0) {
+        throw new RustSqlError(
+          `Invalid ca_pem '${caPemPath}': no PEM certificate found`,
+          1007
+        );
+      }
+      for (const block of certBlocks) {
+        try {
+          new crypto.X509Certificate(block);
+        } catch (e) {
+          throw new RustSqlError(
+            `Invalid ca_pem '${caPemPath}': ${e.message}`,
+            1007
+          );
+        }
+      }
     }
   }
 
@@ -392,8 +412,26 @@ export function parseDsn(dsn, defaultTimeoutMs = 10000) {
   return { host, port, endpoints, username, password, database, defaultHint, timeoutMs, useTls, preferTls, insecure, ca };
 }
 
+const NON_TLS_NETWORK_CODES = new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_NONAME",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EPIPE",
+  "ECONNABORTED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EADDRNOTAVAIL",
+  "ETIMEDOUT",
+  "ERR_TIMEOUT",
+]);
+
 function isTlsCertVerifyError(err) {
   const code = err && typeof err.code === "string" ? err.code : "";
+  if (NON_TLS_NETWORK_CODES.has(code)) {
+    return false;
+  }
   if (
     code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" ||
     code === "UNABLE_TO_GET_ISSUER_CERT" ||
@@ -420,7 +458,6 @@ function isTlsCertVerifyError(err) {
     msg.includes("self signed") ||
     msg.includes("unable to verify") ||
     msg.includes("altname") ||
-    msg.includes("hostname") ||
     msg.includes("unknown ca") ||
     msg.includes("local issuer")
   );
@@ -431,6 +468,39 @@ function isConnectTimeoutError(err) {
   if (err.code === "ETIMEDOUT" || err.code === "ERR_TIMEOUT") return true;
   if (err instanceof RustSqlError && (err.code === 1008 || /timeout/i.test(err.message))) return true;
   return false;
+}
+
+// Strict allowlist for tls=prefer plaintext fallback: ONLY allow fallback when the peer
+// rejected ClientHello as a plaintext listener (EOF/reset or non-TLS record), failing closed
+// on TLS fatal alerts, certificate verification errors, and timeouts.
+function isPlaintextTlsRejection(err) {
+  if (!err || isTlsCertVerifyError(err) || isConnectTimeoutError(err)) {
+    return false;
+  }
+  const code = typeof err.code === "string" ? err.code : "";
+  const msg = typeof err.message === "string" ? err.message.toLowerCase() : "";
+  if (code.includes("ALERT") || msg.includes("alert")) {
+    return false;
+  }
+  if (
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ECONNABORTED" ||
+    code === "ERR_SOCKET_CLOSED" ||
+    code === "ERR_SSL_WRONG_VERSION_NUMBER" ||
+    code === "ERR_SSL_PACKET_LENGTH_TOO_LONG" ||
+    code === "ERR_SSL_HTTP_REQUEST" ||
+    code === "ERR_SSL_UNEXPECTED_EOF_WHILE_READING"
+  ) {
+    return true;
+  }
+  return (
+    msg.includes("wrong version number") ||
+    msg.includes("packet length too long") ||
+    msg.includes("http request") ||
+    msg.includes("unexpected eof while reading") ||
+    msg.includes("socket disconnected before secure tls connection was established")
+  );
 }
 
 export async function dialSocket(cfg) {
@@ -537,7 +607,7 @@ async function dialSingleEndpoint(cfg, host, port) {
   try {
     socket = await dial(cfg.useTls);
   } catch (err) {
-    if (cfg.preferTls && !isTlsCertVerifyError(err) && !isConnectTimeoutError(err)) {
+    if (cfg.preferTls && isPlaintextTlsRejection(err)) {
       socket = await dial(false);
     } else {
       throw err;

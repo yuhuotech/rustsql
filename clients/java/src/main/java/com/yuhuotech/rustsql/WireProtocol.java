@@ -192,6 +192,42 @@ final class WireProtocol implements AutoCloseable {
         return false;
     }
 
+    /**
+     * Strict allowlist for tls=prefer plaintext fallback: ONLY allow fallback when the peer
+     * rejected ClientHello as a plaintext listener (EOF/reset or non-TLS record), failing closed
+     * on TLS fatal alerts, certificate verification errors, and timeouts.
+     */
+    private static boolean isPlaintextTlsRejection(Throwable err) {
+        if (err == null || isSocketTimeout(err) || isTlsCertVerifyFailure(err)) {
+            return false;
+        }
+        boolean matchedPlaintext = false;
+        for (Throwable cur = err; cur != null; cur = cur.getCause()) {
+            String m = cur.getMessage();
+            String lower = m != null ? m.toLowerCase(java.util.Locale.ROOT) : "";
+            if (lower.contains("fatal alert")
+                    || lower.contains("received alert")
+                    || lower.contains("handshake_failure")
+                    || lower.contains("protocol_version")
+                    || lower.contains("certificate_required")
+                    || lower.contains("unrecognized_name")
+                    || lower.contains("insufficient_security")
+                    || lower.contains("internal_error")) {
+                return false;
+            }
+            if (cur instanceof java.io.EOFException
+                    || cur instanceof java.net.SocketException
+                    || lower.contains("unrecognized ssl message")
+                    || lower.contains("plaintext connection")
+                    || lower.contains("remote host terminated the handshake")
+                    || lower.contains("remote host closed connection during handshake")
+                    || lower.contains("connection reset")) {
+                matchedPlaintext = true;
+            }
+        }
+        return matchedPlaintext;
+    }
+
     private static boolean isTlsCertVerifyFailure(Throwable err) {
         for (Throwable cur = err; cur != null; cur = cur.getCause()) {
             if (cur instanceof java.security.cert.CertificateException
@@ -265,9 +301,7 @@ final class WireProtocol implements AutoCloseable {
                         WireCodec.configureTlsSocket(tlsSock, verifyHost);
                         tlsSock.startHandshake();
                     } catch (Exception tlsErr) {
-                        if (!preferFallback
-                                || isSocketTimeout(tlsErr)
-                                || isTlsCertVerifyFailure(tlsErr)) {
+                        if (!preferFallback || !isPlaintextTlsRejection(tlsErr)) {
                             throw tlsErr;
                         }
                         closeQuietly(sock);
