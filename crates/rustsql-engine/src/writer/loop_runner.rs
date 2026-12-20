@@ -47,7 +47,7 @@ pub(super) struct HookCapture {
 }
 
 impl HookCapture {
-    fn new(cdc_binlog: Option<&Arc<CdcBinlog>>) -> Self {
+    pub(super) fn new(cdc_binlog: Option<&Arc<CdcBinlog>>) -> Self {
         Self {
             staged: Vec::new(),
             cdc_stage: cdc_binlog.map(|b| TxCdcStage::new(b.dir().to_path_buf())),
@@ -150,7 +150,7 @@ pub(super) struct WriterRuntime<'a> {
 
 impl<'a> WriterRuntime<'a> {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(super) fn new(
         conn: &'a Connection,
         capture: Arc<Mutex<HookCapture>>,
         cfg: &SqliteConfig,

@@ -447,3 +447,70 @@ async fn security_writer_pragma_and_internal_rename_isolation() {
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn cluster_mixed_ddl_dml_batch_syncs_non_ddl_table_to_columnar() {
+    use crate::writer::DeterministicSqlItem;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.olap.min_rows_for_olap = 1;
+    let mgr = DatabaseManager::open(cfg).unwrap();
+
+    let db = mgr.get_db("default").unwrap();
+    db.writer
+        .apply_deterministic_batch(vec![(
+            1,
+            DeterministicSqlItem {
+                sql: "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER)".to_string(),
+                params: QueryParams::None,
+                wall_time_ms: 1_700_000_000_000,
+                rng_seed: 1,
+            },
+        )])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+
+    // Mixed DDL (audit_log) + DML (orders) inside one multi-statement deterministic batch.
+    db.writer
+        .apply_deterministic_batch(vec![(
+            2,
+            DeterministicSqlItem {
+                sql: "CREATE TABLE audit_log (id INTEGER PRIMARY KEY); INSERT INTO orders VALUES (99, 500);"
+                    .to_string(),
+                params: QueryParams::None,
+                wall_time_ms: 1_700_000_000_001,
+                rng_seed: 2,
+            },
+        )])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+
+    let (_, rows) = extract_rows(
+        mgr.execute(
+            "default",
+            1,
+            "SELECT COUNT(*), SUM(amount) FROM orders",
+            QueryParams::None,
+            EngineHint::Olap,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        rows,
+        vec![vec![SqlValue::Integer(1), SqlValue::Integer(500)]],
+        "OLAP columnar store must reflect DML on non-DDL table in mixed DDL+DML batch"
+    );
+
+    mgr.shutdown().await;
+}

@@ -50,6 +50,16 @@ pub enum RowChange {
     },
 }
 
+impl RowChange {
+    pub fn table_name(&self) -> &str {
+        match self {
+            Self::Insert { table, .. }
+            | Self::Update { table, .. }
+            | Self::Delete { table, .. } => table,
+        }
+    }
+}
+
 /// Callback invoked synchronously by the Writer thread immediately after a SQLite
 /// transaction commits (before sending Ok to clients), guaranteeing read-your-writes.
 pub trait ChangeSink: Send + Sync + 'static {

@@ -34,8 +34,12 @@ fn admin_in_tx_err() -> RustSqlError {
     )
 }
 
-fn strip_trailing_semicolon_tokens(mut toks: Vec<String>) -> Vec<String> {
-    while toks.last().is_some_and(|t| t == ";") {
+fn is_kw(tok: &(String, bool), kw: &str) -> bool {
+    !tok.1 && tok.0.eq_ignore_ascii_case(kw)
+}
+
+fn strip_trailing_semicolon_tokens(mut toks: Vec<(String, bool)>) -> Vec<(String, bool)> {
+    while toks.last().is_some_and(|(t, quoted)| !*quoted && t == ";") {
         toks.pop();
     }
     toks
@@ -46,10 +50,8 @@ pub(super) fn is_plain_rollback_single(sql: &str) -> bool {
         return false;
     }
     let toks = strip_trailing_semicolon_tokens(lex_sql_head_tokens(sql, 4));
-    (toks.len() == 1 && toks[0].eq_ignore_ascii_case("ROLLBACK"))
-        || (toks.len() == 2
-            && toks[0].eq_ignore_ascii_case("ROLLBACK")
-            && toks[1].eq_ignore_ascii_case("TRANSACTION"))
+    (toks.len() == 1 && is_kw(&toks[0], "ROLLBACK"))
+        || (toks.len() == 2 && is_kw(&toks[0], "ROLLBACK") && is_kw(&toks[1], "TRANSACTION"))
 }
 
 pub(super) fn is_plain_commit_single(sql: &str) -> bool {
@@ -57,11 +59,10 @@ pub(super) fn is_plain_commit_single(sql: &str) -> bool {
         return false;
     }
     let toks = strip_trailing_semicolon_tokens(lex_sql_head_tokens(sql, 4));
-    (toks.len() == 1
-        && (toks[0].eq_ignore_ascii_case("COMMIT") || toks[0].eq_ignore_ascii_case("END")))
+    (toks.len() == 1 && (is_kw(&toks[0], "COMMIT") || is_kw(&toks[0], "END")))
         || (toks.len() == 2
-            && (toks[0].eq_ignore_ascii_case("COMMIT") || toks[0].eq_ignore_ascii_case("END"))
-            && toks[1].eq_ignore_ascii_case("TRANSACTION"))
+            && (is_kw(&toks[0], "COMMIT") || is_kw(&toks[0], "END"))
+            && is_kw(&toks[1], "TRANSACTION"))
 }
 
 impl ClusterCoordinator {
@@ -186,6 +187,16 @@ impl ClusterCoordinator {
                         engine: EngineKind::Sqlite,
                         elapsed_us: 0,
                     }),
+                    committed_log_index: 0,
+                    in_tx: false,
+                    forward_to_leader: None,
+                    retryable_not_leader: false,
+                };
+            }
+            if is_plain_commit_single(sql) {
+                self.aborted_tx_sessions.lock().remove(&session);
+                return ForwardExecReply {
+                    result: Err(aborted_tx_err()),
                     committed_log_index: 0,
                     in_tx: false,
                     forward_to_leader: None,
@@ -903,9 +914,10 @@ impl ClusterCoordinator {
 }
 
 /// Lex up to `max_tokens` SQL head tokens while skipping whitespace, `--` line
-/// comments, and `/* ... */` block comments. Quoted identifiers (`"x"`, `` `x` ``,
-/// `[x]`) have their outer delimiters stripped.
-fn lex_sql_head_tokens(sql: &str, max_tokens: usize) -> Vec<String> {
+/// comments, and `/* ... */` block comments. Returns `(token_text, is_quoted)` so
+/// SQL keywords never match quoted literals/identifiers, while savepoint names
+/// (including SQLite single-quoted names) still unquote cleanly.
+fn lex_sql_head_tokens(sql: &str, max_tokens: usize) -> Vec<(String, bool)> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -973,7 +985,7 @@ fn lex_sql_head_tokens(sql: &str, max_tokens: usize) -> Vec<String> {
             if i < len && bytes[i] == close {
                 i += 1;
             }
-            out.push(val);
+            out.push((val, true));
             continue;
         }
         // Bare word / identifier
@@ -983,22 +995,21 @@ fn lex_sql_head_tokens(sql: &str, max_tokens: usize) -> Vec<String> {
             {
                 i += 1;
             }
-            out.push(sql[start..i].to_string());
+            out.push((sql[start..i].to_string(), false));
             continue;
         }
         // Any other single punctuation character
-        out.push((b as char).to_string());
+        out.push(((b as char).to_string(), false));
         i += 1;
     }
     out
 }
 
 fn leading_kw(sql: &str) -> String {
-    lex_sql_head_tokens(sql, 1)
-        .into_iter()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase()
+    match lex_sql_head_tokens(sql, 1).into_iter().next() {
+        Some((tok, false)) => tok.to_ascii_uppercase(),
+        _ => String::new(),
+    }
 }
 
 fn is_tx_start_sql(sql: &str) -> bool {
@@ -1010,35 +1021,30 @@ fn is_tx_start_sql(sql: &str) -> bool {
 
 fn parse_savepoint_name(sql: &str) -> Option<String> {
     let toks = lex_sql_head_tokens(sql, 2);
-    if toks.len() >= 2 && toks[0].eq_ignore_ascii_case("SAVEPOINT") {
-        return Some(toks[1].to_ascii_lowercase());
+    if toks.len() >= 2 && is_kw(&toks[0], "SAVEPOINT") {
+        return Some(toks[1].0.to_ascii_lowercase());
     }
     None
 }
 
 fn is_rollback_to_savepoint(sql: &str) -> bool {
     let toks = lex_sql_head_tokens(sql, 5);
-    (toks.len() >= 3
-        && toks[0].eq_ignore_ascii_case("ROLLBACK")
-        && toks[1].eq_ignore_ascii_case("TO"))
+    (toks.len() >= 3 && is_kw(&toks[0], "ROLLBACK") && is_kw(&toks[1], "TO"))
         || (toks.len() >= 4
-            && toks[0].eq_ignore_ascii_case("ROLLBACK")
-            && toks[1].eq_ignore_ascii_case("TRANSACTION")
-            && toks[2].eq_ignore_ascii_case("TO"))
+            && is_kw(&toks[0], "ROLLBACK")
+            && is_kw(&toks[1], "TRANSACTION")
+            && is_kw(&toks[2], "TO"))
 }
 
 fn is_top_level_release(sql: &str, savepoints: &[String]) -> bool {
     let toks = strip_trailing_semicolon_tokens(lex_sql_head_tokens(sql, 5));
-    if !toks
-        .first()
-        .is_some_and(|t| t.eq_ignore_ascii_case("RELEASE"))
-    {
+    if !toks.first().is_some_and(|t| is_kw(t, "RELEASE")) {
         return false;
     }
-    let name = if toks.len() == 3 && toks[1].eq_ignore_ascii_case("SAVEPOINT") {
-        &toks[2]
+    let name = if toks.len() == 3 && is_kw(&toks[1], "SAVEPOINT") {
+        &toks[2].0
     } else if toks.len() == 2 {
-        &toks[1]
+        &toks[1].0
     } else {
         return false;
     };
@@ -1052,13 +1058,13 @@ fn update_tx_savepoints(sql: &str, savepoints: &mut Vec<String>) {
         if toks.is_empty() {
             continue;
         }
-        if toks[0].eq_ignore_ascii_case("SAVEPOINT") && toks.len() >= 2 {
-            savepoints.push(toks[1].to_ascii_lowercase());
-        } else if toks[0].eq_ignore_ascii_case("RELEASE") && toks.len() >= 2 {
-            let name = if toks.len() >= 3 && toks[1].eq_ignore_ascii_case("SAVEPOINT") {
-                &toks[2]
+        if is_kw(&toks[0], "SAVEPOINT") && toks.len() >= 2 {
+            savepoints.push(toks[1].0.to_ascii_lowercase());
+        } else if is_kw(&toks[0], "RELEASE") && toks.len() >= 2 {
+            let name = if toks.len() >= 3 && is_kw(&toks[1], "SAVEPOINT") {
+                &toks[2].0
             } else {
-                &toks[1]
+                &toks[1].0
             };
             let lower = name.to_ascii_lowercase();
             if let Some(pos) = savepoints.iter().rposition(|n| n == &lower) {
@@ -1066,22 +1072,16 @@ fn update_tx_savepoints(sql: &str, savepoints: &mut Vec<String>) {
             }
         } else if is_rollback_to_savepoint(part) {
             let mut idx = 1;
-            if toks
-                .get(idx)
-                .is_some_and(|t| t.eq_ignore_ascii_case("TRANSACTION"))
-            {
+            if toks.get(idx).is_some_and(|t| is_kw(t, "TRANSACTION")) {
                 idx += 1;
             }
-            if toks.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("TO")) {
+            if toks.get(idx).is_some_and(|t| is_kw(t, "TO")) {
                 idx += 1;
             }
-            if toks
-                .get(idx)
-                .is_some_and(|t| t.eq_ignore_ascii_case("SAVEPOINT"))
-            {
+            if toks.get(idx).is_some_and(|t| is_kw(t, "SAVEPOINT")) {
                 idx += 1;
             }
-            if let Some(name) = toks.get(idx) {
+            if let Some((name, _)) = toks.get(idx) {
                 let lower = name.to_ascii_lowercase();
                 if let Some(pos) = savepoints.iter().rposition(|n| n == &lower) {
                     savepoints.truncate(pos + 1);
@@ -1141,5 +1141,16 @@ mod tests {
         assert!(!is_top_level_release("RELEASE 'sp1' GARBAGE", &sq_sps));
         assert!(is_plain_commit_single("COMMIT TRANSACTION;"));
         assert!(is_plain_rollback_single("ROLLBACK TRANSACTION ; "));
+
+        // Quoted keywords must NOT be treated as SQL transaction control statements.
+        assert!(!is_plain_commit_single("'COMMIT'"));
+        assert!(!is_plain_commit_single("\"COMMIT\""));
+        assert!(!is_plain_commit_single("COMMIT 'TRANSACTION'"));
+        assert!(!is_plain_rollback_single("'ROLLBACK'"));
+        assert!(!is_plain_rollback_single("ROLLBACK 'TRANSACTION'"));
+        assert!(!is_top_level_release("'RELEASE' sp1", &sq_sps));
+        assert!(!is_top_level_release("RELEASE 'SAVEPOINT' sp1", &sq_sps));
+        assert!(!is_tx_start_sql("'BEGIN'"));
+        assert!(!is_rollback_to_savepoint("ROLLBACK 'TO' sp1"));
     }
 }

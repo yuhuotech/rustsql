@@ -1,3 +1,4 @@
+use super::cluster_exec::is_fatal_sqlite_storage_err;
 use super::loop_runner::{HookCapture, WriterRuntime};
 use super::{RowChange, bump_all_tables_committed_seq, persist_committed_seq_tables};
 use crate::cdc::{PreparedTxAppend, StageMark, refresh_schema_column_cache};
@@ -565,7 +566,9 @@ impl WriterRuntime<'_> {
                 self.capture.lock().reset_all();
                 return res;
             }
-            let partial_commit = res.is_err() && self.conn.total_changes() > before_changes;
+            let partial_commit = res.is_err()
+                && !res.as_ref().is_err_and(is_fatal_sqlite_storage_err)
+                && self.conn.total_changes() > before_changes;
             if res.is_ok() || partial_commit {
                 let post_schema_ver = get_schema_version(self.conn).unwrap_or(pre_schema_ver);
                 if post_schema_ver != pre_schema_ver {
@@ -577,7 +580,9 @@ impl WriterRuntime<'_> {
             }
             res
         };
-        let partial_commit = res.is_err() && self.conn.total_changes() > before_changes;
+        let partial_commit = res.is_err()
+            && !res.as_ref().is_err_and(is_fatal_sqlite_storage_err)
+            && self.conn.total_changes() > before_changes;
         if res.is_ok() || partial_commit {
             let touched_tables = self.capture.lock().collect_touched_tables();
             let has_cdc = self.capture_has_cdc();
@@ -644,10 +649,22 @@ impl WriterRuntime<'_> {
                     let changes = self.take_staged_and_reset_cdc();
                     let _ = self.sync_schema_if_changed();
                     if !ddl_targets.is_empty() {
-                        let list: Vec<String> = ddl_targets.into_iter().collect();
+                        let list: Vec<String> = ddl_targets.iter().cloned().collect();
                         self.sink.on_force_rebuild_tables(self.conn, Some(&list));
-                    } else if !changes.is_empty() {
-                        self.sink.on_commit(self.conn, changes, self.current_seq);
+                    }
+                    if !changes.is_empty() {
+                        let non_ddl_changes: Vec<_> = if ddl_targets.is_empty() {
+                            changes
+                        } else {
+                            changes
+                                .into_iter()
+                                .filter(|c| !ddl_targets.contains(&c.table_name().to_ascii_lowercase()))
+                                .collect()
+                        };
+                        if !non_ddl_changes.is_empty() {
+                            self.sink
+                                .on_commit(self.conn, non_ddl_changes, self.current_seq);
+                        }
                     }
                     res
                 }
@@ -663,9 +680,16 @@ impl WriterRuntime<'_> {
             self.capture.lock().reset_all();
             if let Some(log_index) = raft_log_index
                 && log_index > self.last_raft_index
-                && self.persist_raft_index_meta(log_index).is_ok()
+                && !res.as_ref().is_err_and(is_fatal_sqlite_storage_err)
             {
-                self.last_raft_index = log_index;
+                match self.persist_raft_index_meta(log_index) {
+                    Ok(()) => self.last_raft_index = log_index,
+                    Err(e) => {
+                        return Err(RustSqlError::Io(format!(
+                            "failed to persist raft log index {log_index}: {e}"
+                        )));
+                    }
+                }
             }
             res
         }

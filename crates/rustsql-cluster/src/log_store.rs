@@ -12,6 +12,11 @@ use std::sync::Arc;
 const KEY_VOTE: &str = "vote";
 const KEY_COMMITTED: &str = "committed";
 const KEY_LAST_PURGED: &str = "last_purged";
+/// Cumulative byte ceiling for a single OpenRaft `AppendEntries` batch fetched via
+/// `limited_get_log_entries`. Kept <= `MAX_CLUSTER_CMD_BYTES` (88 MiB) so the encoded
+/// `AppendEntriesRequest` stays safely below `MAX_RPC_FRAME_BYTES` (96 MiB) even when
+/// multiple large writes are pipelined or replayed during follower catch-up.
+const MAX_APPEND_ENTRIES_BATCH_BYTES: usize = crate::rpc::MAX_CLUSTER_CMD_BYTES;
 
 fn io_err(msg: impl std::fmt::Display) -> io::Error {
     io::Error::other(msg.to_string())
@@ -74,10 +79,11 @@ fn read_meta_json_conn<T: serde::de::DeserializeOwned>(
     }
 }
 
-fn query_entries_range_conn(
+fn query_entries_range_limited_conn(
     conn: &Connection,
     start: u64,
     end_inclusive: u64,
+    max_bytes: usize,
 ) -> io::Result<Vec<EntryOf<TypeConfig>>> {
     if start > end_inclusive {
         return Ok(Vec::new());
@@ -93,12 +99,27 @@ fn query_entries_range_conn(
         })
         .map_err(io_err)?;
     let mut out = Vec::new();
+    let mut total_bytes: usize = 0;
     for r in rows {
         let bytes = r.map_err(io_err)?;
+        // Always include at least one entry so any single valid entry makes forward progress,
+        // then stop once adding the next entry would exceed the RPC frame payload budget.
+        if !out.is_empty() && total_bytes.saturating_add(bytes.len()) > max_bytes {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len());
         let entry: EntryOf<TypeConfig> = serde_json::from_slice(&bytes).map_err(io_err)?;
         out.push(entry);
     }
     Ok(out)
+}
+
+fn query_entries_range_conn(
+    conn: &Connection,
+    start: u64,
+    end_inclusive: u64,
+) -> io::Result<Vec<EntryOf<TypeConfig>>> {
+    query_entries_range_limited_conn(conn, start, end_inclusive, usize::MAX)
 }
 
 fn read_last_log_id_conn(conn: &Connection) -> io::Result<Option<LogIdOf<TypeConfig>>> {
@@ -136,6 +157,29 @@ impl RaftLogReader<TypeConfig> for SqliteLogReader {
         tokio::task::spawn_blocking(move || {
             let guard = conn.lock();
             query_entries_range_conn(&guard, start, end)
+        })
+        .await
+        .map_err(io_err)?
+    }
+
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<EntryOf<TypeConfig>>, io::Error> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let end_inclusive = end - 1;
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn.lock();
+            query_entries_range_limited_conn(
+                &guard,
+                start,
+                end_inclusive,
+                MAX_APPEND_ENTRIES_BATCH_BYTES,
+            )
         })
         .await
         .map_err(io_err)?
@@ -228,6 +272,29 @@ impl RaftLogReader<TypeConfig> for SqliteLogStore {
         tokio::task::spawn_blocking(move || store.query_entries_range(start, end))
             .await
             .map_err(io_err)?
+    }
+
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<EntryOf<TypeConfig>>, io::Error> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let end_inclusive = end - 1;
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = store.conn.lock();
+            query_entries_range_limited_conn(
+                &conn,
+                start,
+                end_inclusive,
+                MAX_APPEND_ENTRIES_BATCH_BYTES,
+            )
+        })
+        .await
+        .map_err(io_err)?
     }
 
     async fn read_vote(&mut self) -> Result<Option<VoteOf<TypeConfig>>, io::Error> {
@@ -505,5 +572,55 @@ mod tests {
         holder.join().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].index(), 1);
+    }
+
+    #[tokio::test]
+    async fn limited_get_log_entries_caps_cumulative_payload_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("raft_log.db");
+        let mut store = SqliteLogStore::open(db_path).unwrap();
+
+        let lid = LeaderId::new(1, 1);
+        let big_sql = "X".repeat(600);
+        let entries: Vec<EntryOf<TypeConfig>> = (1..=4)
+            .map(|i| Entry {
+                log_id: LogId::new(lid, i),
+                payload: EntryPayload::Normal(ClusterCommand::ExecSql {
+                    db: "default".to_string(),
+                    item: rustsql_engine::writer::DeterministicSqlItem {
+                        sql: big_sql.clone(),
+                        params: rustsql_common::QueryParams::None,
+                        wall_time_ms: i as i64,
+                        rng_seed: i,
+                    },
+                }),
+            })
+            .collect();
+        store.append(entries, IOFlushed::noop()).await.unwrap();
+
+        // Budget of 1000 bytes allows only 1 entry of ~700 bytes, never returning empty and never
+        // exceeding the budget with a 2nd entry.
+        {
+            let guard = store.conn.lock();
+            let batch1 = query_entries_range_limited_conn(&guard, 1, 4, 1000).unwrap();
+            assert_eq!(batch1.len(), 1);
+            assert_eq!(batch1[0].index(), 1);
+
+            // Even if a single entry exceeds the budget, it must still return 1 entry to make progress.
+            let batch_tiny = query_entries_range_limited_conn(&guard, 1, 4, 10).unwrap();
+            assert_eq!(batch_tiny.len(), 1);
+            assert_eq!(batch_tiny[0].index(), 1);
+
+            // Budget of 1600 bytes fits exactly 2 entries (~1400 bytes), stopping before the 3rd.
+            let batch2 = query_entries_range_limited_conn(&guard, 1, 4, 1600).unwrap();
+            assert_eq!(batch2.len(), 2);
+            assert_eq!(batch2[0].index(), 1);
+            assert_eq!(batch2[1].index(), 2);
+        }
+
+        // Standard RaftLogReader::limited_get_log_entries returns all 4 small entries cleanly.
+        let mut reader = store.get_log_reader().await;
+        let all = reader.limited_get_log_entries(1, 5).await.unwrap();
+        assert_eq!(all.len(), 4);
     }
 }
