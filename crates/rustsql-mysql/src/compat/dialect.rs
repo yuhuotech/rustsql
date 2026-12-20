@@ -736,6 +736,7 @@ fn rewrite_mysql_tokens(sql: &str) -> String {
         if b == b'`' || b == b'"' {
             let start = i;
             let q = b;
+            let mut closed = false;
             i += 1;
             while i < n {
                 if bytes[i] == q {
@@ -744,12 +745,14 @@ fn rewrite_mysql_tokens(sql: &str) -> String {
                         continue;
                     }
                     i += 1;
+                    closed = true;
                     break;
                 }
                 i += 1;
             }
             if after_collate {
-                let inner = sql[start + 1..i.saturating_sub(1)].trim();
+                let inner_end = if closed { i.saturating_sub(1) } else { i };
+                let inner = sql.get(start + 1..inner_end).unwrap_or("").trim();
                 out.push_str(map_mysql_collation(inner));
                 after_collate = false;
             } else {
@@ -1010,7 +1013,7 @@ fn match_standalone_dual(sql: &str, from_end: usize) -> Option<usize> {
 fn rewrite_mysql_explain(sql: &str) -> String {
     let trimmed = sql.trim_start();
     if trimmed.len() < 8
-        || !trimmed[..7].eq_ignore_ascii_case("EXPLAIN")
+        || !trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"EXPLAIN")
         || !trimmed.as_bytes()[7].is_ascii_whitespace()
     {
         return sql.to_string();
@@ -1329,7 +1332,7 @@ fn rewrite_group_concat_inner(inner: &str) -> String {
     if let Some((expr_part, order_part)) = split_top_level_keyword(before_sep, "ORDER") {
         let ord_rest = order_part.trim_start();
         if ord_rest.len() >= 2
-            && ord_rest[..2].eq_ignore_ascii_case("BY")
+            && ord_rest.as_bytes()[..2].eq_ignore_ascii_case(b"BY")
             && (ord_rest.len() == 2 || ord_rest.as_bytes()[2].is_ascii_whitespace())
         {
             if starts_distinct && sep == "','" {

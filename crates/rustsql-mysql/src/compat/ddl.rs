@@ -1391,7 +1391,7 @@ fn strip_trailing_mysql_row_alias(prefix: &str) -> (&str, Option<String>) {
         before_alias -= 1;
     }
     if before_alias >= 2
-        && trimmed[before_alias - 2..before_alias].eq_ignore_ascii_case("AS")
+        && bytes[before_alias - 2..before_alias].eq_ignore_ascii_case(b"AS")
         && (before_alias == 2 || bytes[before_alias - 3].is_ascii_whitespace())
     {
         let mut before_as = before_alias - 2;
@@ -1988,5 +1988,12 @@ mod tests {
                 "CREATE INDEX IF NOT EXISTS \"ft_c\" ON items (c)".to_string()
             ]))
         );
+    }
+
+    #[test]
+    fn strip_trailing_mysql_row_alias_handles_multibyte_utf8() {
+        let (prefix, alias) = strip_trailing_mysql_row_alias("INSERT INTO t VALUES (1) 中a");
+        assert_eq!(prefix, "INSERT INTO t VALUES (1) 中a");
+        assert!(alias.is_none());
     }
 }

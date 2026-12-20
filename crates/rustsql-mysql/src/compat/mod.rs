@@ -758,7 +758,7 @@ fn eval_mysql_probe_select(
     // Strip optional trailing `LIMIT <n>` and `FROM DUAL`
     let body_no_limit = strip_trailing_limit(body_raw);
     let body = if body_no_limit.len() >= 10
-        && body_no_limit[body_no_limit.len() - 10..].eq_ignore_ascii_case(" FROM DUAL")
+        && body_no_limit.as_bytes()[body_no_limit.len() - 10..].eq_ignore_ascii_case(b" FROM DUAL")
     {
         body_no_limit[..body_no_limit.len() - 10].trim_end()
     } else {
@@ -1722,5 +1722,34 @@ mod tests {
             "SELECT * FROM `audit`.`_schema_migrations` JOIN `default`.`parents` ON 1=1",
         );
         assert!(cross_err.is_err());
+    }
+
+    #[test]
+    fn mysql_rewriters_never_panic_on_multibyte_utf8_or_unclosed_quotes() {
+        // 1. dialect.rs: rewrite_mysql_explain on multi-byte comment at byte offset 7
+        let s1 = dialect::rewrite_mysql_dialect_sql("-- 中文注释\nSELECT 1");
+        assert!(s1.contains("SELECT 1"));
+
+        // 2. dialect.rs: unclosed trailing quote after COLLATE
+        let s2a = dialect::rewrite_mysql_dialect_sql("SELECT a COLLATE `");
+        assert!(s2a.contains("SELECT a"));
+        let s2b = dialect::rewrite_mysql_dialect_sql("SELECT a COLLATE \"");
+        assert!(s2b.contains("SELECT a"));
+
+        // 3. dialect.rs: GROUP_CONCAT ORDER followed by multi-byte chars
+        let s3 = dialect::rewrite_mysql_dialect_sql(
+            "SELECT GROUP_CONCAT(a ORDER 中文 SEPARATOR ',') FROM t",
+        );
+        assert!(s3.contains("GROUP_CONCAT"));
+
+        // 4. compat/mod.rs: eval_mysql_probe_select trailing 10-byte slice inside UTF-8 char
+        let _ = eval_mysql_probe_select(
+            "SELECT @@version AS '中中中a'",
+            "default",
+            "root",
+            1,
+            SessionMetrics::default(),
+            Instant::now(),
+        );
     }
 }
