@@ -3,6 +3,7 @@ use super::snapshot::{
     TableManifest, TableSnapshot, build_arrow_schemas, build_storage_batch, compute_pk_rowid,
     extract_pk_indices,
 };
+use super::sort_merge::{ExternalBatchSorter, resolve_sort_key_indices};
 use crate::columnar::segment::{
     DEFAULT_STREAM_BATCH_ROWS, MAX_CACHED_ROWS, MAX_CACHED_SEGMENT_BYTES, SegmentCacheBudget,
     SegmentEntry, StreamingSegmentWriter, TARGET_SEGMENT_UNCOMPRESSED_BYTES,
@@ -93,6 +94,16 @@ impl ColumnarTable {
                 for c in &info.collated_columns {
                     dirty_columns.insert(c.clone());
                 }
+                let (sort_key, explicit_sort_key) = if manifest.explicit_sort_key {
+                    (manifest.sort_key, true)
+                } else {
+                    let inferred = info.infer_default_sort_key();
+                    if !inferred.is_empty() {
+                        (inferred, false)
+                    } else {
+                        (manifest.sort_key, false)
+                    }
+                };
                 let snap = TableSnapshot {
                     table_name: info.name.clone(),
                     has_rowid: info.has_rowid,
@@ -105,6 +116,8 @@ impl ColumnarTable {
                     column_affinities,
                     dirty_columns,
                     indexed_columns: info.indexed_columns.iter().cloned().collect(),
+                    sort_key,
+                    explicit_sort_key,
                     segments,
                     deltas: Vec::new(),
                     next_seg_id: max_id,
@@ -195,6 +208,12 @@ impl ColumnarTable {
         let num_user_cols = info.columns.len();
 
         let mut dirty_columns: HashSet<String> = info.collated_columns.iter().cloned().collect();
+        let (sort_key, explicit_sort_key) = if prev_snap.explicit_sort_key {
+            (prev_snap.sort_key.clone(), true)
+        } else {
+            (info.infer_default_sort_key(), false)
+        };
+        let sort_indices = resolve_sort_key_indices(&storage_schema, &sort_key, &dirty_columns);
         let mut segments: Vec<Arc<SegmentEntry>> = Vec::new();
         let target_seg_rows = self.target_segment_rows();
         const REBUILD_BATCH_ROWS: usize = 16_384;
@@ -202,6 +221,15 @@ impl ColumnarTable {
         let mut buf: Vec<(i64, Vec<SqlValue>)> = Vec::with_capacity(4096);
         let mut buf_bytes = 0usize;
         let mut active_writer: Option<StreamingSegmentWriter> = None;
+        let mut sorter: Option<ExternalBatchSorter> = if !sort_indices.is_empty() {
+            Some(ExternalBatchSorter::new(
+                &self.dir,
+                Arc::clone(&storage_schema),
+                sort_indices,
+            ))
+        } else {
+            None
+        };
 
         while let Some(row) = rows_iter.next().map_err(map_sqlite_err)? {
             let mut vals = Vec::with_capacity(num_user_cols);
@@ -222,6 +250,40 @@ impl ColumnarTable {
             buf_bytes = buf_bytes.saturating_add(estimate_sql_row_bytes(&vals));
             buf.push((rid, vals));
             if buf.len() >= REBUILD_BATCH_ROWS || buf_bytes >= REBUILD_BATCH_BYTES {
+                if let Some(s) = sorter.as_mut() {
+                    let (batch, _) = build_storage_batch(
+                        &storage_schema,
+                        &column_affinities,
+                        &buf,
+                        &mut dirty_columns,
+                    )?;
+                    s.push_batch(batch)?;
+                } else {
+                    self.stream_rebuild_batch(
+                        &storage_schema,
+                        &column_affinities,
+                        &buf,
+                        &mut dirty_columns,
+                        &mut active_writer,
+                        &mut segments,
+                        target_seg_rows,
+                    )?;
+                }
+                buf.clear();
+                buf_bytes = 0;
+            }
+        }
+
+        if !buf.is_empty() {
+            if let Some(s) = sorter.as_mut() {
+                let (batch, _) = build_storage_batch(
+                    &storage_schema,
+                    &column_affinities,
+                    &buf,
+                    &mut dirty_columns,
+                )?;
+                s.push_batch(batch)?;
+            } else {
                 self.stream_rebuild_batch(
                     &storage_schema,
                     &column_affinities,
@@ -231,22 +293,22 @@ impl ColumnarTable {
                     &mut segments,
                     target_seg_rows,
                 )?;
-                buf.clear();
-                buf_bytes = 0;
             }
-        }
-
-        if !buf.is_empty() {
-            self.stream_rebuild_batch(
-                &storage_schema,
-                &column_affinities,
-                &buf,
-                &mut dirty_columns,
-                &mut active_writer,
-                &mut segments,
-                target_seg_rows,
-            )?;
             buf.clear();
+        }
+        if let Some(s) = sorter.take() {
+            s.finish_streaming(
+                || false,
+                |sorted_batch| {
+                    self.write_sorted_segment_batch(
+                        &storage_schema,
+                        &sorted_batch,
+                        &mut active_writer,
+                        &mut segments,
+                        target_seg_rows,
+                    )
+                },
+            )?;
         }
         if let Some(writer) = active_writer.take() {
             let (meta, seg_path, rowids) = writer.finish()?;
@@ -273,6 +335,8 @@ impl ColumnarTable {
             column_affinities,
             dirty_columns,
             indexed_columns: info.indexed_columns.iter().cloned().collect(),
+            sort_key,
+            explicit_sort_key,
             segments,
             deltas: Vec::new(),
             next_seg_id: self.next_seg_id.load(Ordering::Acquire),
@@ -308,19 +372,14 @@ impl ColumnarTable {
         (self.cfg.flush_max_rows.saturating_mul(4)).clamp(131_072, 262_144) as u64
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn stream_rebuild_batch(
+    fn write_sorted_segment_batch(
         &self,
         storage_schema: &datafusion::arrow::datatypes::SchemaRef,
-        column_affinities: &[rustsql_common::ColumnAffinity],
-        rows: &[(i64, Vec<SqlValue>)],
-        dirty_columns: &mut HashSet<String>,
+        batch: &datafusion::arrow::array::RecordBatch,
         active_writer: &mut Option<StreamingSegmentWriter>,
         segments: &mut Vec<Arc<SegmentEntry>>,
         target_seg_rows: u64,
     ) -> Result<()> {
-        let (batch, _batch_rowids) =
-            build_storage_batch(storage_schema, column_affinities, rows, dirty_columns)?;
         if batch.num_rows() == 0 {
             return Ok(());
         }
@@ -353,10 +412,10 @@ impl ColumnarTable {
             )?);
         }
         let writer = active_writer.as_mut().unwrap();
-        writer.write_batch(&batch)?;
-        let should_roll = writer.row_count() >= target_seg_rows
-            || writer.approx_bytes() >= TARGET_SEGMENT_UNCOMPRESSED_BYTES;
-        if should_roll {
+        writer.write_batch(batch)?;
+        if writer.row_count() >= target_seg_rows
+            || writer.approx_bytes() >= TARGET_SEGMENT_UNCOMPRESSED_BYTES
+        {
             let finished = active_writer.take().unwrap();
             let (meta, seg_path, rowids) = finished.finish()?;
             segments.push(Arc::new(SegmentEntry::new(
@@ -369,6 +428,28 @@ impl ColumnarTable {
             )));
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_rebuild_batch(
+        &self,
+        storage_schema: &datafusion::arrow::datatypes::SchemaRef,
+        column_affinities: &[rustsql_common::ColumnAffinity],
+        rows: &[(i64, Vec<SqlValue>)],
+        dirty_columns: &mut HashSet<String>,
+        active_writer: &mut Option<StreamingSegmentWriter>,
+        segments: &mut Vec<Arc<SegmentEntry>>,
+        target_seg_rows: u64,
+    ) -> Result<()> {
+        let (batch, _batch_rowids) =
+            build_storage_batch(storage_schema, column_affinities, rows, dirty_columns)?;
+        self.write_sorted_segment_batch(
+            storage_schema,
+            &batch,
+            active_writer,
+            segments,
+            target_seg_rows,
+        )
     }
 
     /// Flush in-memory DeltaBuffer to a new Parquet segment and persist manifest.
@@ -461,6 +542,8 @@ impl ColumnarTable {
             column_affinities: old.column_affinities.clone(),
             dirty_columns: old.dirty_columns.clone(),
             indexed_columns: old.indexed_columns.clone(),
+            sort_key: old.sort_key.clone(),
+            explicit_sort_key: old.explicit_sort_key,
             segments: new_segments,
             deltas: Vec::new(),
             next_seg_id: self.next_seg_id.load(Ordering::Acquire),
@@ -497,8 +580,14 @@ impl ColumnarTable {
                 && s.file_bytes() < TARGET_SMALL_SEGMENT_FILE_BYTES
         };
 
+        let sort_indices =
+            resolve_sort_key_indices(&old.storage_schema, &old.sort_key, &old.dirty_columns);
+
         let selected_segments: Vec<Arc<SegmentEntry>> = if force {
-            if old.segments.len() == 1 && old.segments[0].deleted.is_empty() {
+            if old.segments.len() == 1
+                && old.segments[0].deleted.is_empty()
+                && sort_indices.is_empty()
+            {
                 return Ok(false);
             }
             old.segments.clone()
@@ -536,7 +625,8 @@ impl ColumnarTable {
         if selected_segments.is_empty() {
             return Ok(false);
         }
-        if selected_segments.len() == 1
+        if !force
+            && selected_segments.len() == 1
             && selected_segments[0].deleted.is_empty()
             && selected_segments[0].live_rows() > 0
         {
@@ -575,49 +665,95 @@ impl ColumnarTable {
 
         let mut aborted_by_drop = false;
         let stream_res: Result<()> = (|| {
-            for seg in &selected_segments {
-                if self.is_dropped() {
-                    aborted_by_drop = true;
+            let mut emit_to_writer = |batch: &datafusion::arrow::array::RecordBatch| -> Result<()> {
+                if batch.num_rows() == 0 {
                     return Ok(());
                 }
-                seg.stream_live_batches(&old.storage_schema, DEFAULT_STREAM_BATCH_ROWS, |batch| {
+                let batch_rows = batch.num_rows() as u64;
+                let batch_bytes = batch.get_array_memory_size();
+                if let Some(writer) = active_writer.as_ref()
+                    && writer.row_count() > 0
+                    && (writer.row_count().saturating_add(batch_rows) > target_seg_rows
+                        || writer.approx_bytes().saturating_add(batch_bytes)
+                            > TARGET_SEGMENT_UNCOMPRESSED_BYTES)
+                {
+                    flush_writer(&mut active_writer, &mut new_segments, &mut written_paths)?;
+                }
+                if active_writer.is_none() {
+                    let seg_id = self.alloc_seg_id();
+                    active_writer = Some(StreamingSegmentWriter::try_new(
+                        &self.dir,
+                        seg_id,
+                        Arc::clone(&old.storage_schema),
+                        &self.cfg.compression,
+                    )?);
+                }
+                let writer = active_writer.as_mut().unwrap();
+                writer.write_batch(batch)?;
+                if writer.row_count() >= target_seg_rows
+                    || writer.approx_bytes() >= TARGET_SEGMENT_UNCOMPRESSED_BYTES
+                {
+                    flush_writer(&mut active_writer, &mut new_segments, &mut written_paths)?;
+                }
+                Ok(())
+            };
+
+            if !sort_indices.is_empty() {
+                // Bounded-memory MergeTree-style external K-way sort clustering so output
+                // Parquet segments have disjoint sort-key ZoneMap ranges.
+                let mut sorter = ExternalBatchSorter::new(
+                    &self.dir,
+                    Arc::clone(&old.storage_schema),
+                    sort_indices,
+                );
+                for seg in &selected_segments {
                     if self.is_dropped() {
                         aborted_by_drop = true;
                         return Ok(());
                     }
-                    if batch.num_rows() == 0 {
+                    seg.stream_live_batches(
+                        &old.storage_schema,
+                        DEFAULT_STREAM_BATCH_ROWS,
+                        |batch| {
+                            if self.is_dropped() {
+                                aborted_by_drop = true;
+                                return Ok(());
+                            }
+                            sorter.push_batch(batch)
+                        },
+                    )?;
+                    if aborted_by_drop {
                         return Ok(());
                     }
-                    let batch_rows = batch.num_rows() as u64;
-                    let batch_bytes = batch.get_array_memory_size();
-                    if let Some(writer) = active_writer.as_ref()
-                        && writer.row_count() > 0
-                        && (writer.row_count().saturating_add(batch_rows) > target_seg_rows
-                            || writer.approx_bytes().saturating_add(batch_bytes)
-                                > TARGET_SEGMENT_UNCOMPRESSED_BYTES)
-                    {
-                        flush_writer(&mut active_writer, &mut new_segments, &mut written_paths)?;
-                    }
-                    if active_writer.is_none() {
-                        let seg_id = self.alloc_seg_id();
-                        active_writer = Some(StreamingSegmentWriter::try_new(
-                            &self.dir,
-                            seg_id,
-                            Arc::clone(&old.storage_schema),
-                            &self.cfg.compression,
-                        )?);
-                    }
-                    let writer = active_writer.as_mut().unwrap();
-                    writer.write_batch(&batch)?;
-                    if writer.row_count() >= target_seg_rows
-                        || writer.approx_bytes() >= TARGET_SEGMENT_UNCOMPRESSED_BYTES
-                    {
-                        flush_writer(&mut active_writer, &mut new_segments, &mut written_paths)?;
-                    }
-                    Ok(())
-                })?;
-                if aborted_by_drop {
+                }
+                let completed = sorter.finish_streaming(
+                    || self.is_dropped(),
+                    |sorted_batch| emit_to_writer(&sorted_batch),
+                )?;
+                if !completed {
+                    aborted_by_drop = true;
                     return Ok(());
+                }
+            } else {
+                for seg in &selected_segments {
+                    if self.is_dropped() {
+                        aborted_by_drop = true;
+                        return Ok(());
+                    }
+                    seg.stream_live_batches(
+                        &old.storage_schema,
+                        DEFAULT_STREAM_BATCH_ROWS,
+                        |batch| {
+                            if self.is_dropped() {
+                                aborted_by_drop = true;
+                                return Ok(());
+                            }
+                            emit_to_writer(&batch)
+                        },
+                    )?;
+                    if aborted_by_drop {
+                        return Ok(());
+                    }
                 }
             }
             flush_writer(&mut active_writer, &mut new_segments, &mut written_paths)?;
@@ -691,6 +827,8 @@ impl ColumnarTable {
                 column_affinities: cur.column_affinities.clone(),
                 dirty_columns: cur.dirty_columns.clone(),
                 indexed_columns: cur.indexed_columns.clone(),
+                sort_key: cur.sort_key.clone(),
+                explicit_sort_key: cur.explicit_sort_key,
                 segments: preserved_segments,
                 deltas: cur.deltas.clone(),
                 next_seg_id: self.next_seg_id.load(Ordering::Acquire),
@@ -752,6 +890,8 @@ pub(super) fn persist_manifest(dir: &Path, snap: &TableSnapshot) -> Result<()> {
         dirty_columns: snap.dirty_columns.iter().cloned().collect(),
         segments: snap.segments.iter().map(|s| s.meta.clone()).collect(),
         segment_deletes_hex: deletes_hex,
+        sort_key: snap.sort_key.clone(),
+        explicit_sort_key: snap.explicit_sort_key,
     };
 
     let tmp_path = dir.join(".manifest.json.tmp");

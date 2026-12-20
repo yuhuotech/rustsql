@@ -1588,3 +1588,409 @@ async fn phase1_per_column_cache_eviction_exact_stats_zonemap_and_zero_alloc_udf
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn phase2_sorted_compaction_morsel_utf8view_and_simd_like() {
+    use crate::router::{AdminCommand, parse_admin_command};
+    use datafusion::arrow::array::Array;
+
+    // Verify OPTIMIZE TABLE ORDER BY parser forms & strict rejection of trailing garbage.
+    assert_eq!(
+        parse_admin_command("OPTIMIZE TABLE orders ORDER BY (dt, region_id)"),
+        Some(AdminCommand::OptimizeTable {
+            table: Some("orders".to_string()),
+            order_by: Some(vec!["dt".to_string(), "region_id".to_string()]),
+        })
+    );
+    assert_eq!(
+        parse_admin_command("OPTIMIZE TABLE orders ORDER BY dt, region_id;"),
+        Some(AdminCommand::OptimizeTable {
+            table: Some("orders".to_string()),
+            order_by: Some(vec!["dt".to_string(), "region_id".to_string()]),
+        })
+    );
+    assert!(parse_admin_command("OPTIMIZE TABLE orders ORDER BY ()").is_none());
+    assert!(parse_admin_command("OPTIMIZE TABLE orders EXTRA").is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.olap.min_rows_for_olap = 1;
+    cfg.columnar.flush_max_rows = 200;
+    cfg.columnar.cache_memory_mb = 32;
+
+    {
+        let mgr = DatabaseManager::open(cfg.clone()).unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "CREATE TABLE orders_p2 (
+                id INTEGER PRIMARY KEY,
+                dt TEXT,
+                region_id INTEGER,
+                amount REAL,
+                note TEXT,
+                raw_bin BLOB
+            )",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+
+        // Insert scrambled dates across multiple segments so segments initially overlap heavily.
+        mgr.execute("default", 1, "BEGIN", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+        for i in 1..=600i64 {
+            let month = ((i * 7) % 12) + 1;
+            let day = ((i * 13) % 28) + 1;
+            let dt = format!("2026-{month:02}-{day:02}");
+            let region = (i * 5) % 10 + 1;
+            let amt = (i as f64) * 1.25;
+            let note = match i % 8 {
+                0 => format!("order PROMO_{} fast", i % 10),
+                1 => format!("vip promo-{} special", i % 10),
+                2 => format!("a\\x_{i}"),
+                3 => "你好世界".to_string(),
+                4 => "ä".to_string(),
+                5 => format!("prefix_2026-{month:02}_tail"),
+                6 => "".to_string(),
+                _ => format!("std order {i}"),
+            };
+            mgr.execute(
+                "default",
+                1,
+                "INSERT INTO orders_p2 VALUES (?, ?, ?, ?, ?, NULL)",
+                QueryParams::Positional(vec![
+                    SqlValue::Integer(i),
+                    SqlValue::Text(dt),
+                    SqlValue::Integer(region),
+                    SqlValue::Real(amt),
+                    SqlValue::Text(note),
+                ]),
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        }
+        // Add a NULL row to verify NULLS FIRST sorting & LIKE NULL propagation.
+        mgr.execute(
+            "default",
+            1,
+            "INSERT INTO orders_p2 VALUES (601, NULL, NULL, 0.0, NULL, NULL)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+        mgr.execute("default", 1, "COMMIT", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+
+        // Create secondary index on (dt, region_id): must auto-infer default sort key.
+        mgr.execute(
+            "default",
+            1,
+            "CREATE INDEX idx_orders_p2_dt_reg ON orders_p2(dt, region_id)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+
+        let db = mgr.get_db("default").unwrap();
+        let snap_before = db.columnar.get_table("orders_p2").unwrap().snapshot();
+        assert_eq!(snap_before.sort_key, vec!["dt".to_string(), "region_id".to_string()]);
+        assert!(!snap_before.explicit_sort_key);
+        // OLAP schema TEXT columns must use Utf8View while storage_schema stays standard Utf8.
+        assert_eq!(
+            snap_before.olap_schema.field_with_name("dt").unwrap().data_type(),
+            &datafusion::arrow::datatypes::DataType::Utf8View
+        );
+        assert_eq!(
+            snap_before.storage_schema.field_with_name("dt").unwrap().data_type(),
+            &datafusion::arrow::datatypes::DataType::Utf8
+        );
+
+        // Run OPTIMIZE TABLE -> triggers MergeTree-style external sort compaction by (dt, region_id).
+        mgr.execute(
+            "default",
+            1,
+            "OPTIMIZE TABLE orders_p2",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+
+        let snap_sorted = db.columnar.get_table("orders_p2").unwrap().snapshot();
+        assert!(!snap_sorted.segments.is_empty());
+        // Verify physical row order inside compacted segment(s) is monotonically sorted by (dt, region_id) NULLS FIRST.
+        let mut phys_keys: Vec<(Option<String>, Option<i64>)> = Vec::new();
+        for seg in &snap_sorted.segments {
+            let batches = seg
+                .read_projected(&snap_sorted.olap_schema, &[1, 2])
+                .unwrap();
+            for b in batches {
+                let dt_arr = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::StringViewArray>()
+                    .expect("dt must be Utf8View in OLAP scan");
+                let reg_arr = b
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .unwrap();
+                for row in 0..b.num_rows() {
+                    phys_keys.push((
+                        if dt_arr.is_null(row) {
+                            None
+                        } else {
+                            Some(dt_arr.value(row).to_string())
+                        },
+                        if reg_arr.is_null(row) {
+                            None
+                        } else {
+                            Some(reg_arr.value(row))
+                        },
+                    ));
+                }
+            }
+        }
+        assert_eq!(phys_keys.len(), 601);
+        assert_eq!(phys_keys[0], (None, None), "NULLS FIRST must lead sorted segment");
+        for w in phys_keys.windows(2) {
+            assert!(w[0] <= w[1], "sorted segment out of order: {:?} > {:?}", w[0], w[1]);
+        }
+
+        // Delete a subset of rows and verify Morsel row-range slicing matches full scan identically
+        // on BOTH hot cached path AND cold ParquetStream fallback path.
+        mgr.execute(
+            "default",
+            1,
+            "DELETE FROM orders_p2 WHERE id % 11 = 0",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+
+        let snap_del = db.columnar.get_table("orders_p2").unwrap().snapshot();
+        let seg0 = Arc::clone(&snap_del.segments[0]);
+        let total_raw = seg0.meta.row_count as usize;
+        // Full reference IDs
+        let mut full_ids = Vec::new();
+        for b in seg0.read_projected(&snap_del.olap_schema, &[0]).unwrap() {
+            let arr = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .unwrap();
+            for i in 0..arr.len() {
+                full_ids.push(arr.value(i));
+            }
+        }
+        // Morsel range slices (5 slices over cached columns)
+        let mut sliced_cached_ids = Vec::new();
+        let step = total_raw.div_ceil(5);
+        for s in (0..total_raw).step_by(step) {
+            let e = (s + step).min(total_raw);
+            let mut it = seg0
+                .open_projected_iter_range(
+                    Arc::clone(&snap_del.olap_schema),
+                    vec![0],
+                    128,
+                    Some((s, e)),
+                )
+                .unwrap();
+            assert!(it.is_in_memory(), "expected hot inline cached morsel slice");
+            while let Some(b) = it.next_batch().unwrap() {
+                let arr = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .unwrap();
+                for i in 0..arr.len() {
+                    sliced_cached_ids.push(arr.value(i));
+                }
+            }
+        }
+        assert_eq!(sliced_cached_ids, full_ids);
+
+        // Now force cold ParquetStream fallback (0-byte cache budget) and verify identical morsel slices!
+        let cold_seg = crate::columnar::segment::SegmentEntry::new(
+            seg0.meta.clone(),
+            seg0.path.clone(),
+            Arc::clone(&seg0.deleted),
+            None,
+            None,
+            crate::columnar::segment::SegmentCacheBudget::new(0),
+        );
+        let mut sliced_cold_ids = Vec::new();
+        for s in (0..total_raw).step_by(step) {
+            let e = (s + step).min(total_raw);
+            let mut it = cold_seg
+                .open_projected_iter_range(
+                    Arc::clone(&snap_del.olap_schema),
+                    vec![0],
+                    64,
+                    Some((s, e)),
+                )
+                .unwrap();
+            assert!(!it.is_in_memory(), "expected cold ParquetStream morsel fallback");
+            while let Some(b) = it.next_batch().unwrap() {
+                let arr = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .unwrap();
+                for i in 0..arr.len() {
+                    sliced_cold_ids.push(arr.value(i));
+                }
+            }
+        }
+        assert_eq!(sliced_cold_ids, full_ids);
+
+        // Exhaustive OLAP vs SQLite parity for Utf8View UDFs + SIMD sqlite_like_ascii.
+        let olap_queries = [
+            "SELECT substr(dt, 1, 7) AS ym, COUNT(*), ROUND(SUM(amount), 2) FROM orders_p2 GROUP BY 1 ORDER BY 1",
+            "SELECT LEFT(dt, 7), RIGHT(dt, 2), COUNT(*) FROM orders_p2 GROUP BY 1, 2 ORDER BY 1, 2",
+            "SELECT COUNT(*), ROUND(SUM(amount), 2) FROM orders_p2 WHERE note LIKE '%promo_7%'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE '%PROMO_7%'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note NOT LIKE '%promo_7%'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE 'order%'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE '%FAST'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE '%2026-09%'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE 'a\\%'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE ''",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE '%'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE '%%%'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE '____'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE '___'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE 'order%promo%fast'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE '%_%'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE dt LIKE '2026-09%'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE COALESCE(note, 'missing') LIKE '%missing%'",
+        ];
+        for sql in olap_queries {
+            let (eng, olap_rows) = extract_rows(
+                mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Olap)
+                    .await
+                    .unwrap_or_else(|e| panic!("OLAP failed on `{sql}`: {e}")),
+            );
+            let (_, sql_rows) = extract_rows(
+                mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Sqlite)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(eng, EngineKind::Olap, "expected OLAP for `{sql}`");
+            assert_eq!(olap_rows, sql_rows, "OLAP vs SQLite mismatch on `{sql}`");
+        }
+
+        // Parameterized literal-backslash LIKE must now also run natively in OLAP and match SQLite.
+        let (eng_bs, olap_bs) = extract_rows(
+            mgr.execute(
+                "default",
+                2,
+                "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE ?",
+                QueryParams::Positional(vec![SqlValue::Text("a\\%".to_string())]),
+                EngineHint::Olap,
+            )
+            .await
+            .unwrap(),
+        );
+        let (_, sql_bs) = extract_rows(
+            mgr.execute(
+                "default",
+                2,
+                "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE ?",
+                QueryParams::Positional(vec![SqlValue::Text("a\\%".to_string())]),
+                EngineHint::Sqlite,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(eng_bs, EngineKind::Olap);
+        assert_eq!(olap_bs, sql_bs);
+
+        // Non-ASCII LIKE ('Ä' must NOT fold 'ä') and ESCAPE must still match SQLite in Auto mode.
+        for sql in [
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE 'Ä'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE '_好__'",
+            "SELECT COUNT(*) FROM orders_p2 WHERE note LIKE '%promo\\_7%' ESCAPE '\\'",
+        ] {
+            let (_, auto_rows) = extract_rows(
+                mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Auto)
+                    .await
+                    .unwrap(),
+            );
+            let (_, sql_rows) = extract_rows(
+                mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Sqlite)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(auto_rows, sql_rows, "Auto vs SQLite mismatch on `{sql}`");
+        }
+
+        // Explicit OPTIMIZE TABLE ORDER BY validation: reject unknown & BLOB columns.
+        assert!(
+            mgr.execute(
+                "default",
+                1,
+                "OPTIMIZE TABLE orders_p2 ORDER BY (no_such_col)",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            mgr.execute(
+                "default",
+                1,
+                "OPTIMIZE TABLE orders_p2 ORDER BY (raw_bin)",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .is_err()
+        );
+
+        // Explicit OPTIMIZE TABLE ORDER BY (region_id, dt) re-clusters and persists explicit_sort_key=true.
+        mgr.execute(
+            "default",
+            1,
+            "OPTIMIZE TABLE orders_p2 ORDER BY (region_id, dt)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+        let snap_exp = db.columnar.get_table("orders_p2").unwrap().snapshot();
+        assert_eq!(
+            snap_exp.sort_key,
+            vec!["region_id".to_string(), "dt".to_string()]
+        );
+        assert!(snap_exp.explicit_sort_key);
+
+        mgr.shutdown().await;
+    }
+
+    // Reopen from disk and confirm manifest restored explicit sort_key cleanly.
+    let mgr2 = DatabaseManager::open(cfg).unwrap();
+    let snap_reopened = mgr2
+        .get_db("default")
+        .unwrap()
+        .columnar
+        .get_table("orders_p2")
+        .unwrap()
+        .snapshot();
+    assert_eq!(
+        snap_reopened.sort_key,
+        vec!["region_id".to_string(), "dt".to_string()]
+    );
+    assert!(snap_reopened.explicit_sort_key);
+    mgr2.shutdown().await;
+}

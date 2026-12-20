@@ -122,9 +122,9 @@ impl<'a> OlapRewriteVisitor<'a> {
         } else {
             None
         };
-        // DataFusion/Arrow ILIKE treats `\` as an escape char by default whereas SQLite LIKE
-        // treats `\` as a literal character unless ESCAPE is specified.
-        matches!(val, Some(SqlValue::Text(s)) if s.is_ascii() && !s.contains('\\'))
+        // `sqlite_like_ascii` matches SQLite LIKE semantics exactly for ASCII patterns
+        // (including literal `\`, ASCII-only case folding, and UTF-8 `_` matching).
+        matches!(val, Some(SqlValue::Text(s)) if s.is_ascii())
     }
 
     fn resolve_placeholder(&mut self, placeholder: &str) -> Option<Expr> {
@@ -543,19 +543,22 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                 pattern,
                 escape_char,
             } => {
+                if *any {
+                    return self.reject("LIKE ANY routed to SQLite");
+                }
                 if escape_char.is_some() {
                     return self.reject("LIKE with ESCAPE routed to SQLite");
                 }
-                // SQLite LIKE folds ASCII case only and treats `\` as literal unless ESCAPE is set;
-                // DataFusion ILIKE folds Unicode case and treats `\` as escape by default.
-                // Route non-ASCII, backslash-containing, or dynamic LIKE patterns to SQLite.
+                // SQLite LIKE folds ASCII case only and treats `\` as literal unless ESCAPE is set.
+                // Rewrite ASCII patterns (including literal `\`) to our SIMD `sqlite_like_ascii`
+                // UDF; keep non-ASCII or dynamic patterns routed to SQLite for full fidelity.
                 let lhs_simple = matches!(
                     inner.as_ref(),
                     Expr::Identifier(_) | Expr::CompoundIdentifier(_)
                 );
                 let pattern_ascii_ok = match pattern.as_ref() {
                     Expr::Value(v) => match &v.value {
-                        Value::SingleQuotedString(s) => s.is_ascii() && !s.contains('\\'),
+                        Value::SingleQuotedString(s) => s.is_ascii(),
                         Value::Placeholder(ph) => self.peek_placeholder_is_ascii_text(ph, lhs_simple),
                         _ => false,
                     },
@@ -564,12 +567,30 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                 if !pattern_ascii_ok {
                     return self.reject("non-ASCII or dynamic LIKE pattern routed to SQLite");
                 }
-                *expr = Expr::ILike {
-                    negated: *negated,
-                    any: *any,
-                    expr: inner.clone(),
-                    pattern: pattern.clone(),
-                    escape_char: None,
+                let call = Expr::Function(Function {
+                    name: ObjectName::from(vec![Ident::new("sqlite_like_ascii")]),
+                    uses_odbc_syntax: false,
+                    parameters: FunctionArguments::None,
+                    args: FunctionArguments::List(FunctionArgumentList {
+                        duplicate_treatment: None,
+                        args: vec![
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr((**inner).clone())),
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr((**pattern).clone())),
+                        ],
+                        clauses: vec![],
+                    }),
+                    filter: None,
+                    null_treatment: None,
+                    over: None,
+                    within_group: vec![],
+                });
+                *expr = if *negated {
+                    Expr::UnaryOp {
+                        op: UnaryOperator::Not,
+                        expr: Box::new(call),
+                    }
+                } else {
+                    call
                 };
             }
             Expr::Value(val_with_span) => match &val_with_span.value {

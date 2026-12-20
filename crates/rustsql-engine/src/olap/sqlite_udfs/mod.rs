@@ -31,6 +31,7 @@ pub fn build_sqlite_udfs() -> (Vec<ScalarUDF>, Vec<AggregateUDF>) {
         ScalarUDF::from(scalar::SqliteCoalesceUdf::new()),
         ScalarUDF::from(scalar::SqliteNullIfUdf::new()),
         ScalarUDF::from(scalar::SqliteModUdf::new()),
+        ScalarUDF::from(scalar::SqliteLikeAsciiUdf::new()),
         ScalarUDF::from(json::JsonExtractUdf::new()),
         ScalarUDF::from(json::JsonExtractTextUdf::new()),
         ScalarUDF::from(json::JsonTypeUdf::new()),
@@ -108,6 +109,7 @@ pub fn is_supported_olap_function(name: &str) -> bool {
             | "sqlite_coalesce"
             | "sqlite_nullif"
             | "sqlite_mod"
+            | "sqlite_like_ascii"
             | "mysql_left"
             | "mysql_right"
             | "greatest"
@@ -332,7 +334,7 @@ pub(super) fn strict_branch_return_type(a: &DataType, b: &DataType) -> DfResult<
     } else if (is_int_dt(a) || is_float_dt(a)) && (is_int_dt(b) || is_float_dt(b)) {
         Ok(DataType::Float64)
     } else if is_string_dt(a) && is_string_dt(b) {
-        Ok(DataType::Utf8)
+        Ok(DataType::Utf8View)
     } else if is_binary_dt(a) && is_binary_dt(b) {
         Ok(DataType::Binary)
     } else {

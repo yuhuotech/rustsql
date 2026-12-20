@@ -100,19 +100,78 @@ impl TableProvider for RustSqlTableProvider {
             .cloned()
             .collect();
 
+        // Only push limit into scan when there are no Inexact filters; otherwise an early scan
+        // cutoff could discard matching rows before DataFusion's FilterExec runs.
+        let effective_limit = if filters.is_empty() { limit } else { None };
+
+        // Compute overall exact statistics over the full set of eligible segments + deltas.
+        let seg_refs: Vec<&Arc<SegmentEntry>> = eligible_segments.iter().collect();
+        let delta_refs: Vec<&Arc<DeltaEntry>> = eligible_deltas.iter().collect();
+        let overall_stats =
+            compute_stats_slice(&seg_refs, &delta_refs, &projected_schema, effective_limit);
+
         // Distribute segments + deltas across parallel partitions for full multi-core utilization.
-        let total_items = eligible_segments.len() + eligible_deltas.len();
-        let num_partitions = total_items.clamp(1, self.target_partitions);
+        // When all eligible segments are already cached in RAM, split row ranges evenly across
+        // ALL `target_partitions` so range-pruned queries (e.g. 30d/90d leaving 4–10 segments)
+        // achieve 100% balanced multi-core execution with zero tail skew.
+        let total_seg_rows: usize = eligible_segments
+            .iter()
+            .map(|s| s.meta.row_count as usize)
+            .sum();
+        let all_segs_cached = !eligible_segments.is_empty()
+            && total_seg_rows >= DEFAULT_STREAM_BATCH_ROWS * 2
+            && eligible_segments
+                .iter()
+                .all(|s| s.is_projection_cached(&self.snapshot.olap_schema, &proj_indices));
 
-        let mut part_segments: Vec<Vec<Arc<SegmentEntry>>> = vec![Vec::new(); num_partitions];
-        let mut part_deltas: Vec<Vec<Arc<DeltaEntry>>> = vec![Vec::new(); num_partitions];
+        let (num_partitions, part_segments, part_deltas) = if all_segs_cached {
+            let n_parts = self.target_partitions.max(1);
+            let mut p_segs: Vec<Vec<SegmentSlice>> = vec![Vec::new(); n_parts];
+            let mut p_deltas: Vec<Vec<Arc<DeltaEntry>>> = vec![Vec::new(); n_parts];
 
-        for (i, seg) in eligible_segments.into_iter().enumerate() {
-            part_segments[i % num_partitions].push(seg);
-        }
-        for (i, delta) in eligible_deltas.into_iter().enumerate() {
-            part_deltas[i % num_partitions].push(delta);
-        }
+            // Partition `total_seg_rows` into `n_parts` balanced row-range morsels.
+            let target_per_part = total_seg_rows.div_ceil(n_parts);
+            let mut cur_part = 0usize;
+            let mut cur_part_rows = 0usize;
+            for seg in eligible_segments {
+                let seg_rows = seg.meta.row_count as usize;
+                let mut pos = 0usize;
+                while pos < seg_rows {
+                    let room = target_per_part.saturating_sub(cur_part_rows);
+                    let take = if cur_part + 1 >= n_parts || room == 0 {
+                        seg_rows - pos
+                    } else {
+                        room.min(seg_rows - pos)
+                    };
+                    p_segs[cur_part].push(SegmentSlice {
+                        seg: Arc::clone(&seg),
+                        range: Some((pos, pos + take)),
+                    });
+                    pos += take;
+                    cur_part_rows += take;
+                    if cur_part_rows >= target_per_part && cur_part + 1 < n_parts {
+                        cur_part += 1;
+                        cur_part_rows = 0;
+                    }
+                }
+            }
+            for (i, delta) in eligible_deltas.into_iter().enumerate() {
+                p_deltas[i % n_parts].push(delta);
+            }
+            (n_parts, p_segs, p_deltas)
+        } else {
+            let total_items = eligible_segments.len() + eligible_deltas.len();
+            let n_parts = total_items.clamp(1, self.target_partitions);
+            let mut p_segs: Vec<Vec<SegmentSlice>> = vec![Vec::new(); n_parts];
+            let mut p_deltas: Vec<Vec<Arc<DeltaEntry>>> = vec![Vec::new(); n_parts];
+            for (i, seg) in eligible_segments.into_iter().enumerate() {
+                p_segs[i % n_parts].push(SegmentSlice { seg, range: None });
+            }
+            for (i, delta) in eligible_deltas.into_iter().enumerate() {
+                p_deltas[i % n_parts].push(delta);
+            }
+            (n_parts, p_segs, p_deltas)
+        };
 
         let props = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&projected_schema)),
@@ -121,19 +180,9 @@ impl TableProvider for RustSqlTableProvider {
             Boundedness::Bounded,
         ));
 
-        // Only push limit into scan when there are no Inexact filters; otherwise an early scan
-        // cutoff could discard matching rows before DataFusion's FilterExec runs.
-        let effective_limit = if filters.is_empty() { limit } else { None };
-
-        let overall_stats = compute_plan_statistics(
-            &part_segments,
-            &part_deltas,
-            &projected_schema,
-            effective_limit,
-        );
         let partition_stats: Vec<Arc<Statistics>> = (0..num_partitions)
             .map(|p| {
-                compute_partition_statistics(
+                compute_slice_partition_statistics(
                     &part_segments[p],
                     &part_deltas[p],
                     &projected_schema,
@@ -158,13 +207,19 @@ impl TableProvider for RustSqlTableProvider {
     }
 }
 
+#[derive(Debug, Clone)]
+struct SegmentSlice {
+    seg: Arc<SegmentEntry>,
+    range: Option<(usize, usize)>,
+}
+
 #[derive(Debug)]
 struct RustSqlColumnarExec {
     table_name: String,
     target_schema: SchemaRef,
     projected_schema: SchemaRef,
     projection: Vec<usize>,
-    part_segments: Vec<Vec<Arc<SegmentEntry>>>,
+    part_segments: Vec<Vec<SegmentSlice>>,
     part_deltas: Vec<Vec<Arc<DeltaEntry>>>,
     limit: Option<usize>,
     scan_permits: Arc<tokio::sync::Semaphore>,
@@ -320,7 +375,7 @@ enum InlinePull {
 }
 
 struct PartitionScanState {
-    segs: VecDeque<Arc<SegmentEntry>>,
+    segs: VecDeque<SegmentSlice>,
     deltas: VecDeque<Arc<DeltaEntry>>,
     active_iter: Option<ProjectedSegmentIter>,
     target_schema: SchemaRef,
@@ -358,11 +413,12 @@ impl PartitionScanState {
                 }
             }
 
-            if let Some(seg) = self.segs.front() {
-                match seg.try_open_cached_iter(
+            if let Some(slice) = self.segs.front() {
+                match slice.seg.try_open_cached_iter_range(
                     &self.target_schema,
                     &self.projection,
                     DEFAULT_STREAM_BATCH_ROWS,
+                    slice.range,
                 ) {
                     Some(Ok(iter)) => {
                         self.segs.pop_front();
@@ -425,12 +481,14 @@ impl PartitionScanState {
                 }
             }
 
-            if let Some(seg) = self.segs.pop_front() {
-                let iter = seg
-                    .open_projected_iter(
+            if let Some(slice) = self.segs.pop_front() {
+                let iter = slice
+                    .seg
+                    .open_projected_iter_range(
                         Arc::clone(&self.target_schema),
                         self.projection.clone(),
                         DEFAULT_STREAM_BATCH_ROWS,
+                        slice.range,
                     )
                     .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                 self.active_iter = Some(iter);
@@ -500,26 +558,51 @@ fn find_col_stat<'a>(seg: &'a SegmentEntry, col_name: &str) -> Option<&'a Column
         })
 }
 
-fn compute_plan_statistics(
-    part_segments: &[Vec<Arc<SegmentEntry>>],
-    part_deltas: &[Vec<Arc<DeltaEntry>>],
-    projected_schema: &SchemaRef,
-    limit: Option<usize>,
-) -> Arc<Statistics> {
-    let segs: Vec<&Arc<SegmentEntry>> = part_segments.iter().flatten().collect();
-    let deltas: Vec<&Arc<DeltaEntry>> = part_deltas.iter().flatten().collect();
-    compute_stats_slice(&segs, &deltas, projected_schema, limit)
-}
-
-fn compute_partition_statistics(
-    segments: &[Arc<SegmentEntry>],
+fn compute_slice_partition_statistics(
+    slices: &[SegmentSlice],
     deltas: &[Arc<DeltaEntry>],
     projected_schema: &SchemaRef,
     limit: Option<usize>,
 ) -> Arc<Statistics> {
-    let segs: Vec<&Arc<SegmentEntry>> = segments.iter().collect();
-    let drefs: Vec<&Arc<DeltaEntry>> = deltas.iter().collect();
-    compute_stats_slice(&segs, &drefs, projected_schema, limit)
+    if slices.iter().all(|s| s.range.is_none()) {
+        let segs: Vec<&Arc<SegmentEntry>> = slices.iter().map(|s| &s.seg).collect();
+        let drefs: Vec<&Arc<DeltaEntry>> = deltas.iter().collect();
+        return compute_stats_slice(&segs, &drefs, projected_schema, limit);
+    }
+
+    let mut raw_rows: u64 = deltas.iter().map(|d| d.live_rows()).sum();
+    let mut exact = true;
+    for sl in slices {
+        if let Some((s, e)) = sl.range {
+            raw_rows = raw_rows.saturating_add(e.saturating_sub(s) as u64);
+            if !sl.seg.deleted.is_empty() {
+                exact = false;
+            }
+        } else {
+            raw_rows = raw_rows.saturating_add(sl.seg.live_rows());
+        }
+    }
+    let effective_rows = match limit {
+        Some(lim) => raw_rows.min(lim as u64),
+        None => raw_rows,
+    };
+    let num_rows = match usize::try_from(effective_rows) {
+        Ok(n) if exact => Precision::Exact(n),
+        Ok(n) => Precision::Inexact(n),
+        Err(_) => Precision::Absent,
+    };
+    let total_byte_size = if effective_rows == 0 && exact {
+        Precision::Exact(0)
+    } else {
+        Precision::Inexact(
+            (effective_rows as usize).saturating_mul(estimate_row_width_bytes(projected_schema)),
+        )
+    };
+    Arc::new(Statistics {
+        num_rows,
+        total_byte_size,
+        column_statistics: vec![ColumnStatistics::new_unknown(); projected_schema.fields().len()],
+    })
 }
 
 /// Build accurate DataFusion `Statistics` so cost-based `JoinSelection` chooses optimal
@@ -620,7 +703,7 @@ fn compute_stats_slice(
                         f64_exact = false;
                     }
                 }
-                DataType::Utf8 => {
+                DataType::Utf8 | DataType::Utf8View => {
                     if let (Some(mn), Some(mx)) = (st.min_str.as_deref(), st.max_str.as_deref()) {
                         min_str = Some(min_str.map_or(mn, |c| if mn < c { mn } else { c }));
                         max_str = Some(max_str.map_or(mx, |c| if mx > c { mx } else { c }));
@@ -662,6 +745,14 @@ fn compute_stats_slice(
                     if let (Some(mn), Some(mx)) = (min_str, max_str) {
                         cs.min_value = Precision::Exact(ScalarValue::Utf8(Some(mn.to_string())));
                         cs.max_value = Precision::Exact(ScalarValue::Utf8(Some(mx.to_string())));
+                    }
+                }
+                DataType::Utf8View if str_exact => {
+                    if let (Some(mn), Some(mx)) = (min_str, max_str) {
+                        cs.min_value =
+                            Precision::Exact(ScalarValue::Utf8View(Some(mn.to_string())));
+                        cs.max_value =
+                            Precision::Exact(ScalarValue::Utf8View(Some(mx.to_string())));
                     }
                 }
                 _ => {}
@@ -799,6 +890,39 @@ fn eval_filter_against_stats(seg: &SegmentEntry, expr: &Expr) -> bool {
                 return true;
             }
             let prefix = &pat[..prefix_len];
+            let Some(stat) = find_col_stat(seg, col.name()) else {
+                return true;
+            };
+            let (Some(mn), Some(mx)) = (stat.min_str.as_deref(), stat.max_str.as_deref()) else {
+                return true;
+            };
+            if mx < prefix {
+                return false;
+            }
+            if let Some(upper) = next_utf8_prefix(prefix)
+                && mn >= upper.as_str()
+            {
+                return false;
+            }
+            true
+        }
+        Expr::ScalarFunction(sf) if sf.func.name() == "sqlite_like_ascii" && sf.args.len() == 2 => {
+            let (Expr::Column(col), Expr::Literal(lit, _)) = (&sf.args[0], &sf.args[1]) else {
+                return true;
+            };
+            let Some(pat) = scalar_as_str(lit) else {
+                return true;
+            };
+            let prefix_len = pat.find(['%', '_']).unwrap_or(pat.len());
+            if prefix_len == 0 {
+                return true;
+            }
+            let prefix = &pat[..prefix_len];
+            // Only prune case-insensitively when the prefix has no ASCII letters (e.g. '2026-09%'),
+            // where lexicographical UTF-8 order is 100% invariant under ASCII case folding.
+            if prefix.bytes().any(|b| b.is_ascii_alphabetic()) {
+                return true;
+            }
             let Some(stat) = find_col_stat(seg, col.name()) else {
                 return true;
             };

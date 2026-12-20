@@ -24,6 +24,12 @@ pub struct TableManifest {
     pub segments: Vec<SegmentManifestEntry>,
     /// Serialized RoaringTreemap bytes per segment id (hex encoded for clean JSON).
     pub segment_deletes_hex: HashMap<u64, String>,
+    /// Optional MergeTree-style columnar clustering sort key (lowercase column names).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sort_key: Vec<String>,
+    /// True when `sort_key` was explicitly configured via `OPTIMIZE TABLE ... ORDER BY (...)`.
+    #[serde(default)]
+    pub explicit_sort_key: bool,
 }
 
 #[derive(Debug)]
@@ -110,6 +116,8 @@ pub struct TableSnapshot {
     pub column_affinities: Vec<ColumnAffinity>,
     pub dirty_columns: HashSet<String>,
     pub indexed_columns: HashSet<String>,
+    pub sort_key: Vec<String>,
+    pub explicit_sort_key: bool,
     pub segments: Vec<Arc<SegmentEntry>>,
     pub deltas: Vec<Arc<DeltaEntry>>,
     pub next_seg_id: u64,
@@ -175,9 +183,16 @@ pub fn build_arrow_schemas(
 
     for col in &info.columns {
         let aff = ColumnAffinity::from_decl_type(&col.decl_type);
-        let dt = affinity_to_arrow_type(aff);
-        let f = Field::new(&col.name, dt.clone(), true);
-        let olap_f = Field::new(col.name.to_ascii_lowercase(), dt, true);
+        let storage_dt = affinity_to_arrow_type(aff);
+        // Expose TEXT columns as `Utf8View` to DataFusion 56 so <= 12-byte strings
+        // (`dt`, `channel`, `tier`, `category`) stay inline with zero pointer chasing,
+        // while keeping on-disk Parquet `storage_schema` as standard `Utf8`.
+        let olap_dt = match &storage_dt {
+            DataType::Utf8 => DataType::Utf8View,
+            other => other.clone(),
+        };
+        let f = Field::new(&col.name, storage_dt, true);
+        let olap_f = Field::new(col.name.to_ascii_lowercase(), olap_dt, true);
         user_fields.push(f.clone());
         olap_fields.push(olap_f);
         storage_fields.push(f);

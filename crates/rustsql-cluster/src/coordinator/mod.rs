@@ -622,7 +622,7 @@ impl QueryBackend for ClusterCoordinator {
                     self.ensure_read_consistency(session_id, sql).await?;
                     return self.mgr.execute(db_name, session_id, sql, params, hint).await;
                 }
-                AdminCommand::OptimizeTable(_) => {
+                AdminCommand::OptimizeTable { .. } => {
                     let session_key = self.local_session_key(session_id);
                     if !self.leader_txs.lock().contains_key(&session_key)
                         && !self.forwarded_txs.lock().contains_key(&session_id)

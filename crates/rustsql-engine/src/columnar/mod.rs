@@ -154,6 +154,16 @@ impl ColumnarStore {
 
     /// Force flush + compact for one table or all tables (`OPTIMIZE TABLE` & graceful shutdown).
     pub fn optimize(&self, table: Option<&str>) -> Result<()> {
+        self.optimize_with_order_by(table, None)
+    }
+
+    /// Force flush + compact, optionally persisting an explicit columnar clustering `ORDER BY`
+    /// sort key (`OPTIMIZE TABLE tbl ORDER BY (col1, col2)`).
+    pub fn optimize_with_order_by(
+        &self,
+        table: Option<&str>,
+        order_by: Option<Vec<String>>,
+    ) -> Result<()> {
         if !self.cfg.enabled {
             return Ok(());
         }
@@ -167,6 +177,9 @@ impl ColumnarStore {
         };
 
         for tbl in targets {
+            if let Some(ref cols) = order_by {
+                tbl.set_explicit_sort_key(cols.clone())?;
+            }
             tbl.flush_deltas(true)?;
             tbl.compact(true)?;
         }
@@ -278,9 +291,14 @@ impl ChangeSink for ColumnarStore {
                 }
                 Some(prev) => {
                     if is_same_table_schema(prev, &info) {
-                        if prev.indexed_columns != info.indexed_columns {
+                        if prev.indexed_columns != info.indexed_columns
+                            || prev.secondary_indexes != info.secondary_indexes
+                        {
                             if let Some(tbl) = tables_guard.get(&key) {
-                                tbl.update_indexed_columns(&info.indexed_columns);
+                                tbl.update_index_metadata(
+                                    &info.indexed_columns,
+                                    &info.infer_default_sort_key(),
+                                );
                             }
                             schemas_guard.insert(key, info);
                         }

@@ -393,7 +393,7 @@ pub fn classify_sql_access(sql: &str) -> SqlAccess {
             | AdminCommand::ShowRustSqlCluster
             | AdminCommand::ShowRustSqlDatabases
             | AdminCommand::ShowRustSqlCdc => SqlAccess::ReadOnly,
-            AdminCommand::OptimizeTable(_) => SqlAccess::Write,
+            AdminCommand::OptimizeTable { .. } => SqlAccess::Write,
         };
     }
 

@@ -28,14 +28,17 @@ pub enum RouteDecision {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminCommand {
     ShowRustSqlStatus,
     ShowRustSqlTables,
     ShowRustSqlCluster,
     ShowRustSqlDatabases,
     ShowRustSqlCdc,
-    OptimizeTable(Option<String>),
+    OptimizeTable {
+        table: Option<String>,
+        order_by: Option<Vec<String>>,
+    },
 }
 
 /// Extract leading `/*+ ... */` optimizer hint bodies while skipping ordinary leading
@@ -119,7 +122,7 @@ pub fn route_sql(
 
     let clean = strip_leading_comments(trimmed);
     if let Some(admin) = parse_admin_command(clean) {
-        if in_explicit_tx && matches!(admin, AdminCommand::OptimizeTable(_)) {
+        if in_explicit_tx && matches!(admin, AdminCommand::OptimizeTable { .. }) {
             return RouteDecision::Writer;
         }
         return RouteDecision::Admin(admin);
@@ -203,10 +206,12 @@ pub fn parse_admin_command(sql: &str) -> Option<AdminCommand> {
     if tokens.as_slice() == ["SHOW", "RUSTSQL", "CDC"] {
         return Some(AdminCommand::ShowRustSqlCdc);
     }
-    if (tokens.len() == 2 || tokens.len() == 3) && tokens[0] == "OPTIMIZE" && tokens[1] == "TABLE"
-    {
+    if tokens.len() >= 2 && tokens[0] == "OPTIMIZE" && tokens[1] == "TABLE" {
         if tokens.len() == 2 {
-            return Some(AdminCommand::OptimizeTable(None));
+            return Some(AdminCommand::OptimizeTable {
+                table: None,
+                order_by: None,
+            });
         }
         let orig_tokens: Vec<&str> = clean.split_whitespace().collect();
         let tbl = orig_tokens[2]
@@ -215,7 +220,42 @@ pub fn parse_admin_command(sql: &str) -> Option<AdminCommand> {
         if tbl.is_empty() {
             return None;
         }
-        return Some(AdminCommand::OptimizeTable(Some(tbl)));
+        if tokens.len() == 3 {
+            return Some(AdminCommand::OptimizeTable {
+                table: Some(tbl),
+                order_by: None,
+            });
+        }
+        // Optional `ORDER BY (col1, col2)` or `ORDER BY col1, col2` clustering sort key.
+        if tokens.len() >= 6 && tokens[3] == "ORDER" && tokens[4] == "BY" {
+            let rest = orig_tokens[5..].join(" ");
+            let trimmed_rest = rest.trim();
+            let inner = if trimmed_rest.starts_with('(') && trimmed_rest.ends_with(')') {
+                &trimmed_rest[1..trimmed_rest.len() - 1]
+            } else if trimmed_rest.contains('(') || trimmed_rest.contains(')') {
+                return None;
+            } else {
+                trimmed_rest
+            };
+            let mut cols = Vec::new();
+            for part in inner.split(',') {
+                let c = part
+                    .trim()
+                    .trim_matches(|ch| ch == '"' || ch == '`' || ch == '[' || ch == ']');
+                if c.is_empty() || c.chars().any(|ch| ch.is_whitespace()) {
+                    return None;
+                }
+                cols.push(c.to_string());
+            }
+            if cols.is_empty() {
+                return None;
+            }
+            return Some(AdminCommand::OptimizeTable {
+                table: Some(tbl),
+                order_by: Some(cols),
+            });
+        }
+        return None;
     }
     None
 }

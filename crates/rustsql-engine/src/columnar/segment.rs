@@ -9,7 +9,7 @@ use datafusion::parquet::arrow::arrow_reader::{
     ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
 };
 use datafusion::parquet::basic::{Compression, ZstdLevel};
-use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parking_lot::{Mutex, RwLock};
 use roaring::RoaringTreemap;
 use rustsql_common::{Result, RustSqlError};
@@ -382,7 +382,14 @@ impl SegmentEntry {
             let schema = batch.schema();
             for (idx, field) in schema.fields().iter().enumerate() {
                 let col_key = field.name().to_ascii_lowercase();
-                let _ = col_cache.insert_column(col_key, Arc::clone(batch.column(idx)), &budget);
+                let mut arr = Arc::clone(batch.column(idx));
+                if col_key != ROWID_COL_NAME
+                    && *arr.data_type() == DataType::Utf8
+                    && let Ok(view_arr) = datafusion::arrow::compute::cast(&arr, &DataType::Utf8View)
+                {
+                    arr = view_arr;
+                }
+                let _ = col_cache.insert_column(col_key, arr, &budget);
             }
         }
         let rowids = OnceLock::new();
@@ -501,15 +508,54 @@ impl SegmentEntry {
         }
     }
 
-    /// Zero-I/O inline fast path: returns `Some(...)` if all projected columns (plus
-    /// `__rustsql_rowid__` when deletes exist) are already resident in the per-column RAM cache
-    /// or require no disk reads. Callers can drive the returned iterator directly without
-    /// acquiring scan permits or hopping onto `spawn_blocking`.
+    /// Fast non-mutating check: returns `true` when all needed columns for `projection`
+    /// are currently resident in RAM cache (or require no disk I/O), enabling balanced
+    /// intra-segment row-range splitting across all OLAP worker partitions.
+    pub fn is_projection_cached(
+        &self,
+        target_user_schema: &SchemaRef,
+        projection: &[usize],
+    ) -> bool {
+        if self.live_rows() == 0 {
+            return true;
+        }
+        let has_deletes = !self.deleted.is_empty();
+        if projection.is_empty() && !has_deletes {
+            return true;
+        }
+        let cols_guard = self.col_cache.cols.read();
+        if has_deletes && !cols_guard.contains_key(ROWID_COL_NAME) {
+            return false;
+        }
+        let missing_guard = self.col_cache.known_missing_cols.read();
+        for &idx in projection {
+            let key = target_user_schema.field(idx).name().to_ascii_lowercase();
+            if !cols_guard.contains_key(&key) && !missing_guard.contains(&key) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Zero-I/O inline fast path over the entire segment.
     pub fn try_open_cached_iter(
         &self,
         target_user_schema: &SchemaRef,
         projection: &[usize],
         max_batch_rows: usize,
+    ) -> Option<Result<ProjectedSegmentIter>> {
+        self.try_open_cached_iter_range(target_user_schema, projection, max_batch_rows, None)
+    }
+
+    /// Zero-I/O inline fast path over an optional `[start_row, end_row)` slice of this segment.
+    /// Returns `Some(...)` if all projected columns (plus `__rustsql_rowid__` when deletes exist)
+    /// are already resident in the per-column RAM cache or require no disk reads.
+    pub fn try_open_cached_iter_range(
+        &self,
+        target_user_schema: &SchemaRef,
+        projection: &[usize],
+        max_batch_rows: usize,
+        row_range: Option<(usize, usize)>,
     ) -> Option<Result<ProjectedSegmentIter>> {
         let live = self.live_rows();
         if live == 0 {
@@ -519,9 +565,17 @@ impl SegmentEntry {
         let has_deletes = !self.deleted.is_empty();
 
         if projection.is_empty() && !has_deletes {
+            let total = live as usize;
+            let (start, end) = match row_range {
+                Some((s, e)) => (s.min(total), e.min(total)),
+                None => (0, total),
+            };
+            if start >= end {
+                return Some(Ok(ProjectedSegmentIter::empty()));
+            }
             return Some(Ok(ProjectedSegmentIter {
                 inner: ProjectedIterKind::EmptyProjection {
-                    remaining: live as usize,
+                    remaining: end - start,
                     chunk_rows,
                     schema: Arc::new(Schema::empty()),
                 },
@@ -568,28 +622,53 @@ impl SegmentEntry {
             })
             .unwrap_or(self.meta.row_count as usize);
 
-        Some(Ok(ProjectedSegmentIter::cached_cols(
+        let (start, end) = match row_range {
+            Some((s, e)) => (s.min(total_rows), e.min(total_rows)),
+            None => (0, total_rows),
+        };
+        if start >= end {
+            return Some(Ok(ProjectedSegmentIter::empty()));
+        }
+
+        Some(Ok(ProjectedSegmentIter::cached_cols_range(
             Arc::new(Schema::new(out_fields)),
             sources,
             rowid_col,
-            total_rows,
+            start,
+            end,
             Arc::clone(&self.deleted),
             chunk_rows,
         )))
     }
 
     /// Open a pull-based incremental iterator yielding projected, delete-filtered batches one at a
-    /// time. Decodes ONLY the missing projected columns from Parquet, populates the per-column
-    /// hot RAM cache for columns within `MAX_CACHED_COLUMN_BYTES`, and falls back to strict O(1)
-    /// Parquet streaming for oversized wide columns.
+    /// time over the entire segment.
     pub fn open_projected_iter(
         &self,
         target_user_schema: SchemaRef,
         projection: Vec<usize>,
         max_batch_rows: usize,
     ) -> Result<ProjectedSegmentIter> {
-        if let Some(res) = self.try_open_cached_iter(&target_user_schema, &projection, max_batch_rows)
-        {
+        self.open_projected_iter_range(target_user_schema, projection, max_batch_rows, None)
+    }
+
+    /// Open a pull-based incremental iterator over an optional `[start_row, end_row)` raw-row
+    /// slice of this segment. Decodes ONLY the missing projected columns from Parquet, populates
+    /// the per-column hot RAM cache for columns within `MAX_CACHED_COLUMN_BYTES`, and falls back
+    /// to strict O(1) Parquet streaming (with exact raw-row windowing) for oversized wide columns.
+    pub fn open_projected_iter_range(
+        &self,
+        target_user_schema: SchemaRef,
+        projection: Vec<usize>,
+        max_batch_rows: usize,
+        row_range: Option<(usize, usize)>,
+    ) -> Result<ProjectedSegmentIter> {
+        if let Some(res) = self.try_open_cached_iter_range(
+            &target_user_schema,
+            &projection,
+            max_batch_rows,
+            row_range,
+        ) {
             return res;
         }
         let chunk_rows = max_batch_rows.max(1024);
@@ -655,7 +734,12 @@ impl SegmentEntry {
         // columns or all file columns were already in RAM cache).
         if missing_to_read.is_empty() {
             if cached_map.is_empty() && !has_deletes {
-                let remaining = self.live_rows() as usize;
+                let total = self.live_rows() as usize;
+                let (start, end) = match row_range {
+                    Some((s, e)) => (s.min(total), e.min(total)),
+                    None => (0, total),
+                };
+                let remaining = end.saturating_sub(start);
                 if remaining == 0 {
                     return Ok(ProjectedSegmentIter::empty());
                 }
@@ -689,6 +773,7 @@ impl SegmentEntry {
                 self.meta.row_count as usize,
                 Arc::clone(&self.deleted),
                 chunk_rows,
+                row_range,
             ));
         }
 
@@ -749,6 +834,7 @@ impl SegmentEntry {
                         self.meta.row_count as usize,
                         Arc::clone(&self.deleted),
                         chunk_rows,
+                        row_range,
                     ));
                 }
 
@@ -801,6 +887,7 @@ impl SegmentEntry {
                                 projection,
                                 Arc::clone(&self.deleted),
                                 chunk_rows,
+                                row_range,
                             );
                         }
                     } else {
@@ -810,7 +897,7 @@ impl SegmentEntry {
                             if chunks.is_empty() {
                                 continue;
                             }
-                            let combined: ArrayRef = if chunks.len() == 1 {
+                            let mut combined: ArrayRef = if chunks.len() == 1 {
                                 chunks.pop().unwrap()
                             } else {
                                 let refs: Vec<&dyn Array> =
@@ -819,6 +906,23 @@ impl SegmentEntry {
                                     RustSqlError::Olap(format!("arrow concat column error: {e}"))
                                 })?
                             };
+                            // Convert cached TEXT columns once to `Utf8View` when target OLAP
+                            // schema uses `Utf8View` so subsequent queries pay zero cast cost
+                            // and <= 12-byte strings stay inline without pointer chasing.
+                            if key != ROWID_COL_NAME
+                                && *combined.data_type() == DataType::Utf8
+                                && target_user_schema
+                                    .fields()
+                                    .iter()
+                                    .any(|f| {
+                                        f.name().eq_ignore_ascii_case(&key)
+                                            && *f.data_type() == DataType::Utf8View
+                                    })
+                                && let Ok(view_arr) =
+                                    datafusion::arrow::compute::cast(&combined, &DataType::Utf8View)
+                            {
+                                combined = view_arr;
+                            }
                             let _ = self.col_cache.insert_column(
                                 key.clone(),
                                 Arc::clone(&combined),
@@ -833,6 +937,7 @@ impl SegmentEntry {
                             self.meta.row_count as usize,
                             Arc::clone(&self.deleted),
                             chunk_rows,
+                            row_range,
                         ));
                     }
                 }
@@ -852,6 +957,7 @@ impl SegmentEntry {
             projection,
             Arc::clone(&self.deleted),
             chunk_rows,
+            row_range,
         )
     }
 
@@ -971,6 +1077,7 @@ impl SegmentEntry {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_parquet_stream_iter(
     file: File,
     file_len: u64,
@@ -979,6 +1086,7 @@ fn open_parquet_stream_iter(
     projection: Vec<usize>,
     deleted: Arc<RoaringTreemap>,
     chunk_rows: usize,
+    row_range: Option<(usize, usize)>,
 ) -> Result<ProjectedSegmentIter> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|e| RustSqlError::Olap(format!("parquet open error: {e}")))?;
@@ -1003,7 +1111,12 @@ fn open_parquet_stream_iter(
     needed_file_indices.sort_unstable();
 
     if needed_file_indices.is_empty() && !has_deletes {
-        let remaining = row_count.saturating_sub(deleted.len()) as usize;
+        let total = row_count.saturating_sub(deleted.len()) as usize;
+        let (start, end) = match row_range {
+            Some((s, e)) => (s.min(total), e.min(total)),
+            None => (0, total),
+        };
+        let remaining = end.saturating_sub(start);
         if remaining == 0 {
             return Ok(ProjectedSegmentIter::empty());
         }
@@ -1046,6 +1159,8 @@ fn open_parquet_stream_iter(
             target_schema: target_user_schema,
             projection,
             deleted,
+            raw_offset: 0,
+            row_range,
         },
     })
 }
@@ -1057,6 +1172,7 @@ fn build_cached_cols_iter(
     fallback_rows: usize,
     deleted: Arc<RoaringTreemap>,
     chunk_rows: usize,
+    row_range: Option<(usize, usize)>,
 ) -> ProjectedSegmentIter {
     let rowid_col = if !deleted.is_empty() {
         cached_map.get(ROWID_COL_NAME).cloned()
@@ -1085,11 +1201,19 @@ fn build_cached_cols_iter(
             })
         })
         .unwrap_or(fallback_rows);
-    ProjectedSegmentIter::cached_cols(
+    let (start, end) = match row_range {
+        Some((s, e)) => (s.min(total_rows), e.min(total_rows)),
+        None => (0, total_rows),
+    };
+    if start >= end {
+        return ProjectedSegmentIter::empty();
+    }
+    ProjectedSegmentIter::cached_cols_range(
         Arc::new(Schema::new(out_fields)),
         sources,
         rowid_col,
-        total_rows,
+        start,
+        end,
         deleted,
         chunk_rows,
     )
@@ -1132,6 +1256,8 @@ enum ProjectedIterKind {
         target_schema: SchemaRef,
         projection: Vec<usize>,
         deleted: Arc<RoaringTreemap>,
+        raw_offset: usize,
+        row_range: Option<(usize, usize)>,
     },
 }
 
@@ -1142,11 +1268,12 @@ impl ProjectedSegmentIter {
         }
     }
 
-    fn cached_cols(
+    fn cached_cols_range(
         projected_schema: SchemaRef,
         sources: Vec<CachedColSource>,
         rowid_col: Option<ArrayRef>,
-        total_rows: usize,
+        start_row: usize,
+        end_row: usize,
         deleted: Arc<RoaringTreemap>,
         chunk_rows: usize,
     ) -> Self {
@@ -1155,8 +1282,8 @@ impl ProjectedSegmentIter {
                 projected_schema,
                 sources,
                 rowid_col,
-                total_rows,
-                offset: 0,
+                total_rows: end_row,
+                offset: start_row,
                 chunk_rows,
                 deleted,
             },
@@ -1324,11 +1451,34 @@ impl ProjectedSegmentIter {
                 target_schema,
                 projection,
                 deleted,
+                raw_offset,
+                row_range,
             } => {
                 for batch_res in reader.by_ref() {
                     let batch = batch_res
                         .map_err(|e| RustSqlError::Olap(format!("parquet read error: {e}")))?;
-                    let out = align_and_filter_batch(&batch, target_schema, projection, deleted)?;
+                    let b_start = *raw_offset;
+                    let b_len = batch.num_rows();
+                    *raw_offset = b_start.saturating_add(b_len);
+                    let window_batch = if let Some((rs, re)) = *row_range {
+                        if b_start + b_len <= rs {
+                            continue;
+                        }
+                        if b_start >= re {
+                            return Ok(None);
+                        }
+                        let lo = rs.saturating_sub(b_start);
+                        let hi = re.min(b_start + b_len) - b_start;
+                        if lo == 0 && hi == b_len {
+                            batch
+                        } else {
+                            batch.slice(lo, hi - lo)
+                        }
+                    } else {
+                        batch
+                    };
+                    let out =
+                        align_and_filter_batch(&window_batch, target_schema, projection, deleted)?;
                     if out.num_rows() > 0 {
                         return Ok(Some(out));
                     }
@@ -1484,12 +1634,15 @@ impl StreamingSegmentWriter {
             "lz4" => Compression::LZ4_RAW,
             "snappy" => Compression::SNAPPY,
             "none" | "uncompressed" => Compression::UNCOMPRESSED,
-            _ => Compression::ZSTD(ZstdLevel::try_new(3).unwrap()),
+            "zstd3" => Compression::ZSTD(ZstdLevel::try_new(3).unwrap()),
+            _ => Compression::ZSTD(ZstdLevel::try_new(1).unwrap()),
         };
 
         let props = WriterProperties::builder()
             .set_compression(compression)
             .set_max_row_group_row_count(Some(32_768))
+            .set_data_page_row_count_limit(8_192)
+            .set_statistics_enabled(EnabledStatistics::Page)
             .build();
 
         let file = File::create(&tmp_path)?;

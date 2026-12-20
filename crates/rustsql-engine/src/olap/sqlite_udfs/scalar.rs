@@ -4,7 +4,7 @@ use super::{
 };
 use datafusion::arrow::array::{
     Array, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray, StringBuilder,
-    StringViewArray, new_empty_array, new_null_array,
+    StringViewArray, StringViewBuilder, new_empty_array, new_null_array,
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result as DfResult, ScalarValue};
@@ -447,7 +447,7 @@ impl ScalarUDFImpl for SqliteSubstrUdf {
         &self.sig
     }
     fn return_type(&self, _arg_types: &[DataType]) -> DfResult<DataType> {
-        Ok(DataType::Utf8)
+        Ok(DataType::Utf8View)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         if args.args.len() < 2 || args.args.len() > 3 {
@@ -462,11 +462,12 @@ impl ScalarUDFImpl for SqliteSubstrUdf {
         }
         let n = args.number_rows;
         if n == 0 {
-            return Ok(ColumnarValue::Array(new_empty_array(&DataType::Utf8)));
+            return Ok(ColumnarValue::Array(new_empty_array(&DataType::Utf8View)));
         }
 
         // Fast path: constant start_y (and optional constant len_z) over a string array.
-        // Zero per-row heap allocations (eliminates Vec<char> + String allocations on 10M+ rows).
+        // Zero per-row heap allocations; strings <= 12 bytes (e.g. '2026-09') stay 100% inline
+        // inside StringViewArray's 16-byte view slots with zero extra data buffer writes.
         if let Some(const_start_opt) = scalar_arg_as_i64(&args.args[1]) {
             let const_len_res: Option<Option<i64>> = if args.args.len() == 3 {
                 scalar_arg_as_i64(&args.args[2])
@@ -475,18 +476,15 @@ impl ScalarUDFImpl for SqliteSubstrUdf {
             };
             if let Some(const_len_opt) = const_len_res {
                 let Some(start_y) = const_start_opt else {
-                    return Ok(ColumnarValue::Array(new_null_array(&DataType::Utf8, n)));
+                    return Ok(ColumnarValue::Array(new_null_array(&DataType::Utf8View, n)));
                 };
                 if args.args.len() == 3 && const_len_opt.is_none() {
-                    return Ok(ColumnarValue::Array(new_null_array(&DataType::Utf8, n)));
+                    return Ok(ColumnarValue::Array(new_null_array(&DataType::Utf8View, n)));
                 }
-                let est_per_row = const_len_opt
-                    .map(|z| z.unsigned_abs().min(64) as usize)
-                    .unwrap_or(16);
 
                 if let ColumnarValue::Array(src_arr) = &args.args[0] {
-                    if let Some(sa) = src_arr.as_any().downcast_ref::<StringArray>() {
-                        let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+                    if let Some(sa) = src_arr.as_any().downcast_ref::<StringViewArray>() {
+                        let mut b = StringViewBuilder::with_capacity(n);
                         for opt_s in sa.iter() {
                             match opt_s {
                                 Some(s) => {
@@ -497,8 +495,8 @@ impl ScalarUDFImpl for SqliteSubstrUdf {
                         }
                         return Ok(ColumnarValue::Array(Arc::new(b.finish())));
                     }
-                    if let Some(sa) = src_arr.as_any().downcast_ref::<StringViewArray>() {
-                        let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+                    if let Some(sa) = src_arr.as_any().downcast_ref::<StringArray>() {
+                        let mut b = StringViewBuilder::with_capacity(n);
                         for opt_s in sa.iter() {
                             match opt_s {
                                 Some(s) => {
@@ -510,7 +508,7 @@ impl ScalarUDFImpl for SqliteSubstrUdf {
                         return Ok(ColumnarValue::Array(Arc::new(b.finish())));
                     }
                     if let Some(sa) = src_arr.as_any().downcast_ref::<LargeStringArray>() {
-                        let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+                        let mut b = StringViewBuilder::with_capacity(n);
                         for opt_s in sa.iter() {
                             match opt_s {
                                 Some(s) => {
@@ -527,7 +525,7 @@ impl ScalarUDFImpl for SqliteSubstrUdf {
 
         // General fallback (dynamic start/len arrays or numeric-as-string input).
         let arrays = to_arrays(&args)?;
-        let mut b = StringBuilder::with_capacity(n, n * 16);
+        let mut b = StringViewBuilder::with_capacity(n);
         for row in 0..n {
             let (Some(s), Some(start_y)) =
                 (value_as_string(&arrays[0], row), value_as_i64(&arrays[1], row))
@@ -821,22 +819,21 @@ impl ScalarUDFImpl for MysqlLeftRightUdf {
                 self.func_name
             )));
         }
-        Ok(DataType::Utf8)
+        Ok(DataType::Utf8View)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         let n = args.number_rows;
         if n == 0 {
-            return Ok(ColumnarValue::Array(new_empty_array(&DataType::Utf8)));
+            return Ok(ColumnarValue::Array(new_empty_array(&DataType::Utf8View)));
         }
         if let (ColumnarValue::Array(src_arr), Some(const_cnt_opt)) =
             (&args.args[0], scalar_arg_as_i64(&args.args[1]))
         {
             let Some(cnt) = const_cnt_opt else {
-                return Ok(ColumnarValue::Array(new_null_array(&DataType::Utf8, n)));
+                return Ok(ColumnarValue::Array(new_null_array(&DataType::Utf8View, n)));
             };
-            let est_per_row = cnt.clamp(0, 64) as usize;
-            if let Some(sa) = src_arr.as_any().downcast_ref::<StringArray>() {
-                let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+            if let Some(sa) = src_arr.as_any().downcast_ref::<StringViewArray>() {
+                let mut b = StringViewBuilder::with_capacity(n);
                 for opt_s in sa.iter() {
                     match opt_s {
                         Some(s) => b.append_value(left_right_slice(s, cnt, self.is_left)),
@@ -845,8 +842,8 @@ impl ScalarUDFImpl for MysqlLeftRightUdf {
                 }
                 return Ok(ColumnarValue::Array(Arc::new(b.finish())));
             }
-            if let Some(sa) = src_arr.as_any().downcast_ref::<StringViewArray>() {
-                let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+            if let Some(sa) = src_arr.as_any().downcast_ref::<StringArray>() {
+                let mut b = StringViewBuilder::with_capacity(n);
                 for opt_s in sa.iter() {
                     match opt_s {
                         Some(s) => b.append_value(left_right_slice(s, cnt, self.is_left)),
@@ -856,7 +853,7 @@ impl ScalarUDFImpl for MysqlLeftRightUdf {
                 return Ok(ColumnarValue::Array(Arc::new(b.finish())));
             }
             if let Some(sa) = src_arr.as_any().downcast_ref::<LargeStringArray>() {
-                let mut b = StringBuilder::with_capacity(n, n.saturating_mul(est_per_row));
+                let mut b = StringViewBuilder::with_capacity(n);
                 for opt_s in sa.iter() {
                     match opt_s {
                         Some(s) => b.append_value(left_right_slice(s, cnt, self.is_left)),
@@ -868,7 +865,7 @@ impl ScalarUDFImpl for MysqlLeftRightUdf {
         }
 
         let arrays = to_arrays(&args)?;
-        let mut b = StringBuilder::with_capacity(n, n * 16);
+        let mut b = StringViewBuilder::with_capacity(n);
         for row in 0..n {
             let (Some(s), Some(count)) = (
                 value_as_string(&arrays[0], row),
@@ -1099,5 +1096,443 @@ impl ScalarUDFImpl for SqliteModUdf {
                 "unsupported modulo return type".to_string(),
             )),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. SQLite-exact SIMD ASCII case-insensitive LIKE (`sqlite_like_ascii`)
+//     - No escape character (`\` is always literal, matching SQLite LIKE without ESCAPE)
+//     - ASCII-only case folding (`A-Z` <-> `a-z`; never folds non-ASCII Unicode)
+//     - `%` matches 0+ chars, `_` matches exactly 1 UTF-8 char (1..=4 bytes)
+//     - Uses `memchr` / `memchr2` / `memmem::Finder` for AVX2/NEON scanning
+// ---------------------------------------------------------------------------
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SqliteLikeAsciiUdf {
+    sig: Signature,
+}
+
+impl SqliteLikeAsciiUdf {
+    pub(super) fn new() -> Self {
+        Self {
+            sig: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LikeToken {
+    AnyChar,
+    Literal(Vec<u8>),
+}
+
+#[derive(Debug)]
+struct LikeSegment {
+    tokens: Vec<LikeToken>,
+    min_bytes: usize,
+    char_count: usize,
+    /// Anchor byte from the first literal token when `tokens[0]` is `LikeToken::Literal`,
+    /// enabling SIMD `memchr`/`memchr2` pre-filtering before full segment verification.
+    first_anchor: Option<(u8, u8)>,
+}
+
+impl LikeSegment {
+    fn from_raw(raw: &str) -> Self {
+        let mut tokens: Vec<LikeToken> = Vec::new();
+        let mut lit_buf: Vec<u8> = Vec::new();
+        let mut min_bytes = 0usize;
+        let mut char_count = 0usize;
+
+        for ch in raw.chars() {
+            char_count += 1;
+            if ch == '_' {
+                if !lit_buf.is_empty() {
+                    tokens.push(LikeToken::Literal(std::mem::take(&mut lit_buf)));
+                }
+                tokens.push(LikeToken::AnyChar);
+                min_bytes += 1;
+            } else {
+                let mut enc = [0u8; 4];
+                let bytes = ch.encode_utf8(&mut enc).as_bytes();
+                lit_buf.extend_from_slice(bytes);
+                min_bytes += bytes.len();
+            }
+        }
+        if !lit_buf.is_empty() {
+            tokens.push(LikeToken::Literal(lit_buf));
+        }
+
+        let first_anchor = match tokens.first() {
+            Some(LikeToken::Literal(v)) if !v.is_empty() => {
+                let b0 = v[0];
+                if b0.is_ascii_alphabetic() {
+                    Some((b0.to_ascii_lowercase(), b0.to_ascii_uppercase()))
+                } else {
+                    Some((b0, b0))
+                }
+            }
+            _ => None,
+        };
+
+        Self {
+            tokens,
+            min_bytes,
+            char_count,
+            first_anchor,
+        }
+    }
+
+    #[inline]
+    fn match_at(&self, bytes: &[u8], mut pos: usize) -> Option<usize> {
+        if bytes.len().saturating_sub(pos) < self.min_bytes {
+            return None;
+        }
+        for tok in &self.tokens {
+            match tok {
+                LikeToken::Literal(lit) => {
+                    let end = pos + lit.len();
+                    if end > bytes.len() || !bytes[pos..end].eq_ignore_ascii_case(lit) {
+                        return None;
+                    }
+                    pos = end;
+                }
+                LikeToken::AnyChar => {
+                    if pos >= bytes.len() {
+                        return None;
+                    }
+                    pos += utf8_char_byte_len(bytes[pos]);
+                    if pos > bytes.len() {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(pos)
+    }
+
+    /// Find the earliest match of this segment inside `bytes[start..]` and return its end offset.
+    /// Because every segment consumes a constant number of UTF-8 characters (`char_count`),
+    /// earliest start strictly yields earliest end, making greedy matching across `%` exact.
+    #[inline]
+    fn find_earliest(&self, bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes.len().saturating_sub(start) < self.min_bytes {
+            return None;
+        }
+        let max_start = bytes.len() - self.min_bytes;
+        if let Some((b_lo, b_hi)) = self.first_anchor {
+            let mut cur = start;
+            while cur <= max_start {
+                let search = &bytes[cur..=max_start];
+                let rel = if b_lo == b_hi {
+                    memchr::memchr(b_lo, search)?
+                } else {
+                    memchr::memchr2(b_lo, b_hi, search)?
+                };
+                let cand = cur + rel;
+                if let Some(end) = self.match_at(bytes, cand) {
+                    return Some(end);
+                }
+                cur = cand + 1;
+            }
+            None
+        } else {
+            let mut cur = start;
+            while cur <= max_start {
+                if let Some(end) = self.match_at(bytes, cur) {
+                    return Some(end);
+                }
+                cur += utf8_char_byte_len(bytes[cur]);
+            }
+            None
+        }
+    }
+}
+
+#[inline]
+fn utf8_char_byte_len(lead: u8) -> usize {
+    if lead < 0x80 {
+        1
+    } else if lead < 0xE0 {
+        2
+    } else if lead < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Byte index of the start of the last `k` UTF-8 characters in `hay`, or `None` if `hay` has < `k` chars.
+#[inline]
+fn utf8_tail_start(hay: &str, k: usize) -> Option<usize> {
+    if k == 0 {
+        return Some(hay.len());
+    }
+    if hay.is_ascii() {
+        return hay.len().checked_sub(k);
+    }
+    let bytes = hay.as_bytes();
+    let mut i = bytes.len();
+    let mut rem = k;
+    while i > 0 {
+        i -= 1;
+        if (bytes[i] & 0xC0) != 0x80 {
+            rem -= 1;
+            if rem == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+enum CompiledAsciiLike {
+    Any,
+    Empty,
+    ExactLit(Vec<u8>),
+    PrefixLit(Vec<u8>),
+    SuffixLit(Vec<u8>),
+    ContainsExact(memchr::memmem::Finder<'static>),
+    ContainsSingleSeg(LikeSegment),
+    Segmented {
+        leading_wild: bool,
+        trailing_wild: bool,
+        segments: Vec<LikeSegment>,
+    },
+}
+
+impl CompiledAsciiLike {
+    fn compile(pattern: &str) -> Self {
+        if pattern.is_empty() {
+            return Self::Empty;
+        }
+        let leading_wild = pattern.starts_with('%');
+        let trailing_wild = pattern.ends_with('%');
+        let raw_parts: Vec<&str> = pattern.split('%').filter(|p| !p.is_empty()).collect();
+
+        if raw_parts.is_empty() {
+            // Pattern consists purely of one or more `%` wildcards.
+            return Self::Any;
+        }
+
+        if raw_parts.len() == 1 {
+            let p = raw_parts[0];
+            let has_underscore = p.as_bytes().contains(&b'_');
+            if !has_underscore {
+                let bytes = p.as_bytes().to_vec();
+                return match (leading_wild, trailing_wild) {
+                    (false, false) => Self::ExactLit(bytes),
+                    (false, true) => Self::PrefixLit(bytes),
+                    (true, false) => Self::SuffixLit(bytes),
+                    (true, true) => {
+                        if !bytes.iter().any(|b| b.is_ascii_alphabetic()) {
+                            Self::ContainsExact(memchr::memmem::Finder::new(&bytes).into_owned())
+                        } else {
+                            Self::ContainsSingleSeg(LikeSegment::from_raw(p))
+                        }
+                    }
+                };
+            }
+            if leading_wild && trailing_wild {
+                return Self::ContainsSingleSeg(LikeSegment::from_raw(p));
+            }
+        }
+
+        let segments = raw_parts.into_iter().map(LikeSegment::from_raw).collect();
+        Self::Segmented {
+            leading_wild,
+            trailing_wild,
+            segments,
+        }
+    }
+
+    #[inline]
+    fn is_match(&self, hay: &str) -> bool {
+        let bytes = hay.as_bytes();
+        match self {
+            Self::Any => true,
+            Self::Empty => bytes.is_empty(),
+            Self::ExactLit(lit) => bytes.len() == lit.len() && bytes.eq_ignore_ascii_case(lit),
+            Self::PrefixLit(lit) => {
+                bytes.len() >= lit.len() && bytes[..lit.len()].eq_ignore_ascii_case(lit)
+            }
+            Self::SuffixLit(lit) => {
+                bytes.len() >= lit.len()
+                    && bytes[bytes.len() - lit.len()..].eq_ignore_ascii_case(lit)
+            }
+            Self::ContainsExact(finder) => finder.find(bytes).is_some(),
+            Self::ContainsSingleSeg(seg) => seg.find_earliest(bytes, 0).is_some(),
+            Self::Segmented {
+                leading_wild,
+                trailing_wild,
+                segments,
+            } => {
+                if segments.len() == 1 && !*leading_wild && !*trailing_wild {
+                    return segments[0].match_at(bytes, 0) == Some(bytes.len());
+                }
+                let mut seg_start = 0usize;
+                let mut seg_end = segments.len();
+                let mut byte_start = 0usize;
+                let mut byte_end = bytes.len();
+
+                if !*leading_wild {
+                    let Some(next) = segments[0].match_at(bytes, 0) else {
+                        return false;
+                    };
+                    byte_start = next;
+                    seg_start = 1;
+                }
+                if !*trailing_wild && seg_start < seg_end {
+                    let last = &segments[seg_end - 1];
+                    let Some(tail_pos) = utf8_tail_start(hay, last.char_count) else {
+                        return false;
+                    };
+                    if tail_pos < byte_start || last.match_at(bytes, tail_pos) != Some(bytes.len())
+                    {
+                        return false;
+                    }
+                    byte_end = tail_pos;
+                    seg_end -= 1;
+                }
+                let window = &bytes[..byte_end];
+                for seg in &segments[seg_start..seg_end] {
+                    let Some(next) = seg.find_earliest(window, byte_start) else {
+                        return false;
+                    };
+                    byte_start = next;
+                }
+                true
+            }
+        }
+    }
+}
+
+impl ScalarUDFImpl for SqliteLikeAsciiUdf {
+    fn name(&self) -> &str {
+        "sqlite_like_ascii"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        if arg_types.iter().any(is_binary_dt) {
+            return Err(DataFusionError::Plan(
+                "like on BLOB routed to SQLite".to_string(),
+            ));
+        }
+        Ok(DataType::Boolean)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let n = args.number_rows;
+        if n == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(&DataType::Boolean)));
+        }
+        if is_binary_dt(&args.args[0].data_type()) || is_binary_dt(&args.args[1].data_type()) {
+            return Err(DataFusionError::Execution(
+                "like on BLOB routed to SQLite".to_string(),
+            ));
+        }
+
+        // Fast path: constant string scalar pattern compiled once per batch.
+        if let ColumnarValue::Scalar(pat_sv) = &args.args[1] {
+            let pat_opt: Option<Option<&str>> = match pat_sv {
+                ScalarValue::Null => Some(None),
+                ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s) | ScalarValue::Utf8View(s) => {
+                    Some(s.as_deref())
+                }
+                _ => None,
+            };
+            if let Some(opt_pat) = pat_opt {
+                let Some(pat) = opt_pat else {
+                    return Ok(ColumnarValue::Array(new_null_array(&DataType::Boolean, n)));
+                };
+                let compiled = CompiledAsciiLike::compile(pat);
+                if let ColumnarValue::Array(hay_arr) = &args.args[0] {
+                    if let Some(sa) = hay_arr.as_any().downcast_ref::<StringViewArray>() {
+                        let out: BooleanArray =
+                            sa.iter().map(|opt| opt.map(|s| compiled.is_match(s))).collect();
+                        return Ok(ColumnarValue::Array(Arc::new(out)));
+                    }
+                    if let Some(sa) = hay_arr.as_any().downcast_ref::<StringArray>() {
+                        let out: BooleanArray =
+                            sa.iter().map(|opt| opt.map(|s| compiled.is_match(s))).collect();
+                        return Ok(ColumnarValue::Array(Arc::new(out)));
+                    }
+                    if let Some(sa) = hay_arr.as_any().downcast_ref::<LargeStringArray>() {
+                        let out: BooleanArray =
+                            sa.iter().map(|opt| opt.map(|s| compiled.is_match(s))).collect();
+                        return Ok(ColumnarValue::Array(Arc::new(out)));
+                    }
+                }
+                // Constant pattern with non-string or scalar haystack (e.g. `123 LIKE '1%'`).
+                let hay_arr = args.args[0].clone().into_array(n)?;
+                let out: BooleanArray = (0..n)
+                    .map(|row| value_as_string(&hay_arr, row).map(|s| compiled.is_match(&s)))
+                    .collect();
+                return Ok(ColumnarValue::Array(Arc::new(out)));
+            }
+        }
+
+        // Dynamic pattern fallback (column-to-column LIKE).
+        let arrays = to_arrays(&args)?;
+        let mut out = Vec::with_capacity(n);
+        for row in 0..n {
+            match (
+                value_as_string(&arrays[0], row),
+                value_as_string(&arrays[1], row),
+            ) {
+                (Some(hay), Some(pat)) => {
+                    let compiled = CompiledAsciiLike::compile(&pat);
+                    out.push(Some(compiled.is_match(&hay)));
+                }
+                _ => out.push(None),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(out))))
+    }
+}
+
+#[cfg(test)]
+mod like_tests {
+    use super::CompiledAsciiLike;
+
+    #[test]
+    fn compiled_ascii_like_matches_sqlite_semantics() {
+        // Exact, empty, wildcard-only
+        assert!(CompiledAsciiLike::compile("").is_match(""));
+        assert!(!CompiledAsciiLike::compile("").is_match("a"));
+        assert!(CompiledAsciiLike::compile("%").is_match(""));
+        assert!(CompiledAsciiLike::compile("%%%").is_match("anything"));
+        assert!(CompiledAsciiLike::compile("HeLLo").is_match("hEllO"));
+        assert!(!CompiledAsciiLike::compile("HeLLo").is_match("hello!"));
+
+        // Prefix / suffix / contains (no alpha memmem & alpha+wildcard memchr)
+        assert!(CompiledAsciiLike::compile("pre%").is_match("PREFIX"));
+        assert!(!CompiledAsciiLike::compile("pre%").is_match("xpre"));
+        assert!(CompiledAsciiLike::compile("%end").is_match("theEND"));
+        assert!(!CompiledAsciiLike::compile("%end").is_match("endx"));
+        assert!(CompiledAsciiLike::compile("%2026-09%").is_match("dt=2026-09-15"));
+        assert!(!CompiledAsciiLike::compile("%2026-09%").is_match("dt=2026-08-15"));
+        assert!(CompiledAsciiLike::compile("%promo_7%").is_match("vip PROMO-7 ok"));
+        assert!(CompiledAsciiLike::compile("%promo_7%").is_match("promo中7"));
+        assert!(!CompiledAsciiLike::compile("%promo_7%").is_match("promo7"));
+        assert!(!CompiledAsciiLike::compile("%promo_7%").is_match("promo__7"));
+
+        // Multi-segment & overlap edge cases
+        assert!(!CompiledAsciiLike::compile("a%a").is_match("a"));
+        assert!(CompiledAsciiLike::compile("a%a").is_match("aa"));
+        assert!(CompiledAsciiLike::compile("a%b%c").is_match("AxxByyC"));
+        assert!(!CompiledAsciiLike::compile("a%b%c").is_match("AxxCyyB"));
+        assert!(CompiledAsciiLike::compile("%_promo%").is_match("xPROMOy"));
+        assert!(!CompiledAsciiLike::compile("%_promo%").is_match("promo"));
+
+        // Literal backslash & UTF-8 single-char `_` & non-ASCII non-folding
+        assert!(CompiledAsciiLike::compile("a\\%").is_match("a\\xyz"));
+        assert!(!CompiledAsciiLike::compile("a\\%").is_match("a%xyz"));
+        assert!(CompiledAsciiLike::compile("__").is_match("你好"));
+        assert!(!CompiledAsciiLike::compile("___").is_match("你好"));
+        assert!(CompiledAsciiLike::compile("_好").is_match("你好"));
+        assert!(CompiledAsciiLike::compile("%_").is_match("中"));
+        assert!(!CompiledAsciiLike::compile("%_").is_match(""));
+        assert!(!CompiledAsciiLike::compile("Ä").is_match("ä"));
+        assert!(CompiledAsciiLike::compile("ä").is_match("ä"));
     }
 }

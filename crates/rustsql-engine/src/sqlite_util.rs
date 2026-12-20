@@ -771,10 +771,91 @@ pub struct TableSchemaInfo {
     /// Lowercase leading column names of SQLite PRIMARY KEY and non-partial B-tree indexes,
     /// used by the auto router to keep selective indexed lookups on SQLite's O(log N) reader pool.
     pub indexed_columns: Vec<String>,
+    /// Ordered lowercase column lists of non-partial explicit SQLite secondary indexes,
+    /// used to automatically infer a MergeTree-style columnar sort/clustering key.
+    pub secondary_indexes: Vec<Vec<String>>,
     pub create_sql: String,
 }
 
 impl TableSchemaInfo {
+    /// Automatically infer a default columnar sort/clustering key (up to 2 leading columns)
+    /// from existing secondary indexes, favoring date/time/range-leading composite indexes
+    /// (e.g. `(dt, region_id)`) while skipping BLOB and non-BINARY collated columns.
+    pub fn infer_default_sort_key(&self) -> Vec<String> {
+        let ineligible: std::collections::HashSet<String> = self
+            .collated_columns
+            .iter()
+            .cloned()
+            .chain(self.columns.iter().filter_map(|c| {
+                if matches!(
+                    rustsql_common::ColumnAffinity::from_decl_type(&c.decl_type),
+                    rustsql_common::ColumnAffinity::Blob
+                ) {
+                    Some(c.name.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            }))
+            .collect();
+
+        let is_range_time_name = |name: &str| -> bool {
+            matches!(
+                name,
+                "dt" | "date"
+                    | "ts"
+                    | "ts_ms"
+                    | "ts_us"
+                    | "ts_ns"
+                    | "time"
+                    | "timestamp"
+                    | "day"
+                    | "month"
+                    | "ym"
+                    | "period"
+                    | "created_at"
+                    | "updated_at"
+                    | "event_time"
+                    | "order_date"
+                    | "stat_date"
+            ) || name.ends_with("_dt")
+                || name.ends_with("_date")
+                || name.ends_with("_ts")
+                || name.ends_with("_at")
+                || name.ends_with("_time")
+                || name.ends_with("_day")
+        };
+
+        let mut best: Option<(u32, Vec<String>)> = None;
+        for idx_cols in &self.secondary_indexes {
+            let Some(first) = idx_cols.first() else {
+                continue;
+            };
+            if ineligible.contains(first) {
+                continue;
+            }
+            let mut key = vec![first.clone()];
+            let mut score = 0u32;
+            if is_range_time_name(first) {
+                score += 100;
+            }
+            if let Some(second) = idx_cols.get(1)
+                && !ineligible.contains(second)
+                && second != first
+            {
+                key.push(second.clone());
+                score += 20;
+            }
+            if score < 20 {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(best_score, best_key)| {
+                score > *best_score || (score == *best_score && key < *best_key)
+            }) {
+                best = Some((score, key));
+            }
+        }
+        best.map(|(_, k)| k).unwrap_or_default()
+    }
     /// Per-table structural fingerprint so unrelated DDL elsewhere in the DB
     /// does not force this table to rebuild on restart.
     pub fn schema_fingerprint(&self) -> String {
@@ -889,7 +970,7 @@ pub fn introspect_user_tables(conn: &Connection) -> Result<Vec<TableSchemaInfo>>
         }
         let has_rowid = table_has_rowid(conn, &name);
         let collated_columns = detect_non_binary_collated_columns(&create_sql, &columns);
-        let indexed_columns = introspect_indexed_leading_columns(conn, &name, &columns);
+        let (indexed_columns, secondary_indexes) = introspect_table_indexes(conn, &name, &columns);
         tables.push(TableSchemaInfo {
             name,
             has_rowid,
@@ -897,52 +978,61 @@ pub fn introspect_user_tables(conn: &Connection) -> Result<Vec<TableSchemaInfo>>
             columns,
             collated_columns,
             indexed_columns,
+            secondary_indexes,
             create_sql,
         });
     }
     Ok(tables)
 }
 
-fn introspect_indexed_leading_columns(
+fn introspect_table_indexes(
     conn: &Connection,
     table: &str,
     columns: &[TableColumnInfo],
-) -> Vec<String> {
+) -> (Vec<String>, Vec<Vec<String>>) {
     let mut cols: Vec<String> = columns
         .iter()
         .filter(|c| c.pk == 1)
         .map(|c| c.name.to_ascii_lowercase())
         .collect();
+    let mut secondary_indexes: Vec<Vec<String>> = Vec::new();
 
     let escaped = table.replace('"', "\"\"");
     if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA index_list(\"{escaped}\")"))
         && let Ok(rows) = stmt.query_map([], |row| {
             let idx_name: String = row.get(1)?;
+            let origin: String = row.get(3).unwrap_or_default();
             let partial: i32 = row.get(4).unwrap_or(0);
-            Ok((idx_name, partial))
+            Ok((idx_name, origin, partial))
         })
     {
-        let idx_names: Vec<String> = rows
+        let indexes: Vec<(String, String)> = rows
             .flatten()
-            .filter(|(_, partial)| *partial == 0)
-            .map(|(n, _)| n)
+            .filter(|(_, _, partial)| *partial == 0)
+            .map(|(n, origin, _)| (n, origin))
             .collect();
-        for idx_name in idx_names {
+        for (idx_name, origin) in indexes {
             let idx_esc = idx_name.replace('"', "\"\"");
             if let Ok(mut is) = conn.prepare(&format!("PRAGMA index_info(\"{idx_esc}\")"))
-                && let Ok(mut irows) = is.query_map([], |row| {
+                && let Ok(irows) = is.query_map([], |row| {
                     let seqno: i32 = row.get(0)?;
                     let col_name: Option<String> = row.get(2)?;
                     Ok((seqno, col_name))
                 })
             {
-                while let Some(Ok((seqno, col_name))) = irows.next() {
-                    if seqno == 0 {
-                        if let Some(name) = col_name {
-                            cols.push(name.to_ascii_lowercase());
-                        }
-                        break;
+                let mut ordered: Vec<(i32, String)> = Vec::new();
+                for (seqno, col_name) in irows.flatten() {
+                    if let Some(name) = col_name {
+                        ordered.push((seqno, name.to_ascii_lowercase()));
                     }
+                }
+                ordered.sort_by_key(|(seq, _)| *seq);
+                if let Some((0, first)) = ordered.first() {
+                    cols.push(first.clone());
+                }
+                // Explicit `CREATE INDEX` indexes have origin == "c".
+                if origin == "c" && !ordered.is_empty() {
+                    secondary_indexes.push(ordered.into_iter().map(|(_, n)| n).collect());
                 }
             }
         }
@@ -950,7 +1040,7 @@ fn introspect_indexed_leading_columns(
 
     cols.sort();
     cols.dedup();
-    cols
+    (cols, secondary_indexes)
 }
 
 fn introspect_table_columns_xinfo(

@@ -670,16 +670,18 @@ impl Database {
                     elapsed_us: start.elapsed().as_micros() as u64,
                 })
             }
-            AdminCommand::OptimizeTable(tbl) => {
+            AdminCommand::OptimizeTable { table, order_by } => {
                 // Fence preceding writes so their deltas are visible, then run heavy Parquet
                 // compaction off the single SQLite writer thread so OLTP writes never stall.
                 self.writer.flush_fence().await?;
                 let columnar = Arc::clone(&self.columnar);
-                tokio::task::spawn_blocking(move || columnar.optimize(tbl.as_deref()))
-                    .await
-                    .map_err(|e| {
-                        RustSqlError::Internal(format!("optimize task join error: {e}"))
-                    })??;
+                tokio::task::spawn_blocking(move || {
+                    columnar.optimize_with_order_by(table.as_deref(), order_by)
+                })
+                .await
+                .map_err(|e| {
+                    RustSqlError::Internal(format!("optimize task join error: {e}"))
+                })??;
                 Ok(QueryResult::Exec {
                     rows_affected: 0,
                     last_insert_rowid: 0,
