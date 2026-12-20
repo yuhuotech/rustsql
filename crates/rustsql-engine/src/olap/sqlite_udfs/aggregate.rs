@@ -1,4 +1,5 @@
 use super::{value_as_f64, value_as_string};
+use crate::sqlite_util::MAX_SQLITE_VALUE_BYTES;
 use datafusion::arrow::array::{Array, ArrayRef, Float64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DataFusionError, Result as DfResult, ScalarValue};
@@ -145,8 +146,25 @@ impl Accumulator for GroupConcatAccumulator {
                 };
                 self.sep = cur_sep.clone();
                 match &mut self.buf {
-                    None => self.buf = Some(v),
+                    None => {
+                        if v.len() > MAX_SQLITE_VALUE_BYTES {
+                            return Err(DataFusionError::Execution(
+                                "string or blob too big".to_string(),
+                            ));
+                        }
+                        self.buf = Some(v);
+                    }
                     Some(existing) => {
+                        if existing
+                            .len()
+                            .saturating_add(cur_sep.len())
+                            .saturating_add(v.len())
+                            > MAX_SQLITE_VALUE_BYTES
+                        {
+                            return Err(DataFusionError::Execution(
+                                "string or blob too big".to_string(),
+                            ));
+                        }
                         existing.push_str(&cur_sep);
                         existing.push_str(&v);
                     }
@@ -187,8 +205,25 @@ impl Accumulator for GroupConcatAccumulator {
                     };
                     self.sep = sep.to_string();
                     match &mut self.buf {
-                        None => self.buf = Some(s.to_string()),
+                        None => {
+                            if s.len() > MAX_SQLITE_VALUE_BYTES {
+                                return Err(DataFusionError::Execution(
+                                    "string or blob too big".to_string(),
+                                ));
+                            }
+                            self.buf = Some(s.to_string());
+                        }
                         Some(existing) => {
+                            if existing
+                                .len()
+                                .saturating_add(sep.len())
+                                .saturating_add(s.len())
+                                > MAX_SQLITE_VALUE_BYTES
+                            {
+                                return Err(DataFusionError::Execution(
+                                    "string or blob too big".to_string(),
+                                ));
+                            }
                             existing.push_str(sep);
                             existing.push_str(s);
                         }

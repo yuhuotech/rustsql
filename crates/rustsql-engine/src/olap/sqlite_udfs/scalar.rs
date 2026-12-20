@@ -3,7 +3,7 @@ use super::{
     value_as_f64, value_as_i64, value_as_string, value_is_truthy,
 };
 use datafusion::arrow::array::{
-    BooleanArray, Float64Array, Int64Array, StringBuilder, new_empty_array,
+    Array, BooleanArray, Float64Array, Int64Array, StringBuilder, new_empty_array,
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result as DfResult};
@@ -351,6 +351,10 @@ impl ScalarUDFImpl for SqliteRoundUdf {
             };
             let rounded = if digits == 0 {
                 val.round()
+            } else if val.abs() >= 4_503_599_627_370_496.0 {
+                // IEEE-754 f64 values >= 2^52 already have zero fractional bits; scaling by 10^d
+                // would only lose precision or overflow to Infinity.
+                val
             } else {
                 let factor = 10f64.powi(digits);
                 let scaled = val * factor;
@@ -525,6 +529,289 @@ impl ScalarUDFImpl for SqliteScalarExtremumUdf {
                 }
                 Ok(ColumnarValue::Array(Arc::new(b.finish())))
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. MySQL-exact LEFT(s, n) / RIGHT(s, n) (negative/zero n returns "")
+// ---------------------------------------------------------------------------
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct MysqlLeftRightUdf {
+    func_name: &'static str,
+    is_left: bool,
+    sig: Signature,
+}
+
+impl MysqlLeftRightUdf {
+    pub(super) fn new(func_name: &'static str, is_left: bool) -> Self {
+        Self {
+            func_name,
+            is_left,
+            sig: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for MysqlLeftRightUdf {
+    fn name(&self) -> &str {
+        self.func_name
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        if arg_types.first().is_some_and(is_binary_dt) {
+            return Err(DataFusionError::Plan(format!(
+                "{} on BLOB routed to SQLite",
+                self.func_name
+            )));
+        }
+        Ok(DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let arrays = to_arrays(&args)?;
+        let n = args.number_rows;
+        let mut b = StringBuilder::with_capacity(n, n * 16);
+        for row in 0..n {
+            let (Some(s), Some(count)) = (
+                value_as_string(&arrays[0], row),
+                value_as_i64(&arrays[1], row),
+            ) else {
+                b.append_null();
+                continue;
+            };
+            if count <= 0 {
+                b.append_value("");
+            } else if self.is_left {
+                let taken: String = s.chars().take(count as usize).collect();
+                b.append_value(taken);
+            } else {
+                let chars: Vec<char> = s.chars().collect();
+                let start = chars.len().saturating_sub(count as usize);
+                let taken: String = chars[start..].iter().collect();
+                b.append_value(taken);
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(b.finish())))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. SQLite-strict COALESCE(a, b, ...) (rejects mixed type families to SQLite)
+// ---------------------------------------------------------------------------
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SqliteCoalesceUdf {
+    sig: Signature,
+}
+
+impl SqliteCoalesceUdf {
+    pub(super) fn new() -> Self {
+        Self {
+            sig: Signature::new(TypeSignature::VariadicAny, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SqliteCoalesceUdf {
+    fn name(&self) -> &str {
+        "sqlite_coalesce"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        if arg_types.is_empty() {
+            return Err(DataFusionError::Plan(
+                "coalesce requires at least 1 argument".to_string(),
+            ));
+        }
+        let mut acc = DataType::Null;
+        for dt in arg_types {
+            acc = strict_branch_return_type(&acc, dt)?;
+        }
+        Ok(acc)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let target_dt = args.return_field.data_type();
+        let n = args.number_rows;
+        if n == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(target_dt)));
+        }
+        if *target_dt == DataType::Null {
+            return Ok(ColumnarValue::Array(
+                datafusion::arrow::array::new_null_array(&DataType::Null, n),
+            ));
+        }
+        let raw_arrays = to_arrays(&args)?;
+        let mut casted = Vec::with_capacity(raw_arrays.len());
+        for arr in &raw_arrays {
+            casted.push(strict_cast(arr, target_dt)?);
+        }
+        let mut cur = casted.pop().unwrap();
+        while let Some(prev) = casted.pop() {
+            let mask = BooleanArray::from_iter((0..n).map(|i| Some(!prev.is_null(i))));
+            cur = datafusion::arrow::compute::kernels::zip::zip(&mask, &prev, &cur)?;
+        }
+        Ok(ColumnarValue::Array(cur))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. SQLite-strict NULLIF(a, b) (cross-family comparisons routed to SQLite)
+// ---------------------------------------------------------------------------
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SqliteNullIfUdf {
+    sig: Signature,
+}
+
+impl SqliteNullIfUdf {
+    pub(super) fn new() -> Self {
+        Self {
+            sig: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SqliteNullIfUdf {
+    fn name(&self) -> &str {
+        "sqlite_nullif"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        let a = arg_types.first().cloned().unwrap_or(DataType::Null);
+        let b = arg_types.get(1).cloned().unwrap_or(DataType::Null);
+        if a == DataType::Null {
+            return Ok(DataType::Null);
+        }
+        if b == DataType::Null {
+            return Ok(a);
+        }
+        // Validate both arguments share a compatible SQLite comparison family; mixed types
+        // like `NULLIF(1, '1')` must fall back to SQLite instead of silently coercing.
+        let _ = strict_branch_return_type(&a, &b)?;
+        Ok(a)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let target_dt = args.return_field.data_type();
+        let n = args.number_rows;
+        if n == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(target_dt)));
+        }
+        if *target_dt == DataType::Null {
+            return Ok(ColumnarValue::Array(
+                datafusion::arrow::array::new_null_array(&DataType::Null, n),
+            ));
+        }
+        let raw_arrays = to_arrays(&args)?;
+        let a = &raw_arrays[0];
+        let b = &raw_arrays[1];
+        if *b.data_type() == DataType::Null {
+            return Ok(ColumnarValue::Array(Arc::clone(a)));
+        }
+        let cmp_dt = strict_branch_return_type(a.data_type(), b.data_type())?;
+        let a_cmp = strict_cast(a, &cmp_dt)?;
+        let b_cmp = strict_cast(b, &cmp_dt)?;
+        let eq = datafusion::arrow::compute::kernels::cmp::eq(&a_cmp, &b_cmp)?;
+        let null_arr = datafusion::arrow::array::new_null_array(target_dt, n);
+        let mask = BooleanArray::from_iter((0..n).map(|i| {
+            Some(!a.is_null(i) && !b.is_null(i) && !eq.is_null(i) && eq.value(i))
+        }));
+        let out = datafusion::arrow::compute::kernels::zip::zip(&mask, &null_arr, a)?;
+        Ok(ColumnarValue::Array(out))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. SQLite-exact modulo operator `a % b` (truncates operands to i64; % 0 => NULL)
+// ---------------------------------------------------------------------------
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SqliteModUdf {
+    sig: Signature,
+}
+
+impl SqliteModUdf {
+    pub(super) fn new() -> Self {
+        Self {
+            sig: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SqliteModUdf {
+    fn name(&self) -> &str {
+        "sqlite_mod"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        let a = arg_types.first().cloned().unwrap_or(DataType::Null);
+        let b = arg_types.get(1).cloned().unwrap_or(DataType::Null);
+        if a == DataType::Null || b == DataType::Null {
+            return Ok(DataType::Null);
+        }
+        if is_int_dt(&a) && is_int_dt(&b) {
+            Ok(DataType::Int64)
+        } else if (is_int_dt(&a) || is_float_dt(&a)) && (is_int_dt(&b) || is_float_dt(&b)) {
+            Ok(DataType::Float64)
+        } else {
+            Err(DataFusionError::Plan(
+                "non-numeric modulo routed to SQLite".to_string(),
+            ))
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let target_dt = args.return_field.data_type();
+        let n = args.number_rows;
+        if n == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(target_dt)));
+        }
+        if *target_dt == DataType::Null {
+            return Ok(ColumnarValue::Array(
+                datafusion::arrow::array::new_null_array(&DataType::Null, n),
+            ));
+        }
+        let arrays = to_arrays(&args)?;
+        match target_dt {
+            DataType::Int64 => {
+                let mut out = Vec::with_capacity(n);
+                for row in 0..n {
+                    match (value_as_i64(&arrays[0], row), value_as_i64(&arrays[1], row)) {
+                        (Some(a), Some(b)) if b != 0 => out.push(Some(a.wrapping_rem(b))),
+                        _ => out.push(None),
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
+            }
+            DataType::Float64 => {
+                let mut out = Vec::with_capacity(n);
+                for row in 0..n {
+                    match (value_as_f64(&arrays[0], row), value_as_f64(&arrays[1], row)) {
+                        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => {
+                            if a.abs() >= (i64::MAX as f64) || b.abs() >= (i64::MAX as f64) {
+                                return Err(DataFusionError::Execution(
+                                    "out-of-range float modulo routed to SQLite".to_string(),
+                                ));
+                            }
+                            let ai = a as i64;
+                            let bi = b as i64;
+                            if bi == 0 {
+                                out.push(None);
+                            } else {
+                                out.push(Some(ai.wrapping_rem(bi) as f64));
+                            }
+                        }
+                        _ => out.push(None),
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(Float64Array::from(out))))
+            }
+            _ => Err(DataFusionError::Execution(
+                "unsupported modulo return type".to_string(),
+            )),
         }
     }
 }

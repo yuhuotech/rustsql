@@ -43,18 +43,80 @@ pub enum SqlAccess {
     Forbidden(String),
 }
 
+/// Strip `-- ...` line comments and non-versioned `/* ... */` block comments outside quotes,
+/// while unwrapping MySQL versioned comments (`/*!40100 ... */`) so options inside them remain visible.
+fn strip_sql_comments_preserve_versioned(sql: &str) -> String {
+    let b = sql.as_bytes();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut in_versioned = false;
+    while i < n {
+        if let Some(q) = quote {
+            out.push(b[i] as char);
+            if b[i] == q {
+                if i + 1 < n && b[i + 1] == q {
+                    out.push(b[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b[i], b'\'' | b'"' | b'`') {
+            quote = Some(b[i]);
+            out.push(b[i] as char);
+            i += 1;
+            continue;
+        }
+        if b[i] == b'-' && i + 1 < n && b[i + 1] == b'-' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            if i + 2 < n && b[i + 2] == b'!' {
+                in_versioned = true;
+                out.push(' ');
+                i += 3;
+                continue;
+            }
+            i += 2;
+            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            out.push(' ');
+            continue;
+        }
+        if in_versioned && b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+            in_versioned = false;
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Parse `CREATE DATABASE|SCHEMA [IF NOT EXISTS] <db> [CHARACTER SET ... COLLATE ...]`
-/// and `DROP DATABASE|SCHEMA [IF EXISTS] <db>` safely after stripping leading SQL comments.
+/// and `DROP DATABASE|SCHEMA [IF EXISTS] <db>` safely after stripping SQL comments.
 pub fn parse_db_admin_sql(sql: &str) -> Option<DbAdminCommand> {
     if has_multiple_statements(sql) {
         return None;
     }
-    let clean = strip_leading_comments(sql).trim().trim_end_matches(';').trim();
-    // Strip MySQL versioned comments `/*!40100 ... */` wrapper tokens if present at tail
-    let normalized = clean
-        .replace("/*!", " ")
-        .replace("*/", " ");
-    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let normalized = strip_sql_comments_preserve_versioned(sql);
+    let clean = normalized.trim().trim_end_matches(';').trim();
+    let tokens: Vec<&str> = clean.split_whitespace().collect();
     if tokens.len() < 3 {
         return None;
     }
@@ -87,14 +149,22 @@ pub fn parse_db_admin_sql(sql: &str) -> Option<DbAdminCommand> {
             && tokens[2].eq_ignore_ascii_case("IF")
             && tokens[3].eq_ignore_ascii_case("EXISTS")
         {
+            let target = unquote_ident(tokens[4]);
+            if target.is_empty() {
+                return None;
+            }
             return Some(DbAdminCommand::DropDatabase {
-                target: unquote_ident(tokens[4]),
+                target,
                 if_exists: true,
             });
         }
         if tokens.len() == 3 {
+            let target = unquote_ident(tokens[2]);
+            if target.is_empty() {
+                return None;
+            }
             return Some(DbAdminCommand::DropDatabase {
-                target: unquote_ident(tokens[2]),
+                target,
                 if_exists: false,
             });
         }

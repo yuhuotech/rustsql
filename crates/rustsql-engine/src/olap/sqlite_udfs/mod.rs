@@ -26,7 +26,13 @@ pub fn build_sqlite_udfs() -> (Vec<ScalarUDF>, Vec<AggregateUDF>) {
         ScalarUDF::from(scalar::SqliteRoundUdf::new()),
         ScalarUDF::from(scalar::SqliteScalarExtremumUdf::new("sqlite_scalar_max", true)),
         ScalarUDF::from(scalar::SqliteScalarExtremumUdf::new("sqlite_scalar_min", false)),
+        ScalarUDF::from(scalar::MysqlLeftRightUdf::new("mysql_left", true)),
+        ScalarUDF::from(scalar::MysqlLeftRightUdf::new("mysql_right", false)),
+        ScalarUDF::from(scalar::SqliteCoalesceUdf::new()),
+        ScalarUDF::from(scalar::SqliteNullIfUdf::new()),
+        ScalarUDF::from(scalar::SqliteModUdf::new()),
         ScalarUDF::from(json::JsonExtractUdf::new()),
+        ScalarUDF::from(json::JsonExtractTextUdf::new()),
         ScalarUDF::from(json::JsonTypeUdf::new()),
         ScalarUDF::from(json::JsonArrayLengthUdf::new()),
         ScalarUDF::from(json::JsonValidUdf::new()),
@@ -89,6 +95,7 @@ pub fn is_supported_olap_function(name: &str) -> bool {
             | "unixepoch"
             | "instr"
             | "json_extract"
+            | "json_extract_text"
             | "json_type"
             | "json_array_length"
             | "json_valid"
@@ -98,6 +105,11 @@ pub fn is_supported_olap_function(name: &str) -> bool {
             | "sqlite_scalar_max"
             | "sqlite_scalar_min"
             | "sqlite_substr"
+            | "sqlite_coalesce"
+            | "sqlite_nullif"
+            | "sqlite_mod"
+            | "mysql_left"
+            | "mysql_right"
             | "greatest"
             | "least"
             | "ceil"
@@ -210,13 +222,72 @@ pub(super) fn value_is_truthy(arr: &ArrayRef, row: usize) -> bool {
         DataType::UInt32 => arr.as_primitive::<datafusion::arrow::datatypes::UInt32Type>().value(row) != 0,
         DataType::UInt16 => arr.as_primitive::<datafusion::arrow::datatypes::UInt16Type>().value(row) != 0,
         DataType::UInt8 => arr.as_primitive::<datafusion::arrow::datatypes::UInt8Type>().value(row) != 0,
-        DataType::Float64 => arr.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(row) != 0.0,
-        DataType::Float32 => arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row) != 0.0,
-        DataType::Utf8 => arr.as_string::<i32>().value(row).trim().parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
-        DataType::LargeUtf8 => arr.as_string::<i64>().value(row).trim().parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
-        DataType::Utf8View => arr.as_string_view().value(row).trim().parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
+        DataType::Float64 => {
+            let v = arr
+                .as_primitive::<datafusion::arrow::datatypes::Float64Type>()
+                .value(row);
+            v.is_finite() && v != 0.0
+        }
+        DataType::Float32 => {
+            let v = arr
+                .as_primitive::<datafusion::arrow::datatypes::Float32Type>()
+                .value(row);
+            v.is_finite() && v != 0.0
+        }
+        DataType::Utf8 => sqlite_str_is_truthy(arr.as_string::<i32>().value(row)),
+        DataType::LargeUtf8 => sqlite_str_is_truthy(arr.as_string::<i64>().value(row)),
+        DataType::Utf8View => sqlite_str_is_truthy(arr.as_string_view().value(row)),
         _ => false,
     }
+}
+
+/// SQLite truthiness for TEXT values: parse leading decimal/float prefix (ignoring trailing
+/// non-numeric text, rejecting NaN/Inf) and compare non-zero.
+fn sqlite_str_is_truthy(s: &str) -> bool {
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i < n && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    if i < n && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while i < n && b[i].is_ascii_digit() {
+        has_digit = true;
+        i += 1;
+    }
+    if i < n && b[i] == b'.' {
+        i += 1;
+        while i < n && b[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return false;
+    }
+    let exp_start = i;
+    if i < n && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < n && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let mut exp_digits = false;
+        while i < n && b[i].is_ascii_digit() {
+            exp_digits = true;
+            i += 1;
+        }
+        if !exp_digits {
+            i = exp_start;
+        }
+    }
+    s[start..i]
+        .parse::<f64>()
+        .map(|v| v.is_finite() && v != 0.0)
+        .unwrap_or(false)
 }
 
 pub(super) fn is_int_dt(dt: &DataType) -> bool {

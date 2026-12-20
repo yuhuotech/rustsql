@@ -87,6 +87,35 @@ impl<'a> OlapRewriteVisitor<'a> {
         ControlFlow::Break(())
     }
 
+    fn peek_placeholder_is_ascii_text(&self, placeholder: &str, lhs_has_no_placeholders: bool) -> bool {
+        let val: Option<&SqlValue> = if placeholder == "?" {
+            if !lhs_has_no_placeholders {
+                return false;
+            }
+            match self.params {
+                QueryParams::Positional(vals) => vals.get(self.next_pos_idx),
+                _ => None,
+            }
+        } else if let Some(num_str) = placeholder.strip_prefix('?') {
+            let idx = num_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            match (self.params, idx) {
+                (QueryParams::Positional(vals), Some(i)) => vals.get(i),
+                _ => None,
+            }
+        } else if placeholder.starts_with(':')
+            || placeholder.starts_with('@')
+            || placeholder.starts_with('$')
+        {
+            self.exact_named_map
+                .get(placeholder)
+                .copied()
+                .or_else(|| self.bare_named_map.get(&placeholder[1..]).copied().flatten())
+        } else {
+            None
+        };
+        matches!(val, Some(SqlValue::Text(s)) if s.is_ascii())
+    }
+
     fn resolve_placeholder(&mut self, placeholder: &str) -> Option<Expr> {
         let val: &SqlValue = if placeholder == "?" {
             if let QueryParams::Positional(vals) = self.params {
@@ -139,6 +168,38 @@ impl<'a> OlapRewriteVisitor<'a> {
                 fname = target.to_string();
             }
 
+            if fname == "greatest" || fname == "least" {
+                let target = if fname == "greatest" {
+                    "sqlite_scalar_max"
+                } else {
+                    "sqlite_scalar_min"
+                };
+                func.name = ObjectName::from(vec![Ident::new(target)]);
+                fname = target.to_string();
+            }
+
+            if fname == "left" || fname == "right" {
+                let target = if fname == "left" {
+                    "mysql_left"
+                } else {
+                    "mysql_right"
+                };
+                func.name = ObjectName::from(vec![Ident::new(target)]);
+                fname = target.to_string();
+            }
+
+            if fname == "coalesce" {
+                let target = "sqlite_coalesce";
+                func.name = ObjectName::from(vec![Ident::new(target)]);
+                fname = target.to_string();
+            }
+
+            if fname == "nullif" {
+                let target = "sqlite_nullif";
+                func.name = ObjectName::from(vec![Ident::new(target)]);
+                fname = target.to_string();
+            }
+
             if fname == "substr" || fname == "substring" {
                 let target = "sqlite_substr";
                 func.name = ObjectName::from(vec![Ident::new(target)]);
@@ -173,10 +234,7 @@ impl<'a> OlapRewriteVisitor<'a> {
             apply_sqlite_nulls_ordering(&mut func.within_group);
         }
 
-        if matches!(
-            fname.as_str(),
-            "count" | "sum" | "avg" | "min" | "max" | "total" | "group_concat" | "string_agg"
-        ) {
+        if is_aggregate_function_name(&fname) {
             self.has_agg_or_group = true;
         }
         if func.over.is_some() {
@@ -394,6 +452,38 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
             Expr::Collate { .. } => {
                 return self.reject("COLLATE expression routed to SQLite");
             }
+            Expr::Cast { expr: inner, .. } => {
+                // `CAST(json_extract(...) AS ...)` explicitly specifies the target type, so allow
+                // coercing JSON numbers/booleans through `json_extract_text` without falling back.
+                if let Expr::Function(func) = inner.as_mut()
+                    && object_name_last_ident(&func.name).eq_ignore_ascii_case("json_extract")
+                {
+                    func.name = ObjectName::from(vec![Ident::new("json_extract_text")]);
+                }
+            }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Modulo,
+                right,
+            } => {
+                *expr = Expr::Function(Function {
+                    name: ObjectName::from(vec![Ident::new("sqlite_mod")]),
+                    uses_odbc_syntax: false,
+                    parameters: FunctionArguments::None,
+                    args: FunctionArguments::List(FunctionArgumentList {
+                        duplicate_treatment: None,
+                        args: vec![
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr((**left).clone())),
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr((**right).clone())),
+                        ],
+                        clauses: vec![],
+                    }),
+                    filter: None,
+                    null_treatment: None,
+                    over: None,
+                    within_group: vec![],
+                });
+            }
             Expr::Function(func) => {
                 return self.rewrite_function(func);
             }
@@ -445,6 +535,23 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                 if escape_char.is_some() {
                     return self.reject("LIKE with ESCAPE routed to SQLite");
                 }
+                // SQLite LIKE folds ASCII case only; DataFusion ILIKE folds Unicode case.
+                // Route non-ASCII or dynamic LIKE patterns to SQLite for exact parity.
+                let lhs_simple = matches!(
+                    inner.as_ref(),
+                    Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+                );
+                let pattern_ascii_ok = match pattern.as_ref() {
+                    Expr::Value(v) => match &v.value {
+                        Value::SingleQuotedString(s) => s.is_ascii(),
+                        Value::Placeholder(ph) => self.peek_placeholder_is_ascii_text(ph, lhs_simple),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !pattern_ascii_ok {
+                    return self.reject("non-ASCII or dynamic LIKE pattern routed to SQLite");
+                }
                 *expr = Expr::ILike {
                     negated: *negated,
                     any: *any,
@@ -478,7 +585,18 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
 fn is_aggregate_function_name(fname: &str) -> bool {
     matches!(
         fname,
-        "count" | "sum" | "avg" | "min" | "max" | "total" | "group_concat" | "string_agg"
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "total"
+            | "group_concat"
+            | "string_agg"
+            | "approx_distinct"
+            | "median"
+            | "stddev"
+            | "variance"
     )
 }
 
@@ -514,8 +632,10 @@ fn expr_contains_aggregate(expr: &Expr) -> bool {
         | Expr::IsTrue(e)
         | Expr::IsFalse(e)
         | Expr::IsUnknown(e)
-        | Expr::IsNotUnknown(e)
-        | Expr::InList { expr: e, .. } => expr_contains_aggregate(e),
+        | Expr::IsNotUnknown(e) => expr_contains_aggregate(e),
+        Expr::InList { expr: e, list, .. } => {
+            expr_contains_aggregate(e) || list.iter().any(expr_contains_aggregate)
+        }
         Expr::BinaryOp { left, right, .. }
         | Expr::IsDistinctFrom(left, right)
         | Expr::IsNotDistinctFrom(left, right) => {
@@ -665,6 +785,39 @@ fn expand_having_aggregate_aliases(sel: &mut datafusion::sql::sqlparser::ast::Se
                 Expr::CompoundIdentifier(parts) => {
                     if let Some(last) = parts.last() {
                         group_by_idents.insert(last.value.to_ascii_lowercase());
+                    }
+                }
+                Expr::Value(val_with_span) => {
+                    if let Value::Number(num_str, _) = &val_with_span.value
+                        && let Ok(pos) = num_str.parse::<usize>()
+                        && pos >= 1
+                        && let Some(proj) = sel.projection.get(pos - 1)
+                    {
+                        match proj {
+                            SelectItem::ExprWithAlias { expr, alias } => {
+                                group_by_idents.insert(alias.value.to_ascii_lowercase());
+                                match expr {
+                                    Expr::Identifier(id) => {
+                                        group_by_idents.insert(id.value.to_ascii_lowercase());
+                                    }
+                                    Expr::CompoundIdentifier(parts) => {
+                                        if let Some(last) = parts.last() {
+                                            group_by_idents.insert(last.value.to_ascii_lowercase());
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            SelectItem::UnnamedExpr(Expr::Identifier(id)) => {
+                                group_by_idents.insert(id.value.to_ascii_lowercase());
+                            }
+                            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                                if let Some(last) = parts.last() {
+                                    group_by_idents.insert(last.value.to_ascii_lowercase());
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 _ => {}

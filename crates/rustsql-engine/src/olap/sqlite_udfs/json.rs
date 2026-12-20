@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 fn navigate_json_path<'a>(root: &'a JsonValue, path: &str) -> DfResult<Option<&'a JsonValue>> {
     let mut cur = root;
-    let p = path.trim();
+    let p = path;
     if p == "$" {
         return Ok(Some(cur));
     }
@@ -99,6 +99,65 @@ impl JsonExtractUdf {
 impl ScalarUDFImpl for JsonExtractUdf {
     fn name(&self) -> &str {
         "json_extract"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        if arg_types.first().is_some_and(is_binary_dt) {
+            return Err(DataFusionError::Plan(
+                "json_extract on BLOB routed to SQLite".to_string(),
+            ));
+        }
+        Ok(DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let arrays = to_arrays(&args)?;
+        let n = arrays[0].len();
+        let mut b = StringBuilder::with_capacity(n, n * 16);
+        for row in 0..n {
+            let (Some(raw), Some(path)) =
+                (value_as_string(&arrays[0], row), value_as_string(&arrays[1], row))
+            else {
+                b.append_null();
+                continue;
+            };
+            let parsed = serde_json::from_str::<JsonValue>(&raw)
+                .map_err(|_| DataFusionError::Execution("malformed JSON".to_string()))?;
+            match navigate_json_path(&parsed, &path)? {
+                Some(JsonValue::Null) | None => b.append_null(),
+                Some(JsonValue::String(s)) => b.append_value(s),
+                Some(JsonValue::Number(_)) | Some(JsonValue::Bool(_)) => {
+                    return Err(DataFusionError::Execution(
+                        "json_extract numeric/boolean scalar routed to SQLite for dynamic typing"
+                            .to_string(),
+                    ));
+                }
+                Some(other) => b.append_value(other.to_string()),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(b.finish())))
+    }
+}
+
+/// Internal sibling used only when `json_extract(...)` is immediately wrapped in `CAST(... AS ...)`,
+/// where the outer cast restores the exact SQLite target type.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct JsonExtractTextUdf {
+    sig: Signature,
+}
+
+impl JsonExtractTextUdf {
+    pub(super) fn new() -> Self {
+        Self {
+            sig: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for JsonExtractTextUdf {
+    fn name(&self) -> &str {
+        "json_extract_text"
     }
     fn signature(&self) -> &Signature {
         &self.sig
@@ -261,7 +320,7 @@ impl ScalarUDFImpl for JsonArrayLengthUdf {
             } else {
                 Some(&parsed)
             };
-            out.push(target.and_then(|v| v.as_array()).map(|a| a.len() as i64));
+            out.push(target.map(|v| v.as_array().map_or(0i64, |a| a.len() as i64)));
         }
         Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
     }

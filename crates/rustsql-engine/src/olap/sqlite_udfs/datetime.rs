@@ -65,6 +65,9 @@ fn parse_sqlite_datetime(input: &str, modifiers: &[&str]) -> DfResult<Option<Nai
     let has_unixepoch = modifiers.iter().any(|m| m.eq_ignore_ascii_case("unixepoch"));
 
     let mut dt = if trimmed.eq_ignore_ascii_case("now") {
+        if has_unixepoch {
+            return Ok(None);
+        }
         chrono::Utc::now().naive_utc()
     } else if has_unixepoch {
         let Ok(secs) = trimmed.parse::<f64>() else {

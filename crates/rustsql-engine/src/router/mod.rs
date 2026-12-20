@@ -38,43 +38,66 @@ pub enum AdminCommand {
     OptimizeTable(Option<String>),
 }
 
+/// Extract leading `/*+ ... */` optimizer hint bodies while skipping ordinary leading
+/// `-- ...` line comments and `/* ... */` block comments.
+fn extract_leading_hint_blocks(sql: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(after_line) = rest.strip_prefix("--") {
+            match after_line.find('\n') {
+                Some(nl) => rest = after_line[nl + 1..].trim_start(),
+                None => break,
+            }
+        } else if let Some(after_hint) = rest.strip_prefix("/*+") {
+            let Some((inside, tail)) = after_hint.split_once("*/") else {
+                break;
+            };
+            let compact: String = inside
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            blocks.push(compact);
+            rest = tail.trim_start();
+        } else if let Some(after_block) = rest.strip_prefix("/*") {
+            let Some((_, tail)) = after_block.split_once("*/") else {
+                break;
+            };
+            rest = tail.trim_start();
+        } else {
+            break;
+        }
+    }
+    blocks
+}
+
 /// Extract optional `/*+ ENGINE(OLAP) */` or `/*+ ENGINE(SQLITE) */` SQL hint across leading hint blocks.
 pub fn parse_engine_hint(sql: &str, default_hint: EngineHint) -> EngineHint {
-    let mut rest = sql.trim_start();
-    while let Some(after) = rest.strip_prefix("/*+") {
-        let Some((inside, tail)) = after.split_once("*/") else {
-            break;
-        };
-        let upper = inside.to_ascii_uppercase();
-        if upper.contains("ENGINE(OLAP)") {
+    for compact in extract_leading_hint_blocks(sql) {
+        if compact.contains("ENGINE(OLAP)") {
             return EngineHint::Olap;
         }
-        if upper.contains("ENGINE(SQLITE)") {
+        if compact.contains("ENGINE(SQLITE)") {
             return EngineHint::Sqlite;
         }
-        rest = tail.trim_start();
     }
     default_hint
 }
 
 /// Extract optional `/*+ CONSISTENCY(LOCAL|SESSION|STRONG|LINEARIZABLE) */` SQL hint.
 pub fn parse_consistency_hint(sql: &str) -> Option<ReadConsistency> {
-    let mut rest = sql.trim_start();
-    while let Some(after) = rest.strip_prefix("/*+") {
-        let Some((inside, tail)) = after.split_once("*/") else {
-            break;
-        };
-        let upper = inside.to_ascii_uppercase();
-        if upper.contains("CONSISTENCY(LOCAL)") {
+    for compact in extract_leading_hint_blocks(sql) {
+        if compact.contains("CONSISTENCY(LOCAL)") {
             return Some(ReadConsistency::Local);
         }
-        if upper.contains("CONSISTENCY(SESSION)") {
+        if compact.contains("CONSISTENCY(SESSION)") {
             return Some(ReadConsistency::Session);
         }
-        if upper.contains("CONSISTENCY(STRONG)") || upper.contains("CONSISTENCY(LINEARIZABLE)") {
+        if compact.contains("CONSISTENCY(STRONG)") || compact.contains("CONSISTENCY(LINEARIZABLE)")
+        {
             return Some(ReadConsistency::Linearizable);
         }
-        rest = tail.trim_start();
     }
     None
 }
@@ -90,16 +113,19 @@ pub fn route_sql(
 ) -> RouteDecision {
     let trimmed = sql.trim();
 
+    if has_multiple_statements(trimmed) {
+        return RouteDecision::Writer;
+    }
+
     let clean = strip_leading_comments(trimmed);
     if let Some(admin) = parse_admin_command(clean) {
+        if in_explicit_tx && matches!(admin, AdminCommand::OptimizeTable(_)) {
+            return RouteDecision::Writer;
+        }
         return RouteDecision::Admin(admin);
     }
 
     if in_explicit_tx {
-        return RouteDecision::Writer;
-    }
-
-    if has_multiple_statements(trimmed) {
         return RouteDecision::Writer;
     }
 
@@ -152,6 +178,9 @@ pub fn route_sql(
 }
 
 pub fn parse_admin_command(sql: &str) -> Option<AdminCommand> {
+    if has_multiple_statements(sql) {
+        return None;
+    }
     let clean = strip_leading_comments(sql.trim())
         .trim()
         .trim_end_matches(';')
@@ -174,7 +203,8 @@ pub fn parse_admin_command(sql: &str) -> Option<AdminCommand> {
     if tokens.as_slice() == ["SHOW", "RUSTSQL", "CDC"] {
         return Some(AdminCommand::ShowRustSqlCdc);
     }
-    if tokens.len() >= 2 && tokens[0] == "OPTIMIZE" && tokens[1] == "TABLE" {
+    if (tokens.len() == 2 || tokens.len() == 3) && tokens[0] == "OPTIMIZE" && tokens[1] == "TABLE"
+    {
         if tokens.len() == 2 {
             return Some(AdminCommand::OptimizeTable(None));
         }
@@ -182,6 +212,9 @@ pub fn parse_admin_command(sql: &str) -> Option<AdminCommand> {
         let tbl = orig_tokens[2]
             .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
             .to_string();
+        if tbl.is_empty() {
+            return None;
+        }
         return Some(AdminCommand::OptimizeTable(Some(tbl)));
     }
     None

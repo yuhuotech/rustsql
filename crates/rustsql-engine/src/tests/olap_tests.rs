@@ -1203,3 +1203,113 @@ async fn test_olap_param_injection_double_quotes_and_negative_unary_safety() {
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_olap_vs_sqlite_semantic_parity_and_router_hardening() {
+    use crate::router::{
+        DbAdminCommand, parse_admin_command, parse_consistency_hint, parse_db_admin_sql,
+        parse_engine_hint,
+    };
+    use rustsql_common::ReadConsistency;
+
+    // Router / hint / admin parser edge cases
+    assert!(parse_admin_command("OPTIMIZE TABLE t; DROP TABLE u").is_none());
+    assert!(parse_admin_command("OPTIMIZE TABLE t EXTRA").is_none());
+    assert!(parse_admin_command("OPTIMIZE TABLE \"\"").is_none());
+    assert_eq!(
+        parse_engine_hint(
+            "-- leading note\n/* block */ /*+ ENGINE( OLAP ) */ SELECT 1",
+            EngineHint::Auto
+        ),
+        EngineHint::Olap
+    );
+    assert_eq!(
+        parse_consistency_hint("/* a */ /*+ CONSISTENCY( LINEARIZABLE ) */ SELECT 1"),
+        Some(ReadConsistency::Linearizable)
+    );
+    assert!(parse_db_admin_sql("DROP DATABASE \"\"").is_none());
+    assert!(parse_db_admin_sql("DROP DATABASE IF EXISTS ``").is_none());
+    assert_eq!(
+        parse_db_admin_sql("DROP DATABASE foo -- trailing comment"),
+        Some(DbAdminCommand::DropDatabase {
+            target: "foo".to_string(),
+            if_exists: false,
+        })
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.olap.min_rows_for_olap = 1;
+    let mgr = DatabaseManager::open(cfg).unwrap();
+
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE parity (id INTEGER PRIMARY KEY, grp INTEGER, val REAL, txt TEXT, js TEXT)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "INSERT INTO parity VALUES \
+         (1, 1, 5.7, 'hello', '{\"n\":10,\"obj\":{\"k\":1}}'), \
+         (2, 2, 9007199254740991.0, 'ä', '{\"n\":2,\"arr\":[1,2,3]}')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // Queries that MUST execute identically in forced OLAP vs SQLite
+    let olap_parity_queries = [
+        "SELECT id, GREATEST(id, NULL, 10), LEAST(id, NULL, 0) FROM parity ORDER BY id",
+        "SELECT id, LEFT(txt, -2), RIGHT(txt, -2), LEFT(txt, 2), RIGHT(txt, 2) FROM parity ORDER BY id",
+        "SELECT id, val % 2.1, id % 0, id % 2 FROM parity ORDER BY id",
+        "SELECT id, json_array_length(js), json_array_length(js, '$.arr'), json_array_length(js, '$.missing') FROM parity ORDER BY id",
+        "SELECT id, round(val, 2) FROM parity ORDER BY id",
+        "SELECT id, IIF('1abc', 1, 0), IIF('NaN', 1, 0), IIF('inf', 1, 0) FROM parity ORDER BY id",
+        "SELECT id, datetime('now', 'unixepoch') FROM parity ORDER BY id",
+        "SELECT grp, SUM(val) AS tot FROM parity GROUP BY 1 HAVING grp > 1 AND tot > 0 ORDER BY 1",
+    ];
+    for sql in olap_parity_queries {
+        let (eng_olap, rows_olap) = extract_rows(
+            mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Olap)
+                .await
+                .unwrap_or_else(|e| panic!("OLAP failed for `{sql}`: {e}")),
+        );
+        let (_, rows_sql) = extract_rows(
+            mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Sqlite)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(eng_olap, EngineKind::Olap, "expected OLAP for `{sql}`");
+        assert_eq!(rows_olap, rows_sql, "OLAP vs SQLite mismatch for `{sql}`");
+    }
+
+    // Queries that MUST produce exact SQLite results in Auto mode (falling back cleanly where needed)
+    let auto_parity_queries = [
+        "SELECT id, COALESCE(id, 'fallback'), NULLIF(id, '1') FROM parity ORDER BY id",
+        "SELECT id, json_extract(js, '$.n') FROM parity ORDER BY json_extract(js, '$.n')",
+        "SELECT id FROM parity WHERE txt LIKE 'Ä' ORDER BY id",
+        "SELECT grp, SUM(val) AS grp FROM parity GROUP BY 1 HAVING grp > 1 ORDER BY 1",
+    ];
+    for sql in auto_parity_queries {
+        let (_, rows_auto) = extract_rows(
+            mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Auto)
+                .await
+                .unwrap_or_else(|e| panic!("Auto failed for `{sql}`: {e}")),
+        );
+        let (_, rows_sql) = extract_rows(
+            mgr.execute("default", 2, sql, QueryParams::None, EngineHint::Sqlite)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(rows_auto, rows_sql, "Auto vs SQLite mismatch for `{sql}`");
+    }
+
+    mgr.shutdown().await;
+}
