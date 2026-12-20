@@ -85,6 +85,17 @@ pub(super) enum WriterCmd {
     },
 }
 
+impl WriterCmd {
+    pub(super) fn is_closed(&self) -> bool {
+        match self {
+            WriterCmd::Exec { reply, .. } | WriterCmd::ExecDeterministic { reply, .. } => {
+                reply.is_closed()
+            }
+            WriterCmd::FlushFence { reply } => reply.is_closed(),
+        }
+    }
+}
+
 pub(super) enum CtrlCmd {
     SessionClosed {
         session_id: u64,

@@ -57,6 +57,7 @@ pub(crate) struct BgWalCheckpointer {
     last_checked_batches: u64,
     last_checked_len: u64,
     last_ckpt_at: Instant,
+    last_shrink_attempt_at: Option<Instant>,
     pending_idle_ckpt: bool,
     pending_shrink: bool,
 }
@@ -80,6 +81,7 @@ impl BgWalCheckpointer {
             last_checked_batches: 0,
             last_checked_len: 0,
             last_ckpt_at: Instant::now(),
+            last_shrink_attempt_at: None,
             pending_idle_ckpt: false,
             pending_shrink: false,
         }
@@ -100,8 +102,13 @@ impl BgWalCheckpointer {
 
         let wal_changed =
             current_batches != self.last_checked_batches || len != self.last_checked_len;
-        let run_shrink =
-            !wal_changed && self.pending_shrink && len > self.shrink_limit_bytes;
+        let shrink_cooldown_ok = self
+            .last_shrink_attempt_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        let run_shrink = !wal_changed
+            && self.pending_shrink
+            && shrink_cooldown_ok
+            && len > self.shrink_limit_bytes;
         let run_now = if run_shrink
             || (len >= self.threshold_bytes && (wal_changed || self.pending_idle_ckpt))
         {
@@ -129,7 +136,8 @@ impl BgWalCheckpointer {
         // If an earlier burst left `-wal` larger than `journal_size_limit` and PASSIVE finished
         // checkpointing all frames, shrink via brief TRUNCATE once writes pause.
         if !self.pending_idle_ckpt && len > self.shrink_limit_bytes {
-            if !wal_changed {
+            if !wal_changed && shrink_cooldown_ok {
+                self.last_shrink_attempt_at = Some(Instant::now());
                 let _ = conn.busy_timeout(Duration::from_millis(50));
                 let shrink_res = wal_checkpoint(&conn, "TRUNCATE");
                 self.pending_shrink = shrink_res.map(|s| s.busy).unwrap_or(true);
@@ -138,6 +146,7 @@ impl BgWalCheckpointer {
             }
         } else if len <= self.shrink_limit_bytes {
             self.pending_shrink = false;
+            self.last_shrink_attempt_at = None;
         }
         drop(conn);
 

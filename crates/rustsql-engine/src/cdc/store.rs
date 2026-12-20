@@ -444,6 +444,7 @@ impl CdcBinlog {
         committed_seq: u64,
         ts_ms: i64,
     ) -> Result<Option<PreparedTxAppend>> {
+        stage.check_healthy()?;
         if stage.is_empty() {
             return Ok(None);
         }
@@ -1102,7 +1103,11 @@ impl CdcBinlog {
             )
         };
 
+        const MAX_CDC_FRAME_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_CDC_BATCH_WIRE_BYTES: usize = 48 * 1024 * 1024;
+
         let mut events: Vec<CdcEvent> = Vec::with_capacity(eff_limit.min(1024));
+        let mut batch_wire_bytes: usize = 0;
         let mut has_more = false;
         let mut hdr = [0u8; FRAME_HDR_LEN];
         let mut body = Vec::with_capacity(1024);
@@ -1153,8 +1158,11 @@ impl CdcBinlog {
                 while read_frame_hdr_or_eof(&mut decoder, &mut hdr)? {
                     let body_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
                     let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-                    if body_len < COMMIT_PREFIX_LEN + 19 {
-                        break;
+                    if !(COMMIT_PREFIX_LEN + 19..=MAX_CDC_FRAME_BYTES).contains(&body_len) {
+                        return Err(RustSqlError::Internal(format!(
+                            "corrupt CDC frame length {body_len} in compressed segment {}",
+                            seg.seg_id
+                        )));
                     }
                     body.resize(body_len, 0);
                     decoder.read_exact(&mut body)?;
@@ -1162,6 +1170,9 @@ impl CdcBinlog {
                     let ev_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
                     if ev_id <= after_event_id {
                         continue;
+                    }
+                    if ev_id > latest_event_id {
+                        break 'segs;
                     }
                     if !filter_set.is_empty() {
                         let tbl = staged_payload_table(&body[COMMIT_PREFIX_LEN..])?;
@@ -1175,11 +1186,16 @@ impl CdcBinlog {
                             seg.seg_id, ev_id
                         )));
                     }
-                    if events.len() >= eff_limit {
+                    let est_wire = body_len.saturating_add(64);
+                    if events.len() >= eff_limit
+                        || (!events.is_empty()
+                            && batch_wire_bytes.saturating_add(est_wire) > MAX_CDC_BATCH_WIRE_BYTES)
+                    {
                         has_more = true;
                         break 'segs;
                     }
                     events.push(decode_committed_frame(&body)?);
+                    batch_wire_bytes = batch_wire_bytes.saturating_add(est_wire);
                 }
             } else {
                 let mut pos = start_off;
@@ -1188,8 +1204,13 @@ impl CdcBinlog {
                     let body_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
                     let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
                     let next_pos = pos + FRAME_HDR_LEN as u64 + body_len as u64;
-                    if next_pos > seg.valid_bytes || body_len < COMMIT_PREFIX_LEN + 19 {
-                        break;
+                    if next_pos > seg.valid_bytes
+                        || !(COMMIT_PREFIX_LEN + 19..=MAX_CDC_FRAME_BYTES).contains(&body_len)
+                    {
+                        return Err(RustSqlError::Internal(format!(
+                            "corrupt CDC frame length {body_len} in segment {} at offset {pos}",
+                            seg.seg_id
+                        )));
                     }
                     body.resize(body_len, 0);
                     buf_reader.read_exact(&mut body)?;
@@ -1198,6 +1219,9 @@ impl CdcBinlog {
                     let ev_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
                     if ev_id <= after_event_id {
                         continue;
+                    }
+                    if ev_id > latest_event_id {
+                        break 'segs;
                     }
                     if !filter_set.is_empty() {
                         let tbl = staged_payload_table(&body[COMMIT_PREFIX_LEN..])?;
@@ -1211,11 +1235,16 @@ impl CdcBinlog {
                             seg.seg_id, ev_id
                         )));
                     }
-                    if events.len() >= eff_limit {
+                    let est_wire = body_len.saturating_add(64);
+                    if events.len() >= eff_limit
+                        || (!events.is_empty()
+                            && batch_wire_bytes.saturating_add(est_wire) > MAX_CDC_BATCH_WIRE_BYTES)
+                    {
                         has_more = true;
                         break 'segs;
                     }
                     events.push(decode_committed_frame(&body)?);
+                    batch_wire_bytes = batch_wire_bytes.saturating_add(est_wire);
                 }
             }
         }
@@ -1474,7 +1503,8 @@ fn compress_segment_to_zst(
         block_count += 1;
         total_events += 1;
 
-        if block_count >= block_events {
+        const MAX_ZSTD_BLOCK_BYTES: usize = 4 * 1024 * 1024;
+        if block_count >= block_events || raw_block.len() >= MAX_ZSTD_BLOCK_BYTES {
             flush_block(
                 &mut compressor,
                 &mut raw_block,
@@ -1671,7 +1701,7 @@ fn recover_compressed_segment(
         }
         let body_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-        if body_len < COMMIT_PREFIX_LEN + 19 {
+        if !(COMMIT_PREFIX_LEN + 19..=64 * 1024 * 1024).contains(&body_len) {
             hit_corrupt_tail = true;
             break;
         }

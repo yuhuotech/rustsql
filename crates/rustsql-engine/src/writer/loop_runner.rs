@@ -325,6 +325,7 @@ impl<'a> WriterRuntime<'a> {
                 let res = self.execute_in_explicit_tx(session_id, &sql, &params);
                 self.stats.write_ops.fetch_add(1, Ordering::Relaxed);
                 if self.conn.is_autocommit() {
+                    self.stats.write_batches.fetch_add(1, Ordering::Relaxed);
                     self.active_tx = None;
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
@@ -348,6 +349,7 @@ impl<'a> WriterRuntime<'a> {
                 );
                 self.stats.write_ops.fetch_add(1, Ordering::Relaxed);
                 if self.conn.is_autocommit() {
+                    self.stats.write_batches.fetch_add(1, Ordering::Relaxed);
                     self.active_tx = None;
                     self.tx_started_by_begin = false;
                     self.savepoint_marks.clear();
@@ -357,7 +359,28 @@ impl<'a> WriterRuntime<'a> {
                 let _ = reply.send(res);
             }
             NextEvent::Work(other) => {
-                self.parked.push_back(other);
+                if !other.is_closed() {
+                    const MAX_PARKED_CMDS: usize = 4096;
+                    if self.parked.len() >= MAX_PARKED_CMDS {
+                        self.parked.retain(|cmd| !cmd.is_closed());
+                    }
+                    if self.parked.len() >= MAX_PARKED_CMDS {
+                        match other {
+                            WriterCmd::Exec { reply, .. }
+                            | WriterCmd::ExecDeterministic { reply, .. } => {
+                                let _ = reply.send(Err(RustSqlError::Timeout(
+                                    "writer queue saturated while waiting for active explicit transaction"
+                                        .to_string(),
+                                )));
+                            }
+                            WriterCmd::FlushFence { reply } => {
+                                let _ = reply.send(());
+                            }
+                        }
+                    } else {
+                        self.parked.push_back(other);
+                    }
+                }
             }
         }
         true

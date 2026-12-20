@@ -42,7 +42,7 @@ impl WriterRuntime<'_> {
             .lock()
             .cdc_stage
             .as_ref()
-            .is_some_and(|s| !s.is_empty())
+            .is_some_and(|s| !s.is_empty() || s.is_poisoned())
     }
 
     /// Phase 1 of 2PC CDC commit: stream `TxCdcStage` sequentially into the active binlog segment
@@ -56,6 +56,7 @@ impl WriterRuntime<'_> {
         let Some(ref mut stage) = cap.cdc_stage else {
             return Ok(None);
         };
+        stage.check_healthy()?;
         if stage.is_empty() {
             return Ok(None);
         }
@@ -214,16 +215,18 @@ impl WriterRuntime<'_> {
                     meta_sp_created = true;
                 }
                 let mut ok = true;
-                let mut cdc_err: Option<RustSqlError> = None;
+                let mut fail_err: Option<RustSqlError> = None;
                 if !touched_tables.is_empty()
-                    && self.persist_meta_for_tables(&touched_tables, next_seq).is_err()
+                    && let Err(e) = self.persist_meta_for_tables(&touched_tables, next_seq)
                 {
                     ok = false;
+                    fail_err = Some(e);
                 }
                 if ok && has_ddl_rebuilds {
                     let ddl_list: Vec<String> = self.tx_ddl_tables.iter().cloned().collect();
-                    if self.persist_meta_for_tables(&ddl_list, next_seq).is_err() {
+                    if let Err(e) = self.persist_meta_for_tables(&ddl_list, next_seq) {
                         ok = false;
+                        fail_err = Some(e);
                     }
                 }
                 if ok && has_cdc {
@@ -233,7 +236,7 @@ impl WriterRuntime<'_> {
                         }
                         Err(e) => {
                             ok = false;
-                            cdc_err = Some(e);
+                            fail_err = Some(e);
                         }
                     }
                 }
@@ -244,14 +247,14 @@ impl WriterRuntime<'_> {
                         let _ = self.conn.execute_batch(
                             "ROLLBACK TO SAVEPOINT _rs_meta_seq; RELEASE SAVEPOINT _rs_meta_seq",
                         );
-                        meta_sp_created = false;
                     }
-                    if let Some(e) = cdc_err {
-                        return Err(RustSqlError::Sqlite {
-                            code: 1,
-                            message: format!("failed to persist CDC changelog on commit: {e}"),
-                        });
-                    }
+                    let msg = fail_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "internal metadata persistence error".to_string());
+                    return Err(RustSqlError::Sqlite {
+                        code: 1,
+                        message: format!("failed to persist metadata/CDC on commit: {msg}"),
+                    });
                 }
             }
         }
@@ -896,6 +899,14 @@ pub(super) fn record_ddl_table_targets(sql: &str, targets: &mut HashSet<String>)
                 }
                 if let Some(name) = toks.get(idx) {
                     targets.insert(name.clone());
+                }
+                // Capture `ALTER TABLE <old> RENAME TO <new>` destination table too so CDC
+                // table filters and columnar rebuilds track the new table name.
+                if toks.get(idx + 1).map(|s| s.as_str()) == Some("rename")
+                    && toks.get(idx + 2).map(|s| s.as_str()) == Some("to")
+                    && let Some(new_name) = toks.get(idx + 3)
+                {
+                    targets.insert(new_name.clone());
                 }
             }
             _ => {}

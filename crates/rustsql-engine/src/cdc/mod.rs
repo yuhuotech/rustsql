@@ -550,9 +550,9 @@ pub fn refresh_single_table_columns(conn: &Connection, table: &str, cache: &mut 
     };
     let mut cols = Vec::new();
     for r in rows.flatten() {
-        // hidden == 0 (normal) and hidden == 3 (stored generated) exist in SQLite record layout;
-        // hidden == 2 (virtual generated) is excluded from preupdate column count.
-        if r.1 != 2 {
+        // sqlite3_preupdate_count() returns pTab->nCol including normal (0), virtual generated (2),
+        // and stored generated (3) columns; exclude only SQLite internal hidden columns (1).
+        if r.1 != 1 {
             cols.push(r.0);
         }
     }
@@ -1543,5 +1543,151 @@ mod tests {
             "consumer at cursor 2 must observe gap_detected when events 1..=5 are gone"
         );
         assert!(batch.pruned_through_id >= 5);
+    }
+
+    #[tokio::test]
+    async fn cdc_fetch_byte_budget_stage_poison_virtual_col_and_alter_rename() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Large-row CdcBinlog::fetch must paginate by byte budget (< 64 MiB wire limit)
+        let cdc_dir = dir.path().join("big_cdc");
+        let binlog = CdcBinlog::open_with_options(
+            "big_db".into(),
+            cdc_dir.clone(),
+            0,
+            64 * 1024 * 1024,
+            1000,
+            rustsql_common::CdcTableFilter::all(),
+        )
+        .unwrap();
+        let big_text = "x".repeat(3 * 1024 * 1024); // 3 MiB per row
+        let mut stage = TxCdcStage::new(cdc_dir.clone());
+        let mut payload = Vec::new();
+        let mut val_buf = Vec::new();
+        for seq in 1..=20u64 {
+            encode_sql_values_into(
+                &[SqlValue::Integer(seq as i64), SqlValue::Text(big_text.clone())],
+                &mut val_buf,
+            );
+            encode_staged_payload(
+                &mut payload,
+                CdcOp::Insert,
+                seq as i64,
+                0,
+                "blobs",
+                "[\"id\",\"body\"]",
+                None,
+                Some(&val_buf),
+                None,
+            );
+            stage.push_payload(&payload, false).unwrap();
+            let prep = binlog
+                .prepare_append_tx(&mut stage, seq, 1_700_000_000_000 + seq as i64 * 1000)
+                .unwrap()
+                .unwrap();
+            binlog.publish_tx(prep);
+            stage.reset();
+        }
+        // 20 * 3 MiB = 60 MiB raw; must paginate below the 48 MiB batch budget
+        let b1 = binlog.fetch(true, 0, &[], 1000).unwrap();
+        assert!(
+            b1.has_more && b1.events.len() < 20,
+            "60 MiB CDC fetch must paginate by byte budget instead of emitting an oversized frame (got {} events, has_more={})",
+            b1.events.len(),
+            b1.has_more
+        );
+        let b2 = binlog
+            .fetch(true, b1.events.last().unwrap().event_id, &[], 1000)
+            .unwrap();
+        assert_eq!(b1.events.len() + b2.events.len(), 20);
+        assert!(!b2.has_more);
+
+        // 2. Poisoned TxCdcStage (spill path parent is a regular file -> ENOTDIR) must fail prepare_append_tx
+        let bad_dir = dir.path().join("not_a_dir_file");
+        std::fs::write(&bad_dir, b"blocker").unwrap();
+        let mut bad_stage = TxCdcStage::with_mem_limit(bad_dir, 1024);
+        assert!(bad_stage.push_payload(&[1u8; 32], false).is_ok());
+        assert!(
+            bad_stage.push_payload(&[2u8; 2048], false).is_err(),
+            "spill to missing directory must fail"
+        );
+        assert!(
+            binlog
+                .prepare_append_tx(&mut bad_stage, 99, 1_700_000_999_000)
+                .is_err(),
+            "poisoned TxCdcStage must abort prepare_append_tx rather than silently dropping events"
+        );
+
+        // 3. End-to-end ALTER TABLE RENAME TO + VIRTUAL generated column CDC metadata
+        let mut cfg = rustsql_common::Config::default();
+        cfg.server.data_dir = dir.path().join("db_data");
+        cfg.cdc.enabled = true;
+        cfg.columnar.enabled = false;
+        let mgr = crate::DatabaseManager::open(cfg).unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "CREATE TABLE staging (id INTEGER PRIMARY KEY, v TEXT)",
+            rustsql_common::QueryParams::None,
+            rustsql_common::EngineHint::Sqlite,
+        )
+        .await
+        .unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "ALTER TABLE staging RENAME TO target_orders",
+            rustsql_common::QueryParams::None,
+            rustsql_common::EngineHint::Sqlite,
+        )
+        .await
+        .unwrap();
+        let db = mgr.get_db("default").unwrap();
+        let renamed_ev = db
+            .cdc_fetch(0, &["target_orders".to_string()], 100)
+            .await
+            .unwrap();
+        assert!(
+            renamed_ev
+                .events
+                .iter()
+                .any(|e| e.op == CdcOp::Ddl && e.table.eq_ignore_ascii_case("target_orders")),
+            "ALTER TABLE staging RENAME TO target_orders must emit DDL event matching target_orders: {:?}",
+            renamed_ev.events
+        );
+
+        mgr.execute(
+            "default",
+            1,
+            "CREATE TABLE vgen (id INTEGER PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a * 2) VIRTUAL)",
+            rustsql_common::QueryParams::None,
+            rustsql_common::EngineHint::Sqlite,
+        )
+        .await
+        .unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "INSERT INTO vgen (id, a) VALUES (1, 10)",
+            rustsql_common::QueryParams::None,
+            rustsql_common::EngineHint::Sqlite,
+        )
+        .await
+        .unwrap();
+        let vgen_ev = db
+            .cdc_fetch(0, &["vgen".to_string()], 100)
+            .await
+            .unwrap();
+        let ins = vgen_ev
+            .events
+            .iter()
+            .find(|e| e.op == CdcOp::Insert)
+            .expect("expected insert event for vgen");
+        assert_eq!(
+            ins.columns,
+            vec!["id".to_string(), "a".to_string(), "b".to_string()],
+            "VIRTUAL generated column must use real column name, not synthetic col_2"
+        );
+        mgr.shutdown().await;
     }
 }

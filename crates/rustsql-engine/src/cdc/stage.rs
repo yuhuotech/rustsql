@@ -28,6 +28,7 @@ pub struct TxCdcStage {
     byte_len: u64,
     event_count: u64,
     has_unresolved_cols: bool,
+    poison_err: Option<String>,
 }
 
 impl TxCdcStage {
@@ -44,7 +45,22 @@ impl TxCdcStage {
             byte_len: 0,
             event_count: 0,
             has_unresolved_cols: false,
+            poison_err: None,
         }
+    }
+
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.poison_err.is_some()
+    }
+
+    pub fn check_healthy(&self) -> Result<()> {
+        if let Some(ref msg) = self.poison_err {
+            return Err(RustSqlError::Io(format!(
+                "CDC staging failed earlier in transaction: {msg}"
+            )));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -82,19 +98,32 @@ impl TxCdcStage {
 
     /// Append a pre-encoded staged payload (`[len: u32 LE][payload]`) into the buffer or spill file.
     pub fn push_payload(&mut self, payload: &[u8], unresolved_cols: bool) -> Result<()> {
+        self.check_healthy()?;
         if unresolved_cols {
             self.has_unresolved_cols = true;
         }
         let rec_len = (payload.len() as u32).to_le_bytes();
         let added = 4u64 + payload.len() as u64;
 
-        if self.spill.is_none() && (self.mem.len() as u64 + added) > self.max_mem_bytes as u64 {
-            self.spill_to_disk()?;
+        if self.spill.is_none()
+            && (self.mem.len() as u64 + added) > self.max_mem_bytes as u64
+            && let Err(e) = self.spill_to_disk()
+        {
+            self.poison_err = Some(e.to_string());
+            return Err(e);
         }
 
         if let Some(ref mut w) = self.spill {
-            w.write_all(&rec_len)?;
-            w.write_all(payload)?;
+            if let Err(e) = w.write_all(&rec_len).and_then(|_| w.write_all(payload)) {
+                // Roll back any partial frame bytes written before failing and poison this tx stage.
+                let _ = w.flush();
+                let f = w.get_mut();
+                let _ = f.set_len(self.byte_len);
+                let _ = f.seek(SeekFrom::Start(self.byte_len));
+                let err = RustSqlError::Io(e.to_string());
+                self.poison_err = Some(err.to_string());
+                return Err(err);
+            }
         } else {
             self.mem.extend_from_slice(&rec_len);
             self.mem.extend_from_slice(payload);
@@ -153,6 +182,7 @@ impl TxCdcStage {
         self.byte_len = 0;
         self.event_count = 0;
         self.has_unresolved_cols = false;
+        self.poison_err = None;
     }
 
     /// After a DDL statement executes:
