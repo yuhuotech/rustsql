@@ -21,6 +21,124 @@ const UNARY_BINARY_PREV_KEYWORDS: &[&str] = &[
     "IN", "BETWEEN", "IS", "SET", "VALUES", "DISTINCT", "RETURN",
 ];
 
+/// Convert MySQL `#` line comments outside quotes and `/* ... */` comments into standard
+/// SQLite `--` line comments. Fast-paths with zero allocation when `sql` contains no `#`.
+pub(crate) fn normalize_mysql_hash_comments(sql: &str) -> std::borrow::Cow<'_, str> {
+    if !sql.contains('#') {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 8);
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut changed = false;
+
+    while i < n {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            push_char(sql, &mut i, &mut out);
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                out.push_str("*/");
+                i += 2;
+                continue;
+            }
+            push_char(sql, &mut i, &mut out);
+            continue;
+        }
+        if in_single {
+            if b == b'\\' && i + 1 < n {
+                out.push('\\');
+                i += 1;
+                push_char(sql, &mut i, &mut out);
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < n && bytes[i + 1] == b'\'' {
+                    out.push_str("''");
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            push_char(sql, &mut i, &mut out);
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < n {
+                out.push('\\');
+                i += 1;
+                push_char(sql, &mut i, &mut out);
+                continue;
+            }
+            if b == b'"' {
+                if i + 1 < n && bytes[i + 1] == b'"' {
+                    out.push_str("\"\"");
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            push_char(sql, &mut i, &mut out);
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    out.push_str("``");
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            push_char(sql, &mut i, &mut out);
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            out.push_str("--");
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            out.push_str("/*");
+            i += 2;
+            continue;
+        }
+        if b == b'#' {
+            in_line_comment = true;
+            changed = true;
+            out.push_str("--");
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'`' => in_backtick = true,
+            _ => {}
+        }
+        push_char(sql, &mut i, &mut out);
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(sql)
+    }
+}
+
 /// Unwrap MySQL versioned conditional comments `/*!NNNNN content */` (where version <= 80036)
 /// into `content` and strip ordinary `/* ... */` comments so `SHOW /*!50002 GLOBAL */ STATUS`
 /// and `CREATE DATABASE x /*!40100 DEFAULT CHARACTER SET utf8mb4 */` normalize cleanly.
@@ -44,6 +162,12 @@ pub(super) fn unwrap_mysql_versioned_comments(sql: &str) -> String {
             continue;
         }
         if in_single {
+            if b == b'\\' && i + 1 < n {
+                out.push('\\');
+                i += 1;
+                push_char(sql, &mut i, &mut out);
+                continue;
+            }
             if b == b'\'' {
                 if i + 1 < n && bytes[i + 1] == b'\'' {
                     out.push_str("''");
@@ -56,7 +180,18 @@ pub(super) fn unwrap_mysql_versioned_comments(sql: &str) -> String {
             continue;
         }
         if in_double {
+            if b == b'\\' && i + 1 < n {
+                out.push('\\');
+                i += 1;
+                push_char(sql, &mut i, &mut out);
+                continue;
+            }
             if b == b'"' {
+                if i + 1 < n && bytes[i + 1] == b'"' {
+                    out.push_str("\"\"");
+                    i += 2;
+                    continue;
+                }
                 in_double = false;
             }
             push_char(sql, &mut i, &mut out);
@@ -64,6 +199,11 @@ pub(super) fn unwrap_mysql_versioned_comments(sql: &str) -> String {
         }
         if in_backtick {
             if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    out.push_str("``");
+                    i += 2;
+                    continue;
+                }
                 in_backtick = false;
             }
             push_char(sql, &mut i, &mut out);
@@ -73,6 +213,13 @@ pub(super) fn unwrap_mysql_versioned_comments(sql: &str) -> String {
             in_line_comment = true;
             out.push_str("--");
             i += 2;
+            continue;
+        }
+        // Convert MySQL `#` line comments into SQLite-compatible `--` line comments.
+        if b == b'#' {
+            in_line_comment = true;
+            out.push_str("--");
+            i += 1;
             continue;
         }
         if b == b'/'
@@ -296,6 +443,12 @@ fn rewrite_mysql_date_functions(sql: &str) -> String {
             continue;
         }
         if in_single {
+            if b == b'\\' && i + 1 < n {
+                out.push('\\');
+                i += 1;
+                push_char(sql, &mut i, &mut out);
+                continue;
+            }
             if b == b'\'' {
                 if i + 1 < n && bytes[i + 1] == b'\'' {
                     out.push_str("''");
@@ -308,7 +461,18 @@ fn rewrite_mysql_date_functions(sql: &str) -> String {
             continue;
         }
         if in_double {
+            if b == b'\\' && i + 1 < n {
+                out.push('\\');
+                i += 1;
+                push_char(sql, &mut i, &mut out);
+                continue;
+            }
             if b == b'"' {
+                if i + 1 < n && bytes[i + 1] == b'"' {
+                    out.push_str("\"\"");
+                    i += 2;
+                    continue;
+                }
                 in_double = false;
             }
             push_char(sql, &mut i, &mut out);
@@ -316,6 +480,11 @@ fn rewrite_mysql_date_functions(sql: &str) -> String {
         }
         if in_backtick {
             if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    out.push_str("``");
+                    i += 2;
+                    continue;
+                }
                 in_backtick = false;
             }
             push_char(sql, &mut i, &mut out);
@@ -325,6 +494,13 @@ fn rewrite_mysql_date_functions(sql: &str) -> String {
             in_line_comment = true;
             out.push_str("--");
             i += 2;
+            continue;
+        }
+        // Convert MySQL `#` line comments into SQLite-compatible `--` line comments.
+        if b == b'#' {
+            in_line_comment = true;
+            out.push_str("--");
+            i += 1;
             continue;
         }
         if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
@@ -559,6 +735,12 @@ fn rewrite_mysql_isnull(sql: &str) -> String {
             continue;
         }
         if in_single {
+            if b == b'\\' && i + 1 < n {
+                out.push('\\');
+                i += 1;
+                push_char(sql, &mut i, &mut out);
+                continue;
+            }
             if b == b'\'' {
                 if i + 1 < n && bytes[i + 1] == b'\'' {
                     out.push_str("''");
@@ -571,7 +753,18 @@ fn rewrite_mysql_isnull(sql: &str) -> String {
             continue;
         }
         if in_double {
+            if b == b'\\' && i + 1 < n {
+                out.push('\\');
+                i += 1;
+                push_char(sql, &mut i, &mut out);
+                continue;
+            }
             if b == b'"' {
+                if i + 1 < n && bytes[i + 1] == b'"' {
+                    out.push_str("\"\"");
+                    i += 2;
+                    continue;
+                }
                 in_double = false;
             }
             push_char(sql, &mut i, &mut out);
@@ -579,6 +772,11 @@ fn rewrite_mysql_isnull(sql: &str) -> String {
         }
         if in_backtick {
             if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    out.push_str("``");
+                    i += 2;
+                    continue;
+                }
                 in_backtick = false;
             }
             push_char(sql, &mut i, &mut out);
@@ -588,6 +786,13 @@ fn rewrite_mysql_isnull(sql: &str) -> String {
             in_line_comment = true;
             out.push_str("--");
             i += 2;
+            continue;
+        }
+        // Convert MySQL `#` line comments into SQLite-compatible `--` line comments.
+        if b == b'#' {
+            in_line_comment = true;
+            out.push_str("--");
+            i += 1;
             continue;
         }
         if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
@@ -1388,9 +1593,51 @@ pub(super) fn find_matching_paren(sql: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
+/// Returns `true` if `piece` contains any executable SQL outside whitespace and ordinary
+/// `--`, `#`, or `/* ... */` comments (MySQL versioned comments `/*! ... */` count as SQL).
+fn has_non_comment_sql(piece: &str) -> bool {
+    let bytes = piece.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'#' {
+            i += 1;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            if i + 2 < n && bytes[i + 2] == b'!' {
+                return true;
+            }
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// Split a MySQL multi-statement `COM_QUERY` string on top-level semicolons while respecting
 /// MySQL backslash escapes (`\'`, `\"`), `''`/`""`/`` `` `` quotes, `--`/`#`/`/* */` comments,
-/// and `CREATE TRIGGER ... BEGIN ... END` bodies.
+/// and `CREATE TRIGGER ... BEGIN ... END` bodies (including nested `CASE ... END` expressions).
 pub(crate) fn split_mysql_statements(sql: &str) -> Vec<&str> {
     let bytes = sql.as_bytes();
     let n = bytes.len();
@@ -1403,6 +1650,7 @@ pub(crate) fn split_mysql_statements(sql: &str) -> Vec<&str> {
     let mut in_line_comment = false;
     let mut in_block_comment = false;
     let mut in_trigger_body = false;
+    let mut case_depth = 0usize;
     let mut prev_word = String::new();
     let mut saw_create_trigger = false;
 
@@ -1498,11 +1746,12 @@ pub(crate) fn split_mysql_statements(sql: &str) -> Vec<&str> {
             }
             b';' if !in_trigger_body => {
                 let piece = sql[start..i].trim();
-                if !piece.is_empty() {
+                if has_non_comment_sql(piece) {
                     parts.push(piece);
                 }
                 start = i + 1;
                 saw_create_trigger = false;
+                case_depth = 0;
                 prev_word.clear();
                 i += 1;
                 continue;
@@ -1521,10 +1770,20 @@ pub(crate) fn split_mysql_statements(sql: &str) -> Vec<&str> {
                     || prev_word.eq_ignore_ascii_case("TEMPORARY"))
             {
                 saw_create_trigger = true;
-            } else if saw_create_trigger && w.eq_ignore_ascii_case("BEGIN") {
+            } else if saw_create_trigger && !in_trigger_body && w.eq_ignore_ascii_case("BEGIN") {
                 in_trigger_body = true;
-            } else if in_trigger_body && w.eq_ignore_ascii_case("END") {
-                in_trigger_body = false;
+                case_depth = 0;
+            } else if in_trigger_body {
+                if w.eq_ignore_ascii_case("CASE") {
+                    case_depth += 1;
+                } else if w.eq_ignore_ascii_case("END") {
+                    if case_depth > 0 {
+                        case_depth -= 1;
+                    } else {
+                        in_trigger_body = false;
+                        saw_create_trigger = false;
+                    }
+                }
             }
             prev_word.clear();
             prev_word.push_str(w);
@@ -1533,7 +1792,7 @@ pub(crate) fn split_mysql_statements(sql: &str) -> Vec<&str> {
         i += 1;
     }
     let tail = sql[start..].trim();
-    if !tail.is_empty() {
+    if has_non_comment_sql(tail) {
         parts.push(tail);
     }
     parts

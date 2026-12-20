@@ -1029,18 +1029,17 @@ async fn normalize_drop_index(
     target_db: &str,
     sql: &str,
 ) -> Result<Option<Vec<String>>> {
-    let Some((if_exists, idx_unquoted, idx_raw, tbl_unquoted)) = parse_drop_index_on(sql) else {
+    let Some((if_exists, idx_unquoted, _idx_raw, tbl_unquoted)) = parse_drop_index_on(sql) else {
         return Ok(None);
     };
     let resolved =
         resolve_table_index_physical_name(mgr, target_db, &tbl_unquoted, &idx_unquoted).await?;
     let target_sql = match resolved {
         Some(phys) => quote_sqlite_ident(&phys),
-        None if if_exists => quote_sqlite_ident(&scoped_index_physical_name(
+        None => quote_sqlite_ident(&scoped_index_physical_name(
             &tbl_unquoted,
             &idx_unquoted,
         )),
-        None => idx_raw,
     };
     let ie = if if_exists { "IF EXISTS " } else { "" };
     Ok(Some(vec![format!("DROP INDEX {ie}{target_sql}")]))
@@ -1348,6 +1347,16 @@ async fn normalize_insert_on_duplicate_key_update(
     let rewritten_assignments = rewrite_upsert_assignments(raw_assignments, row_alias.as_deref());
     let disambiguated_prefix = maybe_disambiguate_insert_select_for_upsert(insert_prefix, &prefix_toks);
 
+    // When chaining multiple `ON CONFLICT(...) DO UPDATE SET ...` clauses, number bare `?`
+    // placeholders inside the UPDATE assignments (`?{k+1}`, `?{k+2}`, ...) so every clause
+    // binds to the exact same parameter slots and `stmt.parameter_count()` does not inflate.
+    let final_assignments = if conflict_key_sets.len() > 1 {
+        let prefix_params = count_bare_qmarks(&disambiguated_prefix);
+        number_bare_qmarks(&rewritten_assignments, prefix_params + 1)
+    } else {
+        rewritten_assignments
+    };
+
     let mut out = disambiguated_prefix;
     for key_cols in conflict_key_sets {
         let conflict_csv = key_cols
@@ -1356,15 +1365,215 @@ async fn normalize_insert_on_duplicate_key_update(
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!(
-            " ON CONFLICT({conflict_csv}) DO UPDATE SET {rewritten_assignments}"
+            " ON CONFLICT({conflict_csv}) DO UPDATE SET {final_assignments}"
         ));
     }
 
     Ok(Some(out))
 }
 
+/// Count unnumbered SQLite `?` placeholders outside quotes and SQL comments.
+fn count_bare_qmarks(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < n {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < n && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < n && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'`' => in_backtick = true,
+            b'?' if !(i + 1 < n && bytes[i + 1].is_ascii_digit()) => count += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Replace bare `?` placeholders outside quotes and SQL comments with numbered `?{idx}` slots.
+fn number_bare_qmarks(sql: &str, mut next_idx: usize) -> String {
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 16);
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < n {
+        let b = bytes[i];
+        let ch = sql[i..].chars().next().unwrap();
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                out.push_str("*/");
+                i += 2;
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < n && bytes[i + 1] == b'\'' {
+                    out.push_str("''");
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < n && bytes[i + 1] == b'"' {
+                    out.push_str("\"\"");
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    out.push_str("``");
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            out.push_str("--");
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            out.push_str("/*");
+            i += 2;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                out.push('\'');
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                out.push('"');
+                i += 1;
+            }
+            b'`' => {
+                in_backtick = true;
+                out.push('`');
+                i += 1;
+            }
+            b'?' if !(i + 1 < n && bytes[i + 1].is_ascii_digit()) => {
+                out.push_str(&format!("?{next_idx}"));
+                next_idx += 1;
+                i += 1;
+            }
+            _ => {
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
 /// SQLite parses `INSERT INTO t SELECT ... FROM s ON CONFLICT` ambiguously as a JOIN `ON` clause
-/// unless `WHERE` / `GROUP` / `HAVING` / `WINDOW` / `ORDER` / `LIMIT` follows the trailing `FROM`.
+/// unless `WHERE` / `GROUP` / `HAVING` / `WINDOW` / `ORDER` / `LIMIT` follows the trailing `FROM`,
+/// or a compound operator (`UNION`/`INTERSECT`/`EXCEPT`) or `VALUES` starts a subsequent branch
+/// without a `FROM` clause.
 fn maybe_disambiguate_insert_select_for_upsert(prefix: &str, prefix_toks: &[Tok]) -> String {
     let has_select = prefix_toks.iter().any(|t| t.is_word("SELECT"));
     if !has_select {
@@ -1381,6 +1590,10 @@ fn maybe_disambiguate_insert_select_for_upsert(prefix: &str, prefix_toks: &[Tok]
             || t.is_word("WINDOW")
             || t.is_word("ORDER")
             || t.is_word("LIMIT")
+            || t.is_word("UNION")
+            || t.is_word("INTERSECT")
+            || t.is_word("EXCEPT")
+            || t.is_word("VALUES")
     });
     if has_disambiguator {
         prefix.to_string()
@@ -2430,6 +2643,95 @@ mod tests {
             .execute("default", 1, &ins_sel[0], QueryParams::None, EngineHint::Auto)
             .await
             .expect("INSERT ... SELECT ... ON DUPLICATE KEY UPDATE must succeed");
+
+        // 4b. Multi-key parameterized ON DUPLICATE KEY UPDATE must NOT duplicate bare `?` slots
+        let DdlRewriteResult::Statements(param_up) = normalize_mysql_ddl_and_upsert(
+            &mgr,
+            "default",
+            "INSERT INTO u_multi (id, email, name) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE name = ?",
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected rewritten parameterized upsert");
+        };
+        backend
+            .execute(
+                "default",
+                1,
+                &param_up[0],
+                QueryParams::Positional(vec![
+                    SqlValue::Integer(10),
+                    SqlValue::Text("a@x".into()),
+                    SqlValue::Text("Ignored".into()),
+                    SqlValue::Text("BoundUpdated".into()),
+                ]),
+                EngineHint::Auto,
+            )
+            .await
+            .expect("4-param multi-key ON DUPLICATE KEY UPDATE must execute without parameter count mismatch");
+
+        // 4c. Compound `SELECT ... FROM ... UNION ALL VALUES (...) ON DUPLICATE KEY UPDATE` must not append `WHERE true`
+        let DdlRewriteResult::Statements(union_up) = normalize_mysql_ddl_and_upsert(
+            &mgr,
+            "default",
+            "INSERT INTO u_multi (id, email, name) SELECT id, email, name FROM u_multi UNION ALL VALUES (99, 'z@x', 'Z') ON DUPLICATE KEY UPDATE name = VALUES(name)",
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected rewritten compound UNION ALL VALUES upsert");
+        };
+        backend
+            .execute("default", 1, &union_up[0], QueryParams::None, EngineHint::Auto)
+            .await
+            .expect("compound SELECT ... UNION ALL VALUES ... ON DUPLICATE KEY UPDATE must succeed");
+
+        // 4d. DROP INDEX on wrong table must NOT silently drop another table's standalone unscoped index
+        backend
+            .execute(
+                "default",
+                1,
+                "CREATE INDEX idx_standalone_a ON tbl_a (code)",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        let DdlRewriteResult::Statements(bad_drop) = normalize_mysql_ddl_and_upsert(
+            &mgr,
+            "default",
+            "DROP INDEX idx_standalone_a ON tbl_b",
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected rewritten DROP INDEX");
+        };
+        assert!(
+            backend
+                .execute("default", 1, &bad_drop[0], QueryParams::None, EngineHint::Auto)
+                .await
+                .is_err(),
+            "DROP INDEX idx_standalone_a ON tbl_b must fail when tbl_b has no such index"
+        );
+        // Verify tbl_a's standalone index is still intact!
+        let idx_check = backend
+            .execute(
+                "default",
+                1,
+                "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_standalone_a'",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        match idx_check {
+            QueryResult::Rows { rows, .. } => {
+                assert_eq!(rows.len(), 1, "tbl_a's standalone index must remain intact");
+            }
+            _ => panic!("expected rows"),
+        }
 
         // 5. CREATE VIEW with backticked DEFINER `view` or comment mentioning VIEW
         let view_stmts = normalize_create_view(

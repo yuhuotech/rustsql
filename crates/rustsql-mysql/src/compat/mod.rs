@@ -57,7 +57,8 @@ pub(crate) async fn prepare_mysql_exec_plan(
     current_db: &str,
     sql: &str,
 ) -> Result<MysqlExecPlan> {
-    let (target_db, dialect_sql) = rewrite_db_qualified_sql(mgr, current_db, sql)?;
+    let sql_norm = dialect::normalize_mysql_hash_comments(sql);
+    let (target_db, dialect_sql) = rewrite_db_qualified_sql(mgr, current_db, &sql_norm)?;
     match normalize_mysql_ddl_and_upsert(mgr, &target_db, &dialect_sql).await? {
         DdlRewriteResult::Statements(statements) => Ok(MysqlExecPlan::Statements {
             target_db,
@@ -94,7 +95,8 @@ pub(crate) fn substitute_session_functions(
 /// Returns `true` if `raw_sql` is a single read-only query targeting the virtual `information_schema`
 /// (either explicitly via `information_schema.<tbl>` or implicitly while `current_db` is `information_schema`).
 pub(crate) fn is_virtual_info_schema_query(current_db: &str, raw_sql: &str) -> bool {
-    let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+    let norm = dialect::normalize_mysql_hash_comments(raw_sql);
+    let trimmed = norm.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() || has_multiple_statements(trimmed) || is_single_conditional_comment(trimmed)
     {
         return false;
@@ -445,6 +447,8 @@ pub(crate) async fn intercept_mysql_compat_with_metrics(
     params: &QueryParams,
     metrics: SessionMetrics,
 ) -> Result<CompatOutcome> {
+    let norm_owned = dialect::normalize_mysql_hash_comments(raw_sql);
+    let raw_sql = norm_owned.as_ref();
     let mgr = backend.local_manager();
     let start = Instant::now();
     let trimmed = raw_sql.trim().trim_end_matches(';').trim();
@@ -1845,9 +1849,46 @@ mod tests {
             _ => panic!("expected PassThrough for RENAME TABLE"),
         }
 
-        // 3. MySQL multi-statement splitter handles `\'` escapes and `#` comments
+        // 3. MySQL multi-statement splitter handles `\'` escapes, `#` comments, trigger CASE..END, and trailing comments
         let parts = split_mysql_statements("SELECT 'it\\'s;still_one'; # ignored ; comment\nSELECT 2");
         assert_eq!(parts, vec!["SELECT 'it\\'s;still_one'", "# ignored ; comment\nSELECT 2"]);
+
+        let trig_parts = split_mysql_statements(
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT CASE WHEN NEW.x > 0 THEN 1 ELSE 0 END; INSERT INTO log VALUES (NEW.x); END; SELECT 1;",
+        );
+        assert_eq!(
+            trig_parts.len(),
+            2,
+            "CASE...END inside trigger body must not split trigger prematurely: {trig_parts:?}"
+        );
+        assert_eq!(
+            split_mysql_statements("SELECT 1; -- trailing comment"),
+            vec!["SELECT 1"]
+        );
+        assert_eq!(
+            split_mysql_statements("SELECT 1; /* trailing block */ # trailing hash"),
+            vec!["SELECT 1"]
+        );
+        // Executing a MySQL statement containing a `#` line comment via compat layer must succeed in SQLite!
+        let hash_out = intercept_mysql_compat(
+            &backend,
+            "app",
+            &admin,
+            1,
+            "# ignored ; comment\nSELECT 2",
+            &QueryParams::None,
+        )
+        .await
+        .unwrap();
+        match hash_out {
+            CompatOutcome::PassThrough(rewritten) => {
+                backend
+                    .execute("app", 1, &rewritten, QueryParams::None, EngineHint::Auto)
+                    .await
+                    .expect("MySQL # line comment must execute cleanly in SQLite after compat rewrite");
+            }
+            _ => panic!("expected PassThrough for # comment SELECT"),
+        }
 
         mgr.shutdown().await;
     }
