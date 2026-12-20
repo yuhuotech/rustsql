@@ -1257,7 +1257,9 @@ async fn test_olap_vs_sqlite_semantic_parity_and_router_hardening() {
         1,
         "INSERT INTO parity VALUES \
          (1, 1, 5.7, 'hello', '{\"n\":10,\"obj\":{\"k\":1}}'), \
-         (2, 2, 9007199254740991.0, 'ä', '{\"n\":2,\"arr\":[1,2,3]}')",
+         (2, 2, 9007199254740991.0, 'ä', '{\"n\":2,\"arr\":[1,2,3]}'), \
+         (3, 1, 1.0, 'a\\x', '{\"n\":3}'), \
+         (4, 2, 2.0, 'a%', '{\"n\":4}')",
         QueryParams::None,
         EngineHint::Auto,
     )
@@ -1274,6 +1276,7 @@ async fn test_olap_vs_sqlite_semantic_parity_and_router_hardening() {
         "SELECT id, IIF('1abc', 1, 0), IIF('NaN', 1, 0), IIF('inf', 1, 0) FROM parity ORDER BY id",
         "SELECT id, datetime('now', 'unixepoch') FROM parity ORDER BY id",
         "SELECT grp, SUM(val) AS tot FROM parity GROUP BY 1 HAVING grp > 1 AND tot > 0 ORDER BY 1",
+        "SELECT COALESCE(txt, 'N''A') AS g, COUNT(*) FROM parity GROUP BY COALESCE(txt, 'N''A') ORDER BY 1",
     ];
     for sql in olap_parity_queries {
         let (eng_olap, rows_olap) = extract_rows(
@@ -1295,6 +1298,7 @@ async fn test_olap_vs_sqlite_semantic_parity_and_router_hardening() {
         "SELECT id, COALESCE(id, 'fallback'), NULLIF(id, '1') FROM parity ORDER BY id",
         "SELECT id, json_extract(js, '$.n') FROM parity ORDER BY json_extract(js, '$.n')",
         "SELECT id FROM parity WHERE txt LIKE 'Ä' ORDER BY id",
+        "SELECT id FROM parity WHERE txt LIKE 'a\\%' ORDER BY id",
         "SELECT grp, SUM(val) AS grp FROM parity GROUP BY 1 HAVING grp > 1 ORDER BY 1",
     ];
     for sql in auto_parity_queries {
@@ -1310,6 +1314,33 @@ async fn test_olap_vs_sqlite_semantic_parity_and_router_hardening() {
         );
         assert_eq!(rows_auto, rows_sql, "Auto vs SQLite mismatch for `{sql}`");
     }
+
+    // Backslash LIKE with bound parameter must also match SQLite (literal `\`, not escape).
+    let like_params = QueryParams::Positional(vec![SqlValue::Text("a\\%".to_string())]);
+    let (_, rows_like_auto) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT id FROM parity WHERE txt LIKE ? ORDER BY id",
+            like_params.clone(),
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    let (_, rows_like_sql) = extract_rows(
+        mgr.execute(
+            "default",
+            2,
+            "SELECT id FROM parity WHERE txt LIKE ? ORDER BY id",
+            like_params,
+            EngineHint::Sqlite,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(rows_like_auto, rows_like_sql);
+    assert_eq!(rows_like_auto, vec![vec![SqlValue::Integer(3)]]);
 
     mgr.shutdown().await;
 }

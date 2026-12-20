@@ -37,6 +37,7 @@ struct OlapRewriteVisitor<'a> {
     exact_named_map: HashMap<String, &'a SqlValue>,
     bare_named_map: HashMap<String, Option<&'a SqlValue>>,
     df_params: Vec<ScalarValue>,
+    df_text_param_idx: HashMap<String, usize>,
 }
 
 impl<'a> OlapRewriteVisitor<'a> {
@@ -70,12 +71,20 @@ impl<'a> OlapRewriteVisitor<'a> {
             exact_named_map,
             bare_named_map,
             df_params: Vec::new(),
+            df_text_param_idx: HashMap::new(),
         }
     }
 
     fn push_text_param(&mut self, s: String) -> Expr {
-        self.df_params.push(ScalarValue::Utf8(Some(s)));
-        Expr::Value(Value::Placeholder(format!("${}", self.df_params.len())).into())
+        let idx = if let Some(&existing) = self.df_text_param_idx.get(&s) {
+            existing
+        } else {
+            self.df_params.push(ScalarValue::Utf8(Some(s.clone())));
+            let new_idx = self.df_params.len();
+            self.df_text_param_idx.insert(s, new_idx);
+            new_idx
+        };
+        Expr::Value(Value::Placeholder(format!("${idx}")).into())
     }
 
     fn is_cte_in_scope(&self, lower_name: &str) -> bool {
@@ -113,7 +122,9 @@ impl<'a> OlapRewriteVisitor<'a> {
         } else {
             None
         };
-        matches!(val, Some(SqlValue::Text(s)) if s.is_ascii())
+        // DataFusion/Arrow ILIKE treats `\` as an escape char by default whereas SQLite LIKE
+        // treats `\` as a literal character unless ESCAPE is specified.
+        matches!(val, Some(SqlValue::Text(s)) if s.is_ascii() && !s.contains('\\'))
     }
 
     fn resolve_placeholder(&mut self, placeholder: &str) -> Option<Expr> {
@@ -535,15 +546,16 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                 if escape_char.is_some() {
                     return self.reject("LIKE with ESCAPE routed to SQLite");
                 }
-                // SQLite LIKE folds ASCII case only; DataFusion ILIKE folds Unicode case.
-                // Route non-ASCII or dynamic LIKE patterns to SQLite for exact parity.
+                // SQLite LIKE folds ASCII case only and treats `\` as literal unless ESCAPE is set;
+                // DataFusion ILIKE folds Unicode case and treats `\` as escape by default.
+                // Route non-ASCII, backslash-containing, or dynamic LIKE patterns to SQLite.
                 let lhs_simple = matches!(
                     inner.as_ref(),
                     Expr::Identifier(_) | Expr::CompoundIdentifier(_)
                 );
                 let pattern_ascii_ok = match pattern.as_ref() {
                     Expr::Value(v) => match &v.value {
-                        Value::SingleQuotedString(s) => s.is_ascii(),
+                        Value::SingleQuotedString(s) => s.is_ascii() && !s.contains('\\'),
                         Value::Placeholder(ph) => self.peek_placeholder_is_ascii_text(ph, lhs_simple),
                         _ => false,
                     },
