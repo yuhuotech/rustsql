@@ -282,3 +282,50 @@ func TestConnectConfigStopsOnCanceledCtxAndInvalidCAPEM(t *testing.T) {
 	case <-time.After(80 * time.Millisecond):
 	}
 }
+
+func TestTlsPreferDoesNotDowngradeOnHandshakeTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	conns := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns <- c
+		}
+	}()
+
+	// Caller ctx has a generous deadline (5s), while DSN timeout_ms is 80ms:
+	// when the peer stalls the TLS handshake past 80ms, dialer.Timeout fires while ctx.Err() == nil.
+	// tls=prefer MUST NOT downgrade to plaintext TCP and open a second connection!
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dsn := fmt.Sprintf("rustsql://root:root@%s/default?tls=prefer&timeout_ms=80", ln.Addr().String())
+	_, err = Connect(ctx, dsn)
+	if err == nil {
+		t.Fatalf("expected timeout error from stalled TLS peer")
+	}
+
+	// Drain accepted connections; exactly 1 connection (the timed-out TLS attempt) is allowed.
+	accepted := 0
+	timeout := time.After(150 * time.Millisecond)
+drain:
+	for {
+		select {
+		case c := <-conns:
+			accepted++
+			_ = c.Close()
+		case <-timeout:
+			break drain
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("tls=prefer downgraded to plaintext after handshake timeout: accepted %d connections (expected 1)", accepted)
+	}
+}

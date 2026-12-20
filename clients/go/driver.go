@@ -154,7 +154,7 @@ func connectEndpoint(ctx context.Context, cfg *dsnConfig, ep dsnEndpoint, custom
 		}
 		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
 		nc, err = tlsDialer.DialContext(ctx, "tcp", ep.addr)
-		if err != nil && cfg.tlsMode == "prefer" && customTLS == nil && ctx.Err() == nil && !isTLSCertVerifyError(err) {
+		if err != nil && cfg.tlsMode == "prefer" && customTLS == nil && ctx.Err() == nil && !isTLSCertVerifyError(err) && !isTimeoutError(err) {
 			nc, err = dialer.DialContext(ctx, "tcp", ep.addr)
 		}
 	} else {
@@ -182,6 +182,14 @@ func connectEndpoint(ctx context.Context, cfg *dsnConfig, ep dsnEndpoint, custom
 		return nil, err
 	}
 	return c, nil
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func isTLSCertVerifyError(err error) bool {
