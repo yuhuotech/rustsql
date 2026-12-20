@@ -329,3 +329,48 @@ drain:
 		t.Fatalf("tls=prefer downgraded to plaintext after handshake timeout: accepted %d connections (expected 1)", accepted)
 	}
 }
+
+func TestTlsPreferDoesNotDowngradeOnTLSFatalAlert(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	conns := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns <- c
+			// Read ClientHello header and reply with a valid TLS 1.2 fatal handshake_failure alert.
+			buf := make([]byte, 5)
+			_, _ = c.Read(buf)
+			_, _ = c.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28})
+			_ = c.Close()
+		}
+	}()
+
+	dsn := fmt.Sprintf("rustsql://root:root@%s/default?tls=prefer&timeout_ms=1000", ln.Addr().String())
+	_, err = Connect(context.Background(), dsn)
+	if err == nil {
+		t.Fatalf("expected error on TLS fatal alert")
+	}
+
+	accepted := 0
+	timeout := time.After(150 * time.Millisecond)
+drain:
+	for {
+		select {
+		case <-conns:
+			accepted++
+		case <-timeout:
+			break drain
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("tls=prefer downgraded to plaintext after TLS fatal alert: accepted %d connections (expected 1)", accepted)
+	}
+}

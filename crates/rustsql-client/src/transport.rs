@@ -154,6 +154,8 @@ fn build_insecure_tls_config() -> Arc<ClientConfig> {
 
 /// Best-effort loader for the host OS CA certificate bundle (via `SSL_CERT_FILE` or
 /// standard Unix bundle paths) without introducing extra crate dependencies.
+/// If `SSL_CERT_FILE` is explicitly set and non-empty, ONLY that file is consulted
+/// (never widening trust to default OS public CAs if the configured file is unreadable/invalid).
 fn load_system_ca_tls_config() -> Option<Arc<ClientConfig>> {
     const STANDARD_CA_PATHS: &[&str] = &[
         "/etc/ssl/cert.pem",
@@ -163,15 +165,16 @@ fn load_system_ca_tls_config() -> Option<Arc<ClientConfig>> {
         "/etc/ssl/ca-bundle.pem",
         "/etc/ssl/certs/ca-bundle.crt",
     ];
-    let mut candidates: Vec<std::path::PathBuf> = Vec::with_capacity(STANDARD_CA_PATHS.len() + 1);
-    if let Some(env_path) = std::env::var_os("SSL_CERT_FILE")
+    let candidates: Vec<std::path::PathBuf> = if let Some(env_path) = std::env::var_os("SSL_CERT_FILE")
         && !env_path.is_empty()
     {
-        candidates.push(std::path::PathBuf::from(env_path));
-    }
-    for p in STANDARD_CA_PATHS {
-        candidates.push(std::path::PathBuf::from(p));
-    }
+        vec![std::path::PathBuf::from(env_path)]
+    } else {
+        STANDARD_CA_PATHS
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect()
+    };
 
     for path in candidates {
         let Ok(file) = File::open(&path) else {
@@ -198,6 +201,19 @@ fn load_system_ca_tls_config() -> Option<Arc<ClientConfig>> {
         }
     }
     None
+}
+
+fn is_tls_cert_verification_error(err: &std::io::Error) -> bool {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|tls_err| {
+            matches!(
+                tls_err,
+                rustls::Error::InvalidCertificate(_)
+                    | rustls::Error::NoCertificatesPresented
+                    | rustls::Error::InvalidCertRevocationList(_)
+            )
+        })
 }
 
 /// Allowlist of TLS handshake errors that specifically indicate the peer is a plaintext
@@ -284,6 +300,11 @@ pub(crate) async fn connect_endpoint(
                     .map_err(|_| RustSqlError::Timeout(format!("connect timeout to {addr}")))??;
                 let _ = plain_tcp.set_nodelay(true);
                 Ok(ClientStream::Plain(plain_tcp))
+            }
+            Ok(Err(e)) if is_tls_cert_verification_error(&e) => {
+                // Map certificate verification failures to Config so multi-host failover
+                // fails fast instead of silently dialing subsequent endpoints.
+                Err(RustSqlError::Config(format!("TLS handshake failed: {e}")))
             }
             Ok(Err(e)) => Err(RustSqlError::Io(format!("TLS handshake failed: {e}"))),
             Err(_) => Err(RustSqlError::Timeout("TLS handshake timeout".to_string())),
@@ -398,5 +419,19 @@ mod tests {
         assert!(matches!(stream, ClientStream::Plain(_)));
         srv.await.unwrap();
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cert_verification_error_is_classified_for_failover_fail_fast() {
+        let cert_io = std::io::Error::other(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        ));
+        assert!(is_tls_cert_verification_error(&cert_io));
+        assert!(!is_plaintext_tls_rejection(&cert_io));
+
+        let alert_io = std::io::Error::other(rustls::Error::AlertReceived(
+            rustls::AlertDescription::HandshakeFailure,
+        ));
+        assert!(!is_plaintext_tls_rejection(&alert_io));
     }
 }

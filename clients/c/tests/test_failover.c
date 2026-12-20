@@ -22,6 +22,7 @@ typedef struct {
     int sleep_ms;
     int max_accepts;
     volatile int accept_count;
+    int send_tls_alert;
 } mock_ep_t;
 
 static int bind_loopback_ephemeral(uint16_t *out_port) {
@@ -50,7 +51,13 @@ static void *accept_loop_thread(void *arg) {
         int cfd = accept(ep->listen_fd, NULL, NULL);
         if (cfd < 0) break;
         ep->accept_count++;
-        if (ep->sleep_ms > 0 && n_held < 4) {
+        if (ep->send_tls_alert) {
+            uint8_t peek[5];
+            (void)recv(cfd, peek, sizeof(peek), 0);
+            static const uint8_t fatal_alert[7] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28 };
+            (void)send(cfd, fatal_alert, sizeof(fatal_alert), 0);
+            close(cfd);
+        } else if (ep->sleep_ms > 0 && n_held < 4) {
             /* Keep connection open without blocking subsequent accepts! */
             held[n_held++] = cfd;
         } else {
@@ -85,8 +92,8 @@ int main(void) {
      *    (ep1.accept_count == 1), AND MUST fail over to ep2 (ep2.accept_count >= 1) instead of
      *    treating timeout as fatal. */
     uint16_t p1 = 0, p2 = 0;
-    mock_ep_t ep1 = { bind_loopback_ephemeral(&p1), 400, 2, 0 };
-    mock_ep_t ep2 = { bind_loopback_ephemeral(&p2), 0, 2, 0 };
+    mock_ep_t ep1 = { bind_loopback_ephemeral(&p1), 400, 2, 0, 0 };
+    mock_ep_t ep2 = { bind_loopback_ephemeral(&p2), 0, 2, 0, 0 };
 
     pthread_t t1, t2;
     CHECK(pthread_create(&t1, NULL, accept_loop_thread, &ep1) == 0);
@@ -114,8 +121,8 @@ int main(void) {
 
     /* 2. Invalid ca_pem path must fail fast without attempting endpoint 2. */
     uint16_t p3 = 0, p4 = 0;
-    mock_ep_t ep3 = { bind_loopback_ephemeral(&p3), 0, 1, 0 };
-    mock_ep_t ep4 = { bind_loopback_ephemeral(&p4), 0, 1, 0 };
+    mock_ep_t ep3 = { bind_loopback_ephemeral(&p3), 0, 1, 0, 0 };
+    mock_ep_t ep4 = { bind_loopback_ephemeral(&p4), 0, 1, 0, 0 };
     pthread_t t3, t4;
     CHECK(pthread_create(&t3, NULL, accept_loop_thread, &ep3) == 0);
     CHECK(pthread_create(&t4, NULL, accept_loop_thread, &ep4) == 0);
@@ -136,6 +143,22 @@ int main(void) {
     pthread_join(t4, NULL);
     close(ep3.listen_fd);
     close(ep4.listen_fd);
+
+    /* 3. Under tls=prefer, a TLS fatal alert MUST NOT downgrade to plaintext (accept_count == 1). */
+    uint16_t p5 = 0;
+    mock_ep_t ep5 = { bind_loopback_ephemeral(&p5), 0, 2, 0, 1 };
+    pthread_t t5;
+    CHECK(pthread_create(&t5, NULL, accept_loop_thread, &ep5) == 0);
+    snprintf(dsn, sizeof(dsn),
+             "rustsql://root:root@127.0.0.1:%u/default?tls=prefer&timeout_ms=1000",
+             (unsigned)p5);
+    rc = rustsql_open_ex(dsn, &conn, errbuf, sizeof(errbuf));
+    CHECK(rc != RUSTSQL_OK);
+    CHECK(ep5.accept_count == 1);
+    shutdown(ep5.listen_fd, SHUT_RDWR);
+    wake_port(p5);
+    pthread_join(t5, NULL);
+    close(ep5.listen_fd);
 #endif
     printf("C multi-host failover unit test PASSED!\n");
     return 0;

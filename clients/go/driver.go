@@ -12,10 +12,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -154,7 +156,7 @@ func connectEndpoint(ctx context.Context, cfg *dsnConfig, ep dsnEndpoint, custom
 		}
 		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
 		nc, err = tlsDialer.DialContext(ctx, "tcp", ep.addr)
-		if err != nil && cfg.tlsMode == "prefer" && customTLS == nil && ctx.Err() == nil && !isTLSCertVerifyError(err) && !isTimeoutError(err) {
+		if err != nil && cfg.tlsMode == "prefer" && customTLS == nil && ctx.Err() == nil && isPlaintextTLSRejection(err) {
 			nc, err = dialer.DialContext(ctx, "tcp", ep.addr)
 		}
 	} else {
@@ -190,6 +192,28 @@ func isTimeoutError(err error) bool {
 	}
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// isPlaintextTLSRejection returns true ONLY for handshake errors that indicate the peer
+// is a plaintext listener rejecting ClientHello (non-TLS record header or immediate socket
+// close/reset), failing closed on TLS fatal alerts, certificate verification errors, and timeouts.
+func isPlaintextTLSRejection(err error) bool {
+	if err == nil || isTimeoutError(err) || isTLSCertVerifyError(err) {
+		return false
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return false
+	}
+	var recErr tls.RecordHeaderError
+	if errors.As(err, &recErr) {
+		return true
+	}
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED)
 }
 
 func isTLSCertVerifyError(err error) bool {

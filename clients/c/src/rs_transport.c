@@ -433,10 +433,31 @@ static int rs_tls_handshake(rustsql_conn *c, const rs_dsn *d, const char *effect
         int is_timeout = (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) ||
                          (ssl_err == SSL_ERROR_SYSCALL &&
                           (saved_errno == ETIMEDOUT || saved_errno == EAGAIN || saved_errno == EWOULDBLOCK));
+        /* Allow tls=prefer plaintext fallback ONLY when the peer rejected ClientHello as a
+         * plaintext listener (EOF/reset or non-TLS record header), never on TLS fatal alerts,
+         * certificate verification failures, or timeouts. */
+        int is_plaintext_rejection = 0;
+        if (!is_cert_err && !is_timeout) {
+            if (ssl_err == SSL_ERROR_ZERO_RETURN || ssl_err == SSL_ERROR_SYSCALL) {
+                is_plaintext_rejection = 1;
+            } else if (ssl_err == SSL_ERROR_SSL && oerr != 0) {
+                int reason = ERR_GET_REASON(oerr);
+                if (reason == SSL_R_WRONG_VERSION_NUMBER ||
+                    reason == SSL_R_HTTP_REQUEST ||
+                    reason == SSL_R_PACKET_LENGTH_TOO_LONG ||
+                    reason == SSL_R_UNKNOWN_PROTOCOL
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+                    || reason == SSL_R_UNEXPECTED_EOF_WHILE_READING
+#endif
+                ) {
+                    is_plaintext_rejection = 1;
+                }
+            }
+        }
         if (out_fatal_tls && is_cert_err) {
             *out_fatal_tls = 1;
         }
-        if (out_allow_fallback && !is_cert_err && !is_timeout) {
+        if (out_allow_fallback && is_plaintext_rejection) {
             *out_allow_fallback = 1;
         }
         if (errbuf && errbuf_len > 0) rs_format_tls_err("TLS handshake failed", ssl_err, errbuf, errbuf_len);
