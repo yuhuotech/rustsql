@@ -25,6 +25,7 @@ const MAX_REGEX_CACHE_ENTRIES: usize = 128;
 const MAX_REGEX_SIZE_BYTES: usize = 1 << 20;
 const MAX_PAD_CHARS: usize = 65_536;
 const MAX_REPEAT_BYTES: usize = 1024 * 1024;
+const MAX_REGEXP_REPLACE_BYTES: usize = 16 * 1024 * 1024;
 
 thread_local! {
     static REGEX_CACHE: RefCell<HashMap<(String, String), Regex>> = RefCell::new(HashMap::new());
@@ -81,8 +82,11 @@ fn value_as_opt_f64(v: ValueRef<'_>) -> Option<f64> {
     match v {
         ValueRef::Null => None,
         ValueRef::Integer(i) => Some(i as f64),
-        ValueRef::Real(f) => Some(f),
-        ValueRef::Text(b) => std::str::from_utf8(b).ok()?.trim().parse::<f64>().ok(),
+        ValueRef::Real(f) => f.is_finite().then_some(f),
+        ValueRef::Text(b) => {
+            let f = std::str::from_utf8(b).ok()?.trim().parse::<f64>().ok()?;
+            f.is_finite().then_some(f)
+        }
         ValueRef::Blob(_) => None,
     }
 }
@@ -91,14 +95,120 @@ fn value_as_opt_i64(v: ValueRef<'_>) -> Option<i64> {
     match v {
         ValueRef::Null => None,
         ValueRef::Integer(i) => Some(i),
-        ValueRef::Real(f) => Some(f as i64),
+        ValueRef::Real(f) => f.is_finite().then_some(f as i64),
         ValueRef::Text(b) => {
             let s = std::str::from_utf8(b).ok()?.trim();
-            s.parse::<i64>()
-                .ok()
-                .or_else(|| s.parse::<f64>().ok().map(|f| f as i64))
+            s.parse::<i64>().ok().or_else(|| {
+                let f = s.parse::<f64>().ok()?;
+                f.is_finite().then_some(f as i64)
+            })
         }
         ValueRef::Blob(_) => None,
+    }
+}
+
+/// Parse leading numeric prefix (MySQL/SQLite coercion semantics) and test whether it is non-zero.
+/// Examples: `'1abc'` -> true, `'0.0'` -> false, `'abc'` -> false, `'NaN'`/`'inf'` -> false.
+fn numeric_prefix_is_truthy(raw: &str) -> bool {
+    let s = raw.trim_start();
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while i < n && bytes[i].is_ascii_digit() {
+        has_digit = true;
+        i += 1;
+    }
+    if i < n && bytes[i] == b'.' {
+        i += 1;
+        while i < n && bytes[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return false;
+    }
+    if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let exp_start = i;
+        i += 1;
+        if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let digit_start = i;
+        while i < n && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digit_start {
+            i = exp_start;
+        }
+    }
+    s[..i]
+        .parse::<f64>()
+        .ok()
+        .is_some_and(|v| v.is_finite() && v != 0.0)
+}
+
+#[derive(Clone, Copy)]
+enum NumericVal {
+    Int(i64),
+    Float(f64),
+}
+
+fn value_as_opt_numeric(v: ValueRef<'_>) -> Option<NumericVal> {
+    match v {
+        ValueRef::Null | ValueRef::Blob(_) => None,
+        ValueRef::Integer(i) => Some(NumericVal::Int(i)),
+        ValueRef::Real(f) => f.is_finite().then_some(NumericVal::Float(f)),
+        ValueRef::Text(b) => {
+            let s = std::str::from_utf8(b).ok()?.trim();
+            if let Ok(i) = s.parse::<i64>() {
+                Some(NumericVal::Int(i))
+            } else {
+                let f = s.parse::<f64>().ok()?;
+                f.is_finite().then_some(NumericVal::Float(f))
+            }
+        }
+    }
+}
+
+fn cmp_i64_f64(i: i64, f: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if f.is_nan() {
+        return Ordering::Less;
+    }
+    if f < (i64::MIN as f64) {
+        return Ordering::Greater;
+    }
+    // 2^63 is exact in IEEE-754 f64 and strictly greater than i64::MAX (2^63 - 1).
+    if f >= 9223372036854775808.0_f64 {
+        return Ordering::Less;
+    }
+    let trunc = f.trunc() as i64;
+    match i.cmp(&trunc) {
+        Ordering::Equal => {
+            let frac = f.fract();
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        other => other,
+    }
+}
+
+fn cmp_numeric(a: NumericVal, b: NumericVal) -> std::cmp::Ordering {
+    match (a, b) {
+        (NumericVal::Int(x), NumericVal::Int(y)) => x.cmp(&y),
+        (NumericVal::Float(x), NumericVal::Float(y)) => x.total_cmp(&y),
+        (NumericVal::Int(x), NumericVal::Float(y)) => cmp_i64_f64(x, y),
+        (NumericVal::Float(x), NumericVal::Int(y)) => cmp_i64_f64(y, x).reverse(),
     }
 }
 
@@ -203,7 +313,8 @@ fn format_mysql_datetime(dt: NaiveDateTime, fmt: &str) -> String {
             'j' => out.push_str(&format!("{:03}", dt.ordinal())),
             'T' => out.push_str(&dt.format("%H:%M:%S").to_string()),
             'r' => out.push_str(&dt.format("%I:%M:%S %p").to_string()),
-            'u' | 'v' => out.push_str(&format!("{:02}", dt.iso_week().week())),
+            'u' => out.push_str(&dt.format("%W").to_string()),
+            'v' => out.push_str(&format!("{:02}", dt.iso_week().week())),
             'U' => out.push_str(&dt.format("%U").to_string()),
             'x' | 'X' => out.push_str(&format!("{:04}", dt.iso_week().year())),
             '%' => out.push('%'),
@@ -234,7 +345,7 @@ fn mysql_fmt_to_chrono(fmt: &str) -> String {
             'h' | 'I' | 'l' => out.push_str("%I"),
             'i' => out.push_str("%M"),
             's' | 'S' => out.push_str("%S"),
-            'f' => out.push_str("%.f"),
+            'f' => out.push_str("%f"),
             'p' => out.push_str("%p"),
             'b' => out.push_str("%b"),
             'M' => out.push_str("%B"),
@@ -330,11 +441,21 @@ fn register_datetime_functions(
             return Ok(None);
         };
         let cfmt = mysql_fmt_to_chrono(&fmt);
-        if let Ok(dt) = NaiveDateTime::parse_from_str(raw.trim(), &cfmt) {
+        let trimmed = raw.trim();
+        if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, &cfmt) {
+            if dt.nanosecond() != 0 {
+                return Ok(Some(dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()));
+            }
             return Ok(Some(dt.format("%Y-%m-%d %H:%M:%S").to_string()));
         }
-        if let Ok(d) = NaiveDate::parse_from_str(raw.trim(), &cfmt) {
+        if let Ok(d) = NaiveDate::parse_from_str(trimmed, &cfmt) {
             return Ok(Some(d.format("%Y-%m-%d").to_string()));
+        }
+        if let Ok(t) = NaiveTime::parse_from_str(trimmed, &cfmt) {
+            if t.nanosecond() != 0 {
+                return Ok(Some(t.format("%H:%M:%S%.6f").to_string()));
+            }
+            return Ok(Some(t.format("%H:%M:%S").to_string()));
         }
         Ok(None)
     })
@@ -479,12 +600,13 @@ fn register_string_and_control_functions(conn: &Connection, det: FunctionFlags) 
         let truthy = match ctx.get_raw(0) {
             ValueRef::Null => false,
             ValueRef::Integer(i) => i != 0,
-            ValueRef::Real(f) => f != 0.0,
-            ValueRef::Text(b) => {
-                let s = std::str::from_utf8(b).unwrap_or("").trim();
-                !s.is_empty() && s != "0"
-            }
-            ValueRef::Blob(b) => !b.is_empty(),
+            ValueRef::Real(f) => f.is_finite() && f != 0.0,
+            ValueRef::Text(b) => std::str::from_utf8(b)
+                .ok()
+                .is_some_and(numeric_prefix_is_truthy),
+            ValueRef::Blob(b) => std::str::from_utf8(b)
+                .ok()
+                .is_some_and(numeric_prefix_is_truthy),
         };
         Ok(own_value_ref(ctx.get_raw(if truthy { 1 } else { 2 })))
     })
@@ -519,15 +641,15 @@ fn register_string_and_control_functions(conn: &Connection, det: FunctionFlags) 
         if matches!(target, ValueRef::Null) {
             return Ok(0i64);
         }
-        let target_num = value_as_opt_f64(target);
+        let target_num = value_as_opt_numeric(target);
         let target_str = value_as_opt_string(target).unwrap_or_default();
         for i in 1..ctx.len() {
             let cand = ctx.get_raw(i);
             if matches!(cand, ValueRef::Null) {
                 continue;
             }
-            if let (Some(a), Some(b)) = (target_num, value_as_opt_f64(cand)) {
-                if (a - b).abs() <= f64::EPSILON {
+            if let (Some(a), Some(b)) = (target_num, value_as_opt_numeric(cand)) {
+                if cmp_numeric(a, b) == std::cmp::Ordering::Equal {
                     return Ok(i as i64);
                 }
             } else if value_as_opt_string(cand)
@@ -743,16 +865,16 @@ fn compare_variadic(ctx: &rusqlite::functions::Context<'_>, pick_max: bool) -> r
     for i in 1..vals.len() {
         let ord = if all_numeric {
             let a = match vals[best_idx] {
-                SqliteValue::Integer(v) => v as f64,
-                SqliteValue::Real(v) => v,
-                _ => 0.0,
+                SqliteValue::Integer(v) => NumericVal::Int(v),
+                SqliteValue::Real(v) => NumericVal::Float(v),
+                _ => NumericVal::Int(0),
             };
             let b = match vals[i] {
-                SqliteValue::Integer(v) => v as f64,
-                SqliteValue::Real(v) => v,
-                _ => 0.0,
+                SqliteValue::Integer(v) => NumericVal::Int(v),
+                SqliteValue::Real(v) => NumericVal::Float(v),
+                _ => NumericVal::Int(0),
             };
-            b.total_cmp(&a)
+            cmp_numeric(b, a)
         } else {
             let a = sqlite_value_as_text(&vals[best_idx]);
             let b = sqlite_value_as_text(&vals[i]);
@@ -965,7 +1087,36 @@ fn register_regex_functions(conn: &Connection, det: FunctionFlags) -> Result<()>
             return Ok(None);
         };
         let re = compile_cached_regex(&pat, "i")?;
-        Ok(Some(re.replace_all(&text, repl.as_str()).into_owned()))
+        let mut out = String::with_capacity(text.len().min(MAX_REGEXP_REPLACE_BYTES));
+        let mut expanded = String::new();
+        let mut last_end = 0usize;
+        for caps in re.captures_iter(&text) {
+            let m = caps.get(0).unwrap();
+            let prefix_len = m.start() - last_end;
+            if out.len().saturating_add(prefix_len) > MAX_REGEXP_REPLACE_BYTES {
+                return Err(rusqlite::Error::UserFunctionError(format!(
+                    "REGEXP_REPLACE output exceeds maximum allowed size ({MAX_REGEXP_REPLACE_BYTES} bytes)"
+                ).into()));
+            }
+            out.push_str(&text[last_end..m.start()]);
+            expanded.clear();
+            caps.expand(&repl, &mut expanded);
+            if out.len().saturating_add(expanded.len()) > MAX_REGEXP_REPLACE_BYTES {
+                return Err(rusqlite::Error::UserFunctionError(format!(
+                    "REGEXP_REPLACE output exceeds maximum allowed size ({MAX_REGEXP_REPLACE_BYTES} bytes)"
+                ).into()));
+            }
+            out.push_str(&expanded);
+            last_end = m.end();
+        }
+        let tail_len = text.len() - last_end;
+        if out.len().saturating_add(tail_len) > MAX_REGEXP_REPLACE_BYTES {
+            return Err(rusqlite::Error::UserFunctionError(format!(
+                "REGEXP_REPLACE output exceeds maximum allowed size ({MAX_REGEXP_REPLACE_BYTES} bytes)"
+            ).into()));
+        }
+        out.push_str(&text[last_end..]);
+        Ok(Some(out))
     })
     .map_err(map_sqlite_err)?;
 
@@ -1049,11 +1200,21 @@ fn register_crypto_net_math_functions(
             return Ok(None);
         };
         let res = if d >= 0 {
-            let factor = 10f64.powi(d.min(300) as i32);
-            (x * factor).trunc() / factor
+            let factor = 10f64.powi(d.min(308) as i32);
+            let scaled = x * factor;
+            if scaled.is_finite() {
+                scaled.trunc() / factor
+            } else {
+                x
+            }
         } else {
-            let factor = 10f64.powi((-d).min(300) as i32);
-            (x / factor).trunc() * factor
+            let shift = d.unsigned_abs();
+            if shift > 308 {
+                0.0
+            } else {
+                let factor = 10f64.powi(shift as i32);
+                (x / factor).trunc() * factor
+            }
         };
         Ok(Some(if res == 0.0 { 0.0 } else { res }))
     })
@@ -1480,5 +1641,92 @@ mod tests {
         let f_null: i64 = conn.query_row("SELECT FIELD(NULL, 'a', 'b')", [], |r| r.get(0)).unwrap();
         let f_miss: i64 = conn.query_row("SELECT FIELD('z', NULL, 'a', 'b')", [], |r| r.get(0)).unwrap();
         assert_eq!((f_null, f_miss), (0, 0));
+    }
+
+    #[test]
+    fn mysql_udfs_overflow_oom_and_semantic_edge_cases() {
+        let conn = Connection::open_in_memory().unwrap();
+        register_mysql_compat_functions(&conn).unwrap();
+
+        // 1. REGEXP_REPLACE must reject unbounded amplification (> 16 MiB)
+        let rr_err = conn.query_row::<String, _, _>(
+            "SELECT REGEXP_REPLACE(REPEAT('a', 5000), 'a', REPEAT('b', 10000))",
+            [],
+            |r| r.get(0),
+        );
+        assert!(
+            rr_err.is_err(),
+            "REGEXP_REPLACE must fail fast when output exceeds size limit"
+        );
+
+        // 2. TRUNCATE with i64::MIN and large positive scale must not panic or return Inf
+        let t_min: f64 = conn
+            .query_row("SELECT TRUNCATE(123.45, -9223372036854775808)", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(t_min, 0.0);
+        let t_big: f64 = conn
+            .query_row("SELECT TRUNCATE(1e10, 300)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(t_big, 1e10);
+
+        // 3. STR_TO_DATE with %f microseconds and time-only format
+        let dt_us: Option<String> = conn
+            .query_row(
+                "SELECT STR_TO_DATE('2026-04-15 14:05:09.123456', '%Y-%m-%d %H:%i:%s.%f')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(dt_us.is_some(), "STR_TO_DATE with %f must parse successfully");
+        let tm_only: Option<String> = conn
+            .query_row("SELECT STR_TO_DATE('14:05:09', '%H:%i:%s')", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(tm_only.as_deref(), Some("14:05:09"));
+
+        // 4. IF() text truthiness aligns with MySQL/SQLite numeric prefix coercion
+        let (if_zero_f, if_abc, if_1abc): (String, String, String) = conn
+            .query_row(
+                "SELECT IF('0.0', 'y', 'n'), IF('abc', 'y', 'n'), IF('1abc', 'y', 'n')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((if_zero_f.as_str(), if_abc.as_str(), if_1abc.as_str()), ("n", "n", "y"));
+
+        // 5. GREATEST / LEAST / FIELD preserve exact 64-bit integer precision & exact float equality
+        let g_i64: i64 = conn
+            .query_row(
+                "SELECT GREATEST(9007199254740992, 9007199254740993)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(g_i64, 9007199254740993);
+        let (f_i64, f_eps): (i64, i64) = conn
+            .query_row(
+                "SELECT FIELD(9007199254740992, 9007199254740993), FIELD(1e-16, 0.0)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((f_i64, f_eps), (0, 0));
+
+        // 6. FROM_UNIXTIME('NaN') / SPACE('inf') return NULL; DATE_FORMAT %u uses 00..53
+        let nan_ts: Option<String> = conn
+            .query_row("SELECT FROM_UNIXTIME('NaN')", [], |r| r.get(0))
+            .unwrap();
+        assert!(nan_ts.is_none());
+        let inf_sp: Option<String> = conn
+            .query_row("SELECT SPACE('inf')", [], |r| r.get(0))
+            .unwrap();
+        assert!(inf_sp.is_none());
+        let wk_u: String = conn
+            .query_row("SELECT DATE_FORMAT('2023-01-01', '%u')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wk_u, "00");
     }
 }
