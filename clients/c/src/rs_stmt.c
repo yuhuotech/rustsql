@@ -380,29 +380,19 @@ static int rs_named_keys_match(const char *existing, const char *incoming) {
 }
 
 static int rs_ensure_pos_slot(rustsql_stmt *s, int idx, rs_val **out) {
-    if (!s || idx < 1) return RUSTSQL_MISUSE;
+    if (!s) return RUSTSQL_MISUSE;
+    if (idx < 1 || idx > s->param_count) {
+        if (s->conn) rs_set_err(s->conn, RUSTSQL_RANGE, "bind parameter index out of range");
+        return RUSTSQL_RANGE;
+    }
     if (s->use_named && s->named_count > 0) {
         if (s->conn) rs_set_err(s->conn, RUSTSQL_MISUSE, "cannot mix positional and named parameter bindings");
         return RUSTSQL_MISUSE;
     }
     size_t i = (size_t)(idx - 1);
     if (i >= s->pos_cap) {
-        if (i == SIZE_MAX || (i + 1u) > SIZE_MAX / sizeof(rs_val)) {
-            if (s->conn) rs_set_err(s->conn, RUSTSQL_NOMEM, "parameter index allocation overflow");
-            return RUSTSQL_NOMEM;
-        }
-        size_t nc = i + 1u;
-        rs_val *np = (rs_val *)realloc(s->pos_params, nc * sizeof(rs_val));
-        if (!np) {
-            if (s->conn) rs_set_err(s->conn, RUSTSQL_NOMEM, "out of memory");
-            return RUSTSQL_NOMEM;
-        }
-        for (size_t k = s->pos_cap; k < nc; ++k) {
-            memset(&np[k], 0, sizeof(rs_val));
-            np[k].type = RUSTSQL_NULL;
-        }
-        s->pos_params = np;
-        s->pos_cap = nc;
+        if (s->conn) rs_set_err(s->conn, RUSTSQL_RANGE, "bind parameter index out of range");
+        return RUSTSQL_RANGE;
     }
     if (i >= s->pos_count) {
         for (size_t k = s->pos_count; k <= i; ++k) {

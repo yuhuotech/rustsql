@@ -16,6 +16,7 @@ extern "C" {
 #define RUSTSQL_READONLY   8
 #define RUSTSQL_CONSTRAINT 19
 #define RUSTSQL_MISUSE     21
+#define RUSTSQL_RANGE      25
 #define RUSTSQL_ROW        100
 #define RUSTSQL_DONE       101
 

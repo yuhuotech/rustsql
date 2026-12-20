@@ -125,6 +125,7 @@ int main(void) {
              (unsigned)p3, (unsigned)p4);
     rc = rustsql_open_ex(dsn, &conn, errbuf, sizeof(errbuf));
     CHECK(rc != RUSTSQL_OK);
+    CHECK(ep3.accept_count == 0);
     CHECK(ep4.accept_count == 0);
 
     shutdown(ep3.listen_fd, SHUT_RDWR);

@@ -172,7 +172,9 @@ int main(void) {
         CHECK(rustsql_bind_parameter_index(pm, ":beta") == 2);
         CHECK(strcmp(rustsql_bind_parameter_name(pm, 1), ":alpha") == 0);
         CHECK(strcmp(rustsql_bind_parameter_name(pm, 2), ":beta") == 0);
-        CHECK(rustsql_bind_int64(pm, 5, 999) == RUSTSQL_OK);
+        CHECK(rustsql_bind_int64(pm, 0, 999) == RUSTSQL_RANGE);
+        CHECK(rustsql_bind_int64(pm, 5, 999) == RUSTSQL_RANGE);
+        CHECK(rustsql_bind_int64(pm, 1000000000, 999) == RUSTSQL_RANGE);
         CHECK(rustsql_clear_bindings(pm) == RUSTSQL_OK);
         CHECK(rustsql_bind_int64(pm, 1, 11) == RUSTSQL_OK);
         CHECK(rustsql_bind_int64(pm, 2, 22) == RUSTSQL_OK);

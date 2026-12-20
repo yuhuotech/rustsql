@@ -645,6 +645,31 @@ int rustsql_open_tls_ex(const char *dsn_str, const char *ca_pem_path, int verify
         return RUSTSQL_ERROR;
     }
 
+    /* Pre-validate TLS CA file BEFORE dialing any endpoint so broken local config never leaks dials. */
+    const char *effective_ca = (ca_pem_path && *ca_pem_path) ? ca_pem_path : (d.ca_pem[0] ? d.ca_pem : NULL);
+    int want_tls = (d.tls_mode != 0) || (ca_pem_path && *ca_pem_path) || (verify_peer >= 0);
+    if (want_tls && effective_ca) {
+#ifdef RUSTSQL_ENABLE_TLS
+        SSL_CTX *probe_ctx = SSL_CTX_new(TLS_client_method());
+        if (!probe_ctx) {
+            rs_write_errbuf(errbuf, errbuf_len, "SSL_CTX_new failed during ca_pem pre-validation");
+            rs_secure_zero(&d, sizeof(d));
+            return RUSTSQL_ERROR;
+        }
+        if (SSL_CTX_load_verify_locations(probe_ctx, effective_ca, NULL) != 1) {
+            SSL_CTX_free(probe_ctx);
+            rs_write_errbuf(errbuf, errbuf_len, "failed loading TLS ca_pem file");
+            rs_secure_zero(&d, sizeof(d));
+            return RUSTSQL_ERROR;
+        }
+        SSL_CTX_free(probe_ctx);
+#else
+        rs_write_errbuf(errbuf, errbuf_len, "TLS requested but C client was compiled without OpenSSL");
+        rs_secure_zero(&d, sizeof(d));
+        return RUSTSQL_ERROR;
+#endif
+    }
+
     int last_rc = RUSTSQL_ERROR;
     size_t count = d.endpoint_count > 0 ? d.endpoint_count : 1;
     for (size_t i = 0; i < count; ++i) {
