@@ -152,14 +152,80 @@ fn build_insecure_tls_config() -> Arc<ClientConfig> {
     Arc::new(cfg)
 }
 
-fn is_tls_cert_verification_error(err: &std::io::Error) -> bool {
+/// Best-effort loader for the host OS CA certificate bundle (via `SSL_CERT_FILE` or
+/// standard Unix bundle paths) without introducing extra crate dependencies.
+fn load_system_ca_tls_config() -> Option<Arc<ClientConfig>> {
+    const STANDARD_CA_PATHS: &[&str] = &[
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/certs/ca-bundle.crt",
+    ];
+    let mut candidates: Vec<std::path::PathBuf> = Vec::with_capacity(STANDARD_CA_PATHS.len() + 1);
+    if let Some(env_path) = std::env::var_os("SSL_CERT_FILE")
+        && !env_path.is_empty()
+    {
+        candidates.push(std::path::PathBuf::from(env_path));
+    }
+    for p in STANDARD_CA_PATHS {
+        candidates.push(std::path::PathBuf::from(p));
+    }
+
+    for path in candidates {
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let mut reader = BufReader::new(file);
+        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+            .filter_map(|r| r.ok())
+            .collect();
+        if certs.is_empty() {
+            continue;
+        }
+        let mut roots = RootCertStore::empty();
+        let (added, _ignored) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            continue;
+        }
+        if let Ok(builder) = ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+        {
+            return Some(Arc::new(
+                builder.with_root_certificates(roots).with_no_client_auth(),
+            ));
+        }
+    }
+    None
+}
+
+/// Allowlist of TLS handshake errors that specifically indicate the peer is a plaintext
+/// RustSQL listener (closing the socket or replying with a non-TLS `RS...` frame) rather
+/// than a TLS server rejecting/failing verification or timing out.
+fn is_plaintext_tls_rejection(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::TimedOut {
+        return false;
+    }
     if let Some(tls_err) = err
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<rustls::Error>())
     {
-        return matches!(tls_err, rustls::Error::InvalidCertificate(_));
+        return matches!(
+            tls_err,
+            rustls::Error::InvalidMessage(
+                rustls::InvalidMessage::InvalidContentType
+                    | rustls::InvalidMessage::UnknownProtocolVersion
+            )
+        );
     }
-    false
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionAborted
+    )
 }
 
 pub(crate) async fn connect_endpoint(
@@ -176,9 +242,11 @@ pub(crate) async fn connect_endpoint(
         (TlsMode::Require, None) => {
             if let Some(ref ca_path) = dsn.ca_pem {
                 Some(build_tls_config_from_ca_pem(ca_path)?)
+            } else if let Some(sys_cfg) = load_system_ca_tls_config() {
+                Some(sys_cfg)
             } else {
                 return Err(RustSqlError::Config(
-                    "tls=require needs ca_pem in DSN, connect_with_ca_pem(), or connect_with_tls_config()"
+                    "tls=require needs ca_pem in DSN, connect_with_ca_pem(), connect_with_tls_config(), or a system CA bundle"
                         .to_string(),
                 ));
             }
@@ -187,7 +255,7 @@ pub(crate) async fn connect_endpoint(
             if let Some(ref ca_path) = dsn.ca_pem {
                 Some(build_tls_config_from_ca_pem(ca_path)?)
             } else {
-                None
+                load_system_ca_tls_config()
             }
         }
     };
@@ -209,7 +277,7 @@ pub(crate) async fn connect_endpoint(
             Ok(Err(e))
                 if dsn.tls == TlsMode::Prefer
                     && !explicit_tls_cfg
-                    && !is_tls_cert_verification_error(&e) =>
+                    && is_plaintext_tls_rejection(&e) =>
             {
                 let plain_tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
                     .await
@@ -241,5 +309,94 @@ pub(crate) fn map_server_error(code: u32, sqlite_code: i32, message: String) -> 
         1009 => RustSqlError::Io(message),
         1010 => RustSqlError::Cluster(message),
         _ => RustSqlError::Internal(message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn tls_prefer_does_not_downgrade_on_tls_alert_and_attempts_tls_with_system_ca() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let n = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut peek = [0u8; 2];
+                let _ = sock.read_exact(&mut peek).await;
+                if n == 1 {
+                    // Reply with a valid TLS 1.2 fatal handshake_failure alert (0x15 0x03 0x03 0x00 0x02 0x02 0x28).
+                    // If the client sent plaintext instead of ClientHello, this proves tls=prefer skipped TLS!
+                    assert_eq!(
+                        peek[0], 0x16,
+                        "tls=prefer must attempt TLS ClientHello first instead of plaintext, got {:02x?}",
+                        peek
+                    );
+                    let _ = sock
+                        .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28])
+                        .await;
+                    let _ = sock.flush().await;
+                }
+            }
+        });
+
+        let dsn = Dsn::parse(&format!(
+            "rustsql://root:root@{addr}/default?tls=prefer&timeout_ms=1500"
+        ))
+        .unwrap();
+        let ep = &dsn.effective_endpoints()[0];
+        let res = connect_endpoint(ep, &dsn, None, Duration::from_millis(1500)).await;
+        assert!(
+            res.is_err(),
+            "tls=prefer receiving a TLS fatal alert must fail closed, not downgrade to plaintext"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "tls=prefer must not open a second plaintext TCP connection after a TLS alert"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tls_prefer_falls_back_to_plaintext_when_peer_rejects_client_hello() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let srv = tokio::spawn(async move {
+            // Connection 1: simulate a plaintext RustSQL listener closing upon seeing non-"RS" bytes.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut peek = [0u8; 2];
+                let _ = sock.read_exact(&mut peek).await;
+                assert_eq!(peek[0], 0x16, "first attempt must send TLS ClientHello");
+                drop(sock);
+            }
+            // Connection 2: plaintext fallback succeeds.
+            if let Ok((_sock, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let dsn = Dsn::parse(&format!(
+            "rustsql://root:root@{addr}/default?tls=prefer&timeout_ms=1500"
+        ))
+        .unwrap();
+        let ep = &dsn.effective_endpoints()[0];
+        let stream = connect_endpoint(ep, &dsn, None, Duration::from_millis(1500))
+            .await
+            .expect("tls=prefer must fall back to plaintext when peer closes on ClientHello");
+        assert!(matches!(stream, ClientStream::Plain(_)));
+        srv.await.unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
     }
 }

@@ -292,15 +292,20 @@ impl Client {
                     sqlite_code,
                     message,
                 }) => Err(map_server_error(code, sqlite_code, message)),
-                Some(other) => Err(RustSqlError::Protocol(format!(
-                    "expected CdcStatusResp, got {:?}",
-                    other.msg_type()
-                ))),
+                Some(other) => {
+                    self.broken = true;
+                    Err(RustSqlError::Protocol(format!(
+                        "expected CdcStatusResp, got {:?}",
+                        other.msg_type()
+                    )))
+                }
                 None => Err(RustSqlError::Io("connection closed".into())),
             }
         }
         .await;
-        self.finish_inflight();
+        if res.is_ok() || !self.broken {
+            self.finish_inflight();
+        }
         res
     }
 
@@ -352,15 +357,20 @@ impl Client {
                     sqlite_code,
                     message,
                 }) => Err(map_server_error(code, sqlite_code, message)),
-                Some(other) => Err(RustSqlError::Protocol(format!(
-                    "expected CdcBatch, got {:?}",
-                    other.msg_type()
-                ))),
+                Some(other) => {
+                    self.broken = true;
+                    Err(RustSqlError::Protocol(format!(
+                        "expected CdcBatch, got {:?}",
+                        other.msg_type()
+                    )))
+                }
                 None => Err(RustSqlError::Io("connection closed".into())),
             }
         }
         .await;
-        self.finish_inflight();
+        if res.is_ok() || !self.broken {
+            self.finish_inflight();
+        }
         res
     }
 
@@ -1002,4 +1012,93 @@ fn lex_stmt_head_tokens(stmt: &str, max_tokens: usize) -> Vec<String> {
         break;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_cdc_unexpected_frame_server(unexpected_on_fetch: bool) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // AuthHello
+            let _hello = read_message(&mut sock).await.unwrap().unwrap();
+            let nonce = [7u8; 32];
+            write_message(
+                &mut sock,
+                &Message::AuthChallenge {
+                    server_version: "0.1.13".to_string(),
+                    nonce,
+                    server_caps: CAP_CDC,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+            // AuthResponse
+            let _resp = read_message(&mut sock).await.unwrap().unwrap();
+            write_message(
+                &mut sock,
+                &Message::AuthOk {
+                    session_id: 1,
+                    database: "default".to_string(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+
+            // Receive CdcStatus or CdcFetch and reply with an unexpected Pong frame.
+            let msg = read_message(&mut sock).await.unwrap().unwrap();
+            if unexpected_on_fetch {
+                assert!(matches!(msg, Message::CdcFetch { .. }));
+            } else {
+                assert!(matches!(msg, Message::CdcStatus));
+            }
+            write_message(&mut sock, &Message::Pong, false).await.unwrap();
+
+            // If a buggy client reuses the desynced connection for ping, reply Pong to expose reuse.
+            if let Ok(Some(Message::Ping)) = read_message(&mut sock).await {
+                let _ = write_message(&mut sock, &Message::Pong, false).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn cdc_status_unexpected_frame_marks_connection_broken() {
+        let addr = spawn_mock_cdc_unexpected_frame_server(false).await;
+        let dsn = format!("rustsql://root:root@{addr}/default?tls=off");
+        let mut client = Client::connect(&dsn).await.unwrap();
+        let err = client.cdc_status().await.unwrap_err();
+        assert!(matches!(err, RustSqlError::Protocol(_)));
+        assert!(
+            client.broken,
+            "cdc_status unexpected frame must poison connection as broken"
+        );
+        assert!(
+            client.ping().await.is_err(),
+            "broken connection after cdc_status desync must refuse subsequent commands"
+        );
+    }
+
+    #[tokio::test]
+    async fn cdc_fetch_unexpected_frame_marks_connection_broken() {
+        let addr = spawn_mock_cdc_unexpected_frame_server(true).await;
+        let dsn = format!("rustsql://root:root@{addr}/default?tls=off");
+        let mut client = Client::connect(&dsn).await.unwrap();
+        let err = client.cdc_fetch(0, &[], 10, 0).await.unwrap_err();
+        assert!(matches!(err, RustSqlError::Protocol(_)));
+        assert!(
+            client.broken,
+            "cdc_fetch unexpected frame must poison connection as broken"
+        );
+        assert!(
+            client.ping().await.is_err(),
+            "broken connection after cdc_fetch desync must refuse subsequent commands"
+        );
+    }
 }
