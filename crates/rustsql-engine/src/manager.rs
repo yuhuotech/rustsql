@@ -428,6 +428,7 @@ impl Database {
                 rewritten_sql,
                 tables,
                 expected_col_names,
+                df_params,
                 forced,
             } => {
                 match self
@@ -437,6 +438,7 @@ impl Database {
                         &rewritten_sql,
                         &tables,
                         &expected_col_names,
+                        &df_params,
                     )
                     .await
                 {

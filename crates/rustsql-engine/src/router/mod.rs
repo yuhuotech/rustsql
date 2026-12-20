@@ -8,6 +8,7 @@ pub use access::{
 
 use crate::columnar::ColumnarStore;
 use crate::sqlite_util::{has_multiple_statements, strip_leading_comments};
+use datafusion::common::ScalarValue;
 use datafusion::sql::sqlparser::ast::Statement;
 use datafusion::sql::sqlparser::dialect::SQLiteDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -22,6 +23,7 @@ pub enum RouteDecision {
         rewritten_sql: String,
         tables: Vec<String>,
         expected_col_names: Vec<Option<String>>,
+        df_params: Vec<ScalarValue>,
         forced: bool,
     },
 }
@@ -125,10 +127,11 @@ pub fn route_sql(
                 min_rows_for_olap,
                 effective_hint == EngineHint::Olap,
             ) {
-                Some((rewritten_sql, tables, expected_col_names)) => RouteDecision::Olap {
-                    rewritten_sql,
-                    tables,
-                    expected_col_names,
+                Some(plan) => RouteDecision::Olap {
+                    rewritten_sql: plan.rewritten_sql,
+                    tables: plan.tables,
+                    expected_col_names: plan.expected_col_names,
+                    df_params: plan.df_params,
                     forced: effective_hint == EngineHint::Olap,
                 },
                 None => RouteDecision::SqliteReader,

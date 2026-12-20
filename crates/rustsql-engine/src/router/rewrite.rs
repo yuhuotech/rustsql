@@ -1,6 +1,7 @@
 use super::access::object_name_last_ident;
 use crate::columnar::ColumnarStore;
 use crate::olap::is_supported_olap_function;
+use datafusion::common::ScalarValue;
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CastKind, DataType as SqlDataType, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments, Ident,
@@ -35,6 +36,7 @@ struct OlapRewriteVisitor<'a> {
     next_pos_idx: usize,
     exact_named_map: HashMap<String, &'a SqlValue>,
     bare_named_map: HashMap<String, Option<&'a SqlValue>>,
+    df_params: Vec<ScalarValue>,
 }
 
 impl<'a> OlapRewriteVisitor<'a> {
@@ -67,7 +69,13 @@ impl<'a> OlapRewriteVisitor<'a> {
             next_pos_idx: 0,
             exact_named_map,
             bare_named_map,
+            df_params: Vec::new(),
         }
+    }
+
+    fn push_text_param(&mut self, s: String) -> Expr {
+        self.df_params.push(ScalarValue::Utf8(Some(s)));
+        Expr::Value(Value::Placeholder(format!("${}", self.df_params.len())).into())
     }
 
     fn is_cte_in_scope(&self, lower_name: &str) -> bool {
@@ -111,7 +119,10 @@ impl<'a> OlapRewriteVisitor<'a> {
             return None;
         };
 
-        sql_value_to_ast_expr(val)
+        match val {
+            SqlValue::Text(s) => Some(self.push_text_param(s.clone())),
+            _ => sql_value_to_ast_expr(val),
+        }
     }
 
     fn rewrite_function(&mut self, func: &mut Function) -> ControlFlow<()> {
@@ -442,15 +453,22 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                     escape_char: None,
                 };
             }
-            Expr::Value(val_with_span) => {
-                if let Value::Placeholder(ph) = &val_with_span.value {
-                    if let Some(bound) = self.resolve_placeholder(ph) {
+            Expr::Value(val_with_span) => match &val_with_span.value {
+                Value::Placeholder(ph) => {
+                    let ph = ph.clone();
+                    if let Some(bound) = self.resolve_placeholder(&ph) {
                         *expr = bound;
                     } else {
                         return self.reject("unbound or blob placeholder routed to SQLite");
                     }
                 }
-            }
+                Value::SingleQuotedString(s) if s.contains('\'') || s.contains('\\') => {
+                    // Bypass sqlparser's Display heuristic that skips escaping `\'` and `''`.
+                    let s = s.clone();
+                    *expr = self.push_text_param(s);
+                }
+                _ => {}
+            },
             _ => {}
         }
         ControlFlow::Continue(())
@@ -778,12 +796,12 @@ fn sql_value_to_ast_expr(val: &SqlValue) -> Option<Expr> {
                     right: Box::new(Expr::Value(Value::Number("1".to_string(), false).into())),
                 })))
             } else if *v < 0 {
-                Some(Expr::UnaryOp {
+                Some(Expr::Nested(Box::new(Expr::UnaryOp {
                     op: UnaryOperator::Minus,
                     expr: Box::new(Expr::Value(
                         Value::Number(v.unsigned_abs().to_string(), false).into(),
                     )),
-                })
+                })))
             } else {
                 Some(Expr::Value(Value::Number(v.to_string(), false).into()))
             }
@@ -800,16 +818,15 @@ fn sql_value_to_ast_expr(val: &SqlValue) -> Option<Expr> {
                 s
             };
             if *v < 0.0 {
-                Some(Expr::UnaryOp {
+                Some(Expr::Nested(Box::new(Expr::UnaryOp {
                     op: UnaryOperator::Minus,
                     expr: Box::new(Expr::Value(Value::Number(fmt_real(v.abs()), false).into())),
-                })
+                })))
             } else {
                 Some(Expr::Value(Value::Number(fmt_real(*v), false).into()))
             }
         }
-        SqlValue::Text(s) => Some(Expr::Value(Value::SingleQuotedString(s.clone()).into())),
-        SqlValue::Blob(_) => None,
+        SqlValue::Text(_) | SqlValue::Blob(_) => None,
     }
 }
 
@@ -872,13 +889,20 @@ fn capture_top_level_col_names(query: &Query, store: &ColumnarStore) -> Vec<Opti
         .collect()
 }
 
+pub(super) struct OlapRewritePlan {
+    pub rewritten_sql: String,
+    pub tables: Vec<String>,
+    pub expected_col_names: Vec<Option<String>>,
+    pub df_params: Vec<ScalarValue>,
+}
+
 pub(super) fn analyze_and_rewrite_for_olap(
     query: &mut Query,
     params: &QueryParams,
     store: &ColumnarStore,
     min_rows_for_olap: u64,
     forced_olap: bool,
-) -> Option<(String, Vec<String>, Vec<Option<String>>)> {
+) -> Option<OlapRewritePlan> {
     let expected_col_names = capture_top_level_col_names(query, store);
     let mut visitor = OlapRewriteVisitor::new(params);
     let _ = query.visit(&mut visitor);
@@ -896,7 +920,12 @@ pub(super) fn analyze_and_rewrite_for_olap(
 
     if visitor.referenced_tables.is_empty() {
         return if forced_olap {
-            Some((query.to_string(), vec![], expected_col_names))
+            Some(OlapRewritePlan {
+                rewritten_sql: query.to_string(),
+                tables: vec![],
+                expected_col_names,
+                df_params: visitor.df_params,
+            })
         } else {
             None
         };
@@ -951,7 +980,12 @@ pub(super) fn analyze_and_rewrite_for_olap(
         }
     }
 
-    Some((query.to_string(), visitor.referenced_tables, expected_col_names))
+    Some(OlapRewritePlan {
+        rewritten_sql: query.to_string(),
+        tables: visitor.referenced_tables,
+        expected_col_names,
+        df_params: visitor.df_params,
+    })
 }
 
 const INDEX_EQUALITY_OLAP_CUTOFF_ROWS: u64 = 500_000;

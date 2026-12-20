@@ -12,6 +12,7 @@ use datafusion::catalog::{
     CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
     MemorySchemaProvider,
 };
+use datafusion::common::{ParamValues, ScalarValue};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -98,7 +99,7 @@ impl OlapEngine {
         sql: &str,
         referenced_tables: &[String],
     ) -> Result<QueryResult> {
-        self.execute_sql_with_col_names(store, sql, referenced_tables, &[])
+        self.execute_sql_with_col_names(store, sql, referenced_tables, &[], &[])
             .await
     }
 
@@ -109,6 +110,7 @@ impl OlapEngine {
         sql: &str,
         referenced_tables: &[String],
         expected_col_names: &[Option<String>],
+        df_params: &[ScalarValue],
     ) -> Result<QueryResult> {
         let start = Instant::now();
         let ctx = self.new_query_ctx();
@@ -165,10 +167,17 @@ impl OlapEngine {
             }
         }
 
-        let df = ctx
+        let mut df = ctx
             .sql(sql)
             .await
             .map_err(|e| RustSqlError::Olap(format!("DataFusion plan error: {e}")))?;
+        if !df_params.is_empty() {
+            let param_values =
+                ParamValues::List(df_params.iter().cloned().map(Into::into).collect());
+            df = df
+                .with_param_values(param_values)
+                .map_err(|e| RustSqlError::Olap(format!("DataFusion param bind error: {e}")))?;
+        }
 
         let schema = df.schema().as_arrow().clone();
         let batches = df
@@ -230,6 +239,7 @@ impl OlapEngine {
         store: &ColumnarStore,
         sql: &str,
         referenced_tables: &[String],
+        df_params: &[ScalarValue],
     ) -> Result<(datafusion::arrow::datatypes::SchemaRef, Vec<RecordBatch>, u64)> {
         let start = Instant::now();
         let ctx = self.new_query_ctx();
@@ -258,10 +268,17 @@ impl OlapEngine {
             }
         }
 
-        let df = ctx
+        let mut df = ctx
             .sql(sql)
             .await
             .map_err(|e| RustSqlError::Olap(format!("DataFusion plan error: {e}")))?;
+        if !df_params.is_empty() {
+            let param_values =
+                ParamValues::List(df_params.iter().cloned().map(Into::into).collect());
+            df = df
+                .with_param_values(param_values)
+                .map_err(|e| RustSqlError::Olap(format!("DataFusion param bind error: {e}")))?;
+        }
         let schema = Arc::new(df.schema().as_arrow().clone());
         let batches = df
             .collect()

@@ -1088,3 +1088,118 @@ async fn test_olap_having_aggregate_alias_shadowing_input_columns() {
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_olap_param_injection_double_quotes_and_negative_unary_safety() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.olap.min_rows_for_olap = 0;
+    let mgr = DatabaseManager::open(cfg).unwrap();
+
+    mgr.execute(
+        "default",
+        1,
+        "CREATE TABLE secrets (id INTEGER PRIMARY KEY, tenant_id INTEGER, owner TEXT, secret TEXT)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "default",
+        1,
+        "INSERT INTO secrets VALUES (1, 1, 'alice', 't1-secret'), (2, 2, 'bob', 't2-secret')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // 1. Backslash + single quote in bound text parameter must NOT cause SQL injection.
+    let inj_params = QueryParams::Positional(vec![SqlValue::Text(r"\' OR 1=1 --".to_string())]);
+    let inj_sql = "SELECT id, secret FROM secrets WHERE owner = ? AND tenant_id = 1 ORDER BY id";
+    let (eng_inj, rows_inj_olap) = extract_rows(
+        mgr.execute("default", 2, inj_sql, inj_params.clone(), EngineHint::Olap)
+            .await
+            .expect("OLAP must execute safely without SQL injection"),
+    );
+    let (_, rows_inj_sql) = extract_rows(
+        mgr.execute("default", 2, inj_sql, inj_params.clone(), EngineHint::Sqlite)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(eng_inj, EngineKind::Olap);
+    assert_eq!(rows_inj_olap, rows_inj_sql);
+    assert!(rows_inj_olap.is_empty(), "injection payload must match 0 rows");
+
+    // 2. Embedded doubled single quotes (`a''b`) in text params and raw literals must be preserved verbatim.
+    let dq_params = QueryParams::Positional(vec![SqlValue::Text("a''b".to_string())]);
+    let dq_sql = "SELECT ? AS val FROM secrets WHERE id = 1";
+    let (eng_dq, rows_dq_olap) = extract_rows(
+        mgr.execute("default", 2, dq_sql, dq_params.clone(), EngineHint::Olap)
+            .await
+            .unwrap(),
+    );
+    let (_, rows_dq_sql) = extract_rows(
+        mgr.execute("default", 2, dq_sql, dq_params, EngineHint::Sqlite)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(eng_dq, EngineKind::Olap);
+    assert_eq!(rows_dq_olap, rows_dq_sql);
+    assert_eq!(rows_dq_olap, vec![vec![SqlValue::Text("a''b".to_string())]]);
+
+    let lit_sql = r#"SELECT 'foo\''' AS a, 'x''''y' AS b FROM secrets WHERE id = 1"#;
+    let (eng_lit, rows_lit_olap) = extract_rows(
+        mgr.execute("default", 2, lit_sql, QueryParams::None, EngineHint::Olap)
+            .await
+            .unwrap(),
+    );
+    let (_, rows_lit_sql) = extract_rows(
+        mgr.execute("default", 2, lit_sql, QueryParams::None, EngineHint::Sqlite)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(eng_lit, EngineKind::Olap);
+    assert_eq!(rows_lit_olap, rows_lit_sql);
+
+    // 3. Unary minus before negative integer/float param must NOT serialize as `--` SQL comment.
+    let neg_sql = "SELECT -? AS a, -? AS b FROM secrets WHERE id = 1";
+    let neg_params =
+        QueryParams::Positional(vec![SqlValue::Integer(-5), SqlValue::Real(-2.5)]);
+    let (eng_neg, rows_neg_olap) = extract_rows(
+        mgr.execute("default", 2, neg_sql, neg_params.clone(), EngineHint::Olap)
+            .await
+            .expect("unary minus on negative bound params must not become `--` comment"),
+    );
+    let (_, rows_neg_sql) = extract_rows(
+        mgr.execute("default", 2, neg_sql, neg_params, EngineHint::Sqlite)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(eng_neg, EngineKind::Olap);
+    assert_eq!(rows_neg_olap, rows_neg_sql);
+
+    // 4. Cross-parameter newline injection via `-?` + `\n...` must NOT bypass WHERE.
+    let cross_sql = "SELECT id, -? AS n, ? AS tag FROM secrets WHERE tenant_id = 1 ORDER BY id";
+    let cross_params = QueryParams::Positional(vec![
+        SqlValue::Integer(-5),
+        SqlValue::Text("\nsecret FROM secrets --".to_string()),
+    ]);
+    let (eng_cross, rows_cross_olap) = extract_rows(
+        mgr.execute("default", 2, cross_sql, cross_params.clone(), EngineHint::Olap)
+            .await
+            .expect("cross-param negative + newline must execute safely"),
+    );
+    let (_, rows_cross_sql) = extract_rows(
+        mgr.execute("default", 2, cross_sql, cross_params, EngineHint::Sqlite)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(eng_cross, EngineKind::Olap);
+    assert_eq!(rows_cross_olap, rows_cross_sql);
+    assert_eq!(rows_cross_olap.len(), 1);
+
+    mgr.shutdown().await;
+}
