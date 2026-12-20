@@ -112,7 +112,6 @@ class Cursor:
             return self
 
         with self._conn._lock:
-            self._conn._maybe_implicit_begin(sql)
             hint = self._conn._engine_hint
             if engine is not None:
                 eng_l = engine.lower()
@@ -123,7 +122,9 @@ class Cursor:
                 elif eng_l == "auto":
                     hint = 0
 
+            # Encode parameters before implicit BEGIN so invalid local params never open a dangling server tx.
             payload = bytes([hint]) + _pack_str(sql) + _pack_params(parameters)
+            self._conn._maybe_implicit_begin(sql)
             self._conn._write_frame(MSG_QUERY, 0, payload)
             self._read_remote_result(sql)
             return self
@@ -147,6 +148,17 @@ class Cursor:
             self._rows = []
             self._pos = 0
             self.rowcount = 0
+            if not sql or not sql.strip():
+                self.rowcount = -1
+                return self
+
+            it = iter(seq_of_parameters)
+            first_param = next(it, _UNSET)
+            if first_param is _UNSET:
+                self.rowcount = 0 if _is_dml_or_with_dml(sql) else -1
+                return self
+            first_packed = _pack_params(first_param)
+
             self._conn._maybe_implicit_begin(sql)
             self._conn._write_frame(MSG_PREPARE, 0, _pack_str(sql))
             mt, _, resp = self._conn._read_frame()
@@ -159,8 +171,13 @@ class Cursor:
             total_affected = 0
             is_dml = _is_dml_or_with_dml(sql)
             try:
-                for p in seq_of_parameters:
-                    payload = struct.pack(">IB", stmt_id, self._conn._engine_hint) + _pack_params(p)
+                exec_hdr = struct.pack(">IB", stmt_id, self._conn._engine_hint)
+                self._conn._write_frame(MSG_EXECUTE, 0, exec_hdr + first_packed)
+                self._read_remote_result(sql, forbid_rows=True)
+                if self.rowcount > 0:
+                    total_affected += self.rowcount
+                for p in it:
+                    payload = exec_hdr + _pack_params(p)
                     self._conn._write_frame(MSG_EXECUTE, 0, payload)
                     self._read_remote_result(sql, forbid_rows=True)
                     if self.rowcount > 0:

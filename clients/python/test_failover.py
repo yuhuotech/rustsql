@@ -75,6 +75,36 @@ class TestPythonFailover(unittest.TestCase):
             f"tls=prefer timeout must neither downgrade to plaintext nor abort failover: {dialed}",
         )
 
+    def test_cursor_execute_and_executemany_do_not_begin_tx_on_invalid_params_or_empty(self):
+        import threading
+        from rustsql.client import Connection
+        from rustsql.cursor import Cursor
+
+        conn = Connection.__new__(Connection)
+        conn.is_remote = True
+        conn._closed = False
+        conn._broken = False
+        conn._trace_callback = None
+        conn._lock = threading.RLock()
+        conn._engine_hint = 0
+        conn._sock = None
+        conn.row_factory = None
+        begin_calls = []
+        conn._maybe_implicit_begin = lambda sql: begin_calls.append(sql)
+        conn._check_open = lambda: None
+
+        cur = Cursor(conn)
+        with self.assertRaises((rustsql.InterfaceError, rustsql.ProgrammingError, TypeError)):
+            cur.execute("INSERT INTO t VALUES (?)", (object(),))
+        self.assertEqual(begin_calls, [], "execute() must validate/pack params before implicit BEGIN")
+
+        with self.assertRaises((rustsql.InterfaceError, rustsql.ProgrammingError, TypeError)):
+            cur.executemany("INSERT INTO t VALUES (?)", [(object(),)])
+        self.assertEqual(begin_calls, [], "executemany() must pack first param before implicit BEGIN")
+
+        cur.executemany("INSERT INTO t VALUES (?)", [])
+        self.assertEqual(begin_calls, [], "empty executemany() must not open an implicit BEGIN transaction")
+
 
 if __name__ == "__main__":
     unittest.main()

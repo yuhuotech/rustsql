@@ -183,6 +183,15 @@ final class WireProtocol implements AutoCloseable {
         return WireCodec.buildSslContextFromCaPem(caPemPath);
     }
 
+    private static boolean isSocketTimeout(Throwable err) {
+        for (Throwable cur = err; cur != null; cur = cur.getCause()) {
+            if (cur instanceof java.net.SocketTimeoutException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isTlsCertVerifyFailure(Throwable err) {
         for (Throwable cur = err; cur != null; cur = cur.getCause()) {
             if (cur instanceof java.security.cert.CertificateException
@@ -241,32 +250,33 @@ final class WireProtocol implements AutoCloseable {
             Socket sock = null;
             try {
                 Socket rawSock = new Socket();
+                sock = rawSock;
                 rawSock.connect(new InetSocketAddress(ep.host, ep.port), cfg.timeoutMs);
                 rawSock.setTcpNoDelay(true);
                 rawSock.setSoTimeout(cfg.timeoutMs);
-                sock = rawSock;
 
                 if (useTls) {
                     try {
                         SSLSocketFactory factory = sslCtx.getSocketFactory();
                         SSLSocket tlsSock = (SSLSocket) factory.createSocket(rawSock, ep.host, ep.port, true);
+                        sock = tlsSock;
                         tlsSock.setSoTimeout(cfg.timeoutMs);
                         boolean verifyHost = customSslContext != null || !"insecure".equals(cfg.tlsMode);
                         WireCodec.configureTlsSocket(tlsSock, verifyHost);
                         tlsSock.startHandshake();
-                        sock = tlsSock;
                     } catch (Exception tlsErr) {
                         if (!preferFallback
-                                || tlsErr instanceof java.net.SocketTimeoutException
+                                || isSocketTimeout(tlsErr)
                                 || isTlsCertVerifyFailure(tlsErr)) {
                             throw tlsErr;
                         }
                         closeQuietly(sock);
+                        sock = null;
                         Socket plainSock = new Socket();
+                        sock = plainSock;
                         plainSock.connect(new InetSocketAddress(ep.host, ep.port), cfg.timeoutMs);
                         plainSock.setTcpNoDelay(true);
                         plainSock.setSoTimeout(cfg.timeoutMs);
-                        sock = plainSock;
                     }
                 }
 

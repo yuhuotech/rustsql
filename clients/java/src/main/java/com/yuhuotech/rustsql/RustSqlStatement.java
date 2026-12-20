@@ -155,7 +155,7 @@ class RustSqlStatement implements Statement {
             try {
                 String s = batchSql.get(i);
                 conn.ensureTransactionIfNeeded(s);
-                WireProtocol.QueryResponse resp = conn.wire().query(s, null, conn.wire().defaultEngineHint, queryTimeout);
+                WireProtocol.QueryResponse resp = execDirectQuery(s);
                 if (resp.hasResultSet) {
                     throw new SQLException("Batch statement cannot return a ResultSet");
                 }
