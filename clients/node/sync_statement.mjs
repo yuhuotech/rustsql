@@ -18,6 +18,7 @@ import {
 export class Statement {
   constructor(db, sql, localNativeStmt = null) {
     this.database = db;
+    this._openGeneration = db._openGeneration;
     this.source = sql;
     this.sourceSQL = sql;
     this._localStmt = localNativeStmt;
@@ -143,7 +144,19 @@ export class Statement {
     return callArgs;
   }
 
+  _ensureValid() {
+    this.database._ensureOpen();
+    if (this._openGeneration !== this.database._openGeneration) {
+      throw new SqliteError(
+        "The database connection was reopened; this statement is no longer valid",
+        "SQLITE_MISUSE",
+        21
+      );
+    }
+  }
+
   _execRemote(callArgs, rawPositional = false) {
+    this._ensureValid();
     if (this.database.readonly && !this.readonly) {
       throw new SqliteError("attempt to write a readonly database", "SQLITE_READONLY", 8);
     }
@@ -169,6 +182,7 @@ export class Statement {
   }
 
   _prepareLocalArgs(callArgs, rawPositional = false) {
+    this._ensureValid();
     const rawArgs = rawPositional ? callArgs : this._resolveArgs(callArgs);
     if (this.database._verbose) {
       this.database._verbose(this.source);
@@ -345,6 +359,7 @@ export class Statement {
   }
 
   columns() {
+    this._ensureValid();
     if (!this.database.isRemote) {
       if (typeof this._localStmt.columns === "function") {
         return this._localStmt.columns().map((c) => ({

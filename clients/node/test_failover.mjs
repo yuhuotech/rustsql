@@ -123,3 +123,71 @@ test("Node client fails fast on server Auth error (1004) without dialing endpoin
     healthy.server.close();
   }
 });
+
+test("Node parseDsn ignores ca_pem when tls=off, location() redacts multi-host password, and Statement checks openGeneration", async () => {
+  const { DatabaseSync } = await import("./index.mjs");
+  const { parseDsn } = await import("./wire.mjs");
+
+  // 1. Explicit tls=off must ignore ca_pem without attempting to read the file.
+  const cfgOff = parseDsn("rustsql://root:pw@127.0.0.1:6330/default?tls=off&ca_pem=/nonexistent/ca.pem");
+  assert.equal(cfgOff.useTls, false);
+  assert.equal(cfgOff.ca, undefined);
+
+  // 2. Multi-host Database.location() must redact password instead of falling back to raw DSN.
+  const healthy = createHealthyMockServer();
+  const p = await listenOnFreePort(healthy.server);
+  const dsn = `rustsql://root:s3cr3tPass@127.0.0.1:${p},127.0.0.1:${p}/default?timeout_ms=1000`;
+  try {
+    const loc = await new Promise((resolve, reject) => {
+      const workerUrl = new URL("./index.mjs", import.meta.url).href;
+      const w = new Worker(
+        `import { parentPort } from "node:worker_threads";
+         import(${JSON.stringify(workerUrl)}).then(({ Database }) => {
+           const db = new Database(${JSON.stringify(dsn)});
+           const loc = db.location();
+           db.close();
+           parentPort.postMessage(loc);
+         }).catch((e) => { console.error(e); process.exit(1); });`,
+        { eval: true }
+      );
+      let result = null;
+      w.on("message", (m) => { result = m; });
+      w.once("error", reject);
+      w.once("exit", (code) => {
+        if (code === 0) resolve(result);
+        else reject(new Error(`worker exited with code ${code}`));
+      });
+    });
+    assert.equal(typeof loc, "string");
+    assert.ok(!loc.includes("s3cr3tPass"), `location() leaked multi-host password: ${loc}`);
+  } finally {
+    healthy.server.close();
+  }
+
+  // 3. Statement bound to an old openGeneration must fail after close() + reopen().
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE t (x INT)");
+  const stmt = db.prepare("SELECT 1 AS v");
+  assert.equal(stmt.get().v, 1);
+  db.close();
+  db.open();
+  assert.throws(() => stmt.get(), /not open|reopened|closed|no longer valid/i);
+  db.close();
+});
+
+test("Node tls=prefer does not downgrade to plaintext on TLS handshake timeout", async () => {
+  let accepts = 0;
+  const stalledSrv = net.createServer((socket) => {
+    accepts++;
+    socket.on("error", () => {});
+  });
+  const p = await listenOnFreePort(stalledSrv);
+  const dsn = `rustsql://root:root@127.0.0.1:${p}/default?tls=prefer&timeout_ms=100`;
+  try {
+    await assert.rejects(() => RustSqlClient.connect(dsn));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(accepts, 1, `tls=prefer downgraded after timeout (accepts=${accepts})`);
+  } finally {
+    stalledSrv.close();
+  }
+});

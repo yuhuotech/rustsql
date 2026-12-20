@@ -4,7 +4,7 @@ import path from "node:path";
 import util from "node:util";
 import { createRequire } from "node:module";
 import { MessageChannel, Worker, receiveMessageOnPort } from "node:worker_threads";
-import { SqliteError, redactDsn, sqliteCodeToName } from "./wire.mjs";
+import { SqliteError, redactDsn, splitMultiHostDsn, sqliteCodeToName } from "./wire.mjs";
 import { isReadonlySql, leadingSqlTokens, lexStmtHeadTokens, splitSqlStatements } from "./sql_utils.mjs";
 import { SQLTagStore, Statement, StatementSync } from "./sync_statement.mjs";
 
@@ -109,10 +109,14 @@ class BaseDatabase {
       this._openGeneration++;
       let connectWaitTimeout = this._timeout || 5000;
       try {
-        const dsnTimeout = Number(new URL(this.name).searchParams.get("timeout_ms"));
-        if (Number.isInteger(dsnTimeout) && dsnTimeout > 0) {
-          connectWaitTimeout = Math.max(connectWaitTimeout, dsnTimeout);
-        }
+        const { normalized, endpoints } = splitMultiHostDsn(this.name);
+        const u = new URL(normalized);
+        const dsnTimeout = Number(u.searchParams.get("timeout_ms"));
+        const perEndpoint = Number.isInteger(dsnTimeout) && dsnTimeout > 0
+          ? dsnTimeout
+          : (this._timeout || 10000);
+        const epCount = Math.max(1, Array.isArray(endpoints) ? endpoints.length : 1);
+        connectWaitTimeout = Math.max(connectWaitTimeout, perEndpoint * epCount);
       } catch (_) {}
       try {
         const info = this._rpc({
@@ -186,13 +190,10 @@ class BaseDatabase {
       return this._local.location(dbName);
     }
     if (this.memory) return null;
-    try {
-      const u = new URL(this.name);
-      u.password = "";
-      return u.toString();
-    } catch (_) {
-      return this.name;
+    if (this.isRemote) {
+      return redactDsn(this.name);
     }
+    return this.name;
   }
 
   _ensureOpen() {

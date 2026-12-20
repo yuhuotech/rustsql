@@ -286,7 +286,7 @@ function parseSingleEndpoint(ep) {
   return { host: ep, port: 6330 };
 }
 
-function splitMultiHostDsn(dsn) {
+export function splitMultiHostDsn(dsn) {
   if (typeof dsn !== "string" || !dsn.toLowerCase().startsWith("rustsql://")) {
     return { normalized: dsn, endpoints: null };
   }
@@ -380,9 +380,11 @@ export function parseDsn(dsn, defaultTimeoutMs = 10000) {
     if (!caPemPath) {
       throw new RustSqlError("ca_pem cannot be empty");
     }
-    ca = fs.readFileSync(caPemPath);
     if (!tlsExplicit) {
       useTls = true;
+    }
+    if (useTls) {
+      ca = fs.readFileSync(caPemPath);
     }
   }
 
@@ -399,11 +401,35 @@ function isTlsCertVerifyError(err) {
     code === "SELF_SIGNED_CERT_IN_CHAIN" ||
     code === "DEPTH_ZERO_SELF_SIGNED_CERT" ||
     code === "ERR_TLS_CERT_ALTNAME_INVALID" ||
+    code === "ERR_TLS_CERT_ALTNAME_FORMAT" ||
     code === "HOSTNAME_MISMATCH" ||
-    code.startsWith("CERT_")
+    code === "INVALID_PURPOSE" ||
+    code === "CERT_HAS_EXPIRED" ||
+    code === "CERT_NOT_YET_VALID" ||
+    code.startsWith("CERT_") ||
+    code.startsWith("ERR_OSSL_X509_") ||
+    code.includes("SELF_SIGNED") ||
+    code.includes("UNABLE_TO_VERIFY")
   ) {
     return true;
   }
+  const msg = err && typeof err.message === "string" ? err.message.toLowerCase() : "";
+  return (
+    msg.includes("certificate") ||
+    msg.includes("self-signed") ||
+    msg.includes("self signed") ||
+    msg.includes("unable to verify") ||
+    msg.includes("altname") ||
+    msg.includes("hostname") ||
+    msg.includes("unknown ca") ||
+    msg.includes("local issuer")
+  );
+}
+
+function isConnectTimeoutError(err) {
+  if (!err) return false;
+  if (err.code === "ETIMEDOUT" || err.code === "ERR_TIMEOUT") return true;
+  if (err instanceof RustSqlError && (err.code === 1008 || /timeout/i.test(err.message))) return true;
   return false;
 }
 
@@ -511,7 +537,7 @@ async function dialSingleEndpoint(cfg, host, port) {
   try {
     socket = await dial(cfg.useTls);
   } catch (err) {
-    if (cfg.preferTls && !isTlsCertVerifyError(err) && !(err instanceof RustSqlError && /timeout/i.test(err.message))) {
+    if (cfg.preferTls && !isTlsCertVerifyError(err) && !isConnectTimeoutError(err)) {
       socket = await dial(false);
     } else {
       throw err;
