@@ -217,7 +217,8 @@ impl ChangeSink for ColumnarStore {
             if let Some(col_tbl) = tables_guard.get(&tbl_key)
                 && let Err(e) = col_tbl.apply_changes(&tbl_changes, committed_seq)
             {
-                error!("failed to apply CDC changes to columnar table '{tbl_key}': {e}");
+                error!("failed to apply CDC changes to columnar table '{tbl_key}': {e}; falling back to SQLite");
+                col_tbl.mark_not_ready();
             }
         }
     }
@@ -244,14 +245,6 @@ impl ChangeSink for ColumnarStore {
                     // Newly created table
                     let seq = meta_seqs.get(&key).copied().unwrap_or(0);
                     let tbl_dir = self.base_dir.join(&key);
-                    let tbl = Arc::new(ColumnarTable::new_empty(
-                        &info,
-                        new_schema_version,
-                        tbl_dir,
-                        Arc::clone(&self.budget),
-                        self.cfg.clone(),
-                        true,
-                    ));
                     // Handle `CREATE TABLE t AS SELECT ...` which populates rows atomically
                     let row_count: i64 = conn
                         .query_row(
@@ -263,8 +256,21 @@ impl ChangeSink for ColumnarStore {
                             |r| r.get(0),
                         )
                         .unwrap_or(0);
-                    if row_count > 0 {
-                        let _ = tbl.rebuild_from_sqlite(conn, &info, new_schema_version, seq);
+                    let tbl = Arc::new(ColumnarTable::new_empty(
+                        &info,
+                        new_schema_version,
+                        tbl_dir,
+                        Arc::clone(&self.budget),
+                        self.cfg.clone(),
+                        row_count == 0,
+                    ));
+                    if row_count > 0
+                        && let Err(e) = tbl.rebuild_from_sqlite(conn, &info, new_schema_version, seq)
+                    {
+                        error!(
+                            "failed to rebuild newly populated columnar table '{}': {e}; leaving columnar_ready=false",
+                            info.name
+                        );
                     }
                     info!("registered new columnar table '{}'", info.name);
                     tables_guard.insert(key.clone(), tbl);
@@ -290,16 +296,21 @@ impl ChangeSink for ColumnarStore {
                     } else {
                         // Breaking schema change, rootpage replacement (DROP+CREATE), or ADD COLUMN DEFAULT <non-null>
                         let seq = meta_seqs.get(&key).copied().unwrap_or(0);
+                        let mut rebuilt_ok = true;
                         if let Some(tbl) = tables_guard.get(&key)
                             && let Err(e) =
                                 tbl.rebuild_from_sqlite(conn, &info, new_schema_version, seq)
                         {
                             error!(
-                                "failed to rebuild columnar table '{}' after DDL: {e}",
+                                "failed to rebuild columnar table '{}' after DDL: {e}; falling back to SQLite",
                                 info.name
                             );
+                            tbl.mark_not_ready();
+                            rebuilt_ok = false;
                         }
-                        schemas_guard.insert(key, info);
+                        if rebuilt_ok {
+                            schemas_guard.insert(key, info);
+                        }
                     }
                 }
             }
@@ -313,10 +324,7 @@ impl ChangeSink for ColumnarStore {
             .collect();
         for key in dropped {
             if let Some(tbl) = tables_guard.remove(&key) {
-                let snap = tbl.snapshot();
-                for seg in &snap.segments {
-                    seg.mark_for_deletion();
-                }
+                tbl.mark_dropped_and_drain();
             }
             schemas_guard.remove(&key);
             let dir = self.base_dir.join(&key);
@@ -371,9 +379,14 @@ impl ChangeSink for ColumnarStore {
                 })
                 .clone();
             if let Err(e) = tbl.rebuild_from_sqlite(conn, &info, schema_ver, seq) {
-                error!("failed forced columnar rebuild for '{}': {e}", info.name);
+                error!(
+                    "failed forced columnar rebuild for '{}': {e}; falling back to SQLite",
+                    info.name
+                );
+                tbl.mark_not_ready();
+            } else {
+                schemas_guard.insert(key, info);
             }
-            schemas_guard.insert(key, info);
         }
     }
 }
@@ -417,4 +430,69 @@ fn is_pure_append_null_columns(prev: &TableSchemaInfo, cur: &TableSchemaInfo) ->
         && cur.columns[prev.columns.len()..]
             .iter()
             .all(|c| is_null_default(&c.default_value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite_util::open_sqlite_conn;
+    use rustsql_common::{ColumnarConfig, SqlValue, SqliteConfig};
+
+    #[test]
+    fn failed_ctas_rebuild_and_on_commit_error_mark_table_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("main.db");
+        let col_dir = dir.path().join("columnar");
+        let conn = open_sqlite_conn(&db_path, &SqliteConfig::default(), false).unwrap();
+        crate::sqlite_util::with_internal_meta_access(|| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS _rustsql_meta (table_name TEXT PRIMARY KEY, committed_seq INTEGER NOT NULL) WITHOUT ROWID;",
+            )
+        })
+        .unwrap();
+
+        let store = ColumnarStore::open(
+            "default".to_string(),
+            col_dir.clone(),
+            ColumnarConfig::default(),
+            &conn,
+        )
+        .unwrap();
+
+        // 1. Place a regular file at `columnar/ctas_fail` so rebuilding CTAS fails with ENOTDIR.
+        std::fs::create_dir_all(&col_dir).unwrap();
+        std::fs::write(col_dir.join("ctas_fail"), b"block-dir").unwrap();
+        conn.execute_batch("CREATE TABLE ctas_fail AS SELECT 1 AS id, 'x' AS v;")
+            .unwrap();
+        let ver = get_schema_version(&conn).unwrap();
+        store.on_schema_change(&conn, ver);
+        let ctas_tbl = store.get_table("ctas_fail").expect("ctas table registered");
+        assert!(
+            !ctas_tbl.snapshot().columnar_ready,
+            "failed CTAS rebuild must mark columnar_ready=false so OLAP falls back to SQLite"
+        );
+
+        // 2. Normal table whose on_commit fails (column count mismatch) must also degrade to not ready.
+        conn.execute_batch("CREATE TABLE ok_tbl (id INTEGER PRIMARY KEY, v TEXT);")
+            .unwrap();
+        let ver2 = get_schema_version(&conn).unwrap();
+        store.on_schema_change(&conn, ver2);
+        let ok_tbl = store.get_table("ok_tbl").unwrap();
+        assert!(ok_tbl.snapshot().columnar_ready);
+
+        // Feed a malformed RowChange with wrong column count to trigger apply_changes error.
+        store.on_commit(
+            &conn,
+            vec![RowChange::Insert {
+                table: "ok_tbl".to_string(),
+                rowid: 1,
+                values: vec![SqlValue::Integer(1)], // missing column `v`
+            }],
+            1,
+        );
+        assert!(
+            !ok_tbl.snapshot().columnar_ready,
+            "failed on_commit must degrade columnar_ready=false instead of serving stale data"
+        );
+    }
 }

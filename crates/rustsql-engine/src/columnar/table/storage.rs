@@ -18,7 +18,7 @@ use rustsql_common::{ColumnarConfig, Result, RustSqlError, SqlValue};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use tracing::{debug, info};
 
@@ -127,6 +127,7 @@ impl ColumnarTable {
                         mutate_lock: Mutex::new(()),
                         compact_lock: Mutex::new(()),
                         next_seg_id: AtomicU64::new(max_id),
+                        dropped: AtomicBool::new(false),
                         budget,
                         cfg,
                     },
@@ -150,6 +151,9 @@ impl ColumnarTable {
     ) -> Result<()> {
         let _compact_guard = self.compact_lock.lock();
         let _guard = self.mutate_lock.lock();
+        if self.is_dropped() {
+            return Ok(());
+        }
         let prev_snap = self.snapshot.load_full();
         let prev_paths: HashSet<PathBuf> = prev_snap.segments.iter().map(|s| s.path.clone()).collect();
         let (user_schema, olap_schema, storage_schema, column_affinities) =
@@ -161,9 +165,8 @@ impl ColumnarTable {
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("parquet")
-                    && !prev_paths.contains(&p)
-                {
+                let ext = p.extension().and_then(|s| s.to_str());
+                if (ext == Some("parquet") || ext == Some("tmp")) && !prev_paths.contains(&p) {
                     orphan_files.push(p);
                 }
             }
@@ -352,6 +355,9 @@ impl ColumnarTable {
     /// Flush in-memory DeltaBuffer to a new Parquet segment and persist manifest.
     pub fn flush_deltas(&self, force: bool) -> Result<bool> {
         let _guard = self.mutate_lock.lock();
+        if self.is_dropped() {
+            return Ok(false);
+        }
         let old = self.snapshot.load_full();
         if !old.columnar_ready {
             return Ok(false);
@@ -458,6 +464,9 @@ impl ColumnarTable {
     /// without holding `mutate_lock` during disk writes.
     pub fn compact(&self, force: bool) -> Result<bool> {
         let _compact_guard = self.compact_lock.lock();
+        if self.is_dropped() {
+            return Ok(false);
+        }
         let old = self.snapshot.load_full();
         if !old.columnar_ready || old.segments.is_empty() {
             return Ok(false);
@@ -545,9 +554,18 @@ impl ColumnarTable {
             Ok(())
         };
 
+        let mut aborted_by_drop = false;
         let stream_res: Result<()> = (|| {
             for seg in &selected_segments {
+                if self.is_dropped() {
+                    aborted_by_drop = true;
+                    return Ok(());
+                }
                 seg.stream_live_batches(&old.storage_schema, DEFAULT_STREAM_BATCH_ROWS, |batch| {
+                    if self.is_dropped() {
+                        aborted_by_drop = true;
+                        return Ok(());
+                    }
                     if batch.num_rows() == 0 {
                         return Ok(());
                     }
@@ -569,10 +587,21 @@ impl ColumnarTable {
                     }
                     Ok(())
                 })?;
+                if aborted_by_drop {
+                    return Ok(());
+                }
             }
             flush_writer(&mut active_writer, &mut new_segments, &mut written_paths)?;
             Ok(())
         })();
+
+        if aborted_by_drop || self.is_dropped() {
+            drop(active_writer);
+            for p in written_paths {
+                let _ = std::fs::remove_file(p);
+            }
+            return Ok(false);
+        }
 
         if let Err(e) = stream_res {
             drop(active_writer);
@@ -585,7 +614,10 @@ impl ColumnarTable {
         {
             let _guard = self.mutate_lock.lock();
             let cur = self.snapshot.load_full();
-            if !cur.columnar_ready || cur.schema_fingerprint != old.schema_fingerprint {
+            if self.is_dropped()
+                || !cur.columnar_ready
+                || cur.schema_fingerprint != old.schema_fingerprint
+            {
                 for p in written_paths {
                     let _ = std::fs::remove_file(p);
                 }

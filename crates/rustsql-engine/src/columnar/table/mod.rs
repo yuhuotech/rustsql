@@ -17,7 +17,7 @@ use snapshot::{build_storage_batch, extract_pk_indices};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use tracing::warn;
 
@@ -32,6 +32,9 @@ pub struct ColumnarTable {
     pub(super) compact_lock: Mutex<()>,
     /// Monotonic segment ID generator shared across flush, rebuild, and off-lock compaction.
     pub(super) next_seg_id: AtomicU64,
+    /// Set when the table has been dropped so in-flight flushes/compactions abort cleanly
+    /// and never resurrect directories or overwrite a recreated same-name table's manifest.
+    pub(super) dropped: AtomicBool,
     pub(super) budget: Arc<SegmentCacheBudget>,
     pub(super) cfg: ColumnarConfig,
 }
@@ -79,9 +82,78 @@ impl ColumnarTable {
             mutate_lock: Mutex::new(()),
             compact_lock: Mutex::new(()),
             next_seg_id: AtomicU64::new(1),
+            dropped: AtomicBool::new(false),
             budget,
             cfg,
         }
+    }
+
+    pub fn is_dropped(&self) -> bool {
+        self.dropped.load(Ordering::Acquire)
+    }
+
+    /// Degrade this table's columnar mirror so OLAP queries safely fall back to SQLite
+    /// after a write-apply or DDL-rebuild error instead of serving stale or incomplete rows.
+    pub fn mark_not_ready(&self) {
+        let _guard = self.mutate_lock.lock();
+        let old = self.snapshot.load_full();
+        if !old.columnar_ready {
+            return;
+        }
+        let next = TableSnapshot {
+            table_name: old.table_name.clone(),
+            has_rowid: old.has_rowid,
+            pk_col_indices: old.pk_col_indices.clone(),
+            schema_fingerprint: old.schema_fingerprint.clone(),
+            schema_version: old.schema_version,
+            user_schema: Arc::clone(&old.user_schema),
+            olap_schema: Arc::clone(&old.olap_schema),
+            storage_schema: Arc::clone(&old.storage_schema),
+            column_affinities: old.column_affinities.clone(),
+            dirty_columns: old.dirty_columns.clone(),
+            indexed_columns: old.indexed_columns.clone(),
+            segments: old.segments.clone(),
+            deltas: old.deltas.clone(),
+            next_seg_id: self.next_seg_id.load(Ordering::Acquire),
+            committed_seq: old.committed_seq,
+            flushed_seq: old.flushed_seq,
+            columnar_ready: false,
+            last_flush: old.last_flush,
+        };
+        self.snapshot.store(Arc::new(next));
+    }
+
+    /// Mark this table dropped, wait for any in-flight flush or compaction to exit under locks,
+    /// and schedule all existing segments for deferred deletion once readers release them.
+    pub fn mark_dropped_and_drain(&self) {
+        self.dropped.store(true, Ordering::Release);
+        let _compact_guard = self.compact_lock.lock();
+        let _mutate_guard = self.mutate_lock.lock();
+        let old = self.snapshot.load_full();
+        for seg in &old.segments {
+            seg.mark_for_deletion();
+        }
+        let next = TableSnapshot {
+            table_name: old.table_name.clone(),
+            has_rowid: old.has_rowid,
+            pk_col_indices: old.pk_col_indices.clone(),
+            schema_fingerprint: old.schema_fingerprint.clone(),
+            schema_version: old.schema_version,
+            user_schema: Arc::clone(&old.user_schema),
+            olap_schema: Arc::clone(&old.olap_schema),
+            storage_schema: Arc::clone(&old.storage_schema),
+            column_affinities: old.column_affinities.clone(),
+            dirty_columns: old.dirty_columns.clone(),
+            indexed_columns: old.indexed_columns.clone(),
+            segments: Vec::new(),
+            deltas: Vec::new(),
+            next_seg_id: self.next_seg_id.load(Ordering::Acquire),
+            committed_seq: old.committed_seq,
+            flushed_seq: old.flushed_seq,
+            columnar_ready: false,
+            last_flush: old.last_flush,
+        };
+        self.snapshot.store(Arc::new(next));
     }
 
     pub(super) fn alloc_seg_id(&self) -> u64 {
@@ -269,6 +341,9 @@ impl ColumnarTable {
     /// Update schema after `ALTER TABLE ADD COLUMN` (with NULL default) without rewriting historical Parquet files.
     pub fn apply_add_columns(&self, new_info: &TableSchemaInfo, new_schema_version: i64) {
         let _guard = self.mutate_lock.lock();
+        if self.is_dropped() {
+            return;
+        }
         let old = self.snapshot.load_full();
         let (user_schema, olap_schema, storage_schema, column_affinities) =
             build_arrow_schemas(new_info);
@@ -373,7 +448,7 @@ mod tests {
             &info,
             1,
             dir.path().to_path_buf(),
-            SegmentCacheBudget::new(8 * 1024 * 1024),
+            SegmentCacheBudget::new(8),
             ColumnarConfig::default(),
             true,
         );
@@ -404,5 +479,60 @@ mod tests {
         assert!(snap.deltas[0].deleted.contains(encode_rowid(1)));
         assert!(snap.deltas[0].deleted.contains(encode_rowid(2)));
         assert_eq!(snap.total_live_rows(), 1);
+    }
+
+    #[test]
+    fn dropped_table_never_resurrects_directory_on_flush_or_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let tbl_dir = dir.path().join("ephemeral");
+        let info = TableSchemaInfo {
+            name: "ephemeral".to_string(),
+            create_sql: "CREATE TABLE ephemeral (id INTEGER PRIMARY KEY, v TEXT)".to_string(),
+            rootpage: 2,
+            columns: vec![
+                TableColumnInfo {
+                    cid: 0,
+                    name: "id".to_string(),
+                    decl_type: "INTEGER".to_string(),
+                    not_null: true,
+                    pk: 1,
+                    default_value: None,
+                },
+                TableColumnInfo {
+                    cid: 1,
+                    name: "v".to_string(),
+                    decl_type: "TEXT".to_string(),
+                    not_null: false,
+                    pk: 0,
+                    default_value: None,
+                },
+            ],
+            has_rowid: true,
+            collated_columns: Vec::new(),
+            indexed_columns: vec!["id".to_string()],
+        };
+        let tbl = ColumnarTable::new_empty(
+            &info,
+            1,
+            tbl_dir.clone(),
+            SegmentCacheBudget::new(8),
+            ColumnarConfig::default(),
+            true,
+        );
+        let ins = RowChange::Insert {
+            table: "ephemeral".into(),
+            rowid: 1,
+            values: vec![SqlValue::Integer(1), SqlValue::Text("x".into())],
+        };
+        tbl.apply_changes(&[&ins], 1).unwrap();
+        tbl.mark_dropped_and_drain();
+        let _ = std::fs::remove_dir_all(&tbl_dir);
+
+        assert!(!tbl.flush_deltas(true).unwrap());
+        assert!(!tbl.compact(true).unwrap());
+        assert!(
+            !tbl_dir.exists(),
+            "dropped table flush/compact must never recreate table directory or manifest"
+        );
     }
 }

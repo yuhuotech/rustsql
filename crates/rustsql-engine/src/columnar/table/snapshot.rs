@@ -209,6 +209,15 @@ pub(super) fn build_storage_batch(
     rows: &[(i64, Vec<SqlValue>)],
     dirty_columns: &mut HashSet<String>,
 ) -> Result<(RecordBatch, RoaringTreemap)> {
+    for (_, vals) in rows {
+        if vals.len() != affinities.len() {
+            return Err(RustSqlError::Internal(format!(
+                "columnar row width mismatch: got {} values for {} schema columns",
+                vals.len(),
+                affinities.len()
+            )));
+        }
+    }
     let n = rows.len();
     let mut rowid_builder = Int64Builder::with_capacity(n);
     let mut rowids = RoaringTreemap::new();
