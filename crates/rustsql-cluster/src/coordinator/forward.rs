@@ -103,6 +103,19 @@ impl ClusterCoordinator {
         params: QueryParams,
         hint: EngineHint,
     ) -> Result<QueryResult> {
+        self.forward_write_to_leader_with_hint(db_name, local_sid, sql, params, hint, None)
+            .await
+    }
+
+    async fn forward_write_to_leader_with_hint(
+        &self,
+        db_name: &str,
+        local_sid: u64,
+        sql: &str,
+        params: QueryParams,
+        hint: EngineHint,
+        initial_hint: Option<(u64, String)>,
+    ) -> Result<QueryResult> {
         let session_key = self.local_session_key(local_sid);
         let timeout = Duration::from_millis(self.cfg.forward_timeout_ms.max(1000));
 
@@ -113,7 +126,7 @@ impl ClusterCoordinator {
             .map(|info| info.leader_addr.clone());
         let expect_in_tx = pinned_leader.is_some();
 
-        let mut hinted_target: Option<(u64, String)> = None;
+        let mut hinted_target: Option<(u64, String)> = initial_hint;
 
         for attempt in 0..MAX_FORWARD_RETRIES {
             let (target_id, target_addr, is_local) = if let Some(ref addr) = pinned_leader {
@@ -158,7 +171,7 @@ impl ClusterCoordinator {
                     hint,
                     expect_in_tx,
                 };
-                match self.rpc_client.call(&target_addr, &req, timeout).await {
+                match self.rpc_client.call_checked(&target_addr, &req, timeout).await {
                     Ok(ClusterRpcResponse::ForwardExec(r)) => r,
                     Ok(ClusterRpcResponse::Error(msg)) => {
                         if pinned_leader.is_some() {
@@ -198,6 +211,13 @@ impl ClusterCoordinator {
                             }
                             return Err(RustSqlError::Cluster(format!(
                                 "leader connection failed mid-transaction: {e}"
+                            )));
+                        }
+                        // Never retry non-idempotent ForwardExec once request bytes may have been
+                        // transmitted to the leader (prevents duplicate inserts / double charges).
+                        if !e.pre_send {
+                            return Err(RustSqlError::Cluster(format!(
+                                "ambiguous network error after forwarding write to leader {target_addr} (not retried): {e}"
                             )));
                         }
                         if attempt + 1 >= MAX_FORWARD_RETRIES {
@@ -519,5 +539,118 @@ mod tests {
         stale_task.await.unwrap();
         coord.shutdown().await;
         res.expect("ReadIndex must follow forward_to_leader hint and succeed");
+    }
+
+    #[tokio::test]
+    async fn forward_exec_does_not_retry_after_ambiguous_post_send_disconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = "forward-no-dup-secret";
+        let mut cfg = Config::default();
+        cfg.server.data_dir = tmp.path().to_path_buf();
+        cfg.cluster.enabled = true;
+        cfg.cluster.node_id = 1;
+        cfg.cluster.role = ClusterRole::Data;
+        cfg.cluster.listen = "127.0.0.1:0".to_string();
+        cfg.cluster.advertise_addr = "127.0.0.1:1".to_string();
+        cfg.cluster.bootstrap = true;
+        cfg.cluster.auth_secret = secret.to_string();
+        cfg.cluster.peers = vec![ClusterPeerConfig {
+            id: 1,
+            addr: "127.0.0.1:1".to_string(),
+            role: ClusterRole::Data,
+        }];
+
+        let mgr = DatabaseManager::open(cfg.clone()).unwrap();
+        let coord = ClusterCoordinator::start(Arc::clone(&mgr), &cfg)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !coord.is_local_leader() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        coord
+            .execute(
+                "default",
+                1,
+                "CREATE TABLE accounts (id INTEGER PRIMARY KEY, bal INTEGER)",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        coord
+            .execute(
+                "default",
+                1,
+                "INSERT INTO accounts VALUES (1, 1000)",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+
+        // Mock remote leader that accepts ForwardExec, reads the full frame, then drops the TCP socket
+        // without replying (simulating leader crash after commit / ambiguous post-send error).
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap().to_string();
+        let secret_s = secret.to_string();
+        let mock_task = tokio::spawn(async move {
+            let (mut s, _) = mock_listener.accept().await.unwrap();
+            server_handshake(&mut s, &secret_s).await.unwrap();
+            let req: ClusterRpcRequest = read_rpc_frame(&mut s).await.unwrap();
+            assert!(matches!(req, ClusterRpcRequest::ForwardExec { .. }));
+            drop(s);
+        });
+
+        let fwd_res = coord
+            .forward_write_to_leader_with_hint(
+                "default",
+                2,
+                "UPDATE accounts SET bal = bal - 100 WHERE id = 1",
+                QueryParams::None,
+                EngineHint::Auto,
+                Some((999, mock_addr)),
+            )
+            .await;
+        mock_task.await.unwrap();
+        assert!(
+            fwd_res.is_err(),
+            "ambiguous post-send disconnect must fail instead of retrying non-idempotent ForwardExec"
+        );
+
+        // Verify local node 1 did NOT execute a duplicate retry write.
+        let bal_res = coord
+            .execute(
+                "default",
+                3,
+                "SELECT bal FROM accounts WHERE id = 1",
+                QueryParams::None,
+                EngineHint::Sqlite,
+            )
+            .await
+            .unwrap();
+        let bal = match bal_res {
+            QueryResult::Rows { rows, .. } => rows[0][0].as_i64().unwrap(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(bal, 1000, "non-idempotent write must not be retried after post-send disconnect");
+
+        // SHOW RUSTSQL CLUSTER must succeed even when current_db does not exist.
+        let cluster_res = coord
+            .execute(
+                "dropped_missing_db",
+                4,
+                "SHOW RUSTSQL CLUSTER",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await;
+        assert!(
+            cluster_res.is_ok(),
+            "SHOW RUSTSQL CLUSTER must not require current_db to exist: {cluster_res:?}"
+        );
+
+        coord.shutdown().await;
     }
 }

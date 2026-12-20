@@ -19,7 +19,8 @@ use rustsql_common::{
     QueryResult, Result, RustSqlError, SqlValue,
 };
 use rustsql_engine::router::{
-    AdminCommand, RouteDecision, parse_cluster_admin_sql, parse_db_admin_sql, route_sql,
+    AdminCommand, SqlAccess, classify_sql_access, parse_admin_command, parse_cluster_admin_sql,
+    parse_db_admin_sql,
 };
 use rustsql_engine::{DatabaseManager, QueryBackend};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -588,13 +589,27 @@ impl QueryBackend for ClusterCoordinator {
     ) -> Result<QueryResult> {
         let start = Instant::now();
 
-        if let Ok(db) = self.mgr.get_db(db_name)
-            && matches!(
-                route_sql(sql, &params, hint, false, &db.columnar, 0),
-                RouteDecision::Admin(AdminCommand::ShowRustSqlCluster)
-            )
-        {
-            return Ok(self.build_cluster_status_result(start));
+        if let Some(admin_cmd) = parse_admin_command(sql) {
+            match admin_cmd {
+                AdminCommand::ShowRustSqlCluster => {
+                    return Ok(self.build_cluster_status_result(start));
+                }
+                AdminCommand::ShowRustSqlStatus
+                | AdminCommand::ShowRustSqlTables
+                | AdminCommand::ShowRustSqlDatabases
+                | AdminCommand::ShowRustSqlCdc => {
+                    self.ensure_read_consistency(session_id, sql).await?;
+                    return self.mgr.execute(db_name, session_id, sql, params, hint).await;
+                }
+                AdminCommand::OptimizeTable(_) => {
+                    let session_key = self.local_session_key(session_id);
+                    if !self.leader_txs.lock().contains_key(&session_key)
+                        && !self.forwarded_txs.lock().contains_key(&session_id)
+                    {
+                        return self.mgr.execute(db_name, session_id, sql, params, hint).await;
+                    }
+                }
+            }
         }
 
         let session_key = self.local_session_key(session_id);
@@ -642,32 +657,15 @@ impl QueryBackend for ClusterCoordinator {
                 .await;
         }
 
-        let db = self.mgr.get_db(db_name)?;
-        let decision = route_sql(
-            sql,
-            &params,
-            hint,
-            false,
-            &db.columnar,
-            db.olap.min_rows_for_olap(),
-        );
-        match decision {
-            RouteDecision::SqliteReader
-            | RouteDecision::Olap { .. }
-            | RouteDecision::Admin(AdminCommand::ShowRustSqlStatus)
-            | RouteDecision::Admin(AdminCommand::ShowRustSqlTables)
-            | RouteDecision::Admin(AdminCommand::ShowRustSqlDatabases)
-            | RouteDecision::Admin(AdminCommand::ShowRustSqlCdc) => {
+        match classify_sql_access(sql) {
+            SqlAccess::ReadOnly => {
+                // Ensure read consistency BEFORE looking up `db_name` so newly created databases
+                // under Session/Linearizable read policies are visible locally.
                 self.ensure_read_consistency(session_id, sql).await?;
                 self.mgr.execute(db_name, session_id, sql, params, hint).await
             }
-            RouteDecision::Admin(AdminCommand::ShowRustSqlCluster) => {
-                Ok(self.build_cluster_status_result(start))
-            }
-            RouteDecision::Admin(AdminCommand::OptimizeTable(_)) => {
-                self.mgr.execute(db_name, session_id, sql, params, hint).await
-            }
-            RouteDecision::Writer => {
+            SqlAccess::Forbidden(reason) => Err(RustSqlError::Permission(reason)),
+            SqlAccess::Write | SqlAccess::AdminDb { .. } | SqlAccess::AdminCluster => {
                 self.dispatch_write(db_name, session_id, sql, params, hint)
                     .await
             }

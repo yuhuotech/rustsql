@@ -45,6 +45,23 @@ pub struct GlobalSessionKey {
     pub session_id: u64,
 }
 
+/// Structured cluster RPC transport error distinguishing pre-send dial/handshake failures
+/// (safe to retry even for non-idempotent requests) from post-send ambiguous failures
+/// (where the remote leader may have already executed or committed the command).
+#[derive(Debug)]
+pub struct RpcCallError {
+    pub pre_send: bool,
+    pub source: io::Error,
+}
+
+impl std::fmt::Display for RpcCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for RpcCallError {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForwardExecReply {
     pub result: Result<QueryResult>,
@@ -206,6 +223,17 @@ impl ClusterRpcClient {
         req: &ClusterRpcRequest,
         timeout: Duration,
     ) -> io::Result<ClusterRpcResponse> {
+        self.call_checked(addr, req, timeout)
+            .await
+            .map_err(|e| e.source)
+    }
+
+    pub async fn call_checked(
+        &self,
+        addr: &str,
+        req: &ClusterRpcRequest,
+        timeout: Duration,
+    ) -> std::result::Result<ClusterRpcResponse, RpcCallError> {
         if let Some(mut stream) = self.pop_healthy_stream(addr) {
             let res = tokio::time::timeout(timeout, async {
                 write_rpc_frame(&mut stream, req).await?;
@@ -218,10 +246,13 @@ impl ClusterRpcClient {
                     return Ok(resp);
                 }
                 Err(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("cluster RPC timeout to {addr}"),
-                    ));
+                    return Err(RpcCallError {
+                        pre_send: false,
+                        source: io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("cluster RPC timeout to {addr}"),
+                        ),
+                    });
                 }
                 Ok(Err(e)) => {
                     // Only redial transparently on a stale pooled socket for idempotent requests,
@@ -234,19 +265,38 @@ impl ClusterRpcClient {
                                 | io::ErrorKind::UnexpectedEof
                         );
                     if !retryable_stale {
-                        return Err(e);
+                        return Err(RpcCallError {
+                            pre_send: false,
+                            source: e,
+                        });
                     }
                 }
             }
         }
 
-        let mut stream = self.connect_authed(addr, timeout).await?;
+        let mut stream = self
+            .connect_authed(addr, timeout)
+            .await
+            .map_err(|source| RpcCallError {
+                pre_send: true,
+                source,
+            })?;
         let resp = tokio::time::timeout(timeout, async {
             write_rpc_frame(&mut stream, req).await?;
             read_rpc_frame(&mut stream).await
         })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("cluster RPC timeout to {addr}")))??;
+        .map_err(|_| RpcCallError {
+            pre_send: false,
+            source: io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("cluster RPC timeout to {addr}"),
+            ),
+        })?
+        .map_err(|source| RpcCallError {
+            pre_send: false,
+            source,
+        })?;
         self.put_idle_stream(addr, stream);
         Ok(resp)
     }

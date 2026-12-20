@@ -151,8 +151,11 @@ pub fn route_sql(
     }
 }
 
-pub(super) fn parse_admin_command(sql: &str) -> Option<AdminCommand> {
-    let clean = sql.trim().trim_end_matches(';').trim();
+pub fn parse_admin_command(sql: &str) -> Option<AdminCommand> {
+    let clean = strip_leading_comments(sql.trim())
+        .trim()
+        .trim_end_matches(';')
+        .trim();
     let upper = clean.to_ascii_uppercase();
     let tokens: Vec<&str> = upper.split_whitespace().collect();
 

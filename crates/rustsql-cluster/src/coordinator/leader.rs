@@ -8,8 +8,8 @@ use rustsql_common::{EngineHint, EngineKind, QueryParams, QueryResult, Result, R
 use rustsql_engine::DeterministicSqlItem;
 use rustsql_engine::det_vfs::{current_wall_time_ms, generate_rng_seed};
 use rustsql_engine::router::{
-    AdminCommand, ClusterAdminCommand, DbAdminCommand, RouteDecision, SqlAccess,
-    classify_sql_access, parse_cluster_admin_sql, parse_db_admin_sql, route_sql,
+    ClusterAdminCommand, DbAdminCommand, SqlAccess, classify_sql_access, parse_cluster_admin_sql,
+    parse_db_admin_sql,
 };
 use rustsql_engine::sqlite_util::{has_multiple_statements, split_sql_statements};
 use std::collections::BTreeSet;
@@ -210,21 +210,7 @@ impl ClusterCoordinator {
                 .await;
         }
 
-        if let Ok(db) = self.mgr.get_db(db_name)
-            && matches!(
-                route_sql(sql, &params, hint, false, &db.columnar, 0),
-                RouteDecision::Admin(AdminCommand::OptimizeTable(_))
-            )
-        {
-            let res = self.mgr.execute(db_name, 0, sql, params, hint).await;
-            return ForwardExecReply {
-                result: res,
-                committed_log_index: 0,
-                in_tx: false,
-                forward_to_leader: None,
-                retryable_not_leader: false,
-            };
-        }
+        let _ = hint;
 
         self.propose_autocommit_sql(db_name, sql, params).await
     }
