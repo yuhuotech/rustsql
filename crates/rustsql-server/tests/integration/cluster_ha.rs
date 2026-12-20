@@ -798,27 +798,40 @@ async fn cluster_snapshot_install_dynamic_join_and_voter_yields_leadership() {
             .unwrap();
     }
 
-    // Verify Voter leadership transfer watchdog: force transfer to Voter 3, confirm it automatically yields back to Data 1 or 2!
+    // Verify Voter leadership transfer watchdog: force transfer to Voter 3, confirm term advances
+    // across both transfers (Data -> Voter 3 -> Data) and leadership returns to Data 1 or 2!
+    let before_term = n1
+        .cluster
+        .as_ref()
+        .unwrap()
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .current_term;
     client
         .execute("ALTER CLUSTER TRANSFER LEADER TO 3", QueryParams::None)
         .await
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
-        let cur = n1
+        let m = n1
             .cluster
             .as_ref()
             .unwrap()
             .raft()
             .metrics()
             .borrow_watched()
-            .current_leader;
-        if cur == Some(1) || cur == Some(2) {
+            .clone();
+        if (m.current_leader == Some(1) || m.current_leader == Some(2))
+            && m.current_term >= before_term + 2
+        {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "expected voter 3 to yield leadership back to a data node, current_leader={cur:?}"
+            "expected voter 3 to take leadership then yield back to a data node, leader={:?}, term={} (before={before_term})",
+            m.current_leader,
+            m.current_term
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

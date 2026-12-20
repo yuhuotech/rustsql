@@ -196,8 +196,8 @@ node_id = 1                           # 集群内唯一正整数 ID (u64 >= 1)
 role = "data"                         # "data"（全功能数据节点）| "voter"（低配轻量投票节点）
 listen = "0.0.0.0:6331"               # 内部 Raft + 写转发监听地址
 advertise_addr = "10.0.0.1:6331"      # 对外宣告给其他节点连接的地址
-bootstrap = false                     # 首次初始化时允许最小 ID 或显式 bootstrap=true 节点自动建群
-auth_secret = ""                      # 可选：集群节点间 HMAC 鉴权密钥（生产强烈建议配置）
+bootstrap = false                     # 仅当显式设置 bootstrap=true 时才首次建群，避免空盘重启脑裂
+auth_secret = ""                      # 监听非回环地址时必填：集群节点间 HMAC 鉴权密钥
 read_consistency = "session"          # "session"（默认读己之写）| "local" | "linearizable"
 heartbeat_interval_ms = 120
 election_timeout_min_ms = 0           # 0 表示按角色自动取默认值 (data: 350, voter: 1200)

@@ -64,6 +64,7 @@ pub struct ClusterCoordinator {
     pub(super) aborted_tx_sessions: Mutex<HashSet<GlobalSessionKey>>,
     pub(super) forwarded_txs: Mutex<HashMap<u64, ForwardedTxInfo>>,
     pub(super) session_write_lsn: Mutex<HashMap<u64, u64>>,
+    voter_yield_cursor: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -144,6 +145,7 @@ impl ClusterCoordinator {
             aborted_tx_sessions: Mutex::new(HashSet::new()),
             forwarded_txs: Mutex::new(HashMap::new()),
             session_write_lsn: Mutex::new(HashMap::new()),
+            voter_yield_cursor: AtomicU64::new(0),
             shutdown_tx,
             bg_tasks: Mutex::new(Vec::new()),
         });
@@ -231,8 +233,10 @@ impl ClusterCoordinator {
             let _ = coord.shutdown_tx.send(true);
             let _ = coord.raft.shutdown().await;
             let tasks: Vec<tokio::task::JoinHandle<()>> = coord.bg_tasks.lock().drain(..).collect();
-            for h in tasks {
-                let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+            for mut h in tasks {
+                if tokio::time::timeout(Duration::from_secs(2), &mut h).await.is_err() {
+                    h.abort();
+                }
             }
             return Err(e);
         }
@@ -326,9 +330,7 @@ impl ClusterCoordinator {
             .entry(self.cfg.node_id)
             .or_insert_with(|| ClusterNodeMeta::new(self.cfg.advertise_addr.clone(), self.cfg.role));
 
-        let min_id = members.keys().copied().min().unwrap_or(self.cfg.node_id);
-        let should_bootstrap = self.cfg.bootstrap || self.cfg.node_id == min_id;
-        if should_bootstrap {
+        if self.cfg.bootstrap {
             match self.raft.initialize(members).await {
                 Ok(()) => {
                     info!(
@@ -356,6 +358,7 @@ impl ClusterCoordinator {
         let Some(repl) = &m.replication else {
             return;
         };
+        let mut candidates: Vec<u64> = Vec::new();
         for (peer_id, node_meta) in m.membership_config.membership().nodes() {
             if *peer_id == self.cfg.node_id || node_meta.role != ClusterRole::Data {
                 continue;
@@ -368,20 +371,26 @@ impl ClusterCoordinator {
             {
                 continue;
             }
-            let peer_matched = repl
+            let Some(peer_matched) = repl
                 .get(peer_id)
                 .and_then(|opt| *opt)
                 .map(|id| id.index)
-                .unwrap_or(0);
+            else {
+                continue;
+            };
             if peer_matched.saturating_add(16) >= my_last {
-                info!(
-                    voter_id = self.cfg.node_id,
-                    target_data_node = *peer_id,
-                    "voter node transferring leadership back to healthy data node"
-                );
-                let _ = self.raft.trigger().transfer_leader(*peer_id).await;
-                return;
+                candidates.push(*peer_id);
             }
+        }
+        let last_tried = self.voter_yield_cursor.load(Ordering::Relaxed);
+        if let Some(target_id) = select_next_yield_target(&candidates, last_tried) {
+            self.voter_yield_cursor.store(target_id, Ordering::Relaxed);
+            info!(
+                voter_id = self.cfg.node_id,
+                target_data_node = target_id,
+                "voter node transferring leadership back to healthy data node"
+            );
+            let _ = self.raft.trigger().transfer_leader(target_id).await;
         }
     }
 
@@ -543,6 +552,18 @@ impl ClusterForwardHandler for ClusterCoordinator {
         hint: EngineHint,
         expect_in_tx: bool,
     ) -> ForwardExecReply {
+        if *self.shutdown_tx.borrow() {
+            return ForwardExecReply {
+                result: Err(RustSqlError::Cluster(format!(
+                    "cluster node {} is shutting down",
+                    self.cfg.node_id
+                ))),
+                committed_log_index: 0,
+                in_tx: false,
+                forward_to_leader: None,
+                retryable_not_leader: !expect_in_tx,
+            };
+        }
         self.execute_write_on_leader(&db, session, &sql, params, hint, expect_in_tx)
             .await
     }
@@ -715,12 +736,49 @@ impl QueryBackend for ClusterCoordinator {
 
     async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        let tasks: Vec<tokio::task::JoinHandle<()>> = self.bg_tasks.lock().drain(..).collect();
+        for mut h in tasks {
+            if tokio::time::timeout(Duration::from_secs(2), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
+            }
+        }
         self.abort_all_leader_txs().await;
         let _ = self.raft.shutdown().await;
-        let tasks: Vec<tokio::task::JoinHandle<()>> = self.bg_tasks.lock().drain(..).collect();
-        for h in tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
-        }
         self.mgr.shutdown().await;
+    }
+}
+
+/// Round-robin selector across sorted eligible Data-voter node IDs so an unreachable
+/// lower-ID Data peer cannot starve healthy higher-ID peers during voter leadership yield.
+fn select_next_yield_target(candidates: &[u64], last_tried: u64) -> Option<u64> {
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates
+        .iter()
+        .copied()
+        .find(|&id| id > last_tried)
+        .or_else(|| candidates.first().copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voter_yield_target_rotates_round_robin_past_dead_lower_id_peer() {
+        let candidates = [1u64, 2, 4];
+        let first = select_next_yield_target(&candidates, 0).unwrap();
+        assert_eq!(first, 1);
+        let second = select_next_yield_target(&candidates, first).unwrap();
+        assert_eq!(second, 2);
+        let third = select_next_yield_target(&candidates, second).unwrap();
+        assert_eq!(third, 4);
+        let wrapped = select_next_yield_target(&candidates, third).unwrap();
+        assert_eq!(wrapped, 1);
+        assert_eq!(select_next_yield_target(&[], 0), None);
     }
 }

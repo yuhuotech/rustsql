@@ -246,6 +246,7 @@ impl RaftNetworkV2<TypeConfig> for ClusterNetwork {
         let mut file = tokio::fs::File::open(&snapshot.snapshot.path)
             .await
             .map_err(|e| StreamingError::Network(NetworkError::new(&e)))?;
+        let mut total_bytes: u64 = 0;
         let mut buf = vec![0u8; SNAPSHOT_CHUNK_BYTES];
         loop {
             let n = file
@@ -255,6 +256,7 @@ impl RaftNetworkV2<TypeConfig> for ClusterNetwork {
             if n == 0 {
                 break;
             }
+            total_bytes = total_bytes.saturating_add(n as u64);
             let chunk_req = ClusterRpcRequest::SnapshotChunk {
                 data: buf[..n].to_vec(),
             };
@@ -268,7 +270,12 @@ impl RaftNetworkV2<TypeConfig> for ClusterNetwork {
             .await?;
         }
 
-        let finish_timeout = chunk_timeout.max(Duration::from_secs(30));
+        // Scale SnapshotFinish timeout with snapshot size so large zstd decompress + columnar rebuilds
+        // on slow storage don't abort prematurely (base 120s + 60s per 100 MiB, capped at 30 min).
+        let scaled_secs = 120u64
+            .saturating_add((total_bytes / (100 * 1024 * 1024)).saturating_mul(60))
+            .min(1800);
+        let finish_timeout = chunk_timeout.max(Duration::from_secs(scaled_secs));
         let resp: ClusterRpcResponse = tokio::select! {
             closed = &mut cancel => return Err(StreamingError::Closed(closed)),
             res = tokio::time::timeout(finish_timeout, async {

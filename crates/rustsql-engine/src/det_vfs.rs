@@ -89,6 +89,70 @@ pub(crate) fn next_random_u64() -> u64 {
     })
 }
 
+fn coerce_sqlite_randomblob_len(val: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<usize> {
+    let raw_n: i64 = match val {
+        rusqlite::types::ValueRef::Null => 0,
+        rusqlite::types::ValueRef::Integer(i) => i,
+        rusqlite::types::ValueRef::Real(f) => {
+            if !f.is_finite() {
+                if f.is_sign_positive() && f.is_infinite() {
+                    return Err(rusqlite::Error::UserFunctionError(
+                        "string or blob too big".into(),
+                    ));
+                }
+                0
+            } else if f > MAX_RANDOMBLOB_BYTES as f64 {
+                return Err(rusqlite::Error::UserFunctionError(
+                    "string or blob too big".into(),
+                ));
+            } else if f < 1.0 {
+                0
+            } else {
+                f as i64
+            }
+        }
+        rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes) => {
+            let s = std::str::from_utf8(bytes).unwrap_or("");
+            parse_sqlite_leading_i64(s)
+        }
+    };
+    if raw_n > MAX_RANDOMBLOB_BYTES as i64 {
+        return Err(rusqlite::Error::UserFunctionError(
+            "string or blob too big".into(),
+        ));
+    }
+    Ok(if raw_n < 1 { 1usize } else { raw_n as usize })
+}
+
+fn parse_sqlite_leading_i64(s: &str) -> i64 {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < bytes.len() {
+        if bytes[i] == b'-' {
+            neg = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    let mut acc: i64 = 0;
+    let mut has_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digit = true;
+        let d = (bytes[i] - b'0') as i64;
+        acc = acc.saturating_mul(10).saturating_add(d);
+        i += 1;
+    }
+    if !has_digit {
+        return 0;
+    }
+    if neg { acc.saturating_neg() } else { acc }
+}
+
 /// Install deterministic-aware `random()` and `randomblob(n)` scalar functions on a SQLite connection.
 /// Outside `with_deterministic_context`, they behave identically to stock SQLite using OS CSPRNG.
 pub fn install_deterministic_rng_functions(conn: &Connection) -> Result<()> {
@@ -97,13 +161,7 @@ pub fn install_deterministic_rng_functions(conn: &Connection) -> Result<()> {
         .map_err(crate::sqlite_util::map_sqlite_err)?;
 
     conn.create_scalar_function("randomblob", 1, flags, |ctx| {
-        let raw_n = ctx.get::<i64>(0).unwrap_or(1);
-        if raw_n > MAX_RANDOMBLOB_BYTES as i64 {
-            return Err(rusqlite::Error::UserFunctionError(
-                "string or blob too big".into(),
-            ));
-        }
-        let n = if raw_n < 1 { 1usize } else { raw_n as usize };
+        let n = coerce_sqlite_randomblob_len(ctx.get_raw(0))?;
         let mut buf = vec![0u8; n];
         let mut i = 0;
         while i < n {
@@ -525,5 +583,33 @@ mod tests {
             .query_row("SELECT length(randomblob(1048576))", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ok_len, 1_048_576);
+    }
+
+    #[test]
+    fn randomblob_coerces_sqlite_text_real_null_and_negative_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SqliteConfig::default();
+        let rw = open_sqlite_conn(&dir.path().join("coerce.db"), &cfg, false).unwrap();
+
+        let cases: &[(&str, i64)] = &[
+            ("SELECT length(randomblob('16'))", 16),
+            ("SELECT length(randomblob('16abc'))", 16),
+            ("SELECT length(randomblob('  24 '))", 24),
+            ("SELECT length(randomblob(3.9))", 3),
+            ("SELECT length(randomblob(NULL))", 1),
+            ("SELECT length(randomblob(-5))", 1),
+            ("SELECT length(randomblob('abc'))", 1),
+        ];
+        for (sql, expected) in cases {
+            let len: i64 = rw.query_row(sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(len, *expected, "mismatch for SQL: {sql}");
+        }
+        assert!(
+            rw.query_row("SELECT length(randomblob('99999999999999999999'))", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .is_err(),
+            "overflowing text size must fail with string or blob too big"
+        );
     }
 }

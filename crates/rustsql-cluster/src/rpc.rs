@@ -30,6 +30,7 @@ pub(crate) const MAX_CLUSTER_CMD_BYTES: usize = 88 * 1024 * 1024;
 const RPC_READ_CHUNK_STEP: usize = 64 * 1024;
 const AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const CLUSTER_RPC_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CLUSTER_RPC_CONNS: usize = 512;
 const MAX_IDLE_STREAMS_PER_PEER: usize = 16;
 const IDLE_STREAM_TTL: Duration = Duration::from_secs(60);
@@ -646,11 +647,17 @@ async fn handle_cluster_conn(
                 }
                 continue;
             }
-            res = read_rpc_frame(&mut stream) => {
+            res = tokio::time::timeout(CLUSTER_RPC_IDLE_TIMEOUT, read_rpc_frame(&mut stream)) => {
                 match res {
-                    Ok(r) => r,
-                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => return Err(e),
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "cluster RPC connection idle timeout",
+                        ));
+                    }
                 }
             }
         };

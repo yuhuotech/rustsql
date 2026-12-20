@@ -708,7 +708,7 @@ pub struct ClusterPeerConfig {
     pub role: ClusterRole,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClusterConfig {
     pub enabled: bool,
@@ -752,6 +752,54 @@ impl Default for ClusterConfig {
     }
 }
 
+impl std::fmt::Debug for ClusterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secret_display = if self.auth_secret.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("ClusterConfig")
+            .field("enabled", &self.enabled)
+            .field("node_id", &self.node_id)
+            .field("role", &self.role)
+            .field("listen", &self.listen)
+            .field("advertise_addr", &self.advertise_addr)
+            .field("bootstrap", &self.bootstrap)
+            .field("auth_secret", &secret_display)
+            .field("read_consistency", &self.read_consistency)
+            .field("heartbeat_interval_ms", &self.heartbeat_interval_ms)
+            .field("election_timeout_min_ms", &self.election_timeout_min_ms)
+            .field("election_timeout_max_ms", &self.election_timeout_max_ms)
+            .field("snapshot_logs_since_last", &self.snapshot_logs_since_last)
+            .field(
+                "max_in_snapshot_log_to_keep",
+                &self.max_in_snapshot_log_to_keep,
+            )
+            .field("forward_timeout_ms", &self.forward_timeout_ms)
+            .field("sync_read_timeout_ms", &self.sync_read_timeout_ms)
+            .field("peers", &self.peers)
+            .finish()
+    }
+}
+
+fn is_loopback_listen_addr(listen: &str) -> bool {
+    let trimmed = listen.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.rsplit_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl ClusterConfig {
     pub fn effective_election_timeouts_ms(&self) -> (u64, u64) {
         if self.election_timeout_min_ms > 0 && self.election_timeout_max_ms > 0 {
@@ -776,6 +824,12 @@ impl ClusterConfig {
             return Err(RustSqlError::Config(
                 "cluster.listen must be set when cluster.enabled = true".to_string(),
             ));
+        }
+        if !is_loopback_listen_addr(&self.listen) && self.auth_secret.trim().is_empty() {
+            return Err(RustSqlError::Config(format!(
+                "cluster.auth_secret must be non-empty when cluster.listen ('{}') binds a non-loopback address",
+                self.listen
+            )));
         }
         if self.advertise_addr.trim().is_empty() {
             return Err(RustSqlError::Config(
@@ -904,6 +958,36 @@ mod tests {
             role: ClusterRole::Data,
         }];
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn cluster_config_requires_auth_secret_on_non_loopback_and_redacts_debug() {
+        let mut cfg = ClusterConfig {
+            enabled: true,
+            node_id: 1,
+            role: ClusterRole::Data,
+            listen: "0.0.0.0:6331".to_string(),
+            advertise_addr: "10.0.0.1:6331".to_string(),
+            auth_secret: String::new(),
+            ..Default::default()
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "non-loopback cluster.listen without auth_secret must be rejected"
+        );
+        cfg.listen = "[::]:6331".to_string();
+        assert!(
+            cfg.validate().is_err(),
+            "wildcard IPv6 cluster.listen without auth_secret must be rejected"
+        );
+        cfg.auth_secret = "super-secret-cluster-token-999".to_string();
+        cfg.validate().unwrap();
+
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("super-secret-cluster-token-999"),
+            "ClusterConfig Debug output must redact auth_secret, got: {dbg}"
+        );
     }
 
     #[test]

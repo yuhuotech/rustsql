@@ -68,7 +68,6 @@ fn save_sm_meta_atomic(path: &Path, meta: &PersistedSmMeta) -> io::Result<()> {
 #[derive(Clone)]
 pub struct RustSqlStateMachine {
     mgr: Arc<DatabaseManager>,
-    cluster_dir: PathBuf,
     meta_path: PathBuf,
     snapshots_dir: PathBuf,
     meta: Arc<RwLock<PersistedSmMeta>>,
@@ -109,7 +108,6 @@ impl RustSqlStateMachine {
         }
         Ok(Self {
             mgr,
-            cluster_dir,
             meta_path,
             snapshots_dir,
             meta: Arc::new(RwLock::new(loaded)),
@@ -132,11 +130,20 @@ impl RustSqlStateMachine {
     }
 
     fn update_and_persist_meta<R>(&self, f: impl FnOnce(&mut PersistedSmMeta) -> R) -> io::Result<R> {
+        self.update_and_persist_meta_with_post(f, |_| {})
+    }
+
+    fn update_and_persist_meta_with_post<R>(
+        &self,
+        f: impl FnOnce(&mut PersistedSmMeta) -> R,
+        post: impl FnOnce(&R),
+    ) -> io::Result<R> {
         let _io_guard = self.meta_io_lock.lock();
         let mut candidate = self.meta.read().clone();
         let out = f(&mut candidate);
         save_sm_meta_atomic(&self.meta_path, &candidate)?;
         *self.meta.write() = candidate;
+        post(&out);
         Ok(out)
     }
 
@@ -260,47 +267,46 @@ impl RaftSnapshotBuilder<TypeConfig> for RustSqlStateMachine {
         let sm = self.clone();
         let meta_for_save = meta.clone();
         let file_name_save = file_name.clone();
+        let dest_for_reg = dest_path.clone();
         let persist_res = tokio::task::spawn_blocking(move || {
-            sm.update_and_persist_meta(|m| {
-                let should_replace = m.current_snapshot.as_ref().is_none_or(|cur| {
-                    meta_for_save.last_log_id >= cur.meta.last_log_id
-                });
-                if should_replace {
-                    let prev = m.current_snapshot.replace(PersistedSnapshotRef {
-                        meta: meta_for_save,
-                        file_name: file_name_save,
+            let sm_post = sm.clone();
+            sm.update_and_persist_meta_with_post(
+                |m| {
+                    let should_replace = m.current_snapshot.as_ref().is_none_or(|cur| {
+                        meta_for_save.last_log_id >= cur.meta.last_log_id
                     });
-                    (true, prev.map(|p| p.file_name))
-                } else {
-                    (false, None)
-                }
-            })
+                    if should_replace {
+                        let prev = m.current_snapshot.replace(PersistedSnapshotRef {
+                            meta: meta_for_save,
+                            file_name: file_name_save.clone(),
+                        });
+                        (true, prev.map(|p| p.file_name))
+                    } else {
+                        (false, None)
+                    }
+                },
+                |(adopted, prev_file_name)| {
+                    if *adopted {
+                        sm_post.snapshot_registry.register_current(&dest_for_reg);
+                        if let Some(prev_name) = prev_file_name
+                            && prev_name != &file_name_save
+                        {
+                            sm_post
+                                .snapshot_registry
+                                .retire(sm_post.snapshots_dir.join(prev_name));
+                        }
+                    } else {
+                        // A newer snapshot was already published while this one was compressing.
+                        sm_post.snapshot_registry.retire(dest_for_reg.clone());
+                    }
+                },
+            )
         })
         .await
         .map_err(io_err);
-        let (adopted, prev_file_name) = match persist_res {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => {
-                self.snapshot_registry.retire(dest_path);
-                return Err(e);
-            }
-            Err(e) => {
-                self.snapshot_registry.retire(dest_path);
-                return Err(e);
-            }
-        };
-
-        if adopted {
-            self.snapshot_registry.register_current(&dest_path);
-            if let Some(prev_name) = prev_file_name
-                && prev_name != file_name
-            {
-                self.snapshot_registry
-                    .retire(self.snapshots_dir.join(prev_name));
-            }
-        } else {
-            // A newer snapshot was already published while this one was compressing.
+        if let Err(e) = persist_res.and_then(|r| r) {
             self.snapshot_registry.retire(dest_path);
+            return Err(e);
         }
 
         info!(
@@ -482,7 +488,7 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
     ) -> Result<(), io::Error> {
         let extract_dir = tempfile::Builder::new()
             .prefix("rs_snap_extract_")
-            .tempdir_in(&self.cluster_dir)?;
+            .tempdir_in(&self.snapshots_dir)?;
         let extract_path = extract_dir.path().to_path_buf();
         let src_path = snapshot.path.clone();
 
@@ -537,28 +543,36 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
         let sm = self.clone();
         let meta_save = meta.clone();
         let file_name_save = file_name.clone();
-        let prev_file_name = tokio::task::spawn_blocking(move || {
-            sm.update_and_persist_meta(|m| {
-                m.last_applied_log_id = meta_save.last_log_id;
-                m.last_membership = meta_save.last_membership.clone();
-                m.current_snapshot
-                    .replace(PersistedSnapshotRef {
-                        meta: meta_save,
-                        file_name: file_name_save,
-                    })
-                    .map(|p| p.file_name)
-            })
+        let persisted_for_reg = persisted_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let sm_post = sm.clone();
+            sm.update_and_persist_meta_with_post(
+                |m| {
+                    m.last_applied_log_id = meta_save.last_log_id;
+                    m.last_membership = meta_save.last_membership.clone();
+                    m.current_snapshot
+                        .replace(PersistedSnapshotRef {
+                            meta: meta_save,
+                            file_name: file_name_save.clone(),
+                        })
+                        .map(|p| p.file_name)
+                },
+                |prev_file_name| {
+                    sm_post
+                        .snapshot_registry
+                        .register_current(&persisted_for_reg);
+                    if let Some(prev_name) = prev_file_name
+                        && prev_name != &file_name_save
+                    {
+                        sm_post
+                            .snapshot_registry
+                            .retire(sm_post.snapshots_dir.join(prev_name));
+                    }
+                },
+            )
         })
         .await
         .map_err(io_err)??;
-
-        self.snapshot_registry.register_current(&persisted_path);
-        if let Some(prev_name) = prev_file_name
-            && prev_name != file_name
-        {
-            self.snapshot_registry
-                .retire(self.snapshots_dir.join(prev_name));
-        }
 
         info!(
             last_log = ?meta.last_log_id,

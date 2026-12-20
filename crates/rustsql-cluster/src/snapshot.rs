@@ -134,19 +134,25 @@ impl SnapshotFileHandle {
     }
 }
 
-/// Remove any stale temp files or unreferenced `.rssnap` archives in `snapshots_dir` at startup.
+/// Remove any stale temp files, extraction dirs, or unreferenced `.rssnap` archives in `snapshots_dir` at startup.
 pub fn cleanup_orphan_snapshots(snapshots_dir: &Path, keep_file_name: Option<&str>) {
     let Ok(entries) = std::fs::read_dir(snapshots_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
+        if path.is_dir() {
+            if name.starts_with("rs_snap_extract_") {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
         if keep_file_name.is_some_and(|k| k == name) {
             continue;
         }
@@ -386,7 +392,7 @@ pub fn unpack_and_verify_snapshot(
         let mut out_file = File::create(&out_path)?;
         let mut remaining = db_len;
         while remaining > 0 {
-            let to_read = (remaining as usize).min(buf.len());
+            let to_read = remaining.min(buf.len() as u64) as usize;
             decoder.read_exact(&mut buf[..to_read])?;
             out_file.write_all(&buf[..to_read])?;
             remaining -= to_read as u64;
