@@ -9,7 +9,7 @@
 //! When `logging.dir` is empty (default), logs emit only to stdout so containers, systemd/journald,
 //! and local dev setups continue working with zero configuration.
 
-use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
+use chrono::{DateTime, Days, Local, NaiveDate, Utc};
 use parking_lot::Mutex;
 use rustsql_common::{
     LoggingConfig, QUERY_ERROR_LOG_TARGET, Result, RustSqlError, SLOW_QUERY_LOG_TARGET,
@@ -33,7 +33,7 @@ type DateProvider = Arc<dyn Fn() -> NaiveDate + Send + Sync>;
 
 struct RotatingState {
     current_date: NaiveDate,
-    file: File,
+    file: Option<File>,
 }
 
 /// Thread-safe daily rotating file writer keeping the active log at `<dir>/<base_name>`
@@ -92,32 +92,53 @@ impl DailyRotatingWriter {
             date_provider,
             state: Arc::new(Mutex::new(RotatingState {
                 current_date: today,
-                file,
+                file: Some(file),
             })),
         })
     }
 
     fn write_bytes(&self, buf: &[u8]) -> io::Result<usize> {
-        let mut guard = self.state.lock();
-        let today = (self.date_provider)();
-        if today > guard.current_date {
-            let old_date = guard.current_date;
-            let _ = guard.file.flush();
-            if rotate_file_to_date(&self.dir, &self.base_name, old_date).is_ok()
-                && let Ok(new_file) = open_append(&self.dir.join(&self.base_name))
-            {
-                guard.file = new_file;
-                guard.current_date = today;
-                prune_expired_archives(&self.dir, &self.base_name, today, self.retention_days);
+        let mut prune_today: Option<NaiveDate> = None;
+        let written = {
+            let mut guard = self.state.lock();
+            let today = (self.date_provider)();
+            let active_path = self.dir.join(&self.base_name);
+            if today > guard.current_date {
+                let old_date = guard.current_date;
+                // Close active handle before rename/remove so Windows file locking never blocks rotation.
+                if let Some(mut old_file) = guard.file.take() {
+                    let _ = old_file.flush();
+                    drop(old_file);
+                }
+                let rotated = rotate_file_to_date(&self.dir, &self.base_name, old_date).is_ok();
+                if let Ok(new_file) = open_append(&active_path) {
+                    guard.file = Some(new_file);
+                    if rotated {
+                        guard.current_date = today;
+                        prune_today = Some(today);
+                    }
+                }
             }
+            if guard.file.is_none() {
+                let reopened = open_append(&active_path).map_err(io::Error::other)?;
+                guard.file = Some(reopened);
+            }
+            guard.file.as_mut().unwrap().write(buf)?
+        };
+        // Perform directory scan & expired archive deletion outside the write lock.
+        if let Some(today) = prune_today {
+            prune_expired_archives(&self.dir, &self.base_name, today, self.retention_days);
         }
-        let n = guard.file.write(buf)?;
-        Ok(n)
+        Ok(written)
     }
 
     fn flush_file(&self) -> io::Result<()> {
         let mut guard = self.state.lock();
-        guard.file.flush()
+        if let Some(ref mut file) = guard.file {
+            file.flush()
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -173,7 +194,9 @@ fn prune_expired_archives(dir: &Path, base_name: &str, today: NaiveDate, retenti
     if retention_days == 0 {
         return;
     }
-    let cutoff = today - Duration::days(retention_days as i64);
+    let Some(cutoff) = today.checked_sub_days(Days::new(u64::from(retention_days))) else {
+        return;
+    };
     let prefix = format!("{base_name}.");
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -294,6 +317,7 @@ pub fn init_logging(cfg: &LoggingConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
     use std::sync::atomic::{AtomicI64, Ordering};
 
     #[test]
@@ -450,5 +474,15 @@ mod tests {
         tracing::subscriber::with_default(sub, || {
             tracing::info!("dir plus stdout ok");
         });
+    }
+
+    #[test]
+    fn extreme_retention_days_does_not_panic_and_keeps_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let d0 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let archive = dir.path().join("rustsql.log.2026-12-01");
+        fs::write(&archive, b"keep-me\n").unwrap();
+        prune_expired_archives(dir.path(), "rustsql.log", d0, u32::MAX);
+        assert!(archive.exists());
     }
 }

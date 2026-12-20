@@ -234,6 +234,8 @@ impl Default for LoggingConfig {
     }
 }
 
+pub const MAX_LOGGING_RETENTION_DAYS: u32 = 36_500;
+
 impl LoggingConfig {
     pub fn validate(&self) -> Result<()> {
         let lvl = self.level.trim();
@@ -241,6 +243,11 @@ impl LoggingConfig {
             return Err(RustSqlError::Config(format!(
                 "invalid logging.level '{}': must be a non-empty level or filter directive",
                 self.level
+            )));
+        }
+        if self.retention_days > MAX_LOGGING_RETENTION_DAYS {
+            return Err(RustSqlError::Config(format!(
+                "logging.retention_days must be <= {MAX_LOGGING_RETENTION_DAYS} (0 = keep indefinitely)"
             )));
         }
         if self.max_sql_len < 64 {
@@ -1006,6 +1013,13 @@ mod tests {
         cfg.logging.level = "debug".to_string();
         cfg.logging.max_sql_len = 32;
         assert!(cfg.validate().is_err());
+
+        cfg.logging.max_sql_len = 1024;
+        cfg.logging.retention_days = u32::MAX;
+        assert!(
+            cfg.validate().is_err(),
+            "excessive logging.retention_days must be rejected by config validation"
+        );
 
         let parsed: Config = toml::from_str(
             r#"
