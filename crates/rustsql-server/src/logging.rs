@@ -111,12 +111,12 @@ impl DailyRotatingWriter {
                     drop(old_file);
                 }
                 let rotated = rotate_file_to_date(&self.dir, &self.base_name, old_date).is_ok();
+                if rotated {
+                    guard.current_date = today;
+                    prune_today = Some(today);
+                }
                 if let Ok(new_file) = open_append(&active_path) {
                     guard.file = Some(new_file);
-                    if rotated {
-                        guard.current_date = today;
-                        prune_today = Some(today);
-                    }
                 }
             }
             if guard.file.is_none() {
