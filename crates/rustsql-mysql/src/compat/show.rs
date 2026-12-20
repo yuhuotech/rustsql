@@ -25,10 +25,10 @@ pub(super) async fn handle_show_command(
     let sql = unwrapped.trim();
     let upper = normalize_upper_outside_quotes(sql);
     let res = if upper.starts_with("SHOW DATABASES") || upper.starts_with("SHOW SCHEMAS") {
-        filter_show_result(show_databases(mgr, user, start), sql, 0)?
+        filter_show_result(show_databases(mgr, user, start), sql, 0).await?
     } else if upper.starts_with("SHOW TABLES") || upper.starts_with("SHOW FULL TABLES") {
         let raw = show_tables(mgr, current_db, user, sql, &upper, start).await?;
-        filter_show_result(raw, sql, 0)?
+        filter_show_result(raw, sql, 0).await?
     } else if upper.starts_with("SHOW COLUMNS FROM ")
         || upper.starts_with("SHOW FULL COLUMNS FROM ")
         || upper.starts_with("SHOW FIELDS FROM ")
@@ -45,7 +45,7 @@ pub(super) async fn handle_show_command(
             .unwrap_or("");
         let (tbl, target_db) = parse_table_and_opt_db(after_from, current_db);
         let raw = show_columns_for_table(mgr, &target_db, user, &tbl, full, start).await?;
-        filter_show_result(raw, sql, 0)?
+        filter_show_result(raw, sql, 0).await?
     } else if upper.starts_with("SHOW CREATE TABLE ") {
         show_create_table(mgr, current_db, user, sql, start).await?
     } else if upper.starts_with("SHOW CREATE VIEW ") {
@@ -69,36 +69,36 @@ pub(super) async fn handle_show_command(
         let (tbl, target_db) = parse_table_and_opt_db(after_from, current_db);
         check_db_access(user, &target_db)?;
         let raw = show_indexes_for_table(mgr, &target_db, &tbl, start).await?;
-        filter_show_result(raw, sql, 2)?
+        filter_show_result(raw, sql, 2).await?
     } else if upper.starts_with("SHOW TABLE STATUS") {
         let raw = show_table_status(mgr, current_db, user, sql, start).await?;
-        filter_show_result(raw, sql, 0)?
+        filter_show_result(raw, sql, 0).await?
     } else if upper.starts_with("SHOW TRIGGERS") {
         // Per MySQL spec, `SHOW TRIGGERS LIKE 'pat'` matches Table (column index 2), not Trigger name.
         let raw = show_triggers(mgr, current_db, user, sql, start).await?;
-        filter_show_result(raw, sql, 2)?
+        filter_show_result(raw, sql, 2).await?
     } else if upper.starts_with("SHOW FUNCTION STATUS")
         || upper.starts_with("SHOW PROCEDURE STATUS")
     {
-        filter_show_result(show_routine_status(start), sql, 1)?
+        filter_show_result(show_routine_status(start), sql, 1).await?
     } else if upper.starts_with("SHOW EVENTS") {
-        filter_show_result(show_events(start), sql, 1)?
+        filter_show_result(show_events(start), sql, 1).await?
     } else if upper.starts_with("SHOW GRANTS") {
         show_grants(user, start)
     } else if upper.starts_with("SHOW VARIABLES")
         || upper.starts_with("SHOW GLOBAL VARIABLES")
         || upper.starts_with("SHOW SESSION VARIABLES")
     {
-        filter_show_result(show_variables(start), sql, 0)?
+        filter_show_result(show_variables(start), sql, 0).await?
     } else if upper.starts_with("SHOW STATUS")
         || upper.starts_with("SHOW GLOBAL STATUS")
         || upper.starts_with("SHOW SESSION STATUS")
     {
-        filter_show_result(show_status(start), sql, 0)?
+        filter_show_result(show_status(start), sql, 0).await?
     } else if upper.starts_with("SHOW COLLATION") {
-        filter_show_result(show_collations(start), sql, 0)?
+        filter_show_result(show_collations(start), sql, 0).await?
     } else if upper.starts_with("SHOW CHARACTER SET") || upper.starts_with("SHOW CHARSET") {
-        filter_show_result(show_charsets(start), sql, 0)?
+        filter_show_result(show_charsets(start), sql, 0).await?
     } else {
         show_static_metadata(&upper, current_db, user, start)
     };
@@ -1046,7 +1046,11 @@ fn show_static_metadata(
 }
 
 /// Apply optional `LIKE 'pattern'` or `WHERE <expr>` filtering from a MySQL `SHOW ...` statement.
-fn filter_show_result(res: QueryResult, sql: &str, like_col_idx: usize) -> Result<QueryResult> {
+async fn filter_show_result(
+    res: QueryResult,
+    sql: &str,
+    like_col_idx: usize,
+) -> Result<QueryResult> {
     let Some(clause) = extract_show_filter_clause(sql) else {
         return Ok(res);
     };
@@ -1078,53 +1082,69 @@ fn filter_show_result(res: QueryResult, sql: &str, like_col_idx: usize) -> Resul
             })
         }
         ShowFilter::Where(predicate) => {
-            let mut mem = Connection::open_in_memory().map_err(map_sqlite_err)?;
-            let col_defs: Vec<String> = columns
-                .iter()
-                .map(|c| {
-                    let name = c.name.replace('"', "\"\"");
-                    let ty = if c.decl_type.eq_ignore_ascii_case("INTEGER") {
-                        "INTEGER"
-                    } else {
-                        "TEXT"
-                    };
-                    format!("\"{name}\" {ty}")
-                })
-                .collect();
-            let create_sql = format!("CREATE TABLE _show ({})", col_defs.join(", "));
-            mem.execute(&create_sql, []).map_err(map_sqlite_err)?;
+            tokio::task::spawn_blocking(move || {
+                let mut mem = Connection::open_in_memory().map_err(map_sqlite_err)?;
+                let col_defs: Vec<String> = columns
+                    .iter()
+                    .map(|c| {
+                        let name = c.name.replace('"', "\"\"");
+                        let ty = if c.decl_type.eq_ignore_ascii_case("INTEGER") {
+                            "INTEGER"
+                        } else {
+                            "TEXT"
+                        };
+                        format!("\"{name}\" {ty}")
+                    })
+                    .collect();
+                let create_sql = format!("CREATE TABLE _show ({})", col_defs.join(", "));
+                mem.execute(&create_sql, []).map_err(map_sqlite_err)?;
 
-            let placeholders = vec!["?"; columns.len()].join(", ");
-            let insert_sql = format!("INSERT INTO _show VALUES ({placeholders})");
-            {
-                let mut stmt = mem.prepare(&insert_sql).map_err(map_sqlite_err)?;
-                for row in &rows {
-                    let params: Vec<rusqlite::types::Value> = row
-                        .iter()
-                        .map(|v| match v {
-                            SqlValue::Null => rusqlite::types::Value::Null,
-                            SqlValue::Integer(i) => rusqlite::types::Value::Integer(*i),
-                            SqlValue::Real(f) => rusqlite::types::Value::Real(*f),
-                            SqlValue::Text(s) => rusqlite::types::Value::Text(s.clone()),
-                            SqlValue::Blob(b) => rusqlite::types::Value::Blob(b.clone()),
-                        })
-                        .collect();
-                    stmt.execute(rusqlite::params_from_iter(params))
-                        .map_err(map_sqlite_err)?;
+                let placeholders = vec!["?"; columns.len()].join(", ");
+                let insert_sql = format!("INSERT INTO _show VALUES ({placeholders})");
+                {
+                    let mut stmt = mem.prepare(&insert_sql).map_err(map_sqlite_err)?;
+                    for row in &rows {
+                        let params: Vec<rusqlite::types::Value> = row
+                            .iter()
+                            .map(|v| match v {
+                                SqlValue::Null => rusqlite::types::Value::Null,
+                                SqlValue::Integer(i) => rusqlite::types::Value::Integer(*i),
+                                SqlValue::Real(f) => rusqlite::types::Value::Real(*f),
+                                SqlValue::Text(s) => rusqlite::types::Value::Text(s.clone()),
+                                SqlValue::Blob(b) => rusqlite::types::Value::Blob(b.clone()),
+                            })
+                            .collect();
+                        stmt.execute(rusqlite::params_from_iter(params))
+                            .map_err(map_sqlite_err)?;
+                    }
                 }
-            }
-            install_strict_readonly_authorizer(&mut mem)?;
-            let query_sql = format!("SELECT * FROM _show WHERE {predicate}");
-            let filtered = execute_on_conn(&mem, &query_sql, &QueryParams::None)?;
-            match filtered {
-                QueryResult::Rows { rows: f_rows, .. } => Ok(QueryResult::Rows {
-                    columns,
-                    rows: f_rows,
-                    engine,
-                    elapsed_us,
-                }),
-                other => Ok(other),
-            }
+                install_strict_readonly_authorizer(&mut mem)?;
+                let started = Instant::now();
+                let mut ticks = 0u32;
+                mem.progress_handler(
+                    10_000,
+                    Some(move || {
+                        ticks = ticks.saturating_add(1);
+                        ticks > 200 || started.elapsed() > std::time::Duration::from_millis(400)
+                    }),
+                )
+                .map_err(map_sqlite_err)?;
+                let query_sql = format!("SELECT * FROM _show WHERE {predicate}");
+                let filtered = execute_on_conn(&mem, &query_sql, &QueryParams::None)?;
+                match filtered {
+                    QueryResult::Rows { rows: f_rows, .. } => Ok(QueryResult::Rows {
+                        columns,
+                        rows: f_rows,
+                        engine,
+                        elapsed_us,
+                    }),
+                    other => Ok(other),
+                }
+            })
+            .await
+            .map_err(|e| {
+                rustsql_common::RustSqlError::Internal(format!("SHOW WHERE task join error: {e}"))
+            })?
         }
     }
 }

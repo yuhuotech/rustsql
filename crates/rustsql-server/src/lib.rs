@@ -218,7 +218,10 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
                                     }
                                 });
                             }
-                            Err(e) => error!("native accept error: {e}"),
+                            Err(e) => {
+                                error!("native accept error: {e}");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
                         }
                     }
                 }
@@ -276,7 +279,10 @@ pub async fn start_server(cfg: Config) -> Result<RunningServer> {
                                     }
                                 });
                             }
-                            Err(e) => error!("mysql accept error: {e}"),
+                            Err(e) => {
+                                error!("mysql accept error: {e}");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
                         }
                     }
                 }

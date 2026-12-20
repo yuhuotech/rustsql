@@ -130,7 +130,10 @@ pub async fn handle_mysql_connection_with_backend(
         ps.write_packet(&handshake).await?;
         ps.flush().await?;
 
-        let Some(first_pkt) = ps.read_packet().await? else {
+        let Some(first_pkt) = ps
+            .read_packet_limited(crate::packet::MAX_HANDSHAKE_PACKET)
+            .await?
+        else {
             return Ok::<_, RustSqlError>(None);
         };
 
@@ -156,7 +159,10 @@ pub async fn handle_mysql_connection_with_backend(
             ps = PacketStream::new(MysqlStream::Tls(Box::new(tls_stream)));
             ps.seq = seq;
 
-            let Some(next_pkt) = ps.read_packet().await? else {
+            let Some(next_pkt) = ps
+                .read_packet_limited(crate::packet::MAX_HANDSHAKE_PACKET)
+                .await?
+            else {
                 return Ok(None);
             };
             next_pkt
@@ -233,7 +239,10 @@ pub async fn handle_mysql_connection<S: AsyncRead + AsyncWrite + Unpin>(
         ps.write_packet(&handshake).await?;
         ps.flush().await?;
 
-        let Some(resp_pkt) = ps.read_packet().await? else {
+        let Some(resp_pkt) = ps
+            .read_packet_limited(crate::packet::MAX_HANDSHAKE_PACKET)
+            .await?
+        else {
             return Ok::<_, RustSqlError>(None);
         };
         let resp = parse_handshake_response41(&resp_pkt)?;
@@ -293,7 +302,10 @@ async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
                 let switch = build_auth_switch_request(scramble);
                 ps.write_packet(&switch).await?;
                 ps.flush().await?;
-                let Some(pkt) = ps.read_packet().await? else {
+                let Some(pkt) = ps
+                    .read_packet_limited(crate::packet::MAX_HANDSHAKE_PACKET)
+                    .await?
+                else {
                     return Ok(None);
                 };
                 return Ok(Some((MysqlAuthMethod::MysqlNative, pkt)));
@@ -312,7 +324,10 @@ async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
                 let switch = build_auth_switch_request(scramble);
                 ps.write_packet(&switch).await?;
                 ps.flush().await?;
-                let Some(pkt) = ps.read_packet().await? else {
+                let Some(pkt) = ps
+                    .read_packet_limited(crate::packet::MAX_HANDSHAKE_PACKET)
+                    .await?
+                else {
                     return Ok(None);
                 };
                 return Ok(Some((MysqlAuthMethod::MysqlNative, pkt)));
@@ -344,7 +359,10 @@ async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
                 let switch = build_auth_switch_request(scramble);
                 ps.write_packet(&switch).await?;
                 ps.flush().await?;
-                let Some(pkt) = ps.read_packet().await? else {
+                let Some(pkt) = ps
+                    .read_packet_limited(crate::packet::MAX_HANDSHAKE_PACKET)
+                    .await?
+                else {
                     return Ok(None);
                 };
                 return Ok(Some((MysqlAuthMethod::MysqlNative, pkt)));

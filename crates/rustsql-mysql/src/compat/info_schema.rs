@@ -569,6 +569,16 @@ pub(super) fn query_virtual_information_schema(
     // Lock down the ephemeral DB strictly to read-only SELECT before running any user SQL
     // (blocks ATTACH, DETACH, writes, PRAGMA mutations, and multi-statement tricks).
     install_strict_readonly_authorizer(&mut mem)?;
+    let started = std::time::Instant::now();
+    let mut ticks = 0u32;
+    mem.progress_handler(
+        10_000,
+        Some(move || {
+            ticks = ticks.saturating_add(1);
+            ticks > 2_000 || started.elapsed() > std::time::Duration::from_secs(5)
+        }),
+    )
+    .map_err(map_sqlite_err)?;
 
     // Rewrite `information_schema.`/`performance_schema.` -> `main.` and MySQL dialect expressions
     let rewritten = rewrite_mysql_dialect_sql(&strip_information_schema_qualifier(sql));

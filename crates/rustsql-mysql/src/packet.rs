@@ -73,6 +73,10 @@ pub const MYSQL_TYPE_STRING: u8 = 0xfe;
 pub const MAX_PACKET_LEN: usize = 0x00ff_ffff;
 /// Hard ceiling on a single logical MySQL packet (matches `@@max_allowed_packet = 64 MiB`).
 pub const MAX_ALLOWED_PACKET: usize = 64 * 1024 * 1024;
+/// Tight packet ceiling before authentication completes (prevents pre-auth memory amplification).
+pub const MAX_HANDSHAKE_PACKET: usize = 64 * 1024;
+/// Incremental read chunk ceiling so a 4-byte length header never pre-allocates 16 MiB upfront.
+const READ_CHUNK_STEP: usize = 64 * 1024;
 
 pub struct PacketStream<S> {
     pub inner: S,
@@ -89,6 +93,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PacketStream<S> {
     }
 
     pub async fn read_packet(&mut self) -> Result<Option<Vec<u8>>> {
+        self.read_packet_limited(MAX_ALLOWED_PACKET).await
+    }
+
+    pub async fn read_packet_limited(&mut self, max_len: usize) -> Result<Option<Vec<u8>>> {
         let mut payload = Vec::new();
         loop {
             let mut hdr = [0u8; 4];
@@ -107,16 +115,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PacketStream<S> {
             self.seq = hdr[3].wrapping_add(1);
 
             let new_total = payload.len().saturating_add(len);
-            if new_total > MAX_ALLOWED_PACKET {
+            if new_total > max_len {
                 return Err(RustSqlError::Protocol(format!(
-                    "mysql packet exceeds max_allowed_packet ({new_total} > {MAX_ALLOWED_PACKET})"
+                    "mysql packet exceeds allowed limit ({new_total} > {max_len})"
                 )));
             }
 
-            let start = payload.len();
-            payload.resize(new_total, 0);
-            if len > 0 {
+            let mut remaining = len;
+            while remaining > 0 {
+                let step = remaining.min(READ_CHUNK_STEP);
+                let start = payload.len();
+                payload.resize(start + step, 0);
                 self.inner.read_exact(&mut payload[start..]).await?;
+                remaining -= step;
             }
             if len < MAX_PACKET_LEN {
                 break;

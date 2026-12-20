@@ -34,6 +34,7 @@ const MAX_PREPARED_STMTS: usize = 1024;
 const MAX_PREPARED_SQL_LEN: usize = 1024 * 1024;
 const MAX_PREPARED_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LONG_DATA_PER_STMT: usize = 16 * 1024 * 1024;
+const MAX_LONG_DATA_PER_CONN: usize = 32 * 1024 * 1024;
 
 struct PreparedStmt {
     sql: String,
@@ -54,6 +55,7 @@ pub(super) struct MysqlSession {
     metrics: SessionMetrics,
     stmts: HashMap<u32, PreparedStmt>,
     stmts_sql_bytes: usize,
+    total_long_data_bytes: usize,
     next_stmt_id: u32,
 }
 
@@ -76,8 +78,15 @@ impl MysqlSession {
             metrics: SessionMetrics::default(),
             stmts: HashMap::new(),
             stmts_sql_bytes: 0,
+            total_long_data_bytes: 0,
             next_stmt_id: 1,
         }
+    }
+
+    fn clear_all_stmts(&mut self) {
+        self.stmts.clear();
+        self.stmts_sql_bytes = 0;
+        self.total_long_data_bytes = 0;
     }
 
     pub(super) async fn run_loop<S: AsyncRead + AsyncWrite + Unpin>(
@@ -137,8 +146,7 @@ impl MysqlSession {
                     ps.flush().await?;
                 }
                 COM_RESET_CONNECTION => {
-                    self.stmts.clear();
-                    self.stmts_sql_bytes = 0;
+                    self.clear_all_stmts();
                     self.metrics = SessionMetrics::default();
                     if self
                         .backend
@@ -223,8 +231,7 @@ impl MysqlSession {
                 db_name
             };
             if self.current_db != target_db {
-                self.stmts.clear();
-                self.stmts_sql_bytes = 0;
+                self.clear_all_stmts();
             }
             self.current_db = target_db;
             let new_status = status_flags_for(&*self.backend, &self.current_db, self.session_id);
@@ -316,8 +323,7 @@ impl MysqlSession {
                     match self.execute_mysql_sql(stmt, QueryParams::None).await {
                         Ok(res) => {
                             if self.current_db != prev_db {
-                                self.stmts.clear();
-                                self.stmts_sql_bytes = 0;
+                                self.clear_all_stmts();
                             }
                             let mut st =
                                 status_flags_for(&*self.backend, &self.current_db, self.session_id);
@@ -344,8 +350,7 @@ impl MysqlSession {
         match self.execute_mysql_sql(&sql, QueryParams::None).await {
             Ok(res) => {
                 if self.current_db != prev_db {
-                    self.stmts.clear();
-                    self.stmts_sql_bytes = 0;
+                    self.clear_all_stmts();
                 }
                 let st = status_flags_for(&*self.backend, &self.current_db, self.session_id);
                 send_text_result(ps, &self.current_db, res, self.deprecate_eof, st).await?;
@@ -509,14 +514,20 @@ impl MysqlSession {
             if let Some(st) = self.stmts.get_mut(&stmt_id)
                 && (param_id as usize) < st.param_count
             {
+                let stmt_next = st.long_data_bytes.saturating_add(chunk.len());
+                let conn_next = self.total_long_data_bytes.saturating_add(chunk.len());
                 if st.long_data_overflow
-                    || st.long_data_bytes.saturating_add(chunk.len()) > MAX_LONG_DATA_PER_STMT
+                    || stmt_next > MAX_LONG_DATA_PER_STMT
+                    || conn_next > MAX_LONG_DATA_PER_CONN
                 {
                     st.long_data_overflow = true;
                     st.long_data.clear();
+                    self.total_long_data_bytes =
+                        self.total_long_data_bytes.saturating_sub(st.long_data_bytes);
                     st.long_data_bytes = 0;
                 } else {
-                    st.long_data_bytes = st.long_data_bytes.saturating_add(chunk.len());
+                    st.long_data_bytes = stmt_next;
+                    self.total_long_data_bytes = conn_next;
                     st.long_data
                         .entry(param_id)
                         .or_default()
@@ -556,6 +567,8 @@ impl MysqlSession {
                 .map(|p| (st.sql.clone(), p))
             };
             st.long_data.clear();
+            self.total_long_data_bytes =
+                self.total_long_data_bytes.saturating_sub(st.long_data_bytes);
             st.long_data_bytes = 0;
             st.long_data_overflow = false;
             res
@@ -600,6 +613,9 @@ impl MysqlSession {
             let stmt_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
             if let Some(removed) = self.stmts.remove(&stmt_id) {
                 self.stmts_sql_bytes = self.stmts_sql_bytes.saturating_sub(removed.sql.len());
+                self.total_long_data_bytes = self
+                    .total_long_data_bytes
+                    .saturating_sub(removed.long_data_bytes);
             }
         }
     }
@@ -622,6 +638,8 @@ impl MysqlSession {
             if let Some(st) = self.stmts.get_mut(&stmt_id) {
                 st.param_types.clear();
                 st.long_data.clear();
+                self.total_long_data_bytes =
+                    self.total_long_data_bytes.saturating_sub(st.long_data_bytes);
                 st.long_data_bytes = 0;
                 st.long_data_overflow = false;
                 ps.write_packet(&build_ok_packet(0, 0, cur_status, 0))
@@ -1067,6 +1085,71 @@ mod tests {
         );
         // Flag must be cleared for next execution
         assert!(!sess.stmts.get(&1).unwrap().long_data_overflow);
+    }
+
+    #[tokio::test]
+    async fn mysql_dos_guards_handshake_limit_and_conn_long_data_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        let mgr = rustsql_engine::DatabaseManager::open(cfg).unwrap();
+
+        // 1. Pre-auth oversized packet header (1 MiB, zero body bytes sent) must be rejected immediately
+        let (mut client_io, server_io) = tokio::io::duplex(4096);
+        let mgr_c = Arc::clone(&mgr);
+        let srv = tokio::spawn(async move {
+            crate::server::handle_mysql_connection(server_io, mgr_c, 99).await
+        });
+        // Read server HandshakeV10
+        let mut client_ps = PacketStream::new(&mut client_io);
+        let _hs = client_ps.read_packet().await.unwrap().unwrap();
+        // Send only a 4-byte MySQL packet header claiming 1 MiB payload, then keep stream open
+        tokio::io::AsyncWriteExt::write_all(&mut client_io, &[0x00, 0x00, 0x10, 0x01])
+            .await
+            .unwrap();
+        let res = tokio::time::timeout(std::time::Duration::from_millis(500), srv)
+            .await
+            .expect("server must reject oversized pre-auth packet immediately without waiting for 1 MiB body")
+            .unwrap();
+        assert!(res.is_err(), "oversized pre-auth packet must fail handshake");
+
+        // 2. Per-connection total long_data cap across multiple prepared statements
+        let backend: Arc<dyn QueryBackend> = rustsql_engine::StandaloneBackend::new(mgr);
+        let user = UserConfig {
+            username: "root".into(),
+            password_hash: String::new(),
+            role: UserRole::Admin,
+            databases: vec!["*".into()],
+        };
+        let mut sess = MysqlSession::new(backend, user, "default".into(), 2, false, false);
+        for id in 1..=3u32 {
+            sess.stmts.insert(
+                id,
+                PreparedStmt {
+                    sql: "SELECT ?".into(),
+                    param_count: 1,
+                    param_types: Vec::new(),
+                    long_data: HashMap::new(),
+                    long_data_bytes: 0,
+                    long_data_overflow: false,
+                },
+            );
+        }
+        // Send 12 MiB to stmt 1, 12 MiB to stmt 2 (24 MiB total <= 32 MiB), then 12 MiB to stmt 3 (36 MiB > 32 MiB)
+        let big_chunk = vec![b'a'; 12 * 1024 * 1024];
+        for id in 1..=3u32 {
+            let mut p = Vec::with_capacity(6 + big_chunk.len());
+            p.extend_from_slice(&id.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p.extend_from_slice(&big_chunk);
+            sess.handle_stmt_send_long_data(&p);
+        }
+        assert!(!sess.stmts.get(&1).unwrap().long_data_overflow);
+        assert!(!sess.stmts.get(&2).unwrap().long_data_overflow);
+        assert!(
+            sess.stmts.get(&3).unwrap().long_data_overflow,
+            "stmt 3 must overflow per-connection long_data budget"
+        );
     }
 
     async fn read_resultset_packets(

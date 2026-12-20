@@ -135,19 +135,20 @@ pub async fn read_message_limited<R: AsyncRead + Unpin>(
         ));
     }
 
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader.read_exact(&mut payload).await?;
+    let mut payload = Vec::new();
+    let mut remaining = payload_len;
+    while remaining > 0 {
+        let step = remaining.min(64 * 1024);
+        let start = payload.len();
+        payload.resize(start + step, 0);
+        reader.read_exact(&mut payload[start..]).await?;
+        remaining -= step;
     }
 
     let decoded_payload = if flags & FLAG_COMPRESSED != 0 {
-        if payload.len() >= ZSTD_OFFLOAD_THRESHOLD {
-            tokio::task::spawn_blocking(move || decompress_zstd_bounded(&payload, max_payload_len))
-                .await
-                .map_err(|e| RustSqlError::Internal(format!("zstd decompress task error: {e}")))??
-        } else {
-            decompress_zstd_bounded(&payload, max_payload_len)?
-        }
+        tokio::task::spawn_blocking(move || decompress_zstd_bounded(&payload, max_payload_len))
+            .await
+            .map_err(|e| RustSqlError::Internal(format!("zstd decompress task error: {e}")))??
     } else {
         payload
     };

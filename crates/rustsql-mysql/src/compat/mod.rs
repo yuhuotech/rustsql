@@ -1752,4 +1752,31 @@ mod tests {
             Instant::now(),
         );
     }
+
+    #[tokio::test]
+    async fn show_where_recursive_cte_is_bounded_and_offloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.columnar.enabled = false;
+        let mgr = DatabaseManager::open(cfg).unwrap();
+        let user = UserConfig {
+            username: "reader".into(),
+            password_hash: String::new(),
+            role: UserRole::ReadOnly,
+            databases: vec!["default".into()],
+        };
+        let malicious = "SHOW VARIABLES WHERE 1 IN (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 100000000) SELECT x FROM c)";
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            show::handle_show_command(&mgr, "default", &user, malicious, Instant::now()),
+        )
+        .await
+        .expect("SHOW ... WHERE recursive CTE must be interrupted quickly, not stall Tokio workers");
+        assert!(
+            res.is_err(),
+            "runaway SHOW ... WHERE query must return error when interrupted"
+        );
+        mgr.shutdown().await;
+    }
 }
