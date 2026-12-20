@@ -70,6 +70,21 @@ impl ClusterCoordinator {
         &self,
         cmd: ClusterCommand,
     ) -> std::result::Result<(Result<QueryResult>, u64), (Option<(u64, String)>, bool, String)> {
+        // Reject oversized commands before writing them into Raft log so they can never
+        // poison AppendEntries replication frames.
+        let encoded_len = serde_json::to_vec(&cmd)
+            .map(|v| v.len())
+            .map_err(|e| (None, false, format!("failed to encode raft command: {e}")))?;
+        if encoded_len > crate::rpc::MAX_CLUSTER_CMD_BYTES {
+            return Err((
+                None,
+                false,
+                format!(
+                    "cluster write command exceeds maximum replicated payload size ({encoded_len} > {} bytes)",
+                    crate::rpc::MAX_CLUSTER_CMD_BYTES
+                ),
+            ));
+        }
         match self.raft.client_write(cmd).await {
             Ok(resp) => Ok((resp.data.result, resp.data.log_index)),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {

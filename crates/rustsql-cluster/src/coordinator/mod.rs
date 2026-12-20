@@ -95,6 +95,7 @@ impl ClusterCoordinator {
             election_timeout_max: max_e,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(cfg.snapshot_logs_since_last.max(10)),
             max_in_snapshot_log_to_keep: cfg.max_in_snapshot_log_to_keep,
+            max_payload_entries: 64,
             enable_elect: true,
             enable_heartbeat: true,
             ..Default::default()

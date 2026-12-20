@@ -24,7 +24,10 @@ use tracing::{debug, error, warn};
 
 const RPC_MAGIC: [u8; 2] = [0x52, 0x43]; // "RC" - RustSQL Cluster
 const FLAG_ZSTD: u8 = 0x01;
-const MAX_RPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RPC_FRAME_BYTES: usize = 96 * 1024 * 1024;
+/// Ceiling for a single proposed Raft command JSON payload (leaves headroom for AppendEntries framing).
+pub(crate) const MAX_CLUSTER_CMD_BYTES: usize = 88 * 1024 * 1024;
+const RPC_READ_CHUNK_STEP: usize = 64 * 1024;
 const AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLUSTER_RPC_CONNS: usize = 512;
@@ -71,6 +74,7 @@ pub enum ClusterRpcRequest {
         meta: SnapshotMetaOf<TypeConfig>,
     },
     SnapshotChunk {
+        #[serde(with = "rustsql_common::value::serde_blob_base64")]
         data: Vec<u8>,
     },
     SnapshotFinish,
@@ -250,6 +254,15 @@ impl ClusterRpcClient {
 
 pub async fn write_rpc_frame<T: Serialize>(stream: &mut TcpStream, msg: &T) -> io::Result<()> {
     let raw = serde_json::to_vec(msg).map_err(io::Error::other)?;
+    if raw.len() > MAX_RPC_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "cluster RPC uncompressed frame exceeds limit ({} bytes > {MAX_RPC_FRAME_BYTES})",
+                raw.len()
+            ),
+        ));
+    }
     let (flags, payload) = if raw.len() >= 1024 {
         let compressed = zstd::bulk::compress(&raw, 1).map_err(io::Error::other)?;
         if compressed.len() < raw.len() {
@@ -277,6 +290,23 @@ pub async fn write_rpc_frame<T: Serialize>(stream: &mut TcpStream, msg: &T) -> i
     Ok(())
 }
 
+fn decompress_rpc_zstd_bounded(compressed: &[u8]) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let decoder = zstd::stream::read::Decoder::new(compressed)?;
+    let mut out = Vec::new();
+    let mut limited = decoder.take((MAX_RPC_FRAME_BYTES as u64) + 1);
+    limited.read_to_end(&mut out)?;
+    if out.len() > MAX_RPC_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "decompressed cluster RPC frame exceeds limit ({MAX_RPC_FRAME_BYTES} bytes)"
+            ),
+        ));
+    }
+    Ok(out)
+}
+
 pub async fn read_rpc_frame<T: serde::de::DeserializeOwned>(stream: &mut TcpStream) -> io::Result<T> {
     let mut header = [0u8; 8];
     stream.read_exact(&mut header).await?;
@@ -294,10 +324,19 @@ pub async fn read_rpc_frame<T: serde::de::DeserializeOwned>(stream: &mut TcpStre
             format!("invalid cluster RPC frame length {len}"),
         ));
     }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
+    let mut buf = Vec::new();
+    let mut remaining = len;
+    while remaining > 0 {
+        let step = remaining.min(RPC_READ_CHUNK_STEP);
+        let start = buf.len();
+        buf.resize(start + step, 0);
+        stream.read_exact(&mut buf[start..]).await?;
+        remaining -= step;
+    }
     let raw = if (flags & FLAG_ZSTD) != 0 {
-        zstd::bulk::decompress(&buf, MAX_RPC_FRAME_BYTES).map_err(io::Error::other)?
+        tokio::task::spawn_blocking(move || decompress_rpc_zstd_bounded(&buf))
+            .await
+            .map_err(io::Error::other)??
     } else {
         buf
     };
@@ -915,5 +954,54 @@ mod tests {
             "closed idle socket should be discarded and replaced by 1 fresh pooled connection"
         );
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn cluster_serde_roundtrips_non_finite_floats_and_compact_blobs_and_snapshot_chunks() {
+        use rustsql_common::SqlValue;
+
+        for val in [
+            SqlValue::Real(f64::INFINITY),
+            SqlValue::Real(f64::NEG_INFINITY),
+            SqlValue::Real(f64::NAN),
+            SqlValue::Real(std::f64::consts::PI),
+        ] {
+            let encoded = serde_json::to_vec(&val).unwrap();
+            let decoded: SqlValue = serde_json::from_slice(&encoded)
+                .unwrap_or_else(|e| panic!("failed to deserialize {val:?} from JSON: {e}"));
+            match (val, decoded) {
+                (SqlValue::Real(a), SqlValue::Real(b)) if a.is_nan() => assert!(b.is_nan()),
+                (a, b) => assert_eq!(a, b),
+            }
+        }
+
+        // 1 MiB SqlValue::Blob and 512 KiB SnapshotChunk must not expand 4x into JSON arrays.
+        let blob = SqlValue::Blob(vec![0xFF; 1024 * 1024]);
+        let blob_json = serde_json::to_vec(&blob).unwrap();
+        assert!(
+            blob_json.len() < 1_500_000,
+            "1 MiB SqlValue::Blob bloated to {} bytes",
+            blob_json.len()
+        );
+        let blob_back: SqlValue = serde_json::from_slice(&blob_json).unwrap();
+        assert_eq!(blob_back, blob);
+
+        let chunk_req = ClusterRpcRequest::SnapshotChunk {
+            data: vec![0xAB; 512 * 1024],
+        };
+        let chunk_json = serde_json::to_vec(&chunk_req).unwrap();
+        assert!(
+            chunk_json.len() < 750_000,
+            "512 KiB SnapshotChunk bloated to {} bytes",
+            chunk_json.len()
+        );
+        let chunk_back: ClusterRpcRequest = serde_json::from_slice(&chunk_json).unwrap();
+        match chunk_back {
+            ClusterRpcRequest::SnapshotChunk { data } => {
+                assert_eq!(data.len(), 512 * 1024);
+                assert!(data.iter().all(|&b| b == 0xAB));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }
