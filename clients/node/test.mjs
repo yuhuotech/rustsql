@@ -54,7 +54,15 @@ async function runExhaustiveSuite(location, expectRemote) {
 
   db.enableDefensive(true);
   db.unsafeMode(false);
-  db.pragma("journal_mode = WAL");
+  if (expectRemote) {
+    // Server writer authorizer blocks mutating engine-level PRAGMAs like journal_mode = WAL.
+    assert.throws(() => db.pragma("journal_mode = WAL"), SqliteError);
+    db.pragma("user_version = 1");
+    assert.equal(db.pragma("user_version", { simple: true }), 1);
+    assert.equal(typeof db.pragma("journal_mode", { simple: true }), "string");
+  } else {
+    db.pragma("journal_mode = WAL");
+  }
   const fk = db.pragma("foreign_keys", { simple: true });
   assert.equal(fk, 1);
 
