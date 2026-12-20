@@ -48,16 +48,16 @@ pub enum SqlAccess {
 fn strip_sql_comments_preserve_versioned(sql: &str) -> String {
     let b = sql.as_bytes();
     let n = b.len();
-    let mut out = String::with_capacity(n);
+    let mut out = Vec::with_capacity(n);
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
     let mut in_versioned = false;
     while i < n {
         if let Some(q) = quote {
-            out.push(b[i] as char);
+            out.push(b[i]);
             if b[i] == q {
                 if i + 1 < n && b[i + 1] == q {
-                    out.push(b[i + 1] as char);
+                    out.push(b[i + 1]);
                     i += 2;
                     continue;
                 }
@@ -68,7 +68,7 @@ fn strip_sql_comments_preserve_versioned(sql: &str) -> String {
         }
         if matches!(b[i], b'\'' | b'"' | b'`') {
             quote = Some(b[i]);
-            out.push(b[i] as char);
+            out.push(b[i]);
             i += 1;
             continue;
         }
@@ -77,13 +77,13 @@ fn strip_sql_comments_preserve_versioned(sql: &str) -> String {
             while i < n && b[i] != b'\n' {
                 i += 1;
             }
-            out.push(' ');
+            out.push(b' ');
             continue;
         }
         if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
             if i + 2 < n && b[i + 2] == b'!' {
                 in_versioned = true;
-                out.push(' ');
+                out.push(b' ');
                 i += 3;
                 continue;
             }
@@ -92,20 +92,21 @@ fn strip_sql_comments_preserve_versioned(sql: &str) -> String {
                 i += 1;
             }
             i = (i + 2).min(n);
-            out.push(' ');
+            out.push(b' ');
             continue;
         }
         if in_versioned && b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
             in_versioned = false;
-            out.push(' ');
+            out.push(b' ');
             i += 2;
             continue;
         }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push(b[i]);
+        i += 1;
     }
-    out
+    // SAFETY: input `sql` is valid UTF-8 and we only inspect/replace single-byte ASCII tokens,
+    // preserving all multi-byte UTF-8 sequences verbatim.
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Parse `CREATE DATABASE|SCHEMA [IF NOT EXISTS] <db> [CHARACTER SET ... COLLATE ...]`

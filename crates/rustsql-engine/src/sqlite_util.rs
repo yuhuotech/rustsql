@@ -393,9 +393,9 @@ pub fn targets_internal_rename(stmt_sql: &str) -> bool {
     let bytes = stmt_sql.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
-    let mut tokens: Vec<String> = Vec::with_capacity(8);
+    let mut tokens: Vec<String> = Vec::with_capacity(16);
 
-    while i < n && tokens.len() < 8 {
+    while i < n && tokens.len() < 16 {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
@@ -437,21 +437,21 @@ pub fn targets_internal_rename(stmt_sql: &str) -> bool {
             tokens.push(val);
             continue;
         }
-        if b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80 {
+        // SQLite unquoted identifiers permit ASCII alphanumerics, `_`, `$`, and non-ASCII bytes.
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80 {
             let start = i;
             while i < n
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80)
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'$'
+                    || bytes[i] >= 0x80)
             {
                 i += 1;
             }
             tokens.push(stmt_sql[start..i].to_string());
             continue;
         }
-        if b == b'.' {
-            tokens.push(".".to_string());
-            i += 1;
-            continue;
-        }
+        tokens.push((b as char).to_string());
         i += 1;
     }
 

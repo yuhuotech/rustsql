@@ -421,6 +421,8 @@ async fn security_writer_pragma_and_internal_rename_isolation() {
         "ALTER TABLE victim RENAME TO _rustsql_raft_state",
         "ALTER TABLE victim RENAME TO \"_RUSTSQL_hijack\"",
         "ALTER TABLE victim RENAME TO `_rustsql_meta`",
+        "ALTER TABLE a$b RENAME TO _rustsql_pwn",
+        "ALTER TABLE main.a$b RENAME TO _rustsql_pwn",
     ] {
         assert!(
             matches!(router::classify_sql_access(rename_sql), router::SqlAccess::Forbidden(_)),

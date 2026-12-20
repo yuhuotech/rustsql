@@ -206,7 +206,13 @@ fn cmp_i64_f64(i: i64, f: f64) -> std::cmp::Ordering {
 fn cmp_numeric(a: NumericVal, b: NumericVal) -> std::cmp::Ordering {
     match (a, b) {
         (NumericVal::Int(x), NumericVal::Int(y)) => x.cmp(&y),
-        (NumericVal::Float(x), NumericVal::Float(y)) => x.total_cmp(&y),
+        (NumericVal::Float(x), NumericVal::Float(y)) => {
+            if x == y {
+                std::cmp::Ordering::Equal
+            } else {
+                x.total_cmp(&y)
+            }
+        }
         (NumericVal::Int(x), NumericVal::Float(y)) => cmp_i64_f64(x, y),
         (NumericVal::Float(x), NumericVal::Int(y)) => cmp_i64_f64(y, x).reverse(),
     }
@@ -266,6 +272,21 @@ fn parse_mysql_time(raw: &str) -> Option<NaiveTime> {
     None
 }
 
+/// MySQL `WEEK(date, 1)` / `DATE_FORMAT(date, '%u')`: Monday-first, range `00..=53`,
+/// where Week 1 is the first Monday-to-Sunday week containing >= 4 days in this year.
+fn mysql_week_mode_1(date: NaiveDate) -> u32 {
+    let jan1_wd = NaiveDate::from_ymd_opt(date.year(), 1, 1)
+        .unwrap()
+        .weekday()
+        .num_days_from_monday(); // Mon=0 .. Sun=6
+    let offset = (date.ordinal() - 1) + jan1_wd;
+    if jan1_wd <= 3 {
+        offset / 7 + 1
+    } else {
+        offset / 7
+    }
+}
+
 fn format_mysql_datetime(dt: NaiveDateTime, fmt: &str) -> String {
     let mut out = String::with_capacity(fmt.len() + 16);
     let mut chars = fmt.chars();
@@ -313,7 +334,7 @@ fn format_mysql_datetime(dt: NaiveDateTime, fmt: &str) -> String {
             'j' => out.push_str(&format!("{:03}", dt.ordinal())),
             'T' => out.push_str(&dt.format("%H:%M:%S").to_string()),
             'r' => out.push_str(&dt.format("%I:%M:%S %p").to_string()),
-            'u' => out.push_str(&dt.format("%W").to_string()),
+            'u' => out.push_str(&format!("{:02}", mysql_week_mode_1(dt.date()))),
             'v' => out.push_str(&format!("{:02}", dt.iso_week().week())),
             'U' => out.push_str(&dt.format("%U").to_string()),
             'x' | 'X' => out.push_str(&format!("{:04}", dt.iso_week().year())),
@@ -1054,6 +1075,99 @@ fn compile_cached_regex(pattern: &str, mode: &str) -> rusqlite::Result<Regex> {
     })
 }
 
+/// Incrementally expand `regex::Captures` replacement syntax (`$$`, `$0`, `$1`, `$name`,
+/// `${1}`, `${name}`) directly into `out`, enforcing `max_bytes` before every appended slice
+/// so a single match can never trigger unbounded allocation.
+fn expand_capture_bounded(
+    caps: &regex::Captures<'_>,
+    repl: &str,
+    out: &mut String,
+    max_bytes: usize,
+) -> rusqlite::Result<()> {
+    let push_bounded = |out: &mut String, s: &str| -> rusqlite::Result<()> {
+        if out.len().saturating_add(s.len()) > max_bytes {
+            return Err(rusqlite::Error::UserFunctionError(
+                format!("REGEXP_REPLACE output exceeds maximum allowed size ({max_bytes} bytes)")
+                    .into(),
+            ));
+        }
+        out.push_str(s);
+        Ok(())
+    };
+
+    let bytes = repl.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+
+    while i < n {
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        if i > lit_start {
+            push_bounded(out, &repl[lit_start..i])?;
+        }
+        if i + 1 >= n {
+            push_bounded(out, "$")?;
+            return Ok(());
+        }
+        let next = bytes[i + 1];
+        if next == b'$' {
+            push_bounded(out, "$")?;
+            i += 2;
+            lit_start = i;
+            continue;
+        }
+        if next == b'{' {
+            if let Some(rel_close) = repl[i + 2..].find('}') {
+                let name = &repl[i + 2..i + 2 + rel_close];
+                let expanded = if let Ok(idx) = name.parse::<usize>() {
+                    caps.get(idx).map(|m| m.as_str()).unwrap_or("")
+                } else {
+                    caps.name(name).map(|m| m.as_str()).unwrap_or("")
+                };
+                push_bounded(out, expanded)?;
+                i = i + 2 + rel_close + 1;
+                lit_start = i;
+                continue;
+            }
+            push_bounded(out, "$")?;
+            i += 1;
+            lit_start = i;
+            continue;
+        }
+        if next.is_ascii_alphanumeric() || next == b'_' {
+            let name_start = i + 1;
+            let mut j = name_start;
+            while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let name = &repl[name_start..j];
+            let expanded = if name.bytes().all(|b| b.is_ascii_digit()) {
+                name.parse::<usize>()
+                    .ok()
+                    .and_then(|idx| caps.get(idx))
+                    .map(|m| m.as_str())
+                    .unwrap_or("")
+            } else {
+                caps.name(name).map(|m| m.as_str()).unwrap_or("")
+            };
+            push_bounded(out, expanded)?;
+            i = j;
+            lit_start = i;
+            continue;
+        }
+        push_bounded(out, "$")?;
+        i += 1;
+        lit_start = i;
+    }
+    if lit_start < n {
+        push_bounded(out, &repl[lit_start..])?;
+    }
+    Ok(())
+}
+
 fn register_regex_functions(conn: &Connection, det: FunctionFlags) -> Result<()> {
     // SQLite's `expr REGEXP pattern` calls `REGEXP(pattern, expr)` (pattern FIRST).
     conn.create_scalar_function("REGEXP", 2, det, |ctx| {
@@ -1103,7 +1217,6 @@ fn register_regex_functions(conn: &Connection, det: FunctionFlags) -> Result<()>
         };
         let re = compile_cached_regex(&pat, "i")?;
         let mut out = String::with_capacity(text.len().min(MAX_REGEXP_REPLACE_BYTES));
-        let mut expanded = String::new();
         let mut last_end = 0usize;
         for caps in re.captures_iter(&text) {
             let m = caps.get(0).unwrap();
@@ -1114,14 +1227,7 @@ fn register_regex_functions(conn: &Connection, det: FunctionFlags) -> Result<()>
                 ).into()));
             }
             out.push_str(&text[last_end..m.start()]);
-            expanded.clear();
-            caps.expand(&repl, &mut expanded);
-            if out.len().saturating_add(expanded.len()) > MAX_REGEXP_REPLACE_BYTES {
-                return Err(rusqlite::Error::UserFunctionError(format!(
-                    "REGEXP_REPLACE output exceeds maximum allowed size ({MAX_REGEXP_REPLACE_BYTES} bytes)"
-                ).into()));
-            }
-            out.push_str(&expanded);
+            expand_capture_bounded(&caps, &repl, &mut out, MAX_REGEXP_REPLACE_BYTES)?;
             last_end = m.end();
         }
         let tail_len = text.len() - last_end;
@@ -1743,5 +1849,45 @@ mod tests {
             .query_row("SELECT DATE_FORMAT('2023-01-01', '%u')", [], |r| r.get(0))
             .unwrap();
         assert_eq!(wk_u, "00");
+
+        // 7. DATE_FORMAT %u follows MySQL WEEK(date, 1) (Monday-first, >= 4 days in year -> Week 1)
+        let (wk_2026_jan1, wk_2026_jun15, wk_2027_jan1, wk_2027_jan4): (String, String, String, String) = conn
+            .query_row(
+                "SELECT DATE_FORMAT('2026-01-01', '%u'), DATE_FORMAT('2026-06-15', '%u'), \
+                        DATE_FORMAT('2027-01-01', '%u'), DATE_FORMAT('2027-01-04', '%u')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (wk_2026_jan1.as_str(), wk_2026_jun15.as_str(), wk_2027_jan1.as_str(), wk_2027_jan4.as_str()),
+            ("01", "25", "00", "01")
+        );
+
+        // 8. FIELD(-0.0, 0.0) must treat -0.0 and +0.0 as equal (1-based index = 1)
+        let f_neg_zero: i64 = conn
+            .query_row("SELECT FIELD(-0.0, 0.0)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(f_neg_zero, 1);
+
+        // 9. REGEXP_REPLACE single-match capture expansion must check budget incrementally (no OOM)
+        let single_expand_err = conn.query_row::<String, _, _>(
+            "SELECT REGEXP_REPLACE(REPEAT('a', 100000), '.*', REPEAT('$0', 5000))",
+            [],
+            |r| r.get(0),
+        );
+        assert!(
+            single_expand_err.is_err(),
+            "REGEXP_REPLACE must reject oversized single-match $0 expansion without allocating 500 MB"
+        );
+        // Normal capture group syntax ($0, $1, ${1}, $name, ${name}, $$) must keep working
+        let expanded_ok: String = conn
+            .query_row(
+                "SELECT REGEXP_REPLACE('foo-123', '(?P<w>[a-z]+)-([0-9]+)', '$$:${w}:${2}:$1:$0')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expanded_ok, "$:foo:123:foo:foo-123");
     }
 }
