@@ -120,7 +120,11 @@ pub(crate) fn normalize_mysql_hash_comments(sql: &str) -> std::borrow::Cow<'_, s
         if b == b'#' {
             in_line_comment = true;
             changed = true;
-            out.push_str("--");
+            if out.ends_with('-') {
+                out.push_str(" --");
+            } else {
+                out.push_str("--");
+            }
             i += 1;
             continue;
         }
@@ -140,9 +144,21 @@ pub(crate) fn normalize_mysql_hash_comments(sql: &str) -> std::borrow::Cow<'_, s
 }
 
 /// Unwrap MySQL versioned conditional comments `/*!NNNNN content */` (where version <= 80036)
-/// into `content` and strip ordinary `/* ... */` comments so `SHOW /*!50002 GLOBAL */ STATUS`
-/// and `CREATE DATABASE x /*!40100 DEFAULT CHARACTER SET utf8mb4 */` normalize cleanly.
+/// into `content` so `SHOW /*!50002 GLOBAL */ STATUS` and
+/// `CREATE DATABASE x /*!40100 DEFAULT CHARACTER SET utf8mb4 */` normalize cleanly.
+/// Call on raw MySQL SQL (pre-unescape); for post-unescape SQLite-quoted SQL use
+/// [`unwrap_mysql_versioned_comments_sqlite`].
 pub(super) fn unwrap_mysql_versioned_comments(sql: &str) -> String {
+    unwrap_mysql_versioned_comments_inner(sql, true)
+}
+
+/// Variant of [`unwrap_mysql_versioned_comments`] for SQL that has already passed through
+/// `unescape_mysql_string_escapes` (standard SQLite quoting where `\` inside quotes is literal).
+pub(super) fn unwrap_mysql_versioned_comments_sqlite(sql: &str) -> String {
+    unwrap_mysql_versioned_comments_inner(sql, false)
+}
+
+fn unwrap_mysql_versioned_comments_inner(sql: &str, mysql_backslash_escapes: bool) -> String {
     let bytes = sql.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n);
@@ -162,7 +178,7 @@ pub(super) fn unwrap_mysql_versioned_comments(sql: &str) -> String {
             continue;
         }
         if in_single {
-            if b == b'\\' && i + 1 < n {
+            if mysql_backslash_escapes && b == b'\\' && i + 1 < n {
                 out.push('\\');
                 i += 1;
                 push_char(sql, &mut i, &mut out);
@@ -180,7 +196,7 @@ pub(super) fn unwrap_mysql_versioned_comments(sql: &str) -> String {
             continue;
         }
         if in_double {
-            if b == b'\\' && i + 1 < n {
+            if mysql_backslash_escapes && b == b'\\' && i + 1 < n {
                 out.push('\\');
                 i += 1;
                 push_char(sql, &mut i, &mut out);
@@ -215,10 +231,13 @@ pub(super) fn unwrap_mysql_versioned_comments(sql: &str) -> String {
             i += 2;
             continue;
         }
-        // Convert MySQL `#` line comments into SQLite-compatible `--` line comments.
-        if b == b'#' {
+        if mysql_backslash_escapes && b == b'#' {
             in_line_comment = true;
-            out.push_str("--");
+            if out.ends_with('-') {
+                out.push_str(" --");
+            } else {
+                out.push_str("--");
+            }
             i += 1;
             continue;
         }
@@ -443,12 +462,6 @@ fn rewrite_mysql_date_functions(sql: &str) -> String {
             continue;
         }
         if in_single {
-            if b == b'\\' && i + 1 < n {
-                out.push('\\');
-                i += 1;
-                push_char(sql, &mut i, &mut out);
-                continue;
-            }
             if b == b'\'' {
                 if i + 1 < n && bytes[i + 1] == b'\'' {
                     out.push_str("''");
@@ -461,12 +474,6 @@ fn rewrite_mysql_date_functions(sql: &str) -> String {
             continue;
         }
         if in_double {
-            if b == b'\\' && i + 1 < n {
-                out.push('\\');
-                i += 1;
-                push_char(sql, &mut i, &mut out);
-                continue;
-            }
             if b == b'"' {
                 if i + 1 < n && bytes[i + 1] == b'"' {
                     out.push_str("\"\"");
@@ -494,13 +501,6 @@ fn rewrite_mysql_date_functions(sql: &str) -> String {
             in_line_comment = true;
             out.push_str("--");
             i += 2;
-            continue;
-        }
-        // Convert MySQL `#` line comments into SQLite-compatible `--` line comments.
-        if b == b'#' {
-            in_line_comment = true;
-            out.push_str("--");
-            i += 1;
             continue;
         }
         if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
@@ -735,12 +735,6 @@ fn rewrite_mysql_isnull(sql: &str) -> String {
             continue;
         }
         if in_single {
-            if b == b'\\' && i + 1 < n {
-                out.push('\\');
-                i += 1;
-                push_char(sql, &mut i, &mut out);
-                continue;
-            }
             if b == b'\'' {
                 if i + 1 < n && bytes[i + 1] == b'\'' {
                     out.push_str("''");
@@ -753,12 +747,6 @@ fn rewrite_mysql_isnull(sql: &str) -> String {
             continue;
         }
         if in_double {
-            if b == b'\\' && i + 1 < n {
-                out.push('\\');
-                i += 1;
-                push_char(sql, &mut i, &mut out);
-                continue;
-            }
             if b == b'"' {
                 if i + 1 < n && bytes[i + 1] == b'"' {
                     out.push_str("\"\"");
@@ -786,13 +774,6 @@ fn rewrite_mysql_isnull(sql: &str) -> String {
             in_line_comment = true;
             out.push_str("--");
             i += 2;
-            continue;
-        }
-        // Convert MySQL `#` line comments into SQLite-compatible `--` line comments.
-        if b == b'#' {
-            in_line_comment = true;
-            out.push_str("--");
-            i += 1;
             continue;
         }
         if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
@@ -1520,10 +1501,6 @@ pub(super) fn find_matching_paren(sql: &str, open_idx: usize) -> Option<usize> {
             continue;
         }
         if in_single {
-            if b == b'\\' && i + 1 < n {
-                i += 2;
-                continue;
-            }
             if b == b'\'' {
                 if i + 1 < n && bytes[i + 1] == b'\'' {
                     i += 2;
@@ -1535,10 +1512,6 @@ pub(super) fn find_matching_paren(sql: &str, open_idx: usize) -> Option<usize> {
             continue;
         }
         if in_double {
-            if b == b'\\' && i + 1 < n {
-                i += 2;
-                continue;
-            }
             if b == b'"' {
                 if i + 1 < n && bytes[i + 1] == b'"' {
                     i += 2;

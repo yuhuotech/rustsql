@@ -5,8 +5,9 @@ use crate::binary_result::{
 };
 use crate::compat::{
     CompatOutcome, MysqlExecPlan, SessionMetrics, intercept_mysql_compat_with_metrics,
-    is_virtual_info_schema_query, prepare_mysql_exec_plan, prepare_virtual_info_schema_stmt,
-    show_columns_for_table, split_mysql_statements, substitute_session_functions,
+    is_virtual_info_schema_query, normalize_mysql_hash_comments, prepare_mysql_exec_plan,
+    prepare_virtual_info_schema_stmt, show_columns_for_table, split_mysql_statements,
+    substitute_session_functions,
 };
 use crate::packet::{
     COM_FIELD_LIST, COM_INIT_DB, COM_PING, COM_QUERY, COM_QUIT, COM_REFRESH, COM_RESET_CONNECTION,
@@ -311,7 +312,8 @@ impl MysqlSession {
         ps: &mut PacketStream<S>,
         payload: &[u8],
     ) -> Result<()> {
-        let sql = String::from_utf8_lossy(payload).into_owned();
+        let raw_sql = String::from_utf8_lossy(payload);
+        let sql = normalize_mysql_hash_comments(&raw_sql).into_owned();
         debug!(session_id = self.session_id, db = %self.current_db, "mysql COM_QUERY: {sql}");
 
         if self.client_multi_statements {
@@ -370,9 +372,21 @@ impl MysqlSession {
         payload: &[u8],
         cur_status: u16,
     ) -> Result<()> {
-        let sql = String::from_utf8_lossy(payload).into_owned();
         if self.stmts.len() >= MAX_PREPARED_STMTS
-            || sql.len() > MAX_PREPARED_SQL_LEN
+            || payload.len() > MAX_PREPARED_SQL_LEN
+            || self.stmts_sql_bytes.saturating_add(payload.len()) > MAX_PREPARED_TOTAL_BYTES
+        {
+            ps.write_packet(&build_err_packet(
+                1461,
+                b"42000",
+                "prepared statement limit or SQL memory budget exceeded",
+            ))
+            .await?;
+            return ps.flush().await;
+        }
+        let raw_sql = String::from_utf8_lossy(payload);
+        let sql = normalize_mysql_hash_comments(&raw_sql).into_owned();
+        if sql.len() > MAX_PREPARED_SQL_LEN
             || self.stmts_sql_bytes.saturating_add(sql.len()) > MAX_PREPARED_TOTAL_BYTES
         {
             ps.write_packet(&build_err_packet(

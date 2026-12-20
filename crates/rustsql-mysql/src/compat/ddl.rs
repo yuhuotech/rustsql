@@ -6,7 +6,8 @@
 //! `INSERT ... [AS alias] ON DUPLICATE KEY UPDATE` into native SQLite statements.
 
 use super::dialect::{
-    find_matching_paren, map_mysql_collation, split_top_level_args, unwrap_mysql_versioned_comments,
+    find_matching_paren, map_mysql_collation, split_top_level_args,
+    unwrap_mysql_versioned_comments_sqlite,
 };
 use rustsql_common::{QueryParams, QueryResult, Result, RustSqlError, SqlValue};
 use rustsql_engine::DatabaseManager;
@@ -31,7 +32,7 @@ pub(super) async fn normalize_mysql_ddl_and_upsert(
     sql: &str,
 ) -> Result<DdlRewriteResult> {
     let unwrapped = if sql.contains("/*!") {
-        unwrap_mysql_versioned_comments(sql)
+        unwrap_mysql_versioned_comments_sqlite(sql)
     } else {
         sql.to_string()
     };

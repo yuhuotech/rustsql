@@ -21,7 +21,7 @@ use show::handle_show_command;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub(crate) use dialect::split_mysql_statements;
+pub(crate) use dialect::{normalize_mysql_hash_comments, split_mysql_statements};
 pub(crate) use show::show_columns_for_table;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -81,8 +81,9 @@ pub(crate) fn substitute_session_functions(
     session_id: u64,
     metrics: SessionMetrics,
 ) -> String {
+    let norm = dialect::normalize_mysql_hash_comments(sql);
     dialect::substitute_mysql_session_funcs(
-        sql,
+        &norm,
         current_db,
         username,
         session_id,
@@ -123,7 +124,8 @@ pub(crate) fn prepare_virtual_info_schema_stmt(
     username: &str,
     raw_sql: &str,
 ) -> Result<(u32, Vec<ColumnMeta>)> {
-    let clean = strip_leading_comments(raw_sql.trim().trim_end_matches(';').trim())
+    let norm = dialect::normalize_mysql_hash_comments(raw_sql);
+    let clean = strip_leading_comments(norm.trim().trim_end_matches(';').trim())
         .trim()
         .trim_end_matches(';')
         .trim();
@@ -1889,6 +1891,67 @@ mod tests {
             }
             _ => panic!("expected PassThrough for # comment SELECT"),
         }
+
+        // 4. Post-unescape trailing-backslash string literals `'C:\\'` must NEVER flip quote parity
+        //    in DATE_ADD / ISNULL / DDL versioned-comment passes.
+        let rewritten_bs = dialect::rewrite_mysql_dialect_sql(
+            "SELECT 'C:\\\\', DATE_ADD('2026-01-01', INTERVAL 1 DAY), ISNULL(1), 'ISNULL(x)', '#tag'",
+        );
+        assert!(
+            rewritten_bs.contains("'C:\\'")
+                && rewritten_bs.contains("datetime('2026-01-01'")
+                && rewritten_bs.contains("(1 IS NULL)")
+                && rewritten_bs.contains("'ISNULL(x)'")
+                && rewritten_bs.contains("'#tag'"),
+            "trailing backslash literal must preserve quote parity: {rewritten_bs}"
+        );
+        let ddl_plan = prepare_mysql_exec_plan(
+            &mgr,
+            "app",
+            "CREATE TABLE bs_tbl (p TEXT DEFAULT 'C:\\\\', s TEXT DEFAULT '/*!50002 keep */') /*!40100 ENGINE=InnoDB */",
+        )
+        .await
+        .unwrap();
+        match ddl_plan {
+            MysqlExecPlan::Statements { statements, .. } => {
+                assert!(
+                    statements[0].contains("'/*!50002 keep */'"),
+                    "default literal must not be corrupted by versioned comment unwrapping: {:?}",
+                    statements
+                );
+                assert!(
+                    !statements[0].contains("ENGINE=InnoDB"),
+                    "outer versioned ENGINE=InnoDB comment must be unwrapped and stripped: {:?}",
+                    statements
+                );
+            }
+            _ => panic!("expected Statements plan"),
+        }
+
+        // 5. `SELECT 1-#comment\n2` must not fuse `-` with `--`, and prepared `#` comment queries
+        //    must work for virtual information_schema & session functions.
+        assert_eq!(
+            normalize_mysql_hash_comments("SELECT 1-#comment\n2").as_ref(),
+            "SELECT 1- --comment\n2"
+        );
+        let (pcount, _) = prepare_virtual_info_schema_stmt(
+            "app",
+            "root",
+            "# don't break\nSELECT * FROM information_schema.ENGINES WHERE ENGINE = ?",
+        )
+        .expect("prepare_virtual_info_schema_stmt must handle # comment with apostrophe");
+        assert_eq!(pcount, 1);
+        let sub_db = substitute_session_functions(
+            "# don't break\nSELECT DATABASE(), ?",
+            "app",
+            "root",
+            1,
+            SessionMetrics::default(),
+        );
+        assert!(
+            sub_db.contains("'app'"),
+            "substitute_session_functions must handle # comment with apostrophe: {sub_db}"
+        );
 
         mgr.shutdown().await;
     }
