@@ -107,11 +107,10 @@ class PDOStatement implements \IteratorAggregate
     ): bool {
         if ($this->localStmt !== null) {
             self::unsetNamedVariants($this->localBoundParams, $param);
-            if ($var instanceof Blob) {
-                $this->localBoundParams[$param] = ['ref' => &$var, 'type' => $type];
-                return true;
-            }
-            return $this->localStmt->bindParam($param, $var, $type, $maxLength, $driverOptions);
+            // Defer local binding to execute() so mutating `$var` to a RustSql\Blob after bindParam()
+            // still binds as \PDO::PARAM_LOB cleanly.
+            $this->localBoundParams[$param] = ['ref' => &$var, 'type' => $type];
+            return true;
         }
         self::unsetNamedVariants($this->boundValues, $param);
         self::unsetNamedVariants($this->boundParams, $param);
@@ -641,7 +640,7 @@ class PDOStatement implements \IteratorAggregate
     {
         if ($ref !== null && $ref->hasProperty($name)) {
             $prop = $ref->getProperty($name);
-            if (!$prop->isPublic()) {
+            if (!$prop->isPublic() && PHP_VERSION_ID < 80100) {
                 $prop->setAccessible(true);
             }
             $prop->setValue($obj, $val);

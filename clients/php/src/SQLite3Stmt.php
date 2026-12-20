@@ -78,14 +78,10 @@ class SQLite3Stmt
     {
         if ($this->local !== null) {
             self::unsetNamedVariants($this->localBoundParams, $param);
-            if ($var instanceof Blob) {
-                $this->localBoundParams[$param] = ['ref' => &$var, 'type' => $type];
-                return true;
-            }
-            if ($type === 0) {
-                return $this->local->bindParam($param, $var);
-            }
-            return $this->local->bindParam($param, $var, $type);
+            // Defer local binding to execute() so mutating `$var` to a RustSql\Blob after bindParam()
+            // still binds as SQLITE3_BLOB cleanly.
+            $this->localBoundParams[$param] = ['ref' => &$var, 'type' => $type];
+            return true;
         }
         self::unsetNamedVariants($this->boundValues, $param);
         self::unsetNamedVariants($this->boundParams, $param);

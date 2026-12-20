@@ -60,8 +60,8 @@ final class WireClient
 
         $useTls = $cfg['tlsMode'] !== 'off';
         $preferFallback = $cfg['tlsMode'] === 'prefer';
-        if ($useTls && $cfg['caFile'] !== '' && !is_readable($cfg['caFile'])) {
-            throw new Exception("Failed reading ca_pem file: {$cfg['caFile']}", 1007);
+        if ($useTls && $cfg['caFile'] !== '') {
+            self::validateCaPemFile($cfg['caFile']);
         }
         $endpoints = $cfg['endpoints'] ?? [[
             'connectHost' => $cfg['connectHost'],
@@ -93,7 +93,7 @@ final class WireClient
                 return;
             } catch (\Throwable $e) {
                 $this->close();
-                if ($e instanceof Exception && in_array($e->getCode(), [1004, 1005, 1006, 1007], true)) {
+                if ($e instanceof Exception && in_array($e->rustsqlCode, [1004, 1005, 1006, 1007], true)) {
                     throw $e;
                 }
                 $lastErr = $e;
@@ -119,6 +119,64 @@ final class WireClient
     public static function normalizeParams(?array $params): ?array
     {
         return WireCodec::normalizeParams($params);
+    }
+
+    private static function validateCaPemFile(string $caFile): void
+    {
+        if (!is_readable($caFile)) {
+            throw new Exception("Failed reading ca_pem file: {$caFile}", 1007);
+        }
+        $pem = @file_get_contents($caFile);
+        if (!is_string($pem) || trim($pem) === '') {
+            throw new Exception("Empty or unreadable ca_pem file: {$caFile}", 1007);
+        }
+        if (function_exists('openssl_x509_read')) {
+            // Drain any stale OpenSSL error queue first so only current parse errors apply.
+            if (function_exists('openssl_error_string')) {
+                while (openssl_error_string() !== false) {
+                }
+            }
+            $cert = @openssl_x509_read($pem);
+            if ($cert === false) {
+                throw new Exception("Invalid ca_pem certificate file: {$caFile}", 1007);
+            }
+        }
+    }
+
+    /**
+     * @param array<int, string> $warnings
+     * @return resource|false
+     */
+    private static function openSocketCapturingWarnings(
+        string $remote,
+        int &$errno,
+        string &$errstr,
+        float $timeoutSec,
+        $ctx,
+        array &$warnings
+    ) {
+        $warnings = [];
+        if (function_exists('openssl_error_string')) {
+            while (openssl_error_string() !== false) {
+            }
+        }
+        set_error_handler(static function (int $severity, string $message) use (&$warnings): bool {
+            $warnings[] = $message;
+            return true;
+        });
+        try {
+            $sock = $ctx !== null
+                ? stream_socket_client($remote, $errno, $errstr, $timeoutSec, STREAM_CLIENT_CONNECT, $ctx)
+                : stream_socket_client($remote, $errno, $errstr, $timeoutSec, STREAM_CLIENT_CONNECT);
+        } finally {
+            restore_error_handler();
+        }
+        if ($sock === false && function_exists('openssl_error_string')) {
+            while (($ossl = openssl_error_string()) !== false) {
+                $warnings[] = $ossl;
+            }
+        }
+        return $sock;
     }
 
     /**
@@ -149,9 +207,7 @@ final class WireClient
                 'crypto_method' => $cryptoMethod,
             ];
             if ($caFile !== '') {
-                if (!is_readable($caFile)) {
-                    throw new Exception("Failed reading ca_pem file: {$caFile}", 1007);
-                }
+                self::validateCaPemFile($caFile);
                 $sslOpts['cafile'] = $caFile;
             }
             $contextOpts['ssl'] = $sslOpts;
@@ -160,44 +216,55 @@ final class WireClient
 
         $errno = 0;
         $errstr = '';
-        error_clear_last();
-        $sock = @stream_socket_client(
+        $warnings = [];
+        $sock = self::openSocketCapturingWarnings(
             "{$scheme}://{$connectHost}:{$port}",
             $errno,
             $errstr,
             $timeoutSec,
-            STREAM_CLIENT_CONNECT,
-            $ctx
+            $ctx,
+            $warnings
         );
-        if ($sock === false && $useTls && $preferFallback) {
-            $lastErr = error_get_last();
-            $tlsDetail = strtolower($errstr !== '' ? $errstr : (is_array($lastErr) ? (string)($lastErr['message'] ?? '') : ''));
-            $isCertOrTimeout = str_contains($tlsDetail, 'certificate')
+        if ($sock === false && $useTls) {
+            $combined = trim(($errstr !== '' ? $errstr . ' | ' : '') . implode(' | ', $warnings));
+            $tlsDetail = strtolower($combined);
+            $isCertError = str_contains($tlsDetail, 'certificate')
                 || str_contains($tlsDetail, 'verify failed')
                 || str_contains($tlsDetail, 'self-signed')
                 || str_contains($tlsDetail, 'self signed')
                 || str_contains($tlsDetail, 'did not match')
+                || str_contains($tlsDetail, 'peer_name')
                 || str_contains($tlsDetail, 'local issuer')
+                || str_contains($tlsDetail, 'unknown ca')
                 || str_contains($tlsDetail, 'hostname')
-                || str_contains($tlsDetail, 'timed out');
-            if (!$isCertOrTimeout) {
+                || str_contains($tlsDetail, 'x509');
+            $isTimeout = str_contains($tlsDetail, 'timed out')
+                || str_contains($tlsDetail, 'timeout');
+
+            if ($isCertError) {
+                throw new Exception("RustSQL TLS certificate verification failed ({$errno}): {$combined}", 1007);
+            }
+            if ($preferFallback && !$isTimeout) {
                 $errno = 0;
                 $errstr = '';
-                error_clear_last();
-                $sock = @stream_socket_client(
+                $plainWarnings = [];
+                $sock = self::openSocketCapturingWarnings(
                     "tcp://{$connectHost}:{$port}",
                     $errno,
                     $errstr,
                     $timeoutSec,
-                    STREAM_CLIENT_CONNECT
+                    null,
+                    $plainWarnings
                 );
+                if ($sock === false) {
+                    $warnings = $plainWarnings;
+                }
             }
         }
         if ($sock === false) {
-            $lastErr = error_get_last();
             $detail = $errstr !== ''
                 ? $errstr
-                : (is_array($lastErr) ? (string)($lastErr['message'] ?? 'unknown error') : 'unknown error');
+                : ($warnings !== [] ? implode(' | ', $warnings) : 'unknown error');
             throw new Exception("RustSQL connect failed ({$errno}): {$detail}");
         }
         return $sock;

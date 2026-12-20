@@ -105,17 +105,25 @@ final class DsnParser
 
         $timeoutSec = 10.0;
         if (array_key_exists('timeout_ms', $query)) {
-            $rawTimeout = $query['timeout_ms'];
-            if ($rawTimeout === '' || !is_numeric($rawTimeout) || (float)$rawTimeout <= 0.0) {
+            $rawTimeout = trim($query['timeout_ms']);
+            if ($rawTimeout === '' || !is_numeric($rawTimeout)) {
                 throw new Exception("Invalid RustSQL timeout_ms: {$rawTimeout}");
             }
-            $timeoutSec = ((float)$rawTimeout) / 1000.0;
+            $ms = (float)$rawTimeout;
+            if (!is_finite($ms) || $ms <= 0.0 || $ms > 2147483647.0) {
+                throw new Exception("Invalid RustSQL timeout_ms: {$rawTimeout}");
+            }
+            $timeoutSec = $ms / 1000.0;
         }
         if (array_key_exists('timeout', $options)) {
-            if (!is_numeric($options['timeout']) || (float)$options['timeout'] <= 0.0) {
+            if (!is_numeric($options['timeout'])) {
                 throw new Exception('Invalid RustSQL timeout option');
             }
-            $timeoutSec = (float)$options['timeout'];
+            $secOpt = (float)$options['timeout'];
+            if (!is_finite($secOpt) || $secOpt <= 0.0 || $secOpt > 2147483.0) {
+                throw new Exception('Invalid RustSQL timeout option');
+            }
+            $timeoutSec = $secOpt;
         }
 
         $eng = strtolower($query['engine'] ?? 'auto');

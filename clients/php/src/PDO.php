@@ -123,7 +123,9 @@ class PDO
             if (!isset($pdoOpts[\PDO::ATTR_ERRMODE])) {
                 $pdoOpts[\PDO::ATTR_ERRMODE] = \PDO::ERRMODE_EXCEPTION;
             }
-            $this->localPdo = new \PDO($localDsn, $username, $password, $pdoOpts);
+            $this->localPdo = (PHP_VERSION_ID >= 80400 && class_exists(\Pdo\Sqlite::class))
+                ? new \Pdo\Sqlite($localDsn, $username, $password, $pdoOpts)
+                : new \PDO($localDsn, $username, $password, $pdoOpts);
         }
     }
 
@@ -448,6 +450,9 @@ class PDO
     public function sqliteCreateFunction(string $functionName, callable $callback, int $numArgs = -1, int $flags = 0): bool
     {
         if (!$this->isRemote && $this->localPdo !== null) {
+            if (PHP_VERSION_ID >= 80400 && $this->localPdo instanceof \Pdo\Sqlite) {
+                return $this->localPdo->createFunction($functionName, $callback, $numArgs, $flags);
+            }
             return $this->localPdo->sqliteCreateFunction($functionName, $callback, $numArgs, $flags);
         }
         throw new Exception("sqliteCreateFunction('{$functionName}') requires local SQLite; in-process PHP callbacks cannot run on a remote RustSQL server");
@@ -456,6 +461,9 @@ class PDO
     public function sqliteCreateAggregate(string $functionName, callable $stepFunc, callable $finalizeFunc, int $numArgs = -1): bool
     {
         if (!$this->isRemote && $this->localPdo !== null) {
+            if (PHP_VERSION_ID >= 80400 && $this->localPdo instanceof \Pdo\Sqlite) {
+                return $this->localPdo->createAggregate($functionName, $stepFunc, $finalizeFunc, $numArgs);
+            }
             return $this->localPdo->sqliteCreateAggregate($functionName, $stepFunc, $finalizeFunc, $numArgs);
         }
         throw new Exception("sqliteCreateAggregate('{$functionName}') requires local SQLite");
@@ -464,6 +472,9 @@ class PDO
     public function sqliteCreateCollation(string $name, callable $callback): bool
     {
         if (!$this->isRemote && $this->localPdo !== null) {
+            if (PHP_VERSION_ID >= 80400 && $this->localPdo instanceof \Pdo\Sqlite) {
+                return $this->localPdo->createCollation($name, $callback);
+            }
             return $this->localPdo->sqliteCreateCollation($name, $callback);
         }
         throw new Exception("sqliteCreateCollation('{$name}') requires local SQLite");
