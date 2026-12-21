@@ -1,13 +1,16 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { SIX_ENGINES, WARM_Q1_Q12 } from './data/benchmarks';
 import { SDK_ITEMS } from './data/sdks';
 import { normalizeVersionTag } from './hooks/useLatestVersion';
+import { nextThemeMode } from './hooks/useTheme';
 
 describe('RustSQL Official Website', () => {
   beforeEach(() => {
     window.sessionStorage.clear();
+    window.localStorage.clear();
+    document.documentElement.classList.remove('dark');
     // Prevent real outbound network calls during unit tests unless a test configures fetch
     vi.stubGlobal(
       'fetch',
@@ -21,6 +24,7 @@ describe('RustSQL Official Website', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     window.sessionStorage.clear();
+    window.localStorage.clear();
   });
   it('maintains exact benchmark dataset parity with README & BENCHMARK_6ENGINES', () => {
     expect(SIX_ENGINES).toHaveLength(6);
@@ -253,5 +257,65 @@ describe('RustSQL Official Website', () => {
     render(<App />);
     await waitFor(() => expect(screen.getAllByText(/v0\.1\.15/).length).toBeGreaterThanOrEqual(1));
     expect(screen.queryByText('not-a-semver')).not.toBeInTheDocument();
+  });
+
+  it('cycles icon-only theme button through system -> dark -> light -> system and reacts to OS preference', () => {
+    expect(nextThemeMode('system')).toBe('dark');
+    expect(nextThemeMode('dark')).toBe('light');
+    expect(nextThemeMode('light')).toBe('system');
+
+    let listener: ((e: MediaQueryListEvent) => void) | null = null;
+    const matchMediaMock = vi.fn().mockImplementation(() => ({
+      matches: true,
+      addEventListener: (_evt: string, cb: (e: MediaQueryListEvent) => void) => {
+        listener = cb;
+      },
+      removeEventListener: vi.fn(),
+    }));
+    vi.stubGlobal('matchMedia', matchMediaMock);
+
+    const { unmount } = render(<App />);
+    const themeBtn = screen.getByRole('button', { name: /外观：跟随系统/ });
+    // Strictly icon-only button (no visible text label)
+    expect(themeBtn.textContent).toBe('');
+    expect(themeBtn).toHaveAttribute('data-theme-mode', 'system');
+    expect(document.documentElement.classList.contains('dark')).toBe(true);
+    expect(screen.getByAltText('RustSQL')).toHaveAttribute('src', '/logo-dark.svg');
+
+    // Simulate OS switching to light while in 'system' mode
+    act(() => {
+      if (listener) {
+        const cb = listener as (e: MediaQueryListEvent) => void;
+        cb({ matches: false } as MediaQueryListEvent);
+      }
+    });
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
+
+    // Cycle: system -> dark
+    fireEvent.click(themeBtn);
+    expect(themeBtn).toHaveAttribute('data-theme-mode', 'dark');
+    expect(window.localStorage.getItem('rustsql_theme_mode')).toBe('dark');
+    expect(document.documentElement.classList.contains('dark')).toBe(true);
+    expect(screen.getByAltText('RustSQL')).toHaveAttribute('src', '/logo-dark.svg');
+
+    // Cycle: dark -> light
+    fireEvent.click(themeBtn);
+    expect(themeBtn).toHaveAttribute('data-theme-mode', 'light');
+    expect(window.localStorage.getItem('rustsql_theme_mode')).toBe('light');
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
+    expect(screen.getByAltText('RustSQL')).toHaveAttribute('src', '/logo.svg');
+
+    // Cycle: light -> system
+    fireEvent.click(themeBtn);
+    expect(themeBtn).toHaveAttribute('data-theme-mode', 'system');
+    expect(window.localStorage.getItem('rustsql_theme_mode')).toBe('system');
+
+    unmount();
+
+    // Verify stored 'light' mode restores cleanly on next mount
+    window.localStorage.setItem('rustsql_theme_mode', 'light');
+    render(<App />);
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
+    expect(screen.getByAltText('RustSQL')).toHaveAttribute('src', '/logo.svg');
   });
 });

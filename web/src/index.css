@@ -1,21 +1,53 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
-    --bg-obsidian: #050811;
-    --bg-elevated: #0a1020;
-    --bg-panel: #0d1527;
+    --bg-canvas: #f8fafc;
+    --bg-elevated: #ffffff;
     --rust-ember: #ff6b2b;
     --rust-gold: #ff9a3c;
     --rust-deep: #ea4c09;
+    --arrow-cyan: #0284c7;
+    --grid-line: rgba(15, 23, 42, 0.048);
+    --dot-color: rgba(15, 23, 42, 0.12);
+    --card-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(248, 250, 252, 0.94) 100%);
+    --card-border: rgba(15, 23, 42, 0.09);
+    --card-border-hover: rgba(15, 23, 42, 0.18);
+    --card-shadow:
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.9),
+      0 14px 36px -20px rgba(15, 23, 42, 0.14),
+      0 2px 6px -1px rgba(15, 23, 42, 0.05);
+    --card-shadow-hover:
+      inset 0 1px 0 0 rgba(255, 255, 255, 1),
+      0 20px 48px -20px rgba(15, 23, 42, 0.2),
+      0 4px 10px -2px rgba(15, 23, 42, 0.07);
+    --scroll-track: rgba(226, 232, 240, 0.7);
+    --scroll-thumb: rgba(100, 116, 139, 0.4);
+  }
+
+  .dark {
+    --bg-canvas: #050811;
+    --bg-elevated: #0a1020;
     --arrow-cyan: #38bdf8;
-    --arrow-deep: #0284c7;
+    --grid-line: rgba(148, 163, 184, 0.055);
+    --dot-color: rgba(148, 163, 184, 0.16);
+    --card-bg: linear-gradient(180deg, rgba(17, 25, 44, 0.82) 0%, rgba(9, 14, 27, 0.92) 100%);
+    --card-border: rgba(148, 163, 184, 0.13);
+    --card-border-hover: rgba(148, 163, 184, 0.25);
+    --card-shadow:
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.06),
+      0 20px 50px -24px rgba(0, 0, 0, 0.75);
+    --card-shadow-hover:
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.09),
+      0 24px 60px -24px rgba(0, 0, 0, 0.85);
+    --scroll-track: rgba(15, 23, 42, 0.5);
+    --scroll-thumb: rgba(100, 116, 139, 0.38);
   }
 
   html {
     font-family: 'Inter', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    background-color: #050811;
-    color: #f1f5f9;
+    background-color: var(--bg-canvas);
     scroll-behavior: smooth;
   }
 
@@ -33,35 +65,32 @@
 /* Precision architectural dot & hairline blueprint grid */
 .bg-blueprint-grid {
   background-image:
-    linear-gradient(to right, rgba(148, 163, 184, 0.055) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(148, 163, 184, 0.055) 1px, transparent 1px);
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
   background-size: 48px 48px;
 }
 
 .bg-dot-matrix {
-  background-image: radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+  background-image: radial-gradient(var(--dot-color) 1px, transparent 1px);
   background-size: 24px 24px;
 }
 
-/* Elevated carbon glass surface with top specular hairline */
+/* Elevated porcelain (light) / obsidian (dark) glass surface */
 .surface-card {
   position: relative;
-  background: linear-gradient(180deg, rgba(17, 25, 44, 0.82) 0%, rgba(9, 14, 27, 0.92) 100%);
-  border: 1px solid rgba(148, 163, 184, 0.13);
-  box-shadow:
-    inset 0 1px 0 0 rgba(255, 255, 255, 0.06),
-    0 20px 50px -24px rgba(0, 0, 0, 0.75);
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-shadow);
   transition:
     border-color 220ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 220ms ease;
 }
 
 .surface-card:hover {
-  border-color: rgba(148, 163, 184, 0.25);
-  box-shadow:
-    inset 0 1px 0 0 rgba(255, 255, 255, 0.09),
-    0 24px 60px -24px rgba(0, 0, 0, 0.85);
+  border-color: var(--card-border-hover);
+  box-shadow: var(--card-shadow-hover);
 }
 
 /* Cursor-reactive spotlight overlay */
@@ -89,7 +118,7 @@
   background: linear-gradient(135deg, #ff9a3c 0%, #ff6b2b 52%, #e0470b 100%);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.28),
-    0 10px 30px -10px rgba(255, 107, 43, 0.65);
+    0 10px 30px -10px rgba(255, 107, 43, 0.55);
   transition:
     transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow 180ms ease,
@@ -97,70 +126,37 @@
 }
 
 .btn-rust:hover {
-  filter: brightness(1.06);
+  filter: brightness(1.05);
   transform: translateY(-1px);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.34),
-    0 14px 36px -10px rgba(255, 107, 43, 0.8);
+    0 14px 36px -10px rgba(255, 107, 43, 0.72);
 }
 
 .btn-rust:active {
   transform: translateY(0);
 }
 
-/* Subtle animated signal dash for architecture connectors */
-@keyframes signalFlow {
-  from {
-    stroke-dashoffset: 32;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-
-.animate-signal {
-  stroke-dasharray: 6 10;
-  animation: signalFlow 1.4s linear infinite;
-}
-
-@keyframes subtleFloat {
-  0%,
-  100% {
-    transform: translateY(0px);
-  }
-  50% {
-    transform: translateY(-5px);
-  }
-}
-
-.animate-float-slow {
-  animation: subtleFloat 6s ease-in-out infinite;
-}
-
-/* Crisp custom scrollbars for code & wide benchmark tables */
+/* Crisp custom scrollbars */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.5);
+  background: var(--scroll-track);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.38);
+  background: var(--scroll-thumb);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.55);
+  background: rgba(148, 163, 184, 0.6);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-signal,
-  .animate-float-slow {
-    animation: none;
-  }
   html {
     scroll-behavior: auto;
   }

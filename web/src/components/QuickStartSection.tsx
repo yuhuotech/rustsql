@@ -64,17 +64,19 @@ export function QuickStartSection({ lang, version }: QuickStartSectionProps) {
   return (
     <section
       id="quickstart"
-      className="relative border-t border-slate-800/60 bg-[#070c18]/75 py-20 sm:py-24"
+      className="relative border-t border-slate-200/80 bg-slate-100/70 py-20 dark:border-slate-800/60 dark:bg-[#070c18]/75 sm:py-24"
     >
       <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
         <div className="text-center">
-          <p className="font-mono text-xs font-semibold tracking-[0.2em] text-orange-400 uppercase">
+          <p className="font-mono text-xs font-semibold tracking-[0.2em] text-orange-600 uppercase dark:text-orange-400">
             {t.eyebrow}
           </p>
-          <h2 className="mt-3 text-3xl font-bold tracking-tight text-white sm:text-4xl">
+          <h2 className="mt-3 text-3xl font-bold tracking-tight text-slate-950 dark:text-white sm:text-4xl">
             {t.title}
           </h2>
-          <p className="mx-auto mt-3 max-w-2xl text-base text-slate-400">{t.subtitle}</p>
+          <p className="mx-auto mt-3 max-w-2xl text-base text-slate-600 dark:text-slate-400">
+            {t.subtitle}
+          </p>
         </div>
 
         <div className="mt-8 flex flex-wrap justify-center gap-2" role="tablist" aria-label="Quick Start Modes">
@@ -89,8 +91,8 @@ export function QuickStartSection({ lang, version }: QuickStartSectionProps) {
                 onClick={() => setTab(item.id)}
                 className={`rounded-xl border px-4 py-2 text-xs font-semibold transition sm:text-sm ${
                   selected
-                    ? 'border-orange-500/45 bg-orange-500/15 text-orange-200'
-                    : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                    ? 'border-orange-500/45 bg-orange-500/12 text-orange-800 dark:bg-orange-500/15 dark:text-orange-200'
+                    : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:text-slate-200'
                 }`}
               >
                 {item.label}
@@ -99,7 +101,7 @@ export function QuickStartSection({ lang, version }: QuickStartSectionProps) {
           })}
         </div>
 
-        <div className="surface-card mt-5 overflow-hidden rounded-2xl">
+        <div className="mt-5 overflow-hidden rounded-2xl border border-slate-800/90 bg-[#060a14] shadow-xl dark:border-slate-700/70">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-[#080d1a] px-4 py-3">
             <span className="flex items-center gap-2 font-mono text-xs text-slate-300">
               <Terminal className="h-3.5 w-3.5 text-orange-400" />

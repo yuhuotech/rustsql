@@ -15,15 +15,15 @@ export function HeroSection({ lang, version }: HeroSectionProps) {
   const isOlap = scenario.engine === 'OLAP';
 
   return (
-    <section className="relative overflow-hidden border-b border-slate-800/60 pt-14 pb-20 sm:pt-20 sm:pb-24 lg:pt-24 lg:pb-28">
+    <section className="relative overflow-hidden border-b border-slate-200/80 pt-14 pb-20 dark:border-slate-800/60 sm:pt-20 sm:pb-24 lg:pt-24 lg:pb-28">
       {/* Architectural blueprint backdrop + dual engine ambient glows */}
-      <div className="pointer-events-none absolute inset-0 bg-blueprint-grid opacity-70 [mask-image:radial-gradient(ellipse_75%_65%_at_50%_20%,#000_55%,transparent_100%)]" />
+      <div className="pointer-events-none absolute inset-0 bg-blueprint-grid opacity-80 [mask-image:radial-gradient(ellipse_75%_65%_at_50%_20%,#000_55%,transparent_100%)] dark:opacity-70" />
       <div
-        className="pointer-events-none absolute -top-28 left-1/4 h-[420px] w-[560px] -translate-x-1/2 rounded-full opacity-25 blur-[120px]"
+        className="pointer-events-none absolute -top-28 left-1/4 h-[420px] w-[560px] -translate-x-1/2 rounded-full opacity-15 blur-[120px] dark:opacity-25"
         style={{ background: 'radial-gradient(circle, #ff6b2b 0%, transparent 70%)' }}
       />
       <div
-        className="pointer-events-none absolute top-16 right-0 h-[400px] w-[520px] rounded-full opacity-20 blur-[130px]"
+        className="pointer-events-none absolute top-16 right-0 h-[400px] w-[520px] rounded-full opacity-15 blur-[130px] dark:opacity-20"
         style={{ background: 'radial-gradient(circle, #38bdf8 0%, transparent 70%)' }}
       />
 
@@ -31,7 +31,7 @@ export function HeroSection({ lang, version }: HeroSectionProps) {
         <div className="grid items-center gap-12 lg:grid-cols-12 lg:gap-10">
           {/* Left Editorial Column */}
           <div className="min-w-0 lg:col-span-6">
-            <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-slate-700/80 bg-slate-900/80 px-3.5 py-1.5 text-xs font-medium text-slate-300 shadow-sm backdrop-blur">
+            <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-slate-300/80 bg-white/90 px-3.5 py-1.5 text-xs font-medium text-slate-700 shadow-sm backdrop-blur dark:border-slate-700/80 dark:bg-slate-900/80 dark:text-slate-300">
               <span className="relative flex h-2 w-2 shrink-0">
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-orange-400 opacity-75" />
                 <span className="relative inline-flex h-2 w-2 rounded-full bg-orange-500" />
@@ -41,14 +41,14 @@ export function HeroSection({ lang, version }: HeroSectionProps) {
               </span>
             </div>
 
-            <h1 className="mt-6 text-[2rem] leading-[1.18] font-extrabold tracking-tight text-white sm:text-5xl lg:text-[3.35rem] lg:leading-[1.12]">
+            <h1 className="mt-6 text-[2rem] leading-[1.18] font-extrabold tracking-tight text-slate-950 dark:text-white sm:text-5xl lg:text-[3.35rem] lg:leading-[1.12]">
               <span className="block">{t.titleTop}</span>
-              <span className="mt-1 block bg-gradient-to-r from-[#FFB347] via-[#FF6B2B] to-[#38BDF8] bg-clip-text text-transparent">
+              <span className="mt-1 block bg-gradient-to-r from-[#EA4C09] via-[#FF6B2B] to-[#0284C7] bg-clip-text text-transparent dark:from-[#FFB347] dark:via-[#FF6B2B] dark:to-[#38BDF8]">
                 {t.titleAccent}
               </span>
             </h1>
 
-            <p className="mt-6 max-w-xl text-base leading-relaxed text-slate-300/90 sm:text-lg">
+            <p className="mt-6 max-w-xl text-base leading-relaxed text-slate-600 dark:text-slate-300/90 sm:text-lg">
               {t.subtitle}
             </p>
 
@@ -63,17 +63,17 @@ export function HeroSection({ lang, version }: HeroSectionProps) {
               </a>
               <a
                 href="#benchmarks"
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/70 px-5 py-3 text-sm font-semibold text-slate-200 backdrop-blur transition hover:border-sky-400/50 hover:bg-slate-800/80 hover:text-white"
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white/90 px-5 py-3 text-sm font-semibold text-slate-800 shadow-xs backdrop-blur transition hover:border-sky-500/60 hover:bg-slate-50 hover:text-slate-950 dark:border-slate-700/80 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:border-sky-400/50 dark:hover:bg-slate-800/80 dark:hover:text-white"
               >
-                <BarChart3 className="h-4 w-4 text-sky-400" />
+                <BarChart3 className="h-4 w-4 text-sky-600 dark:text-sky-400" />
                 {t.ctaSecondary}
               </a>
             </div>
           </div>
 
-          {/* Right Interactive Live Routing Terminal */}
+          {/* Right Interactive Live Routing Terminal (intentionally sleek obsidian focal anchor) */}
           <div className="min-w-0 lg:col-span-6">
-            <div className="surface-card overflow-hidden rounded-2xl border border-slate-700/70 shadow-2xl">
+            <div className="overflow-hidden rounded-2xl border border-slate-800/90 bg-[#060a14] shadow-[0_24px_60px_-20px_rgba(15,23,42,0.45)] dark:border-slate-700/70 dark:shadow-2xl">
               {/* Terminal Chrome */}
               <div className="flex items-center justify-between gap-2 border-b border-slate-800/90 bg-[#080d1a] px-4 py-3">
                 <div className="flex min-w-0 items-center gap-2">
@@ -198,21 +198,20 @@ export function HeroSection({ lang, version }: HeroSectionProps) {
         {/* Bottom KPI Proof Strip */}
         <div className="mt-14 grid grid-cols-2 gap-3.5 sm:gap-4 lg:mt-16 lg:grid-cols-4">
           {t.kpis.map((kpi, idx) => (
-            <div
-              key={kpi.label}
-              className="surface-card rounded-2xl px-5 py-4"
-            >
+            <div key={kpi.label} className="surface-card rounded-2xl px-5 py-4">
               <div
                 className={`font-mono text-2xl font-extrabold tracking-tight tabular-nums sm:text-3xl ${
                   idx % 2 === 0
-                    ? 'bg-gradient-to-r from-[#FFB347] to-[#FF6B2B] bg-clip-text text-transparent'
-                    : 'bg-gradient-to-r from-sky-200 to-sky-400 bg-clip-text text-transparent'
+                    ? 'bg-gradient-to-r from-[#EA4C09] to-[#FF6B2B] bg-clip-text text-transparent dark:from-[#FFB347] dark:to-[#FF6B2B]'
+                    : 'bg-gradient-to-r from-sky-600 to-cyan-500 bg-clip-text text-transparent dark:from-sky-200 dark:to-sky-400'
                 }`}
               >
                 {kpi.value}
               </div>
-              <div className="mt-1 text-xs font-semibold text-slate-200 sm:text-sm">{kpi.label}</div>
-              <div className="mt-0.5 text-[11px] text-slate-400">{kpi.sub}</div>
+              <div className="mt-1 text-xs font-semibold text-slate-800 dark:text-slate-200 sm:text-sm">
+                {kpi.label}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">{kpi.sub}</div>
             </div>
           ))}
         </div>

@@ -10,20 +10,24 @@ import { QuickStartSection } from './components/QuickStartSection';
 import { SdkShowcase } from './components/SdkShowcase';
 import type { Lang } from './data/benchmarks';
 import { useLatestVersion } from './hooks/useLatestVersion';
+import { useTheme } from './hooks/useTheme';
 
 export function App() {
   const [lang, setLang] = useState<Lang>('zh');
   const version = useLatestVersion();
+  const { mode: themeMode, resolved: resolvedTheme, cycleMode } = useTheme();
 
   useEffect(() => {
     document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
   }, [lang]);
 
   return (
-    <div className="min-h-screen overflow-x-clip bg-[#050811] text-slate-100">
+    <div className="min-h-screen overflow-x-clip bg-[#F8FAFC] text-slate-900 transition-colors duration-200 dark:bg-[#050811] dark:text-slate-100">
       <Navbar
         lang={lang}
         version={version}
+        themeMode={themeMode}
+        onCycleTheme={cycleMode}
         onToggleLang={() => setLang((prev) => (prev === 'zh' ? 'en' : 'zh'))}
       />
       <main>
@@ -35,7 +39,7 @@ export function App() {
         <ClusterSection lang={lang} />
         <QuickStartSection lang={lang} version={version} />
       </main>
-      <Footer lang={lang} version={version} />
+      <Footer lang={lang} version={version} resolvedTheme={resolvedTheme} />
     </div>
   );
 }
