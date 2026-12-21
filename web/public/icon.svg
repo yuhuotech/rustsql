@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="RustSQL Icon">
+  <defs>
+    <clipPath id="hexClip">
+      <path d="M 56.2 12.5 Q 64 8 71.8 12.5 L 104.7 31.5 Q 112.5 36 112.5 45 L 112.5 83 Q 112.5 92 104.7 96.5 L 71.8 115.5 Q 64 120 56.2 115.5 L 23.3 96.5 Q 15.5 92 15.5 83 L 15.5 45 Q 15.5 36 23.3 31.5 Z"/>
+    </clipPath>
+    <linearGradient id="hexBg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#090D16"/>
+    </linearGradient>
+    <linearGradient id="hexBorder" x1="15" y1="15" x2="113" y2="113" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF8A1E"/>
+      <stop offset="50%" stop-color="#EA4C09" stop-opacity="0.8"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="rustGrad" x1="34" y1="54" x2="94" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9429"/>
+      <stop offset="52%" stop-color="#F05118"/>
+      <stop offset="100%" stop-color="#C83706"/>
+    </linearGradient>
+    <linearGradient id="rustTop" x1="34" y1="48" x2="94" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFB347"/>
+      <stop offset="100%" stop-color="#EA4C09"/>
+    </linearGradient>
+    <linearGradient id="colBar1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="colBar2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#A5F3FC"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="colBar3" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="45%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="64" cy="40" r="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Clipped interior -->
+  <g clip-path="url(#hexClip)">
+    <rect x="0" y="0" width="128" height="128" fill="url(#hexBg)"/>
+    <circle cx="64" cy="42" r="42" fill="url(#topGlow)"/>
+
+    <!-- SQLite Database Layer 3 (Bottom) -->
+    <path d="M 34 80.5 A 30 9.5 0 0 0 94 80.5 L 94 89.5 A 30 9.5 0 0 1 34 89.5 Z"
+          fill="url(#rustGrad)"/>
+
+    <!-- SQLite Database Layer 2 (Middle) -->
+    <path d="M 34 65 A 30 9.5 0 0 0 94 65 L 94 74 A 30 9.5 0 0 1 34 74 Z"
+          fill="url(#rustGrad)"/>
+
+    <!-- SQLite Database Top Disc (Back rim) -->
+    <ellipse cx="64" cy="57.5" rx="30" ry="9.5" fill="#131D30" stroke="url(#rustTop)" stroke-width="2.8"/>
+
+    <!-- Columnar OLAP Vector Bars emerging from the database -->
+    <rect x="44" y="45" width="10" height="16.5" rx="3" fill="url(#colBar1)"/>
+    <rect x="59" y="36" width="10" height="26.5" rx="3" fill="url(#colBar2)"/>
+    <rect x="74" y="27" width="10" height="34.5" rx="3" fill="url(#colBar3)"/>
+
+    <!-- Exact matching front elliptical rim of the top disc -->
+    <path d="M 34 57.5 A 30 9.5 0 0 0 94 57.5"
+          fill="none" stroke="url(#rustTop)" stroke-width="3.2" stroke-linecap="round"/>
+  </g>
+
+  <!-- Crisp hexagonal border -->
+  <path d="M 56.2 12.5 Q 64 8 71.8 12.5 L 104.7 31.5 Q 112.5 36 112.5 45 L 112.5 83 Q 112.5 92 104.7 96.5 L 71.8 115.5 Q 64 120 56.2 115.5 L 23.3 96.5 Q 15.5 92 15.5 83 L 15.5 45 Q 15.5 36 23.3 31.5 Z"
+        fill="none" stroke="url(#hexBorder)" stroke-width="2.8"/>
+</svg>

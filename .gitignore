@@ -13,3 +13,7 @@ clients/go/go.sum
 clients/java/target
 clients/c/build
 clients/php/vendor
+web/node_modules
+web/dist
+web/coverage
+.vercel
