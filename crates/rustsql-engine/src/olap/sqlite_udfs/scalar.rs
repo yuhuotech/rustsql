@@ -1411,7 +1411,7 @@ enum CompiledAsciiLike {
     ExactLit(Vec<u8>),
     PrefixLit(Vec<u8>),
     SuffixLit(Vec<u8>),
-    ContainsExact(memchr::memmem::Finder<'static>),
+    ContainsExact(Box<memchr::memmem::Finder<'static>>),
     ContainsSingleSeg(LikeSegment),
     Segmented {
         leading_wild: bool,
@@ -1445,7 +1445,9 @@ impl CompiledAsciiLike {
                     (true, false) => Self::SuffixLit(bytes),
                     (true, true) => {
                         if !bytes.iter().any(|b| b.is_ascii_alphabetic()) {
-                            Self::ContainsExact(memchr::memmem::Finder::new(&bytes).into_owned())
+                            Self::ContainsExact(Box::new(
+                                memchr::memmem::Finder::new(&bytes).into_owned(),
+                            ))
                         } else {
                             Self::ContainsSingleSeg(LikeSegment::from_raw(p))
                         }
