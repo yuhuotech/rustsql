@@ -159,25 +159,38 @@ impl SegmentCacheBudget {
             return true;
         }
 
-        // Bound work per miss to avoid spinning under heavy concurrent pressure.
+        // Bound live lock-acquiring work per miss while cheaply discarding dropped segments
+        // (`strong_count == 0`) so dead compaction entries cannot starve live eviction.
+        const MAX_LIVE_EVICTION_STEPS: usize = 128;
         let mut requeue: Vec<EvictionEntry> = Vec::new();
         let mut reserved = false;
-        for _ in 0..128 {
+        let mut live_steps = 0usize;
+        while live_steps < MAX_LIVE_EVICTION_STEPS {
             let entry = {
                 let mut q = self.eviction_queue.lock();
-                q.pop_front()
+                loop {
+                    match q.pop_front() {
+                        Some(e) if e.slot.strong_count() == 0 => {
+                            // Segment already dropped; purge stale entry without counting
+                            // against the live eviction step cap.
+                            continue;
+                        }
+                        other => break other,
+                    }
+                }
             };
             let Some(entry) = entry else {
                 break;
             };
             let Some(slot) = entry.slot.upgrade() else {
-                // Segment already dropped; drop stale queue entry.
                 continue;
             };
             let mut should_requeue = false;
+            let mut inspected_live = false;
             let evicted_col = {
                 let mut cols = slot.cols.write();
                 if let Some(existing) = cols.get(&entry.col_key) {
+                    inspected_live = true;
                     if existing.accessed.swap(false, Ordering::Relaxed) {
                         should_requeue = true;
                         None
@@ -191,6 +204,9 @@ impl SegmentCacheBudget {
             drop(evicted_col);
             if should_requeue {
                 requeue.push(entry);
+            }
+            if inspected_live {
+                live_steps += 1;
             }
             if self.try_reserve(bytes) {
                 reserved = true;
@@ -208,6 +224,11 @@ impl SegmentCacheBudget {
 
     fn record_cached_column(&self, slot: &Arc<SegmentColumnCache>, col_key: String) {
         let mut q = self.eviction_queue.lock();
+        // Opportunistically trim dead entries at the front so repeated compactions below
+        // budget never grow the eviction queue unboundedly.
+        while q.front().is_some_and(|e| e.slot.strong_count() == 0) {
+            q.pop_front();
+        }
         q.push_back(EvictionEntry {
             slot: Arc::downgrade(slot),
             col_key,
@@ -2292,5 +2313,61 @@ mod tests {
         assert!(cols.get("cold_col").is_none(), "cold column should be evicted first");
         assert!(cols.get("hot_col").is_some(), "hot column should survive second-chance");
         assert!(cols.get("new_col").is_some(), "newly inserted column must be cached");
+    }
+
+    #[test]
+    fn clock_eviction_purges_dead_weak_entries_without_starving_live_eviction() {
+        let budget = SegmentCacheBudget::new(1);
+
+        // Accumulate > 200 dead Weak entries (exceeding MAX_LIVE_EVICTION_STEPS = 128)
+        // simulating repeated segment compactions across many databases.
+        for i in 0..220 {
+            let transient = SegmentColumnCache::new();
+            let tiny: ArrayRef = Arc::new(Int64Array::from(vec![i as i64; 16]));
+            assert!(transient.insert_column(format!("dead_{i}"), tiny, &budget));
+        }
+        assert_eq!(budget.used_bytes(), 0, "dropped transient caches release all bytes");
+
+        // Now fill the 1 MiB budget with 2 live ~480 KiB columns.
+        let live_cache = SegmentColumnCache::new();
+        let make_arr = |v: i64| -> ArrayRef { Arc::new(Int64Array::from(vec![v; 60_000])) };
+        assert!(live_cache.insert_column("cold_live".to_string(), make_arr(1), &budget));
+        assert!(live_cache.insert_column("hot_live".to_string(), make_arr(2), &budget));
+        // Opportunistic front trim in `record_cached_column` should have pruned the 220 dead fronts.
+        assert!(
+            budget.eviction_queue.lock().len() <= 4,
+            "record_cached_column must prune dead Weak entries at queue front"
+        );
+
+        // Push 200 more dead Weak entries directly to the front to specifically stress
+        // `reserve_with_eviction`'s dead-entry skip loop under full budget.
+        {
+            let mut q = budget.eviction_queue.lock();
+            for i in 0..200 {
+                let dead_slot = SegmentColumnCache::new();
+                q.push_front(EvictionEntry {
+                    slot: Arc::downgrade(&dead_slot),
+                    col_key: format!("stale_front_{i}"),
+                });
+            }
+        }
+        {
+            let cols = live_cache.cols.read();
+            cols.get("cold_live")
+                .unwrap()
+                .accessed
+                .store(false, Ordering::Relaxed);
+            cols.get("hot_live").unwrap().touch();
+        }
+
+        assert!(
+            live_cache.insert_column("new_live".to_string(), make_arr(3), &budget),
+            "dead Weak entries must not exhaust the live eviction step budget"
+        );
+        assert!(budget.used_bytes() <= budget.max_bytes());
+        let cols = live_cache.cols.read();
+        assert!(cols.get("cold_live").is_none());
+        assert!(cols.get("hot_live").is_some());
+        assert!(cols.get("new_live").is_some());
     }
 }

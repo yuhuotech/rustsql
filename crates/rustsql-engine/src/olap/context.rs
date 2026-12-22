@@ -7,28 +7,109 @@ use datafusion::arrow::array::{
     LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt8Array, UInt16Array,
     UInt32Array, UInt64Array,
 };
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::{
     CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
     MemorySchemaProvider, TableProvider,
 };
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{ParamValues, ScalarValue};
 use datafusion::dataframe::DataFrame;
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, TrackConsumersPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{LogicalPlan, TableSource};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use parking_lot::Mutex;
 use rustsql_common::{
     ColumnMeta, EngineKind, OlapConfig, QueryResult, Result, RustSqlError, SqlValue,
 };
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
 const MAX_LOGICAL_PLAN_CACHE_ENTRIES: usize = 256;
+
+/// Schema-only placeholder placed in cached `LogicalPlan` templates so `plan_cache`
+/// never retains `RustSqlTableProvider` / `Arc<TableSnapshot>` (which would otherwise
+/// pin compacted Parquet segments, hot Arrow columns, and Delta batches in memory).
+struct CachedPlanTableSource {
+    schema: SchemaRef,
+}
+
+impl TableSource for CachedPlanTableSource {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+}
+
+/// Strip every `TableScan` (including nested subqueries in `IN`/`EXISTS`/scalar expressions)
+/// down to a schema-only `CachedPlanTableSource`. Returns `Ok(None)` if any scan targets a
+/// table outside `providers_by_lower` so we never cache a partially stripped plan.
+fn strip_plan_table_sources(
+    plan: LogicalPlan,
+    providers_by_lower: &HashMap<String, Arc<RustSqlTableProvider>>,
+) -> Result<Option<LogicalPlan>> {
+    let mut all_known = true;
+    let stripped = plan
+        .transform_down_with_subqueries(|node| match node {
+            LogicalPlan::TableScan(mut scan) => {
+                let key = scan.table_name.table().to_ascii_lowercase();
+                if providers_by_lower.contains_key(&key) {
+                    scan.source = Arc::new(CachedPlanTableSource {
+                        schema: scan.source.schema(),
+                    });
+                    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+                } else {
+                    all_known = false;
+                    Ok(Transformed::no(LogicalPlan::TableScan(scan)))
+                }
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .map_err(|e| RustSqlError::Olap(format!("LogicalPlan strip error: {e}")))?
+        .data;
+    if all_known {
+        Ok(Some(stripped))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Rebind every `TableScan` (including nested subqueries) in a cached template to the
+/// current point-in-time `RustSqlTableProvider` snapshots. Returns `Ok(None)` if any
+/// table is absent so callers rebuild cleanly instead of executing a placeholder source.
+fn rebind_plan_table_sources(
+    template: LogicalPlan,
+    providers_by_lower: &HashMap<String, Arc<RustSqlTableProvider>>,
+) -> Result<Option<LogicalPlan>> {
+    let mut missing_provider = false;
+    let bound = template
+        .transform_down_with_subqueries(|node| match node {
+            LogicalPlan::TableScan(mut scan) => {
+                let key = scan.table_name.table().to_ascii_lowercase();
+                if let Some(prov) = providers_by_lower.get(&key) {
+                    let dyn_prov: Arc<dyn TableProvider> =
+                        Arc::<RustSqlTableProvider>::clone(prov);
+                    scan.source = provider_as_source(dyn_prov);
+                    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+                } else {
+                    missing_provider = true;
+                    Ok(Transformed::no(LogicalPlan::TableScan(scan)))
+                }
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .map_err(|e| RustSqlError::Olap(format!("LogicalPlan rebind error: {e}")))?
+        .data;
+    if missing_provider {
+        Ok(None)
+    } else {
+        Ok(Some(bound))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PlanCacheKey {
@@ -48,7 +129,28 @@ pub struct OlapEngine {
 }
 
 impl OlapEngine {
+    /// Build a DataFusion `MemoryPool` matching `olap.memory_limit_mb` so a single pool
+    /// can be shared process-wide across all databases managed by `DatabaseManager`.
+    pub fn build_memory_pool(memory_limit_mb: u64) -> Arc<dyn MemoryPool> {
+        let mem_bytes = (memory_limit_mb as usize)
+            .saturating_mul(1024 * 1024)
+            .max(256 * 1024 * 1024);
+        let pool_size = (mem_bytes as f64 * 0.85) as usize;
+        Arc::new(TrackConsumersPool::new(
+            GreedyMemoryPool::new(pool_size),
+            NonZeroUsize::new(5).expect("non-zero top consumers"),
+        ))
+    }
+
     pub fn new(cfg: OlapConfig) -> Result<Self> {
+        let memory_pool = Self::build_memory_pool(cfg.memory_limit_mb);
+        Self::new_with_memory_pool(cfg, memory_pool)
+    }
+
+    pub fn new_with_memory_pool(
+        cfg: OlapConfig,
+        memory_pool: Arc<dyn MemoryPool>,
+    ) -> Result<Self> {
         let target_partitions = if cfg.worker_threads == 0 {
             std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -58,12 +160,9 @@ impl OlapEngine {
         };
 
         std::fs::create_dir_all(&cfg.spill_dir)?;
-        let mem_bytes = (cfg.memory_limit_mb as usize)
-            .saturating_mul(1024 * 1024)
-            .max(256 * 1024 * 1024);
 
         let runtime_env = RuntimeEnvBuilder::new()
-            .with_memory_limit(mem_bytes, 0.85)
+            .with_memory_pool(memory_pool)
             .with_temp_file_path(&cfg.spill_dir)
             .build_arc()
             .map_err(|e| RustSqlError::Olap(format!("failed to build DataFusion runtime: {e}")))?;
@@ -124,35 +223,26 @@ impl OlapEngine {
             .as_ref()
             .and_then(|k| self.plan_cache.lock().get(k).cloned());
 
-        let base_plan = if let Some(template) = cached_plan {
-            template
-                .transform_down(|node| match node {
-                    LogicalPlan::TableScan(mut scan) => {
-                        let key = scan.table_name.table().to_ascii_lowercase();
-                        if let Some(prov) = providers_by_lower.get(&key) {
-                            let dyn_prov: Arc<dyn TableProvider> =
-                                Arc::<RustSqlTableProvider>::clone(prov);
-                            scan.source = provider_as_source(dyn_prov);
-                            Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
-                        } else {
-                            Ok(Transformed::no(LogicalPlan::TableScan(scan)))
-                        }
-                    }
-                    other => Ok(Transformed::no(other)),
-                })
-                .map_err(|e| RustSqlError::Olap(format!("LogicalPlan rebind error: {e}")))?
-                .data
+        let rebound_plan = match cached_plan {
+            Some(template) => rebind_plan_table_sources(template, providers_by_lower)?,
+            None => None,
+        };
+
+        let base_plan = if let Some(bound) = rebound_plan {
+            bound
         } else {
             let plan = state
                 .create_logical_plan(sql)
                 .await
                 .map_err(|e| RustSqlError::Olap(format!("DataFusion plan error: {e}")))?;
-            if let Some(key) = cache_key {
+            if let Some(key) = cache_key
+                && let Some(stripped) = strip_plan_table_sources(plan.clone(), providers_by_lower)?
+            {
                 let mut guard = self.plan_cache.lock();
                 if guard.len() >= MAX_LOGICAL_PLAN_CACHE_ENTRIES {
                     guard.clear();
                 }
-                guard.insert(key, plan.clone());
+                guard.insert(key, stripped);
             }
             plan
         };
@@ -183,6 +273,16 @@ impl OlapEngine {
 
     pub fn min_rows_for_olap(&self) -> u64 {
         self.cfg.min_rows_for_olap
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_cache_len(&self) -> usize {
+        self.plan_cache.lock().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory_pool(&self) -> Arc<dyn MemoryPool> {
+        Arc::clone(&self.base_ctx.runtime_env().memory_pool)
     }
 
     /// Execute an analytical SQL query against point-in-time columnar snapshots.
@@ -519,5 +619,347 @@ pub fn arrow_value_to_sql(col: &ArrayRef, row: usize) -> SqlValue {
         _ => datafusion::common::ScalarValue::try_from_array(col, row)
             .map(|sv| SqlValue::Text(sv.to_string()))
             .unwrap_or(SqlValue::Null),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DatabaseManager;
+    use rustsql_common::{Config, EngineHint, QueryParams};
+
+    fn extract_single_i64(res: QueryResult) -> i64 {
+        match res {
+            QueryResult::Rows { rows, engine, .. } => {
+                assert_eq!(engine, EngineKind::Olap, "expected OLAP engine execution");
+                assert_eq!(rows.len(), 1);
+                match &rows[0][0] {
+                    SqlValue::Integer(v) => *v,
+                    other => panic!("expected integer, got {other:?}"),
+                }
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_cache_does_not_pin_snapshots_and_rebinds_subqueries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.olap.min_rows_for_olap = 1;
+        cfg.columnar.flush_max_rows = 64;
+
+        let mgr = DatabaseManager::open(cfg).unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, cust_id INTEGER, amount INTEGER)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "CREATE TABLE vip_customers (id INTEGER PRIMARY KEY, tier TEXT)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "INSERT INTO vip_customers VALUES (1, 'gold'), (2, 'silver')",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "INSERT INTO orders VALUES (10, 1, 100), (11, 2, 200), (12, 3, 300)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "OPTIMIZE TABLE orders",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "OPTIMIZE TABLE vip_customers",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+
+        let db = mgr.get_db("default").unwrap();
+        let weak_orders = Arc::downgrade(&db.columnar.get_table("orders").unwrap().snapshot());
+        let weak_vips = Arc::downgrade(&db.columnar.get_table("vip_customers").unwrap().snapshot());
+
+        let sql_agg = "SELECT SUM(amount) FROM orders";
+        let sql_in_sub =
+            "SELECT SUM(amount) FROM orders WHERE cust_id IN (SELECT id FROM vip_customers WHERE tier = 'gold')";
+        let sql_exists_scalar =
+            "SELECT COUNT(*) FROM orders o WHERE EXISTS (SELECT 1 FROM vip_customers v WHERE v.id = o.cust_id AND v.tier = 'gold') AND o.amount >= (SELECT MIN(id) FROM vip_customers)";
+
+        assert_eq!(
+            extract_single_i64(
+                mgr.execute("default", 2, sql_agg, QueryParams::None, EngineHint::Olap)
+                    .await
+                    .unwrap()
+            ),
+            600
+        );
+        assert_eq!(
+            extract_single_i64(
+                mgr.execute("default", 2, sql_in_sub, QueryParams::None, EngineHint::Olap)
+                    .await
+                    .unwrap()
+            ),
+            100
+        );
+        assert_eq!(
+            extract_single_i64(
+                mgr.execute(
+                    "default",
+                    2,
+                    sql_exists_scalar,
+                    QueryParams::None,
+                    EngineHint::Olap
+                )
+                .await
+                .unwrap()
+            ),
+            1
+        );
+        assert_eq!(db.olap.plan_cache_len(), 3);
+
+        // Also test Arrow IPC execution path hitting the same stripped plan_cache.
+        let (_, arrow_batches, _) = db
+            .olap
+            .execute_sql_arrow(&db.columnar, sql_agg, &["orders".to_string()], &[])
+            .await
+            .unwrap();
+        assert!(!arrow_batches.is_empty());
+
+        // Mutate BOTH tables & optimize so the live ColumnarTables swap to brand-new snapshots.
+        mgr.execute(
+            "default",
+            1,
+            "INSERT INTO vip_customers VALUES (3, 'gold')",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "INSERT INTO orders VALUES (13, 3, 450)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "OPTIMIZE TABLE orders",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "OPTIMIZE TABLE vip_customers",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+
+        // Proof 1: cached LogicalPlan templates MUST NOT pin the old TableSnapshots.
+        assert!(
+            db.olap.plan_cache_len() >= 3,
+            "plan cache should still retain stripped templates"
+        );
+        assert!(
+            weak_orders.upgrade().is_none(),
+            "old `orders` TableSnapshot must be freed even while plan_cache holds templates"
+        );
+        assert!(
+            weak_vips.upgrade().is_none(),
+            "old `vip_customers` TableSnapshot must be freed even while plan_cache holds templates"
+        );
+
+        // Proof 2: cache hits MUST rebind both outer and subquery TableScans to fresh snapshots.
+        let cache_len_before = db.olap.plan_cache_len();
+        assert_eq!(
+            extract_single_i64(
+                mgr.execute("default", 3, sql_agg, QueryParams::None, EngineHint::Olap)
+                    .await
+                    .unwrap()
+            ),
+            1050
+        );
+        assert_eq!(
+            extract_single_i64(
+                mgr.execute("default", 3, sql_in_sub, QueryParams::None, EngineHint::Olap)
+                    .await
+                    .unwrap()
+            ),
+            850
+        );
+        assert_eq!(
+            extract_single_i64(
+                mgr.execute(
+                    "default",
+                    3,
+                    sql_exists_scalar,
+                    QueryParams::None,
+                    EngineHint::Olap
+                )
+                .await
+                .unwrap()
+            ),
+            3
+        );
+        assert_eq!(
+            db.olap.plan_cache_len(),
+            cache_len_before,
+            "re-running unchanged SQL must reuse cached templates"
+        );
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn strip_and_rebind_return_none_when_provider_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.olap.min_rows_for_olap = 1;
+
+        let mgr = DatabaseManager::open(cfg).unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "CREATE TABLE t1 (id INTEGER PRIMARY KEY, val INTEGER)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+        mgr.execute(
+            "default",
+            1,
+            "INSERT INTO t1 VALUES (1, 10)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+
+        let db = mgr.get_db("default").unwrap();
+        let ctx = db.olap.new_query_ctx();
+        let snap = db.columnar.get_table("t1").unwrap().snapshot();
+        let prov = Arc::new(RustSqlTableProvider::new(
+            snap,
+            1,
+            Arc::clone(&db.olap.scan_permits),
+        ));
+        let dyn_prov: Arc<dyn TableProvider> = Arc::<RustSqlTableProvider>::clone(&prov);
+        ctx.register_table("t1", dyn_prov).unwrap();
+
+        let plan = ctx
+            .state()
+            .create_logical_plan("SELECT id, val FROM t1")
+            .await
+            .unwrap();
+
+        // Missing provider during strip -> returns None (refuses partial strip/cache).
+        let empty_map: HashMap<String, Arc<RustSqlTableProvider>> = HashMap::new();
+        assert!(
+            strip_plan_table_sources(plan.clone(), &empty_map)
+                .unwrap()
+                .is_none()
+        );
+
+        // Known provider -> strips cleanly and preserves schema on CachedPlanTableSource.
+        let mut known_map = HashMap::new();
+        known_map.insert("t1".to_string(), prov);
+        let stripped = strip_plan_table_sources(plan, &known_map)
+            .unwrap()
+            .expect("strip should succeed when all tables are known");
+        if let LogicalPlan::Projection(p) = &stripped
+            && let LogicalPlan::TableScan(scan) = p.input.as_ref()
+        {
+            assert!(scan.source.is::<CachedPlanTableSource>());
+            let schema = scan.source.schema();
+            assert_eq!(schema.fields().len(), 2);
+            assert_eq!(schema.field(0).name(), "id");
+            assert_eq!(schema.field(1).name(), "val");
+        } else {
+            panic!("expected Projection(TableScan) plan, got {stripped:?}");
+        }
+
+        // Missing provider during rebind -> returns None so caller rebuilds cleanly.
+        assert!(
+            rebind_plan_table_sources(stripped.clone(), &empty_map)
+                .unwrap()
+                .is_none()
+        );
+        // Known provider during rebind -> rebinds cleanly.
+        assert!(
+            rebind_plan_table_sources(stripped, &known_map)
+                .unwrap()
+                .is_some()
+        );
+
+        // Exercise OlapEngine::new() default constructor, execute_sql() wrapper, and
+        // MAX_LOGICAL_PLAN_CACHE_ENTRIES bound clearing.
+        let standalone_cfg = OlapConfig {
+            spill_dir: dir.path().join(".standalone_spill"),
+            min_rows_for_olap: 1,
+            ..OlapConfig::default()
+        };
+        let standalone_olap = OlapEngine::new(standalone_cfg).unwrap();
+        let res = standalone_olap
+            .execute_sql(&db.columnar, "SELECT SUM(val) FROM t1", &["t1".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(extract_single_i64(res), 10);
+        assert_eq!(standalone_olap.plan_cache_len(), 1);
+
+        // Fill plan_cache up to MAX_LOGICAL_PLAN_CACHE_ENTRIES and verify overflow clears cleanly.
+        for i in 0..MAX_LOGICAL_PLAN_CACHE_ENTRIES {
+            let sql = format!("SELECT SUM(val) + {i} FROM t1");
+            let _ = standalone_olap
+                .execute_sql(&db.columnar, &sql, &["t1".to_string()])
+                .await
+                .unwrap();
+        }
+        assert!(
+            standalone_olap.plan_cache_len() <= MAX_LOGICAL_PLAN_CACHE_ENTRIES,
+            "plan_cache must stay bounded at MAX_LOGICAL_PLAN_CACHE_ENTRIES"
+        );
+
+        mgr.shutdown().await;
     }
 }

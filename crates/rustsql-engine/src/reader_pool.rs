@@ -1,12 +1,17 @@
 use crate::sqlite_util::{execute_on_conn, open_sqlite_conn};
-use flume::{Receiver, Sender};
+use parking_lot::Mutex;
 use rusqlite::Connection;
 use rustsql_common::{ColumnMeta, QueryParams, QueryResult, Result, RustSqlError, SqliteConfig};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_CONCURRENT_DUMPS: usize = 2;
+
+/// Default idle duration before excess read-only SQLite connections are closed and the
+/// single retained warm connection runs `PRAGMA shrink_memory` to release `RssAnon` pages.
+pub const DEFAULT_READER_IDLE_TTL: Duration = Duration::from_secs(60);
 
 /// RAII handle to a consistent SQLite binary snapshot stored in a private `0600` temp file.
 /// Dropping this handle automatically deletes the snapshot (and any SQLite sidecar files)
@@ -30,18 +35,26 @@ impl Drop for TempDumpFile {
     }
 }
 
-/// RAII guard that guarantees a checked-out SQLite connection is always returned to `ReaderPool`,
-/// even if a blocking task panics.
+struct IdleConn {
+    conn: Connection,
+    last_used: Instant,
+    shrunk: bool,
+}
+
+/// RAII guard that guarantees a checked-out SQLite connection is always returned to `ReaderPool`
+/// BEFORE its concurrency permit is released, even if a blocking task panics.
 struct PooledConn {
     conn: Option<Connection>,
-    return_tx: Sender<Connection>,
+    pool: Arc<ReaderPool>,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl PooledConn {
-    fn new(conn: Connection, return_tx: Sender<Connection>) -> Self {
+    fn new(conn: Connection, pool: Arc<ReaderPool>, permit: OwnedSemaphorePermit) -> Self {
         Self {
             conn: Some(conn),
-            return_tx,
+            pool,
+            _permit: permit,
         }
     }
 
@@ -53,15 +66,25 @@ impl PooledConn {
 impl Drop for PooledConn {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            let _ = self.return_tx.send(conn);
+            self.pool.idle.lock().push(IdleConn {
+                conn,
+                last_used: Instant::now(),
+                shrunk: false,
+            });
         }
     }
 }
 
-/// Pool of read-only WAL SQLite connections for ultra-fast point lookups & 100% dialect fallback.
+/// Lazy LIFO pool of read-only WAL SQLite connections bounded by `read_pool_size`.
+///
+/// Opens 1 warm connection at startup (validating DB access immediately) and spawns extra
+/// connections only under concurrent load, reusing the most-recently-used connection first
+/// so low-concurrency workloads do not duplicate private SQLite page caches across all slots.
 pub struct ReaderPool {
-    tx: Sender<Connection>,
-    rx: Receiver<Connection>,
+    db_path: PathBuf,
+    cfg: SqliteConfig,
+    permits: Arc<Semaphore>,
+    idle: Mutex<Vec<IdleConn>>,
     dump_tmp_dir: PathBuf,
     dump_sem: Arc<Semaphore>,
 }
@@ -76,33 +99,96 @@ fn is_pragma_sql(sql: &str) -> bool {
 
 impl ReaderPool {
     pub fn open(db_path: &Path, cfg: &SqliteConfig) -> Result<Arc<Self>> {
-        let size = cfg.read_pool_size.max(1);
-        let (tx, rx) = flume::bounded(size);
-        for _ in 0..size {
-            let conn = open_sqlite_conn(db_path, cfg, true)?;
-            tx.send(conn)
-                .map_err(|_| RustSqlError::Internal("reader pool init failed".to_string()))?;
-        }
+        let max_size = cfg.read_pool_size.max(1);
+        let initial_conn = open_sqlite_conn(db_path, cfg, true)?;
+        let mut idle = Vec::with_capacity(max_size);
+        idle.push(IdleConn {
+            conn: initial_conn,
+            last_used: Instant::now(),
+            shrunk: false,
+        });
         let dump_tmp_dir = db_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(".tmp");
         ensure_private_dir(&dump_tmp_dir)?;
         Ok(Arc::new(Self {
-            tx,
-            rx,
+            db_path: db_path.to_path_buf(),
+            cfg: cfg.clone(),
+            permits: Arc::new(Semaphore::new(max_size)),
+            idle: Mutex::new(idle),
             dump_tmp_dir,
             dump_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DUMPS)),
         }))
     }
 
-    pub async fn query(self: &Arc<Self>, sql: String, params: QueryParams) -> Result<QueryResult> {
-        let conn = self
-            .rx
-            .recv_async()
+    async fn checkout(self: &Arc<Self>) -> Result<PooledConn> {
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| RustSqlError::Internal("reader pool closed".to_string()))?;
-        let guard = PooledConn::new(conn, self.tx.clone());
+
+        if let Some(entry) = self.idle.lock().pop() {
+            return Ok(PooledConn::new(entry.conn, Arc::clone(self), permit));
+        }
+
+        let db_path = self.db_path.clone();
+        let cfg = self.cfg.clone();
+        let conn = tokio::task::spawn_blocking(move || open_sqlite_conn(&db_path, &cfg, true))
+            .await
+            .map_err(|e| RustSqlError::Internal(format!("reader open task join error: {e}")))??;
+
+        Ok(PooledConn::new(conn, Arc::clone(self), permit))
+    }
+
+    /// Number of currently idle open SQLite connections in this pool.
+    pub fn idle_count(&self) -> usize {
+        self.idle.lock().len()
+    }
+
+    /// Close excess idle reader connections (> 1) past `idle_ttl` and shrink the page cache of
+    /// the remaining warm connection once after `idle_ttl`. Returns `true` if any memory was
+    /// reclaimed (callers may follow up with allocator trimming).
+    pub fn reap_idle_connections(&self, idle_ttl: Duration) -> bool {
+        let now = Instant::now();
+        let mut to_close: Vec<Connection> = Vec::new();
+        let mut to_shrink: Option<(IdleConn, OwnedSemaphorePermit)> = None;
+
+        {
+            let mut idle = self.idle.lock();
+            // LIFO stack invariant: front entries are the oldest (`last_used`).
+            while idle.len() > 1 && now.saturating_duration_since(idle[0].last_used) >= idle_ttl {
+                to_close.push(idle.remove(0).conn);
+            }
+            if idle.len() == 1
+                && !idle[0].shrunk
+                && now.saturating_duration_since(idle[0].last_used) >= idle_ttl
+                && let Ok(permit) = self.permits.clone().try_acquire_owned()
+            {
+                let entry = idle.pop().expect("idle has 1 element");
+                to_shrink = Some((entry, permit));
+            }
+        }
+
+        let mut reclaimed = !to_close.is_empty();
+        drop(to_close);
+
+        if let Some((mut entry, permit)) = to_shrink {
+            let _ = entry.conn.execute_batch("PRAGMA shrink_memory;");
+            entry.shrunk = true;
+            // Insert at index 0 to preserve oldest-first / LIFO ordering if newer connections
+            // were returned while shrinking.
+            self.idle.lock().insert(0, entry);
+            drop(permit);
+            reclaimed = true;
+        }
+        reclaimed
+    }
+
+    pub async fn query(self: &Arc<Self>, sql: String, params: QueryParams) -> Result<QueryResult> {
+        let guard = self.checkout().await?;
 
         tokio::task::spawn_blocking(move || {
             // SQLite compiles introspection PRAGMAs (index_list, foreign_key_list, etc.)
@@ -115,8 +201,8 @@ impl ReaderPool {
             }
             execute_on_conn(guard.as_ref(), &sql, &params)
         })
-            .await
-            .map_err(|e| RustSqlError::Internal(format!("reader task join error: {e}")))?
+        .await
+        .map_err(|e| RustSqlError::Internal(format!("reader task join error: {e}")))?
     }
 
     /// Execute a read-only closure directly against a checked-out pooled SQLite connection.
@@ -125,12 +211,7 @@ impl ReaderPool {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
-        let conn = self
-            .rx
-            .recv_async()
-            .await
-            .map_err(|_| RustSqlError::Internal("reader pool closed".to_string()))?;
-        let guard = PooledConn::new(conn, self.tx.clone());
+        let guard = self.checkout().await?;
         tokio::task::spawn_blocking(move || f(guard.as_ref()))
             .await
             .map_err(|e| RustSqlError::Internal(format!("reader task join error: {e}")))?
@@ -180,12 +261,7 @@ impl ReaderPool {
             .map_err(|e| RustSqlError::Internal(format!("prepare task join error: {e}")))?;
         }
 
-        let conn = self
-            .rx
-            .recv_async()
-            .await
-            .map_err(|_| RustSqlError::Internal("reader pool closed".to_string()))?;
-        let guard = PooledConn::new(conn, self.tx.clone());
+        let guard = self.checkout().await?;
 
         tokio::task::spawn_blocking(move || {
             if is_pragma {
@@ -222,17 +298,13 @@ impl ReaderPool {
             .acquire_owned()
             .await
             .map_err(|_| RustSqlError::Internal("dump semaphore closed".to_string()))?;
-        let conn = self
-            .rx
-            .recv_async()
-            .await
-            .map_err(|_| RustSqlError::Internal("reader pool closed".to_string()))?;
-        let guard = PooledConn::new(conn, self.tx.clone());
+        let guard = self.checkout().await?;
         let tmp_dir = self.dump_tmp_dir.clone();
 
-        let file = tokio::task::spawn_blocking(move || dump_conn_to_tempfile(guard.as_ref(), &tmp_dir))
-            .await
-            .map_err(|e| RustSqlError::Internal(format!("dump task join error: {e}")))??;
+        let file =
+            tokio::task::spawn_blocking(move || dump_conn_to_tempfile(guard.as_ref(), &tmp_dir))
+                .await
+                .map_err(|e| RustSqlError::Internal(format!("dump task join error: {e}")))??;
         Ok(TempDumpFile {
             file,
             _permit: permit,
@@ -291,4 +363,163 @@ fn backup_to_temp_file(conn: &Connection, tmp_path: &Path) -> Result<()> {
         .map_err(crate::sqlite_util::map_sqlite_err)?;
     drop(dst);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Barrier;
+
+    #[tokio::test]
+    async fn lazy_lifo_expansion_concurrency_bound_and_idle_reaping() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("main.db");
+        let cfg = SqliteConfig {
+            read_pool_size: 4,
+            ..SqliteConfig::default()
+        };
+
+        // Create database with WAL mode and seed table.
+        {
+            let conn = open_sqlite_conn(&db_path, &cfg, false).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO kv VALUES (1, 'alpha'), (2, 'beta');",
+            )
+            .unwrap();
+        }
+
+        // Fail-fast check on nonexistent directory.
+        let bad_path = dir.path().join("no_such_dir").join("main.db");
+        assert!(ReaderPool::open(&bad_path, &cfg).is_err());
+
+        let pool = ReaderPool::open(&db_path, &cfg).unwrap();
+        // Starts with exactly 1 warm connection instead of eagerly opening all 4.
+        assert_eq!(pool.idle_count(), 1);
+
+        // Sequential queries reuse the single LIFO connection without opening extras.
+        for _ in 0..8 {
+            let res = pool
+                .query("SELECT COUNT(*) FROM kv".into(), QueryParams::None)
+                .await
+                .unwrap();
+            match res {
+                QueryResult::Rows { rows, .. } => {
+                    assert_eq!(rows[0][0], rustsql_common::SqlValue::Integer(2));
+                }
+                other => panic!("expected rows, got {other:?}"),
+            }
+        }
+        assert_eq!(pool.idle_count(), 1);
+
+        // True concurrent load lazily expands up to 3 connections.
+        let barrier = Arc::new(Barrier::new(3));
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let p = Arc::clone(&pool);
+            let b = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let guard = p.checkout().await.unwrap();
+                b.wait().await;
+                let cnt: i64 = guard
+                    .as_ref()
+                    .query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(cnt, 2);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(pool.idle_count(), 3);
+
+        // Over-subscribed concurrency (6 tasks on pool size 4) strictly obeys read_pool_size.
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut burst = Vec::new();
+        for _ in 0..6 {
+            let p = Arc::clone(&pool);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            burst.push(tokio::spawn(async move {
+                p.with_conn(move |conn| {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(15));
+                    let v: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
+                        .map_err(crate::sqlite_util::map_sqlite_err)?;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(v)
+                })
+                .await
+            }));
+        }
+        for t in burst {
+            assert_eq!(t.await.unwrap().unwrap(), 2);
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 4);
+        assert_eq!(pool.idle_count(), 4);
+
+        // Before TTL expires, reaping is a no-op.
+        assert!(!pool.reap_idle_connections(Duration::from_secs(3600)));
+        assert_eq!(pool.idle_count(), 4);
+
+        // After TTL expires, reaping closes 3 excess connections and shrinks the remaining 1.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(pool.reap_idle_connections(Duration::from_millis(10)));
+        assert_eq!(pool.idle_count(), 1);
+
+        // Immediate second reap is an O(1) no-op (warm conn already shrunk).
+        assert!(!pool.reap_idle_connections(Duration::from_millis(10)));
+        assert_eq!(pool.idle_count(), 1);
+
+        // Running a query resets `shrunk`, so after idling again it shrinks once more.
+        let _ = pool
+            .query("SELECT k FROM kv ORDER BY k LIMIT 1".into(), QueryParams::None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(pool.reap_idle_connections(Duration::from_millis(10)));
+        assert_eq!(pool.idle_count(), 1);
+
+        // Prepare introspection (read SELECT, read PRAGMA, write PRAGMA on isolated :memory:)
+        assert_eq!(
+            pool.prepare_param_count("SELECT v FROM kv WHERE k = ?".into())
+                .await
+                .unwrap(),
+            1
+        );
+        let (p_cnt, cols) = pool
+            .prepare_stmt_info("PRAGMA table_info(kv)".into())
+            .await
+            .unwrap();
+        assert_eq!(p_cnt, 0);
+        assert!(!cols.is_empty());
+        let (wp_cnt, _) = pool
+            .prepare_stmt_info("PRAGMA foreign_keys = ON".into())
+            .await
+            .unwrap();
+        assert_eq!(wp_cnt, 0);
+
+        // Read PRAGMA query path reloads schema cleanly
+        let pragma_res = pool
+            .query("PRAGMA table_info(kv)".into(), QueryParams::None)
+            .await
+            .unwrap();
+        match pragma_res {
+            QueryResult::Rows { rows, .. } => assert_eq!(rows.len(), 2),
+            other => panic!("expected pragma rows, got {other:?}"),
+        }
+
+        // Snapshot dump to tempfile and bytes (verifies TempDumpFile Drop cleanup too)
+        let dump_bytes = pool.dump_sqlite_bytes().await.unwrap();
+        assert!(dump_bytes.starts_with(b"SQLite format 3\0"));
+        let tmp = pool.dump_sqlite_to_tempfile().await.unwrap();
+        let tmp_path = tmp.path().to_path_buf();
+        assert!(tmp_path.exists());
+        drop(tmp);
+        assert!(!tmp_path.exists());
+    }
 }

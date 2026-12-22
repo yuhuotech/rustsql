@@ -1,7 +1,9 @@
 use crate::cdc::{CdcBinlog, CdcBinlogMetrics};
 use crate::columnar::ColumnarStore;
+use crate::columnar::segment::SegmentCacheBudget;
 use crate::olap::OlapEngine;
-use crate::reader_pool::{ReaderPool, TempDumpFile};
+use crate::reader_pool::{DEFAULT_READER_IDLE_TTL, ReaderPool, TempDumpFile};
+use datafusion::execution::memory_pool::MemoryPool;
 use crate::router::{
     AdminCommand, DbAdminCommand, RouteDecision, parse_cluster_admin_sql, parse_db_admin_sql,
     route_sql,
@@ -176,6 +178,18 @@ fn checkpoint_wal_on_shutdown(db_path: &std::path::Path, sqlite_cfg: &SqliteConf
 
 impl Database {
     pub fn open(name: String, db_dir: PathBuf, cfg: &Config) -> Result<Arc<Self>> {
+        let columnar_budget = SegmentCacheBudget::new(cfg.columnar.cache_memory_mb);
+        let olap_memory_pool = OlapEngine::build_memory_pool(cfg.olap.memory_limit_mb);
+        Self::open_with_shared_resources(name, db_dir, cfg, columnar_budget, olap_memory_pool)
+    }
+
+    pub(crate) fn open_with_shared_resources(
+        name: String,
+        db_dir: PathBuf,
+        cfg: &Config,
+        columnar_budget: Arc<SegmentCacheBudget>,
+        olap_memory_pool: Arc<dyn MemoryPool>,
+    ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&db_dir)?;
         let db_path = db_dir.join("main.db");
         let columnar_dir = db_dir.join("columnar");
@@ -212,10 +226,11 @@ impl Database {
 
         let columnar = {
             let sync_conn = open_sqlite_conn(&db_path, &cfg.sqlite, false)?;
-            ColumnarStore::open(
+            ColumnarStore::open_with_budget(
                 name.clone(),
                 columnar_dir,
                 cfg.columnar.clone(),
+                columnar_budget,
                 &sync_conn,
             )?
         };
@@ -236,11 +251,12 @@ impl Database {
         } else {
             olap_cfg.spill_dir = olap_cfg.spill_dir.join(&name);
         }
-        let olap = Arc::new(OlapEngine::new(olap_cfg)?);
+        let olap = Arc::new(OlapEngine::new_with_memory_pool(olap_cfg, olap_memory_pool)?);
 
         let stop_signal = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
         let bg_handle = {
             let col_bg = Arc::clone(&columnar);
+            let readers_bg = Arc::clone(&readers);
             let col_enabled = cfg.columnar.enabled;
             let cdc_cfg_bg = cdc_cfg.clone();
             let cdc_bg = cdc_binlog.clone();
@@ -276,6 +292,9 @@ impl Database {
                         drop(guard);
                         if col_enabled {
                             col_bg.run_maintenance_tick();
+                        }
+                        if readers_bg.reap_idle_connections(DEFAULT_READER_IDLE_TTL) {
+                            crate::columnar::trim_allocator_memory();
                         }
                         if let Some(ref binlog) = cdc_bg {
                             // Compress newly sealed segments FIRST so max_bytes evaluates
@@ -731,6 +750,12 @@ impl Database {
 /// Manages all databases stored under `config.server.data_dir`.
 pub struct DatabaseManager {
     cfg: Config,
+    /// Single process-wide columnar hot-cache budget shared across every managed database
+    /// so `columnar.cache_memory_mb` bounds total server RAM regardless of database count.
+    columnar_budget: Arc<SegmentCacheBudget>,
+    /// Single process-wide DataFusion operator memory pool shared across every managed database
+    /// so concurrent multi-DB OLAP queries honor `olap.memory_limit_mb` globally.
+    olap_memory_pool: Arc<dyn MemoryPool>,
     dbs: RwLock<HashMap<String, Arc<Database>>>,
     /// Serializes async CREATE/DROP DATABASE lifecycle operations without holding `dbs.write()`
     /// across blocking disk I/O or leaving a TOCTOU window between shutdown and directory removal.
@@ -741,8 +766,12 @@ pub struct DatabaseManager {
 impl DatabaseManager {
     pub fn open(cfg: Config) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.server.data_dir)?;
+        let columnar_budget = SegmentCacheBudget::new(cfg.columnar.cache_memory_mb);
+        let olap_memory_pool = OlapEngine::build_memory_pool(cfg.olap.memory_limit_mb);
         let mgr = Arc::new(Self {
             cfg,
+            columnar_budget,
+            olap_memory_pool,
             dbs: RwLock::new(HashMap::new()),
             lifecycle_lock: tokio::sync::Mutex::new(()),
             active_connections: AtomicU64::new(0),
@@ -812,7 +841,13 @@ impl DatabaseManager {
             return Ok(Arc::clone(db));
         }
         let db_dir = self.cfg.server.data_dir.join(&key);
-        let db = Database::open(key.clone(), db_dir, &self.cfg)?;
+        let db = Database::open_with_shared_resources(
+            key.clone(),
+            db_dir,
+            &self.cfg,
+            Arc::clone(&self.columnar_budget),
+            Arc::clone(&self.olap_memory_pool),
+        )?;
         guard.insert(key, Arc::clone(&db));
         Ok(db)
     }
@@ -834,9 +869,19 @@ impl DatabaseManager {
         let db_dir = self.cfg.server.data_dir.join(&key);
         let cfg = self.cfg.clone();
         let key_open = key.clone();
-        let db = tokio::task::spawn_blocking(move || Database::open(key_open, db_dir, &cfg))
-            .await
-            .map_err(|e| RustSqlError::Internal(format!("create_database join error: {e}")))??;
+        let columnar_budget = Arc::clone(&self.columnar_budget);
+        let olap_memory_pool = Arc::clone(&self.olap_memory_pool);
+        let db = tokio::task::spawn_blocking(move || {
+            Database::open_with_shared_resources(
+                key_open,
+                db_dir,
+                &cfg,
+                columnar_budget,
+                olap_memory_pool,
+            )
+        })
+        .await
+        .map_err(|e| RustSqlError::Internal(format!("create_database join error: {e}")))??;
         self.dbs.write().insert(key, Arc::clone(&db));
         Ok(db)
     }
@@ -1041,6 +1086,8 @@ impl DatabaseManager {
 
         // Reopen all restored databases (and ensure default_database exists if snapshot was empty)
         let cfg = self.cfg.clone();
+        let columnar_budget = Arc::clone(&self.columnar_budget);
+        let olap_memory_pool = Arc::clone(&self.olap_memory_pool);
         let restored = tokio::task::spawn_blocking(move || -> Result<Vec<(String, Arc<Database>)>> {
             let mut opened = Vec::new();
             if let Ok(entries) = std::fs::read_dir(&data_dir) {
@@ -1056,13 +1103,25 @@ impl DatabaseManager {
                         continue;
                     }
                     let key = sanitize_db_name(name)?;
-                    let db = Database::open(key.clone(), path, &cfg)?;
+                    let db = Database::open_with_shared_resources(
+                        key.clone(),
+                        path,
+                        &cfg,
+                        Arc::clone(&columnar_budget),
+                        Arc::clone(&olap_memory_pool),
+                    )?;
                     opened.push((key, db));
                 }
             }
             if opened.is_empty() {
                 let def = sanitize_db_name(&cfg.server.default_database)?;
-                let db = Database::open(def.clone(), data_dir.join(&def), &cfg)?;
+                let db = Database::open_with_shared_resources(
+                    def.clone(),
+                    data_dir.join(&def),
+                    &cfg,
+                    Arc::clone(&columnar_budget),
+                    Arc::clone(&olap_memory_pool),
+                )?;
                 opened.push((def, db));
             }
             Ok(opened)
@@ -1212,5 +1271,158 @@ mod wal_checkpoint_tests {
             std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn database_manager_shares_global_columnar_budget_and_olap_memory_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.columnar.cache_memory_mb = 1;
+        cfg.columnar.flush_max_rows = 4096;
+        cfg.olap.memory_limit_mb = 256;
+        cfg.olap.min_rows_for_olap = 1;
+
+        let mgr = DatabaseManager::open(cfg).unwrap();
+        let db1 = mgr.get_db("default").unwrap();
+        let db2 = mgr.create_database("analytics_b", false).await.unwrap();
+        let db3 = mgr.get_or_create_db("analytics_c").unwrap();
+
+        // All managed databases must share the exact same global SegmentCacheBudget
+        // and DataFusion MemoryPool instances.
+        assert!(Arc::ptr_eq(
+            db1.columnar.cache_budget(),
+            db2.columnar.cache_budget()
+        ));
+        assert!(Arc::ptr_eq(
+            db1.columnar.cache_budget(),
+            db3.columnar.cache_budget()
+        ));
+        assert!(Arc::ptr_eq(
+            &db1.olap.memory_pool(),
+            &db2.olap.memory_pool()
+        ));
+        assert!(Arc::ptr_eq(
+            &db1.olap.memory_pool(),
+            &db3.olap.memory_pool()
+        ));
+
+        // Populate > 1 MiB of columnar data across two separate databases and query both via OLAP.
+        for db_name in ["default", "analytics_b"] {
+            mgr.execute(
+                db_name,
+                1,
+                "CREATE TABLE metrics (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, payload TEXT)",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+
+            let mut values = Vec::with_capacity(2000);
+            for i in 0..2000i64 {
+                values.push(format!("({i}, {}, {}, 'payload_data_{i:06}_padding_0123456789')", i * 3, i * 7));
+            }
+            let insert_sql = format!("INSERT INTO metrics VALUES {}", values.join(","));
+            mgr.execute(db_name, 1, &insert_sql, QueryParams::None, EngineHint::Auto)
+                .await
+                .unwrap();
+            mgr.execute(
+                db_name,
+                1,
+                "OPTIMIZE TABLE metrics",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+            let res = mgr
+                .execute(
+                    db_name,
+                    2,
+                    "SELECT SUM(a), SUM(b), COUNT(payload) FROM metrics",
+                    QueryParams::None,
+                    EngineHint::Olap,
+                )
+                .await
+                .unwrap();
+            match res {
+                QueryResult::Rows { engine, rows, .. } => {
+                    assert_eq!(engine, EngineKind::Olap);
+                    assert_eq!(rows[0][2], SqlValue::Integer(2000));
+                }
+                other => panic!("expected OLAP rows, got {other:?}"),
+            }
+        }
+
+        // Global budget must stay <= 1 MiB across ALL databases combined and report identically
+        // via `SHOW RUSTSQL STATUS` without per-DB multiplication.
+        let used_db1 = db1.columnar.cache_used_bytes();
+        let used_db2 = db2.columnar.cache_used_bytes();
+        assert_eq!(used_db1, used_db2);
+        assert!(used_db1 > 0, "OLAP scans should populate the shared columnar cache");
+        assert!(
+            used_db1 <= 1024 * 1024,
+            "global columnar cache exceeded 1 MiB cap across multiple DBs: {used_db1}"
+        );
+
+        let status = mgr
+            .execute(
+                "analytics_b",
+                3,
+                "SHOW RUSTSQL STATUS",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        let reported_bytes = match status {
+            QueryResult::Rows { rows, .. } => rows
+                .into_iter()
+                .find_map(|r| match (r.first(), r.get(1)) {
+                    (Some(SqlValue::Text(k)), Some(SqlValue::Integer(v)))
+                        if k == "columnar_cache_bytes" =>
+                    {
+                        Some(*v as usize)
+                    }
+                    _ => None,
+                })
+                .expect("columnar_cache_bytes metric present"),
+            other => panic!("expected status rows, got {other:?}"),
+        };
+        assert_eq!(reported_bytes, used_db1);
+
+        // Export & restore via Raft snapshot replacement path and verify restored databases
+        // still share the exact same process-wide columnar_budget and olap_memory_pool.
+        let snap_dumps = mgr.export_all_databases_for_snapshot().await.unwrap();
+        let snap_inputs: Vec<(String, PathBuf)> = snap_dumps
+            .iter()
+            .map(|(n, f)| (n.clone(), f.path().to_path_buf()))
+            .collect();
+        mgr.replace_all_databases_from_snapshot(snap_inputs)
+            .await
+            .unwrap();
+        drop(snap_dumps);
+
+        let restored_default = mgr.get_db("default").unwrap();
+        let restored_b = mgr.get_db("analytics_b").unwrap();
+        assert!(Arc::ptr_eq(
+            restored_default.columnar.cache_budget(),
+            restored_b.columnar.cache_budget()
+        ));
+        assert!(Arc::ptr_eq(
+            &restored_default.olap.memory_pool(),
+            &restored_b.olap.memory_pool()
+        ));
+        // Standalone Database::open backward-compatible constructor also works.
+        let standalone_dir = tempfile::tempdir().unwrap();
+        let mut standalone_cfg = Config::default();
+        standalone_cfg.server.data_dir = standalone_dir.path().to_path_buf();
+        let standalone_db =
+            Database::open("solo".into(), standalone_dir.path().join("solo"), &standalone_cfg)
+                .unwrap();
+        standalone_db.shutdown().await;
+
+        mgr.shutdown().await;
     }
 }

@@ -35,8 +35,18 @@ impl ColumnarStore {
         cfg: ColumnarConfig,
         conn: &Connection,
     ) -> Result<Arc<Self>> {
-        std::fs::create_dir_all(&base_dir)?;
         let budget = SegmentCacheBudget::new(cfg.cache_memory_mb);
+        Self::open_with_budget(db_name, base_dir, cfg, budget, conn)
+    }
+
+    pub fn open_with_budget(
+        db_name: String,
+        base_dir: PathBuf,
+        cfg: ColumnarConfig,
+        budget: Arc<SegmentCacheBudget>,
+        conn: &Connection,
+    ) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&base_dir)?;
         let store = Arc::new(Self {
             db_name,
             base_dir,
@@ -126,6 +136,10 @@ impl ColumnarStore {
 
     pub fn cache_used_bytes(&self) -> usize {
         self.budget.used_bytes()
+    }
+
+    pub fn cache_budget(&self) -> &Arc<SegmentCacheBudget> {
+        &self.budget
     }
 
     /// Periodic background task: flush eligible delta buffers & compact fragmented segments.
