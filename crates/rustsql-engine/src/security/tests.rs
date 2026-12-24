@@ -2410,3 +2410,188 @@ async fn pragma_schema_prefix_non_whitelisted_and_pragma_tvf_bypass_are_blocked(
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn chained_ctes_nested_views_deny_taint_all_denied_view_quoted_ident_and_union_view_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = bootstrap_cfg(dir.path());
+    let mgr = DatabaseManager::open(cfg).unwrap();
+    let admin = SessionAuthContext::new("admin");
+    let emp = SessionAuthContext::new("emp_d1");
+
+    for sql in [
+        "CREATE TABLE dwd_orders (id INTEGER PRIMARY KEY, dept_id TEXT, phone TEXT, cost_amt REAL, order_amt REAL)",
+        "INSERT INTO dwd_orders VALUES (1, 'D01', '13811112222', 10.0, 100.0), (2, 'D02', '13999998888', 20.0, 200.0)",
+        "CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, dept_id TEXT, secret TEXT)",
+        "INSERT INTO \"order\" VALUES (1, 'D01', 's1'), (2, 'D02', 's2')",
+        "CREATE VIEW v1 AS SELECT id, dept_id, cost_amt AS secret_c, order_amt - cost_amt AS profit, order_amt FROM dwd_orders",
+        "CREATE VIEW v2 AS SELECT id, secret_c, profit, order_amt FROM v1",
+        "CREATE VIEW v_star AS SELECT * FROM dwd_orders",
+        "CREATE VIEW v_only_secret AS SELECT id FROM dwd_orders",
+        "CREATE VIEW v_only_base_denied AS SELECT cost_amt FROM dwd_orders",
+        "CREATE VIEW v_cte_taint AS WITH c1 AS (SELECT id, cost_amt AS c FROM dwd_orders), c2 AS (SELECT id, c FROM c1) SELECT id, c FROM c2",
+        "CREATE VIEW v_union(uid, uamt) AS SELECT id, order_amt FROM dwd_orders UNION ALL SELECT id + 10, order_amt FROM dwd_orders",
+        "CREATE VIEW v_union_denied(uid, ucost) AS SELECT id, cost_amt FROM dwd_orders UNION ALL SELECT id + 10, order_amt FROM dwd_orders",
+        "CREATE TABLE ungranted_tbl (id INTEGER PRIMARY KEY)",
+        "CREATE USER emp_d1 IDENTIFIED BY 'pw'",
+        "SET USER ATTRIBUTE emp_d1 dept_id = 'D01'",
+        "GRANT SELECT ON default.dwd_orders TO USER emp_d1",
+        "GRANT SELECT ON default.order TO USER emp_d1",
+        "GRANT SELECT ON default.v1 TO USER emp_d1",
+        "GRANT SELECT ON default.v2 TO USER emp_d1",
+        "GRANT SELECT ON default.v_star TO USER emp_d1",
+        "GRANT SELECT ON default.v_only_secret TO USER emp_d1",
+        "GRANT SELECT ON default.v_only_base_denied TO USER emp_d1",
+        "GRANT SELECT ON default.v_cte_taint TO USER emp_d1",
+        "GRANT SELECT ON default.v_union TO USER emp_d1",
+        "GRANT SELECT ON default.v_union_denied TO USER emp_d1",
+        "CREATE ROW POLICY p_ord ON default.dwd_orders FOR USER emp_d1 USING (dept_id = CURRENT_ATTR('dept_id'))",
+        "CREATE COLUMN POLICY c_cost ON default.dwd_orders.cost_amt FOR ALL DENY",
+        "CREATE COLUMN POLICY c_phone ON default.dwd_orders.phone FOR ALL MASK PHONE",
+        "CREATE ROW POLICY p_kw ON default.order FOR USER emp_d1 USING (dept_id = CURRENT_ATTR('dept_id'))",
+        "CREATE COLUMN POLICY c_kw_sec ON default.order.secret FOR ALL DENY",
+        "CREATE COLUMN POLICY c_v_only ON default.v_only_secret.id FOR ALL DENY",
+    ] {
+        mgr.execute_for_user("default", 1, &admin, sql, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+    }
+
+    // 1. Chained non-recursive CTEs (`c2` referencing `c1`) must succeed and enforce RLS/CLS!
+    let (_, _, cte_rows) = extract_rows(
+        mgr.execute_for_user(
+            "default",
+            2,
+            &emp,
+            "WITH c1 AS (SELECT id, phone FROM dwd_orders), \
+                  c2 AS (SELECT id, phone FROM c1) \
+             SELECT id, phone FROM c2 ORDER BY id",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        cte_rows,
+        vec![vec![SqlValue::Integer(1), SqlValue::Text("138****2222".into())]]
+    );
+
+    // Chained CTE shadowing an ungranted physical table name: CTE 1 defines `ungranted_tbl` from
+    // an authorized table, CTE 2 reads CTE `ungranted_tbl` without tripping RBAC on physical table.
+    let (_, _, shadow_rows) = extract_rows(
+        mgr.execute_for_user(
+            "default",
+            2,
+            &emp,
+            "WITH ungranted_tbl AS (SELECT id, phone FROM dwd_orders), \
+                  c2 AS (SELECT id, phone FROM ungranted_tbl) \
+             SELECT id, phone FROM c2",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        shadow_rows,
+        vec![vec![SqlValue::Integer(1), SqlValue::Text("138****2222".into())]]
+    );
+
+    // 2. Nested view `v2 -> v1 -> dwd_orders`, CTE view `v_cte_taint`, and UNION view `v_union_denied`:
+    //    SELECT * prunes tainted columns transitively, while explicit references return Permission!
+    let (_, v2_cols, v2_rows) = extract_rows(
+        mgr.execute_for_user("default", 2, &emp, "SELECT * FROM v2", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(v2_cols, vec!["id", "order_amt"]);
+    assert_eq!(
+        v2_rows,
+        vec![vec![SqlValue::Integer(1), SqlValue::Real(100.0)]]
+    );
+    let (_, cte_v_cols, cte_v_rows) = extract_rows(
+        mgr.execute_for_user(
+            "default",
+            2,
+            &emp,
+            "SELECT * FROM v_cte_taint",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(cte_v_cols, vec!["id"]);
+    assert_eq!(cte_v_rows, vec![vec![SqlValue::Integer(1)]]);
+    let (_, ud_cols, ud_rows) = extract_rows(
+        mgr.execute_for_user(
+            "default",
+            2,
+            &emp,
+            "SELECT * FROM v_union_denied ORDER BY uid",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(ud_cols, vec!["uid"]);
+    assert_eq!(
+        ud_rows,
+        vec![vec![SqlValue::Integer(1)], vec![SqlValue::Integer(11)]]
+    );
+    for denied_view_sql in [
+        "SELECT secret_c FROM v2",
+        "SELECT profit FROM v2",
+        "SELECT cost_amt FROM v_star",
+        "SELECT c FROM v_cte_taint",
+        "SELECT ucost FROM v_union_denied",
+        "SELECT * FROM v_only_secret",
+        "SELECT * FROM v_only_base_denied",
+    ] {
+        let res = mgr
+            .execute_for_user("default", 2, &emp, denied_view_sql, QueryParams::None, EngineHint::Auto)
+            .await;
+        assert!(
+            matches!(res, Err(RustSqlError::Permission(_))),
+            "expected Permission error for `{denied_view_sql}`, got {res:?}"
+        );
+    }
+
+    // 3. Reserved keyword table name (`"order"`) must rewrite cleanly with quoted alias.
+    let (_, kw_cols, kw_rows) = extract_rows(
+        mgr.execute_for_user("default", 2, &emp, "SELECT * FROM \"order\"", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(kw_cols, vec!["id", "dept_id"]);
+    assert_eq!(
+        kw_rows,
+        vec![vec![SqlValue::Integer(1), SqlValue::Text("D01".into())]]
+    );
+
+    // 4. UNION view with explicit column aliases (`CREATE VIEW v_union(uid, uamt) AS ... UNION ALL ...`).
+    let (_, u_cols, u_rows) = extract_rows(
+        mgr.execute_for_user(
+            "default",
+            2,
+            &emp,
+            "SELECT uid, uamt FROM v_union ORDER BY uid",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(u_cols, vec!["uid", "uamt"]);
+    assert_eq!(
+        u_rows,
+        vec![
+            vec![SqlValue::Integer(1), SqlValue::Real(100.0)],
+            vec![SqlValue::Integer(11), SqlValue::Real(100.0)],
+        ]
+    );
+
+    mgr.shutdown().await;
+}

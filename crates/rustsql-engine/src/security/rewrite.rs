@@ -7,8 +7,9 @@ use datafusion::sql::sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Cte, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, Ident, JoinConstraint, JoinOperator, LimitClause,
     NamedWindowExpr, ObjectName, ObjectNamePart, OnConflictAction, OnInsert, OrderByKind, Query,
-    Select, SelectItem, SetExpr, SqliteOnConflict, Statement, TableAlias, TableFactor, TableObject,
-    TableWithJoins, UpdateTableFromKind, Value, Visit, VisitMut, Visitor, VisitorMut,
+    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SqliteOnConflict, Statement,
+    TableAlias, TableFactor, TableObject, TableWithJoins, UpdateTableFromKind, Value, Visit,
+    VisitMut, Visitor, VisitorMut,
 };
 use datafusion::sql::sqlparser::dialect::SQLiteDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -1431,28 +1432,43 @@ fn verify_query_rec(
 ) -> Result<()> {
     let mut pushed_cte = false;
     if let Some(with) = &query.with {
-        let mut names = HashSet::new();
-        for cte in &with.cte_tables {
-            names.insert(cte.alias.name.value.to_ascii_lowercase());
-        }
         if with.recursive {
-            cte_scopes.push(names.clone());
-            pushed_cte = true;
-        }
-        for cte in &with.cte_tables {
-            verify_query_rec(
-                snap,
-                auth,
-                db_name,
-                &cte.query,
-                schema,
-                cte_scopes,
-                outer_alias_maps,
-            )?;
-        }
-        if !pushed_cte {
+            let mut names = HashSet::new();
+            for cte in &with.cte_tables {
+                names.insert(cte.alias.name.value.to_ascii_lowercase());
+            }
             cte_scopes.push(names);
             pushed_cte = true;
+            for cte in &with.cte_tables {
+                verify_query_rec(
+                    snap,
+                    auth,
+                    db_name,
+                    &cte.query,
+                    schema,
+                    cte_scopes,
+                    outer_alias_maps,
+                )?;
+            }
+        } else {
+            // Non-recursive WITH: each CTE sees prior CTEs in the same WITH clause,
+            // while NOT shadowing a same-named physical table inside its own definition.
+            cte_scopes.push(HashSet::new());
+            pushed_cte = true;
+            for cte in &with.cte_tables {
+                verify_query_rec(
+                    snap,
+                    auth,
+                    db_name,
+                    &cte.query,
+                    schema,
+                    cte_scopes,
+                    outer_alias_maps,
+                )?;
+                if let Some(scope) = cte_scopes.last_mut() {
+                    scope.insert(cte.alias.name.value.to_ascii_lowercase());
+                }
+            }
         }
     }
 
@@ -1899,7 +1915,12 @@ fn verify_join_operators_in_twj(
                             let col = object_name_last(col_obj).to_ascii_lowercase();
                             for tbl in cur_scope.values() {
                                 if is_col_denied_on_table_or_view(
-                                    snap, auth, db_name, tbl, &col, schema,
+                                    snap,
+                                    &auth.effective_user,
+                                    db_name,
+                                    tbl,
+                                    &col,
+                                    schema,
                                 ) {
                                     return Err(RustSqlError::Permission(format!(
                                         "permission denied: column '{db_name}.{tbl}.{col}' is restricted for user '{}'",
@@ -2047,7 +2068,7 @@ fn verify_expr_for_denied_cols_and_subqueries(
                         if let Some(tbl) = scope.get(&qual) {
                             if is_col_denied_on_table_or_view(
                                 self.snap,
-                                self.auth,
+                                &self.auth.effective_user,
                                 self.db_name,
                                 tbl,
                                 &col,
@@ -2070,7 +2091,7 @@ fn verify_expr_for_denied_cols_and_subqueries(
                         for tbl in scope.values() {
                             if is_col_denied_on_table_or_view(
                                 self.snap,
-                                self.auth,
+                                &self.auth.effective_user,
                                 self.db_name,
                                 tbl,
                                 &col,
@@ -2131,30 +2152,47 @@ fn extract_view_select(view_ddl: &str) -> Option<(Vec<String>, String)> {
 }
 
 /// Apply explicit `CREATE VIEW v(a, b) AS SELECT x, y ...` column aliases onto the view's top-level
-/// projection so the derived subquery works identically on both SQLite and DataFusion.
+/// projection (including leftmost branch of `UNION`/`INTERSECT`/`EXCEPT` and parenthesized queries)
+/// so the derived subquery works identically on both SQLite and DataFusion.
 fn apply_view_column_aliases(query: &mut Query, col_aliases: &[String]) {
     if col_aliases.is_empty() {
         return;
     }
-    if let SetExpr::Select(sel) = query.body.as_mut()
-        && sel.projection.len() == col_aliases.len()
-    {
-        for (item, alias_name) in sel.projection.iter_mut().zip(col_aliases.iter()) {
-            let new_alias = Ident::with_quote('"', alias_name.clone());
-            match item {
-                SelectItem::UnnamedExpr(e) => {
-                    let expr = e.clone();
-                    *item = SelectItem::ExprWithAlias {
-                        expr,
-                        alias: new_alias,
-                    };
+    apply_set_expr_column_aliases(query.body.as_mut(), col_aliases);
+}
+
+fn apply_set_expr_column_aliases(body: &mut SetExpr, col_aliases: &[String]) {
+    match body {
+        SetExpr::Select(sel) if sel.projection.len() == col_aliases.len() => {
+            for (item, alias_name) in sel.projection.iter_mut().zip(col_aliases.iter()) {
+                let new_alias = Ident::with_quote('"', alias_name.clone());
+                match item {
+                    SelectItem::UnnamedExpr(e) => {
+                        let expr = e.clone();
+                        *item = SelectItem::ExprWithAlias {
+                            expr,
+                            alias: new_alias,
+                        };
+                    }
+                    SelectItem::ExprWithAlias { alias, .. } => {
+                        *alias = new_alias;
+                    }
+                    SelectItem::ExprWithAliases { expr, .. } => {
+                        let expr = expr.clone();
+                        *item = SelectItem::ExprWithAlias {
+                            expr,
+                            alias: new_alias,
+                        };
+                    }
+                    _ => {}
                 }
-                SelectItem::ExprWithAlias { alias, .. } => {
-                    *alias = new_alias;
-                }
-                _ => {}
             }
         }
+        SetExpr::Query(inner) => apply_view_column_aliases(inner, col_aliases),
+        SetExpr::SetOperation { left, .. } => {
+            apply_set_expr_column_aliases(left.as_mut(), col_aliases);
+        }
+        _ => {}
     }
 }
 
@@ -2199,31 +2237,47 @@ fn expand_views_query_rec(
     let mut changed = false;
     let mut pushed = false;
     if let Some(with) = &mut query.with {
-        let mut names = HashSet::new();
-        for cte in &with.cte_tables {
-            names.insert(cte.alias.name.value.to_ascii_lowercase());
-        }
         if with.recursive {
-            cte_scopes.push(names.clone());
-            pushed = true;
-        }
-        for cte in &mut with.cte_tables {
-            if expand_views_query_rec(
-                snap,
-                auth,
-                db_name,
-                &mut cte.query,
-                schema,
-                restricted,
-                visiting,
-                cte_scopes,
-            )? {
-                changed = true;
+            let mut names = HashSet::new();
+            for cte in &with.cte_tables {
+                names.insert(cte.alias.name.value.to_ascii_lowercase());
             }
-        }
-        if !pushed {
             cte_scopes.push(names);
             pushed = true;
+            for cte in &mut with.cte_tables {
+                if expand_views_query_rec(
+                    snap,
+                    auth,
+                    db_name,
+                    &mut cte.query,
+                    schema,
+                    restricted,
+                    visiting,
+                    cte_scopes,
+                )? {
+                    changed = true;
+                }
+            }
+        } else {
+            cte_scopes.push(HashSet::new());
+            pushed = true;
+            for cte in &mut with.cte_tables {
+                if expand_views_query_rec(
+                    snap,
+                    auth,
+                    db_name,
+                    &mut cte.query,
+                    schema,
+                    restricted,
+                    visiting,
+                    cte_scopes,
+                )? {
+                    changed = true;
+                }
+                if let Some(scope) = cte_scopes.last_mut() {
+                    scope.insert(cte.alias.name.value.to_ascii_lowercase());
+                }
+            }
         }
     }
 
@@ -2635,6 +2689,30 @@ fn expand_views_table_factor(
             apply_view_column_aliases(&mut view_query, &col_aliases);
 
             visiting.push(tbl_lower.clone());
+            // Prune any top-level view projection items that reference a base table or nested
+            // view's DENY column BEFORE expanding nested views (so `FROM nested_view` aliases are
+            // still intact for transitive taint lookup). If all columns are pruned, fail closed.
+            let pruned_base_denied = if restricted {
+                let res = prune_denied_view_projections(
+                    snap,
+                    &auth.effective_user,
+                    db_name,
+                    &tbl_lower,
+                    &mut view_query,
+                    schema,
+                    visiting,
+                );
+                match res {
+                    Ok(pruned) => pruned,
+                    Err(e) => {
+                        visiting.pop();
+                        return Err(e);
+                    }
+                }
+            } else {
+                HashSet::new()
+            };
+
             // Expand nested views inside this view using fresh CTE scope.
             let mut inner_ctes = Vec::new();
             let res = expand_views_query_rec(
@@ -2649,16 +2727,6 @@ fn expand_views_table_factor(
             );
             visiting.pop();
             res?;
-
-            // Prune any top-level view projection items that explicitly reference a base table's
-            // DENY column so `SELECT allowed_col FROM v_explicit` / `SELECT * FROM v_explicit`
-            // execute gracefully instead of failing with `no such column`, while explicit outer
-            // references to those tainted columns are already rejected with `Permission` in Stage 1.
-            let pruned_base_denied = if restricted {
-                prune_denied_view_projections(snap, auth, db_name, &mut view_query)
-            } else {
-                HashSet::new()
-            };
 
             // Apply explicit view-level RLS and/or CLS policies attached directly to the view name.
             if restricted {
@@ -2678,7 +2746,7 @@ fn expand_views_table_factor(
                     if let Some(ref mut cols) = out_cols {
                         cols.retain(|c| !pruned_base_denied.contains(&c.to_ascii_lowercase()));
                     }
-                    let (select_list, force_empty) = if !view_cls.is_empty() {
+                    let select_list = if !view_cls.is_empty() {
                         let Some(cols) = out_cols else {
                             return Err(RustSqlError::Permission(format!(
                                 "cannot safely apply column policies to view '{db_name}.{tbl_lower}' without known column metadata"
@@ -2698,16 +2766,16 @@ fn expand_views_table_factor(
                             }
                         }
                         if proj.is_empty() {
-                            ("1 AS _rustsql_empty".to_string(), true)
-                        } else {
-                            (proj.join(", "), false)
+                            return Err(RustSqlError::Permission(format!(
+                                "permission denied: all columns of view '{db_name}.{tbl_lower}' are restricted for user '{}'",
+                                auth.effective_user
+                            )));
                         }
+                        proj.join(", ")
                     } else {
-                        ("*".to_string(), false)
+                        "*".to_string()
                     };
-                    let where_clause = if force_empty {
-                        " WHERE 1 = 0".to_string()
-                    } else if let Some(ref rls) = view_rls {
+                    let where_clause = if let Some(ref rls) = view_rls {
                         format!(" WHERE ({rls})")
                     } else {
                         String::new()
@@ -2728,7 +2796,7 @@ fn expand_views_table_factor(
 
             let effective_alias = alias.clone().unwrap_or_else(|| TableAlias {
                 explicit: true,
-                name: Ident::new(orig_ident),
+                name: Ident::with_quote('"', orig_ident),
                 columns: Vec::new(),
                 at: None,
             });
@@ -2837,22 +2905,29 @@ fn wrap_query_rec(
     let mut changed = false;
     let mut pushed = false;
     if let Some(with) = &mut query.with {
-        let mut names = HashSet::new();
-        for cte in &with.cte_tables {
-            names.insert(cte.alias.name.value.to_ascii_lowercase());
-        }
         if with.recursive {
-            cte_scopes.push(names.clone());
-            pushed = true;
-        }
-        for cte in &mut with.cte_tables {
-            if wrap_cte(snap, auth, db_name, cte, schema, cte_scopes)? {
-                changed = true;
+            let mut names = HashSet::new();
+            for cte in &with.cte_tables {
+                names.insert(cte.alias.name.value.to_ascii_lowercase());
             }
-        }
-        if !pushed {
             cte_scopes.push(names);
             pushed = true;
+            for cte in &mut with.cte_tables {
+                if wrap_cte(snap, auth, db_name, cte, schema, cte_scopes)? {
+                    changed = true;
+                }
+            }
+        } else {
+            cte_scopes.push(HashSet::new());
+            pushed = true;
+            for cte in &mut with.cte_tables {
+                if wrap_cte(snap, auth, db_name, cte, schema, cte_scopes)? {
+                    changed = true;
+                }
+                if let Some(scope) = cte_scopes.last_mut() {
+                    scope.insert(cte.alias.name.value.to_ascii_lowercase());
+                }
+            }
         }
     }
     if wrap_set_expr(snap, auth, db_name, &mut query.body, schema, cte_scopes)? {
@@ -3132,7 +3207,7 @@ fn wrap_table_factor(
 
             let effective_alias = alias.clone().unwrap_or_else(|| TableAlias {
                 explicit: true,
-                name: Ident::new(orig_ident),
+                name: Ident::with_quote('"', orig_ident),
                 columns: Vec::new(),
                 at: None,
             });
@@ -3322,76 +3397,227 @@ fn table_or_view_has_column(
     false
 }
 
-/// Check whether `col` on `tbl_or_view` is denied either directly (via a COLUMN POLICY on
-/// `tbl_or_view`) or transitively because `tbl_or_view` is a view whose projection item for
-/// `col` references a base table's DENY column.
-fn is_col_denied_on_table_or_view(
+/// Check whether `col_lower` on `tbl_or_view` is denied either directly (via a COLUMN POLICY on
+/// `tbl_or_view`) or transitively through any level of nested views (including `SELECT *` views,
+/// derived subqueries, CTEs, and `UNION` branches).
+pub fn is_col_denied_on_table_or_view(
     snap: &SecuritySnapshot,
-    auth: &SessionAuthContext,
+    username: &str,
     db_name: &str,
     tbl_or_view: &str,
     col_lower: &str,
     schema: &dyn DbSchemaProvider,
 ) -> bool {
-    if snap.is_column_denied(&auth.effective_user, db_name, tbl_or_view, col_lower) {
-        return true;
+    let mut visiting = Vec::new();
+    let denied = collect_denied_cols_for_table_or_view(
+        snap,
+        username,
+        db_name,
+        tbl_or_view,
+        schema,
+        &mut visiting,
+    );
+    denied.contains(&col_lower.to_ascii_lowercase())
+}
+
+/// Collect the complete set of lowercase column names on `tbl_or_view` that are denied for
+/// `username`, either directly via a `DENY` column policy or transitively through nested views.
+fn collect_denied_cols_for_table_or_view(
+    snap: &SecuritySnapshot,
+    username: &str,
+    db_name: &str,
+    tbl_or_view: &str,
+    schema: &dyn DbSchemaProvider,
+    visiting: &mut Vec<String>,
+) -> HashSet<String> {
+    let tbl_lower = tbl_or_view.to_ascii_lowercase();
+    let mut denied: HashSet<String> = snap
+        .effective_column_actions_for_table(username, db_name, &tbl_lower)
+        .into_iter()
+        .filter_map(|(col, act)| matches!(act, ColumnPolicyAction::Deny).then_some(col))
+        .collect();
+
+    if visiting.len() >= MAX_VIEW_EXPANSION_DEPTH || visiting.contains(&tbl_lower) {
+        return denied;
     }
-    let Some(view_ddl) = schema.view_definition(tbl_or_view) else {
-        return false;
+    let Some(view_ddl) = schema.view_definition(&tbl_lower) else {
+        return denied;
     };
     let Some((col_aliases, select_sql)) = extract_view_select(&view_ddl) else {
-        return false;
+        return denied;
     };
     let dialect = SQLiteDialect {};
     let Ok(mut parsed) = Parser::parse_sql(&dialect, &select_sql) else {
-        return false;
+        return denied;
     };
     if parsed.len() != 1 {
-        return false;
+        return denied;
     }
     let Statement::Query(mut q) = parsed.remove(0) else {
-        return false;
+        return denied;
     };
     apply_view_column_aliases(&mut q, &col_aliases);
-    collect_tainted_view_output_cols(snap, auth, db_name, &q).contains(col_lower)
+
+    visiting.push(tbl_lower);
+    let inner_tainted =
+        collect_tainted_query_output_cols(snap, username, db_name, &q, schema, visiting);
+    visiting.pop();
+    denied.extend(inner_tainted);
+    denied
 }
 
-fn projection_output_name(item: &SelectItem) -> Option<String> {
+fn projection_output_names(item: &SelectItem) -> Vec<String> {
     match item {
-        SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.to_ascii_lowercase()),
-        SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some(id.value.to_ascii_lowercase()),
+        SelectItem::ExprWithAlias { alias, .. } => vec![alias.value.to_ascii_lowercase()],
+        SelectItem::ExprWithAliases { aliases, .. } => aliases
+            .iter()
+            .map(|a| a.value.to_ascii_lowercase())
+            .collect(),
+        SelectItem::UnnamedExpr(Expr::Identifier(id)) => vec![id.value.to_ascii_lowercase()],
         SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) if !parts.is_empty() => {
-            Some(parts.last().unwrap().value.to_ascii_lowercase())
+            vec![parts.last().unwrap().value.to_ascii_lowercase()]
         }
-        _ => None,
+        _ => Vec::new(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_alias_denied_map_from_tf(
+    snap: &SecuritySnapshot,
+    username: &str,
+    db_name: &str,
+    tf: &TableFactor,
+    schema: &dyn DbSchemaProvider,
+    visiting: &mut Vec<String>,
+    cte_tainted: &HashMap<String, HashSet<String>>,
+    out: &mut HashMap<String, HashSet<String>>,
+) {
+    match tf {
+        TableFactor::Table { name, alias, .. } => {
+            let tbl_lower = object_name_last(name).to_ascii_lowercase();
+            let key = alias
+                .as_ref()
+                .map(|a| a.name.value.to_ascii_lowercase())
+                .unwrap_or_else(|| tbl_lower.clone());
+            let cols = if let Some(cte_cols) = cte_tainted.get(&tbl_lower) {
+                cte_cols.clone()
+            } else {
+                collect_denied_cols_for_table_or_view(
+                    snap, username, db_name, &tbl_lower, schema, visiting,
+                )
+            };
+            out.entry(key).or_default().extend(cols);
+        }
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            let key = alias
+                .as_ref()
+                .map(|a| a.name.value.to_ascii_lowercase())
+                .unwrap_or_default();
+            let cols = collect_tainted_query_output_cols(
+                snap, username, db_name, subquery, schema, visiting,
+            );
+            out.entry(key).or_default().extend(cols);
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            collect_alias_denied_map_from_tf(
+                snap,
+                username,
+                db_name,
+                &table_with_joins.relation,
+                schema,
+                visiting,
+                cte_tainted,
+                out,
+            );
+            for j in &table_with_joins.joins {
+                collect_alias_denied_map_from_tf(
+                    snap,
+                    username,
+                    db_name,
+                    &j.relation,
+                    schema,
+                    visiting,
+                    cte_tainted,
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_select_alias_denied_map(
+    snap: &SecuritySnapshot,
+    username: &str,
+    db_name: &str,
+    sel: &Select,
+    schema: &dyn DbSchemaProvider,
+    visiting: &mut Vec<String>,
+    cte_tainted: &HashMap<String, HashSet<String>>,
+) -> HashMap<String, HashSet<String>> {
+    let mut alias_denied = HashMap::new();
+    for twj in &sel.from {
+        collect_alias_denied_map_from_tf(
+            snap,
+            username,
+            db_name,
+            &twj.relation,
+            schema,
+            visiting,
+            cte_tainted,
+            &mut alias_denied,
+        );
+        for j in &twj.joins {
+            collect_alias_denied_map_from_tf(
+                snap,
+                username,
+                db_name,
+                &j.relation,
+                schema,
+                visiting,
+                cte_tainted,
+                &mut alias_denied,
+            );
+        }
+    }
+    alias_denied
 }
 
 fn expr_references_denied_col(
-    snap: &SecuritySnapshot,
-    auth: &SessionAuthContext,
-    db_name: &str,
     expr: &Expr,
-    alias_map: &HashMap<String, String>,
+    alias_denied: &HashMap<String, HashSet<String>>,
 ) -> bool {
     struct DenyRefFinder<'a> {
-        snap: &'a SecuritySnapshot,
-        auth: &'a SessionAuthContext,
-        db_name: &'a str,
-        alias_map: &'a HashMap<String, String>,
+        alias_denied: &'a HashMap<String, HashSet<String>>,
+        query_depth: usize,
         found: bool,
     }
     impl Visitor for DenyRefFinder<'_> {
         type Break = ();
+        fn pre_visit_query(&mut self, _q: &Query) -> ControlFlow<Self::Break> {
+            self.query_depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _q: &Query) -> ControlFlow<Self::Break> {
+            self.query_depth = self.query_depth.saturating_sub(1);
+            ControlFlow::Continue(())
+        }
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<Self::Break> {
+            if self.query_depth > 0 {
+                return ControlFlow::Continue(());
+            }
             match e {
                 Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
                     let qual = parts[parts.len() - 2].value.to_ascii_lowercase();
                     let col = parts[parts.len() - 1].value.to_ascii_lowercase();
-                    if let Some(tbl) = self.alias_map.get(&qual)
-                        && self
-                            .snap
-                            .is_column_denied(&self.auth.effective_user, self.db_name, tbl, &col)
+                    if self
+                        .alias_denied
+                        .get(&qual)
+                        .is_some_and(|denied| denied.contains(&col))
                     {
                         self.found = true;
                         return ControlFlow::Break(());
@@ -3399,14 +3625,9 @@ fn expr_references_denied_col(
                 }
                 Expr::Identifier(id) => {
                     let col = id.value.to_ascii_lowercase();
-                    for tbl in self.alias_map.values() {
-                        if self
-                            .snap
-                            .is_column_denied(&self.auth.effective_user, self.db_name, tbl, &col)
-                        {
-                            self.found = true;
-                            return ControlFlow::Break(());
-                        }
+                    if self.alias_denied.values().any(|denied| denied.contains(&col)) {
+                        self.found = true;
+                        return ControlFlow::Break(());
                     }
                 }
                 _ => {}
@@ -3415,97 +3636,464 @@ fn expr_references_denied_col(
         }
     }
     let mut finder = DenyRefFinder {
-        snap,
-        auth,
-        db_name,
-        alias_map,
+        alias_denied,
+        query_depth: 0,
         found: false,
     };
     let _ = expr.visit(&mut finder);
     finder.found
 }
 
-fn collect_tainted_view_output_cols(
-    snap: &SecuritySnapshot,
-    auth: &SessionAuthContext,
-    db_name: &str,
-    view_query: &Query,
-) -> HashSet<String> {
-    let mut tainted = HashSet::new();
-    let SetExpr::Select(sel) = view_query.body.as_ref() else {
-        return tainted;
-    };
-    let mut alias_map = HashMap::new();
-    let empty_ctes: Vec<HashSet<String>> = Vec::new();
-    for twj in &sel.from {
-        collect_table_aliases(&twj.relation, &empty_ctes, &mut alias_map);
-        for j in &twj.joins {
-            collect_table_aliases(&j.relation, &empty_ctes, &mut alias_map);
-        }
-    }
-    if alias_map.is_empty() {
-        return tainted;
-    }
-    for item in &sel.projection {
-        let expr_opt = match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
-            _ => None,
-        };
-        if let Some(e) = expr_opt
-            && expr_references_denied_col(snap, auth, db_name, e, &alias_map)
-            && let Some(out_name) = projection_output_name(item)
-        {
-            tainted.insert(out_name);
-        }
-    }
-    tainted
+struct TaintedSetInfo {
+    ordered_names: Vec<Option<String>>,
+    tainted_names: HashSet<String>,
+    tainted_indices: HashSet<usize>,
 }
 
-/// Drop top-level projection items in an expanded view query that reference any base table's
-/// `DENY` column (returning the set of dropped lowercase output column names).
+fn collect_tainted_query_info(
+    snap: &SecuritySnapshot,
+    username: &str,
+    db_name: &str,
+    query: &Query,
+    schema: &dyn DbSchemaProvider,
+    visiting: &mut Vec<String>,
+) -> TaintedSetInfo {
+    let empty_ctes = HashMap::new();
+    collect_tainted_query_info_with_ctes(
+        snap,
+        username,
+        db_name,
+        query,
+        schema,
+        visiting,
+        &empty_ctes,
+    )
+}
+
+fn collect_tainted_query_info_with_ctes(
+    snap: &SecuritySnapshot,
+    username: &str,
+    db_name: &str,
+    query: &Query,
+    schema: &dyn DbSchemaProvider,
+    visiting: &mut Vec<String>,
+    outer_cte_tainted: &HashMap<String, HashSet<String>>,
+) -> TaintedSetInfo {
+    let mut cte_tainted = outer_cte_tainted.clone();
+    if let Some(with) = &query.with {
+        if with.recursive {
+            for cte in &with.cte_tables {
+                cte_tainted.insert(cte.alias.name.value.to_ascii_lowercase(), HashSet::new());
+            }
+        }
+        for cte in &with.cte_tables {
+            let cte_info = collect_tainted_query_info_with_ctes(
+                snap,
+                username,
+                db_name,
+                &cte.query,
+                schema,
+                visiting,
+                &cte_tainted,
+            );
+            cte_tainted.insert(
+                cte.alias.name.value.to_ascii_lowercase(),
+                cte_info.tainted_names,
+            );
+        }
+    }
+    collect_tainted_set_expr_info(
+        snap,
+        username,
+        db_name,
+        query.body.as_ref(),
+        schema,
+        visiting,
+        &cte_tainted,
+    )
+}
+
+fn collect_tainted_set_expr_info(
+    snap: &SecuritySnapshot,
+    username: &str,
+    db_name: &str,
+    body: &SetExpr,
+    schema: &dyn DbSchemaProvider,
+    visiting: &mut Vec<String>,
+    cte_tainted: &HashMap<String, HashSet<String>>,
+) -> TaintedSetInfo {
+    match body {
+        SetExpr::Select(sel) => {
+            let alias_denied = build_select_alias_denied_map(
+                snap,
+                username,
+                db_name,
+                sel,
+                schema,
+                visiting,
+                cte_tainted,
+            );
+            let mut ordered_names = Vec::with_capacity(sel.projection.len());
+            let mut tainted_names = HashSet::new();
+            let mut tainted_indices = HashSet::new();
+            for (idx, item) in sel.projection.iter().enumerate() {
+                match item {
+                    SelectItem::Wildcard(_) => {
+                        ordered_names.push(None);
+                        for cols in alias_denied.values() {
+                            tainted_names.extend(cols.iter().cloned());
+                        }
+                    }
+                    SelectItem::QualifiedWildcard(kind, _) => {
+                        ordered_names.push(None);
+                        if let SelectItemQualifiedWildcardKind::ObjectName(obj) = kind {
+                            let qual = object_name_last(obj).to_ascii_lowercase();
+                            if let Some(cols) = alias_denied.get(&qual) {
+                                tainted_names.extend(cols.iter().cloned());
+                            }
+                        }
+                    }
+                    SelectItem::UnnamedExpr(e)
+                    | SelectItem::ExprWithAlias { expr: e, .. }
+                    | SelectItem::ExprWithAliases { expr: e, .. } => {
+                        let names = projection_output_names(item);
+                        ordered_names.push(names.first().cloned());
+                        if expr_references_denied_col(e, &alias_denied) {
+                            tainted_indices.insert(idx);
+                            tainted_names.extend(names);
+                        }
+                    }
+                }
+            }
+            TaintedSetInfo {
+                ordered_names,
+                tainted_names,
+                tainted_indices,
+            }
+        }
+        SetExpr::Query(inner) => collect_tainted_query_info_with_ctes(
+            snap,
+            username,
+            db_name,
+            inner,
+            schema,
+            visiting,
+            cte_tainted,
+        ),
+        SetExpr::SetOperation { left, right, .. } => {
+            let mut left_info = collect_tainted_set_expr_info(
+                snap,
+                username,
+                db_name,
+                left,
+                schema,
+                visiting,
+                cte_tainted,
+            );
+            let right_info = collect_tainted_set_expr_info(
+                snap,
+                username,
+                db_name,
+                right,
+                schema,
+                visiting,
+                cte_tainted,
+            );
+            left_info.tainted_names.extend(right_info.tainted_names);
+            for idx in right_info.tainted_indices {
+                left_info.tainted_indices.insert(idx);
+                if let Some(Some(name)) = left_info.ordered_names.get(idx) {
+                    left_info.tainted_names.insert(name.clone());
+                }
+            }
+            left_info
+        }
+        _ => TaintedSetInfo {
+            ordered_names: Vec::new(),
+            tainted_names: HashSet::new(),
+            tainted_indices: HashSet::new(),
+        },
+    }
+}
+
+fn collect_tainted_query_output_cols(
+    snap: &SecuritySnapshot,
+    username: &str,
+    db_name: &str,
+    view_query: &Query,
+    schema: &dyn DbSchemaProvider,
+    visiting: &mut Vec<String>,
+) -> HashSet<String> {
+    collect_tainted_query_info(snap, username, db_name, view_query, schema, visiting).tainted_names
+}
+
+fn prune_set_expr_by_indices(
+    body: &mut SetExpr,
+    drop_indices: &HashSet<usize>,
+    db_name: &str,
+    view_name: &str,
+    username: &str,
+) -> Result<()> {
+    match body {
+        SetExpr::Select(sel) => {
+            let mut kept = Vec::with_capacity(sel.projection.len());
+            for (idx, item) in std::mem::take(&mut sel.projection).into_iter().enumerate() {
+                if !drop_indices.contains(&idx) {
+                    kept.push(item);
+                }
+            }
+            if kept.is_empty() {
+                return Err(RustSqlError::Permission(format!(
+                    "permission denied: all columns of view '{db_name}.{view_name}' are restricted for user '{username}'"
+                )));
+            }
+            sel.projection = kept;
+            Ok(())
+        }
+        SetExpr::Query(inner) => prune_set_expr_by_indices(
+            inner.body.as_mut(),
+            drop_indices,
+            db_name,
+            view_name,
+            username,
+        ),
+        SetExpr::SetOperation { left, right, .. } => {
+            prune_set_expr_by_indices(left.as_mut(), drop_indices, db_name, view_name, username)?;
+            prune_set_expr_by_indices(right.as_mut(), drop_indices, db_name, view_name, username)
+        }
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prune_derived_in_table_factor(
+    snap: &SecuritySnapshot,
+    username: &str,
+    db_name: &str,
+    view_name: &str,
+    tf: &mut TableFactor,
+    schema: &dyn DbSchemaProvider,
+    visiting: &mut Vec<String>,
+    cte_tainted: &HashMap<String, HashSet<String>>,
+) -> Result<()> {
+    match tf {
+        TableFactor::Derived { subquery, .. } => {
+            let _ = prune_query_tainted_rec(
+                snap,
+                username,
+                db_name,
+                view_name,
+                subquery,
+                schema,
+                visiting,
+                cte_tainted,
+            )?;
+            Ok(())
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            prune_derived_in_table_factor(
+                snap,
+                username,
+                db_name,
+                view_name,
+                &mut table_with_joins.relation,
+                schema,
+                visiting,
+                cte_tainted,
+            )?;
+            for j in &mut table_with_joins.joins {
+                prune_derived_in_table_factor(
+                    snap,
+                    username,
+                    db_name,
+                    view_name,
+                    &mut j.relation,
+                    schema,
+                    visiting,
+                    cte_tainted,
+                )?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prune_derived_in_set_expr(
+    snap: &SecuritySnapshot,
+    username: &str,
+    db_name: &str,
+    view_name: &str,
+    body: &mut SetExpr,
+    schema: &dyn DbSchemaProvider,
+    visiting: &mut Vec<String>,
+    cte_tainted: &HashMap<String, HashSet<String>>,
+) -> Result<()> {
+    match body {
+        SetExpr::Select(sel) => {
+            for twj in &mut sel.from {
+                prune_derived_in_table_factor(
+                    snap,
+                    username,
+                    db_name,
+                    view_name,
+                    &mut twj.relation,
+                    schema,
+                    visiting,
+                    cte_tainted,
+                )?;
+                for j in &mut twj.joins {
+                    prune_derived_in_table_factor(
+                        snap,
+                        username,
+                        db_name,
+                        view_name,
+                        &mut j.relation,
+                        schema,
+                        visiting,
+                        cte_tainted,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        SetExpr::Query(inner) => {
+            let _ = prune_query_tainted_rec(
+                snap,
+                username,
+                db_name,
+                view_name,
+                inner,
+                schema,
+                visiting,
+                cte_tainted,
+            )?;
+            Ok(())
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            prune_derived_in_set_expr(
+                snap,
+                username,
+                db_name,
+                view_name,
+                left.as_mut(),
+                schema,
+                visiting,
+                cte_tainted,
+            )?;
+            prune_derived_in_set_expr(
+                snap,
+                username,
+                db_name,
+                view_name,
+                right.as_mut(),
+                schema,
+                visiting,
+                cte_tainted,
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Recursively prune tainted projection items across CTEs, derived subqueries, and top-level
+/// `SetExpr` inside a view, returning `(dropped_top_level_names, all_tainted_output_names)`.
+#[allow(clippy::too_many_arguments)]
+fn prune_query_tainted_rec(
+    snap: &SecuritySnapshot,
+    username: &str,
+    db_name: &str,
+    view_name: &str,
+    view_query: &mut Query,
+    schema: &dyn DbSchemaProvider,
+    visiting: &mut Vec<String>,
+    outer_cte_tainted: &HashMap<String, HashSet<String>>,
+) -> Result<(HashSet<String>, HashSet<String>)> {
+    let mut cte_tainted = outer_cte_tainted.clone();
+    if let Some(with) = &mut view_query.with {
+        if with.recursive {
+            for cte in &with.cte_tables {
+                cte_tainted.insert(cte.alias.name.value.to_ascii_lowercase(), HashSet::new());
+            }
+        }
+        for cte in &mut with.cte_tables {
+            let (_, tainted_names) = prune_query_tainted_rec(
+                snap,
+                username,
+                db_name,
+                view_name,
+                &mut cte.query,
+                schema,
+                visiting,
+                &cte_tainted,
+            )?;
+            cte_tainted.insert(cte.alias.name.value.to_ascii_lowercase(), tainted_names);
+        }
+    }
+
+    let info = collect_tainted_set_expr_info(
+        snap,
+        username,
+        db_name,
+        view_query.body.as_ref(),
+        schema,
+        visiting,
+        &cte_tainted,
+    );
+    let mut dropped = HashSet::new();
+    if !info.tainted_indices.is_empty() {
+        prune_set_expr_by_indices(
+            view_query.body.as_mut(),
+            &info.tainted_indices,
+            db_name,
+            view_name,
+            username,
+        )?;
+        for idx in info.tainted_indices {
+            if let Some(Some(name)) = info.ordered_names.get(idx) {
+                dropped.insert(name.clone());
+            }
+        }
+    }
+    // Also prune any inline derived subqueries in FROM/JOIN after outer projections are pruned.
+    prune_derived_in_set_expr(
+        snap,
+        username,
+        db_name,
+        view_name,
+        view_query.body.as_mut(),
+        schema,
+        visiting,
+        &cte_tainted,
+    )?;
+    Ok((dropped, info.tainted_names))
+}
+
+/// Drop top-level (and inner CTE / derived) projection items in a view query that reference any
+/// base table or nested view's `DENY` column (returning the set of dropped lowercase top-level
+/// output column names). Fails closed with `Permission` if every projection column is pruned.
 fn prune_denied_view_projections(
     snap: &SecuritySnapshot,
-    auth: &SessionAuthContext,
+    username: &str,
     db_name: &str,
+    view_name: &str,
     view_query: &mut Query,
-) -> HashSet<String> {
-    let mut dropped = HashSet::new();
-    let SetExpr::Select(sel) = view_query.body.as_mut() else {
-        return dropped;
-    };
-    let mut alias_map = HashMap::new();
-    let empty_ctes: Vec<HashSet<String>> = Vec::new();
-    for twj in &sel.from {
-        collect_table_aliases(&twj.relation, &empty_ctes, &mut alias_map);
-        for j in &twj.joins {
-            collect_table_aliases(&j.relation, &empty_ctes, &mut alias_map);
-        }
-    }
-    if alias_map.is_empty() {
-        return dropped;
-    }
-    let mut kept = Vec::with_capacity(sel.projection.len());
-    for item in std::mem::take(&mut sel.projection) {
-        let is_tainted = match &item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                expr_references_denied_col(snap, auth, db_name, e, &alias_map)
-            }
-            _ => false,
-        };
-        if is_tainted {
-            if let Some(name) = projection_output_name(&item) {
-                dropped.insert(name);
-            }
-        } else {
-            kept.push(item);
-        }
-    }
-    if kept.is_empty() {
-        // Keep a dummy column so SQL remains syntactically valid (caller will get empty/denied).
-        kept.push(SelectItem::UnnamedExpr(Expr::Value(
-            Value::Number("1".into(), false).into(),
-        )));
-    }
-    sel.projection = kept;
-    dropped
+    schema: &dyn DbSchemaProvider,
+    visiting: &mut Vec<String>,
+) -> Result<HashSet<String>> {
+    let empty_ctes = HashMap::new();
+    let (dropped, _) = prune_query_tainted_rec(
+        snap,
+        username,
+        db_name,
+        view_name,
+        view_query,
+        schema,
+        visiting,
+        &empty_ctes,
+    )?;
+    Ok(dropped)
 }
