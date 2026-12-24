@@ -6,9 +6,9 @@ use crate::sqlite_util::{has_multiple_statements, split_sql_statements, strip_le
 use datafusion::sql::sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Cte, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, Ident, JoinConstraint, JoinOperator, LimitClause,
-    NamedWindowExpr, ObjectName, ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr,
-    Statement, TableAlias, TableFactor, TableObject, TableWithJoins, Value, Visit, VisitMut,
-    Visitor, VisitorMut,
+    NamedWindowExpr, ObjectName, ObjectNamePart, OnConflictAction, OnInsert, OrderByKind, Query,
+    Select, SelectItem, SetExpr, SqliteOnConflict, Statement, TableAlias, TableFactor, TableObject,
+    TableWithJoins, UpdateTableFromKind, Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 use datafusion::sql::sqlparser::dialect::SQLiteDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -190,9 +190,19 @@ fn govern_single_stmt<'a>(
         return Ok(Cow::Borrowed(sql));
     }
 
-    // RustSQL internal admin commands (`SHOW RUSTSQL ...`, `OPTIMIZE TABLE ...`) are handled
-    // by Database::handle_admin (and SHOW RUSTSQL TABLES is filtered there).
-    if lead_word == "SHOW" || lead_word == "OPTIMIZE" {
+    // RustSQL internal admin commands (`SHOW RUSTSQL ...`) are handled by Database::handle_admin
+    // (and SHOW RUSTSQL TABLES / DATABASES are filtered per user). `OPTIMIZE TABLE` is a
+    // maintenance operation and is restricted to admins whenever fine-grained policies apply.
+    if lead_word == "SHOW" {
+        return Ok(Cow::Borrowed(sql));
+    }
+    if lead_word == "OPTIMIZE" {
+        if restricted {
+            return Err(RustSqlError::Permission(format!(
+                "user '{}' requires admin privilege to run OPTIMIZE TABLE under active security policies",
+                auth.effective_user
+            )));
+        }
         return Ok(Cow::Borrowed(sql));
     }
 
@@ -269,28 +279,56 @@ fn govern_single_stmt<'a>(
         }
         Statement::Insert(ins) => {
             if restricted {
+                if !ins.multi_table_into_clauses.is_empty()
+                    || !ins.multi_table_when_clauses.is_empty()
+                    || ins.multi_table_else_clause.is_some()
+                {
+                    return Err(RustSqlError::Permission(
+                        "multi-table INSERT is not permitted under active security policies".into(),
+                    ));
+                }
                 let target_tbl = table_object_name(&ins.table).to_ascii_lowercase();
                 let write_mode =
                     check_write_target(snap, auth, db_name, &target_tbl, PRIV_INSERT)?;
-                if let Some(src) = ins.source.as_deref_mut() {
-                    verify_query_rbac_and_denied_cols(snap, auth, db_name, src, schema)?;
-                    let mut visiting = Vec::new();
-                    if expand_views_in_query(
-                        snap,
-                        auth,
-                        db_name,
-                        src,
-                        schema,
-                        true,
-                        &mut visiting,
-                    )? {
-                        modified = true;
+
+                let is_replace =
+                    ins.replace_into || matches!(ins.or, Some(SqliteOnConflict::Replace));
+                if is_replace {
+                    if matches!(write_mode, WritePolicyMode::RlsChecked { .. }) {
+                        return Err(RustSqlError::Permission(format!(
+                            "INSERT OR REPLACE / REPLACE INTO on RLS-protected table '{db_name}.{target_tbl}' is not permitted for non-admin users"
+                        )));
                     }
-                    if wrap_physical_tables_in_query(snap, auth, db_name, src, schema)? {
-                        modified = true;
-                    }
+                    // REPLACE deletes conflicting rows, so it requires DELETE privilege as well.
+                    let _ = check_write_target(snap, auth, db_name, &target_tbl, PRIV_DELETE)?;
                 }
-                if let WritePolicyMode::RlsChecked { check_filter, .. } = write_mode {
+
+                let is_upsert_update = match &ins.on {
+                    Some(OnInsert::DuplicateKeyUpdate(_)) => true,
+                    Some(OnInsert::OnConflict(oc)) => {
+                        matches!(oc.action, OnConflictAction::DoUpdate(_))
+                    }
+                    _ => false,
+                };
+                if is_upsert_update {
+                    if matches!(write_mode, WritePolicyMode::RlsChecked { .. }) {
+                        return Err(RustSqlError::Permission(format!(
+                            "INSERT ... ON CONFLICT DO UPDATE on RLS-protected table '{db_name}.{target_tbl}' is not permitted for non-admin users"
+                        )));
+                    }
+                    // Upsert DO UPDATE mutates existing rows, so it requires UPDATE privilege.
+                    let _ = check_write_target(snap, auth, db_name, &target_tbl, PRIV_UPDATE)?;
+                }
+
+                // Govern ALL user-supplied queries inside INSERT (source SELECT/VALUES,
+                // ON CONFLICT DO UPDATE assignments/WHERE, RETURNING subqueries, etc.)
+                // BEFORE injecting WITH CHECK so SECURITY DEFINER subqueries stay untouched.
+                if govern_subquery_reads_in_stmt(snap, auth, db_name, stmt, schema)? {
+                    modified = true;
+                }
+                if let WritePolicyMode::RlsChecked { check_filter, .. } = write_mode
+                    && let Statement::Insert(ins) = stmt
+                {
                     rewrite_insert_with_check(
                         ins,
                         db_name,
@@ -313,16 +351,32 @@ fn govern_single_stmt<'a>(
                 };
                 let write_mode =
                     check_write_target(snap, auth, db_name, &target_tbl, PRIV_UPDATE)?;
-                if matches!(write_mode, WritePolicyMode::RlsChecked { .. })
-                    && (upd.from.is_some() || !upd.table.joins.is_empty())
-                {
+                if matches!(upd.or, Some(SqliteOnConflict::Replace)) {
+                    if matches!(write_mode, WritePolicyMode::RlsChecked { .. }) {
+                        return Err(RustSqlError::Permission(format!(
+                            "UPDATE OR REPLACE on RLS-protected table '{db_name}.{target_tbl}' is not permitted for non-admin users"
+                        )));
+                    }
+                    let _ = check_write_target(snap, auth, db_name, &target_tbl, PRIV_DELETE)?;
+                }
+                let has_aux_tables = upd.from.is_some() || !upd.table.joins.is_empty();
+                if matches!(write_mode, WritePolicyMode::RlsChecked { .. }) && has_aux_tables {
                     return Err(RustSqlError::Permission(format!(
                         "UPDATE with JOIN/FROM on RLS-protected table '{db_name}.{target_tbl}' is not permitted for non-admin users"
                     )));
                 }
+                if has_aux_tables {
+                    verify_update_aux_tables_and_exprs(snap, auth, db_name, upd, schema)?;
+                }
                 // Govern user-supplied subqueries FIRST so admin-defined SECURITY DEFINER
                 // subqueries inside injected USING / WITH CHECK predicates are never rejected.
                 if govern_subquery_reads_in_stmt(snap, auth, db_name, stmt, schema)? {
+                    modified = true;
+                }
+                if has_aux_tables
+                    && let Statement::Update(upd) = stmt
+                    && expand_and_wrap_update_aux_tables(snap, auth, db_name, upd, schema)?
+                {
                     modified = true;
                 }
                 if let WritePolicyMode::RlsChecked {
@@ -353,19 +407,29 @@ fn govern_single_stmt<'a>(
                         "unable to verify DELETE target under active security policies".into(),
                     ));
                 }
+                let has_aux_tables = del.using.is_some() || delete_has_joins(del);
                 let mut rls_using: Option<String> = None;
                 for t in &target_tbls {
                     let mode = check_write_target(snap, auth, db_name, t, PRIV_DELETE)?;
                     if let WritePolicyMode::RlsChecked { using_filter, .. } = mode {
-                        if target_tbls.len() > 1 {
+                        if target_tbls.len() > 1 || has_aux_tables {
                             return Err(RustSqlError::Permission(format!(
-                                "multi-table DELETE involving RLS-protected table '{db_name}.{t}' is not permitted"
+                                "multi-table or JOIN/USING DELETE involving RLS-protected table '{db_name}.{t}' is not permitted"
                             )));
                         }
                         rls_using = Some(using_filter);
                     }
                 }
+                if has_aux_tables {
+                    verify_delete_aux_tables_and_exprs(snap, auth, db_name, del, schema)?;
+                }
                 if govern_subquery_reads_in_stmt(snap, auth, db_name, stmt, schema)? {
+                    modified = true;
+                }
+                if has_aux_tables
+                    && let Statement::Delete(del) = stmt
+                    && expand_and_wrap_delete_aux_tables(snap, auth, db_name, del, schema)?
+                {
                     modified = true;
                 }
                 if let Some(using_filter) = rls_using
@@ -418,12 +482,477 @@ fn extract_delete_targets(del: &datafusion::sql::sqlparser::ast::Delete) -> Vec<
         datafusion::sql::sqlparser::ast::FromTable::WithFromKeyword(v) => v,
         datafusion::sql::sqlparser::ast::FromTable::WithoutKeyword(v) => v,
     };
+    if !del.tables.is_empty() {
+        let mut alias_to_tbl = HashMap::new();
+        let empty_ctes: Vec<HashSet<String>> = Vec::new();
+        for twj in twjs {
+            collect_table_aliases(&twj.relation, &empty_ctes, &mut alias_to_tbl);
+            for j in &twj.joins {
+                collect_table_aliases(&j.relation, &empty_ctes, &mut alias_to_tbl);
+            }
+        }
+        for t in &del.tables {
+            let name = object_name_last(t).to_ascii_lowercase();
+            let resolved = alias_to_tbl.get(&name).cloned().unwrap_or(name);
+            out.push(resolved);
+        }
+        return out;
+    }
     for twj in twjs {
         if let TableFactor::Table { name, .. } = &twj.relation {
             out.push(object_name_last(name).to_ascii_lowercase());
         }
     }
     out
+}
+
+fn delete_has_joins(del: &datafusion::sql::sqlparser::ast::Delete) -> bool {
+    let twjs: &[TableWithJoins] = match &del.from {
+        datafusion::sql::sqlparser::ast::FromTable::WithFromKeyword(v) => v,
+        datafusion::sql::sqlparser::ast::FromTable::WithoutKeyword(v) => v,
+    };
+    twjs.iter().any(|t| !t.joins.is_empty())
+}
+
+/// Verify SELECT privileges on direct auxiliary tables (`TableFactor::Table`) referenced by
+/// `UPDATE ... FROM / JOIN` or `DELETE ... USING / JOIN` without re-verifying already-handled
+/// subqueries (`TableFactor::Derived` is governed by `govern_subquery_reads_in_stmt`).
+fn verify_dml_aux_table_factor(
+    snap: &SecuritySnapshot,
+    auth: &SessionAuthContext,
+    db_name: &str,
+    tf: &TableFactor,
+    local_aliases: &mut HashMap<String, String>,
+) -> Result<()> {
+    match tf {
+        TableFactor::Table { name, alias, .. } => {
+            let tbl_lower = object_name_last(name).to_ascii_lowercase();
+            if is_system_catalog_table(&tbl_lower) {
+                return Err(RustSqlError::Permission(format!(
+                    "permission denied: direct access to system catalog '{tbl_lower}' is restricted"
+                )));
+            }
+            if !snap.has_table_privilege(&auth.effective_user, db_name, &tbl_lower, PRIV_SELECT) {
+                return Err(RustSqlError::Permission(format!(
+                    "permission denied: user '{}' lacks SELECT privilege on '{db_name}.{tbl_lower}'",
+                    auth.effective_user
+                )));
+            }
+            let alias_key = alias
+                .as_ref()
+                .map(|a| a.name.value.to_ascii_lowercase())
+                .unwrap_or_else(|| tbl_lower.clone());
+            local_aliases.insert(alias_key, tbl_lower);
+            Ok(())
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            verify_dml_aux_table_factor(
+                snap,
+                auth,
+                db_name,
+                &table_with_joins.relation,
+                local_aliases,
+            )?;
+            for join in &table_with_joins.joins {
+                verify_dml_aux_table_factor(
+                    snap,
+                    auth,
+                    db_name,
+                    &join.relation,
+                    local_aliases,
+                )?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn verify_dml_aux_twj(
+    snap: &SecuritySnapshot,
+    auth: &SessionAuthContext,
+    db_name: &str,
+    twj: &TableWithJoins,
+    local_aliases: &mut HashMap<String, String>,
+) -> Result<()> {
+    verify_dml_aux_table_factor(snap, auth, db_name, &twj.relation, local_aliases)?;
+    for join in &twj.joins {
+        verify_dml_aux_table_factor(snap, auth, db_name, &join.relation, local_aliases)?;
+    }
+    Ok(())
+}
+
+fn verify_update_aux_tables_and_exprs(
+    snap: &SecuritySnapshot,
+    auth: &SessionAuthContext,
+    db_name: &str,
+    upd: &datafusion::sql::sqlparser::ast::Update,
+    schema: &dyn DbSchemaProvider,
+) -> Result<()> {
+    let mut local_aliases = HashMap::new();
+    let empty_ctes: Vec<HashSet<String>> = Vec::new();
+    collect_table_aliases(&upd.table.relation, &empty_ctes, &mut local_aliases);
+    for join in &upd.table.joins {
+        verify_dml_aux_table_factor(snap, auth, db_name, &join.relation, &mut local_aliases)?;
+    }
+    if let Some(from_kind) = &upd.from {
+        let twjs = match from_kind {
+            UpdateTableFromKind::BeforeSet(v) | UpdateTableFromKind::AfterSet(v) => v,
+        };
+        for twj in twjs {
+            verify_dml_aux_twj(snap, auth, db_name, twj, &mut local_aliases)?;
+        }
+    }
+
+    let mut cte_scopes = Vec::new();
+    let mut outer_alias_maps = vec![local_aliases];
+    verify_join_operators_in_twj(
+        snap,
+        auth,
+        db_name,
+        &upd.table,
+        schema,
+        &mut cte_scopes,
+        &mut outer_alias_maps,
+    )?;
+    if let Some(from_kind) = &upd.from {
+        let twjs = match from_kind {
+            UpdateTableFromKind::BeforeSet(v) | UpdateTableFromKind::AfterSet(v) => v,
+        };
+        for twj in twjs {
+            verify_join_operators_in_twj(
+                snap,
+                auth,
+                db_name,
+                twj,
+                schema,
+                &mut cte_scopes,
+                &mut outer_alias_maps,
+            )?;
+        }
+    }
+    for assign in &upd.assignments {
+        verify_expr_for_denied_cols_and_subqueries(
+            snap,
+            auth,
+            db_name,
+            &assign.value,
+            schema,
+            &mut cte_scopes,
+            &mut outer_alias_maps,
+        )?;
+    }
+    if let Some(sel) = &upd.selection {
+        verify_expr_for_denied_cols_and_subqueries(
+            snap,
+            auth,
+            db_name,
+            sel,
+            schema,
+            &mut cte_scopes,
+            &mut outer_alias_maps,
+        )?;
+    }
+    if let Some(ret) = &upd.returning {
+        for item in ret {
+            match item {
+                SelectItem::UnnamedExpr(e)
+                | SelectItem::ExprWithAlias { expr: e, .. }
+                | SelectItem::ExprWithAliases { expr: e, .. } => {
+                    verify_expr_for_denied_cols_and_subqueries(
+                        snap,
+                        auth,
+                        db_name,
+                        e,
+                        schema,
+                        &mut cte_scopes,
+                        &mut outer_alias_maps,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+    }
+    for ob in &upd.order_by {
+        verify_expr_for_denied_cols_and_subqueries(
+            snap,
+            auth,
+            db_name,
+            &ob.expr,
+            schema,
+            &mut cte_scopes,
+            &mut outer_alias_maps,
+        )?;
+    }
+    if let Some(lim) = &upd.limit {
+        verify_expr_for_denied_cols_and_subqueries(
+            snap,
+            auth,
+            db_name,
+            lim,
+            schema,
+            &mut cte_scopes,
+            &mut outer_alias_maps,
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_delete_aux_tables_and_exprs(
+    snap: &SecuritySnapshot,
+    auth: &SessionAuthContext,
+    db_name: &str,
+    del: &datafusion::sql::sqlparser::ast::Delete,
+    schema: &dyn DbSchemaProvider,
+) -> Result<()> {
+    let mut local_aliases = HashMap::new();
+    let empty_ctes: Vec<HashSet<String>> = Vec::new();
+    let twjs: &[TableWithJoins] = match &del.from {
+        datafusion::sql::sqlparser::ast::FromTable::WithFromKeyword(v) => v,
+        datafusion::sql::sqlparser::ast::FromTable::WithoutKeyword(v) => v,
+    };
+    for twj in twjs {
+        collect_table_aliases(&twj.relation, &empty_ctes, &mut local_aliases);
+        for join in &twj.joins {
+            verify_dml_aux_table_factor(snap, auth, db_name, &join.relation, &mut local_aliases)?;
+        }
+    }
+    if let Some(using) = &del.using {
+        for twj in using {
+            verify_dml_aux_twj(snap, auth, db_name, twj, &mut local_aliases)?;
+        }
+    }
+    let mut cte_scopes = Vec::new();
+    let mut outer_alias_maps = vec![local_aliases];
+    for twj in twjs {
+        verify_join_operators_in_twj(
+            snap,
+            auth,
+            db_name,
+            twj,
+            schema,
+            &mut cte_scopes,
+            &mut outer_alias_maps,
+        )?;
+    }
+    if let Some(using) = &del.using {
+        for twj in using {
+            verify_join_operators_in_twj(
+                snap,
+                auth,
+                db_name,
+                twj,
+                schema,
+                &mut cte_scopes,
+                &mut outer_alias_maps,
+            )?;
+        }
+    }
+    if let Some(sel) = &del.selection {
+        verify_expr_for_denied_cols_and_subqueries(
+            snap,
+            auth,
+            db_name,
+            sel,
+            schema,
+            &mut cte_scopes,
+            &mut outer_alias_maps,
+        )?;
+    }
+    if let Some(ret) = &del.returning {
+        for item in ret {
+            match item {
+                SelectItem::UnnamedExpr(e)
+                | SelectItem::ExprWithAlias { expr: e, .. }
+                | SelectItem::ExprWithAliases { expr: e, .. } => {
+                    verify_expr_for_denied_cols_and_subqueries(
+                        snap,
+                        auth,
+                        db_name,
+                        e,
+                        schema,
+                        &mut cte_scopes,
+                        &mut outer_alias_maps,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+    }
+    for ob in &del.order_by {
+        verify_expr_for_denied_cols_and_subqueries(
+            snap,
+            auth,
+            db_name,
+            &ob.expr,
+            schema,
+            &mut cte_scopes,
+            &mut outer_alias_maps,
+        )?;
+    }
+    if let Some(lim) = &del.limit {
+        verify_expr_for_denied_cols_and_subqueries(
+            snap,
+            auth,
+            db_name,
+            lim,
+            schema,
+            &mut cte_scopes,
+            &mut outer_alias_maps,
+        )?;
+    }
+    Ok(())
+}
+
+/// Expand views and wrap RLS/CLS physical tables for direct `TableFactor::Table` nodes in
+/// DML `FROM`/`USING`/`JOIN` clauses (skipping pre-existing `TableFactor::Derived`, which
+/// were already governed by `govern_subquery_reads_in_stmt`).
+fn expand_and_wrap_dml_aux_table_factor(
+    snap: &SecuritySnapshot,
+    auth: &SessionAuthContext,
+    db_name: &str,
+    tf: &mut TableFactor,
+    schema: &dyn DbSchemaProvider,
+) -> Result<bool> {
+    match tf {
+        TableFactor::Table { .. } => {
+            let mut visiting = Vec::new();
+            let mut cte_scopes = Vec::new();
+            let expanded = expand_views_table_factor(
+                snap,
+                auth,
+                db_name,
+                tf,
+                schema,
+                true,
+                &mut visiting,
+                &mut cte_scopes,
+            )?;
+            let wrapped = wrap_table_factor(snap, auth, db_name, tf, schema, &mut cte_scopes)?;
+            Ok(expanded || wrapped)
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            let mut changed = expand_and_wrap_dml_aux_table_factor(
+                snap,
+                auth,
+                db_name,
+                &mut table_with_joins.relation,
+                schema,
+            )?;
+            for join in &mut table_with_joins.joins {
+                if expand_and_wrap_dml_aux_table_factor(
+                    snap,
+                    auth,
+                    db_name,
+                    &mut join.relation,
+                    schema,
+                )? {
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn expand_and_wrap_update_aux_tables(
+    snap: &SecuritySnapshot,
+    auth: &SessionAuthContext,
+    db_name: &str,
+    upd: &mut datafusion::sql::sqlparser::ast::Update,
+    schema: &dyn DbSchemaProvider,
+) -> Result<bool> {
+    let mut changed = false;
+    for join in &mut upd.table.joins {
+        if expand_and_wrap_dml_aux_table_factor(snap, auth, db_name, &mut join.relation, schema)? {
+            changed = true;
+        }
+    }
+    if let Some(from_kind) = &mut upd.from {
+        let twjs = match from_kind {
+            UpdateTableFromKind::BeforeSet(v) | UpdateTableFromKind::AfterSet(v) => v,
+        };
+        for twj in twjs {
+            if expand_and_wrap_dml_aux_table_factor(
+                snap,
+                auth,
+                db_name,
+                &mut twj.relation,
+                schema,
+            )? {
+                changed = true;
+            }
+            for join in &mut twj.joins {
+                if expand_and_wrap_dml_aux_table_factor(
+                    snap,
+                    auth,
+                    db_name,
+                    &mut join.relation,
+                    schema,
+                )? {
+                    changed = true;
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+fn expand_and_wrap_delete_aux_tables(
+    snap: &SecuritySnapshot,
+    auth: &SessionAuthContext,
+    db_name: &str,
+    del: &mut datafusion::sql::sqlparser::ast::Delete,
+    schema: &dyn DbSchemaProvider,
+) -> Result<bool> {
+    let mut changed = false;
+    let twjs: &mut [TableWithJoins] = match &mut del.from {
+        datafusion::sql::sqlparser::ast::FromTable::WithFromKeyword(v) => v,
+        datafusion::sql::sqlparser::ast::FromTable::WithoutKeyword(v) => v,
+    };
+    for twj in twjs {
+        for join in &mut twj.joins {
+            if expand_and_wrap_dml_aux_table_factor(
+                snap,
+                auth,
+                db_name,
+                &mut join.relation,
+                schema,
+            )? {
+                changed = true;
+            }
+        }
+    }
+    if let Some(using) = &mut del.using {
+        for twj in using {
+            if expand_and_wrap_dml_aux_table_factor(
+                snap,
+                auth,
+                db_name,
+                &mut twj.relation,
+                schema,
+            )? {
+                changed = true;
+            }
+            for join in &mut twj.joins {
+                if expand_and_wrap_dml_aux_table_factor(
+                    snap,
+                    auth,
+                    db_name,
+                    &mut join.relation,
+                    schema,
+                )? {
+                    changed = true;
+                }
+            }
+        }
+    }
+    Ok(changed)
 }
 
 enum WritePolicyMode {

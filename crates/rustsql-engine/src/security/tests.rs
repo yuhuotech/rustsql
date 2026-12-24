@@ -2046,3 +2046,127 @@ async fn query_subquery_bypass_vectors_values_order_limit_join_on_using_and_corr
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn dml_bypass_vectors_upsert_replace_returning_update_from_and_optimize_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = bootstrap_cfg(dir.path());
+    let mgr = DatabaseManager::open(cfg).unwrap();
+    let admin = SessionAuthContext::new("admin");
+    let rw = SessionAuthContext::new("ops_d1");
+
+    for sql in [
+        "CREATE TABLE dwd_orders (id INTEGER PRIMARY KEY, dept_id TEXT, phone TEXT, cost_amt REAL)",
+        "CREATE TABLE tickets (id INTEGER PRIMARY KEY, dept_id TEXT, status TEXT)",
+        "CREATE TABLE user_notes (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE TABLE ins_only (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE TABLE secret_tbl (id INTEGER PRIMARY KEY, secret TEXT)",
+        "INSERT INTO dwd_orders VALUES (1, 'D01', '13811112222', 10.0), (2, 'D02', '13999998888', 999.0)",
+        "INSERT INTO tickets VALUES (1, 'D01', 'open'), (2, 'D02', 'open')",
+        "INSERT INTO user_notes VALUES (1, 'init'), (2, 'init2')",
+        "INSERT INTO ins_only VALUES (1, 'orig')",
+        "INSERT INTO secret_tbl VALUES (1, 'top-secret')",
+        "CREATE USER ops_d1 IDENTIFIED BY 'pw' ROLE readwrite",
+        "SET USER ATTRIBUTE ops_d1 dept_id = 'D01'",
+        "GRANT SELECT ON default.dwd_orders TO USER ops_d1",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON default.tickets TO USER ops_d1",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON default.user_notes TO USER ops_d1",
+        "GRANT SELECT, INSERT ON default.ins_only TO USER ops_d1",
+        "CREATE ROW POLICY p_ord ON default.dwd_orders FOR USER ops_d1 USING (dept_id = CURRENT_ATTR('dept_id'))",
+        "CREATE COLUMN POLICY c_cost ON default.dwd_orders.cost_amt FOR ALL DENY",
+        "CREATE COLUMN POLICY c_phone ON default.dwd_orders.phone FOR ALL MASK PHONE",
+        "CREATE ROW POLICY p_tkt ON default.tickets FOR USER ops_d1 USING (dept_id = CURRENT_ATTR('dept_id')) WITH CHECK (dept_id = CURRENT_ATTR('dept_id') AND status != 'closed')",
+    ] {
+        mgr.execute_for_user("default", 1, &admin, sql, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+    }
+
+    // All of these DML bypasses MUST be rejected with Permission error!
+    for forbidden in [
+        "INSERT OR REPLACE INTO tickets (id, dept_id, status) VALUES (2, 'D01', 'open')",
+        "REPLACE INTO tickets (id, dept_id, status) VALUES (2, 'D01', 'open')",
+        "INSERT INTO tickets (id, dept_id, status) VALUES (2, 'D01', 'open') ON CONFLICT(id) DO UPDATE SET dept_id = 'D02', status = 'closed'",
+        "UPDATE OR REPLACE tickets SET id = 2 WHERE id = 1",
+        "INSERT INTO user_notes VALUES (10, 'x') RETURNING (SELECT cost_amt FROM dwd_orders LIMIT 1)",
+        "INSERT INTO user_notes VALUES (11, 'x') RETURNING (SELECT secret FROM secret_tbl LIMIT 1)",
+        "INSERT INTO user_notes VALUES (1, 'x') ON CONFLICT(id) DO UPDATE SET body = (SELECT cost_amt FROM dwd_orders LIMIT 1)",
+        "INSERT INTO ins_only VALUES (1, 'x') ON CONFLICT(id) DO UPDATE SET body = 'hacked'",
+        "INSERT OR REPLACE INTO ins_only VALUES (1, 'hacked')",
+        "UPDATE user_notes SET body = dwd_orders.cost_amt FROM dwd_orders WHERE user_notes.id = 1",
+        "UPDATE user_notes SET body = secret_tbl.secret FROM secret_tbl WHERE user_notes.id = 1",
+        "OPTIMIZE TABLE secret_tbl",
+    ] {
+        let res = mgr
+            .execute_for_user("default", 2, &rw, forbidden, QueryParams::None, EngineHint::Auto)
+            .await;
+        assert!(
+            matches!(res, Err(RustSqlError::Permission(_))),
+            "expected Permission error for `{forbidden}`, got {res:?}"
+        );
+    }
+
+    // Verify D02's ticket row (id=2) was NEVER overwritten or deleted!
+    let (_, _, t2) = extract_rows(
+        mgr.execute_for_user("default", 1, &admin, "SELECT id, dept_id, status FROM tickets WHERE id = 2", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        t2,
+        vec![vec![
+            SqlValue::Integer(2),
+            SqlValue::Text("D02".into()),
+            SqlValue::Text("open".into())
+        ]]
+    );
+
+    // UPDATE ... FROM against authorized governed table MUST enforce RLS & CLS masking!
+    mgr.execute_for_user(
+        "default",
+        2,
+        &rw,
+        "UPDATE user_notes SET body = dwd_orders.phone FROM dwd_orders WHERE user_notes.id = 1 AND dwd_orders.id = 1",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute_for_user(
+        "default",
+        2,
+        &rw,
+        "UPDATE user_notes SET body = dwd_orders.phone FROM dwd_orders WHERE user_notes.id = 2 AND dwd_orders.id = 2",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    let (_, _, notes) = extract_rows(
+        mgr.execute_for_user("default", 1, &admin, "SELECT id, body FROM user_notes ORDER BY id", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        notes,
+        vec![
+            vec![SqlValue::Integer(1), SqlValue::Text("138****2222".into())],
+            vec![SqlValue::Integer(2), SqlValue::Text("init2".into())],
+        ],
+        "UPDATE ... FROM must mask phone and filter out D02 row"
+    );
+
+    // INSERT ... ON CONFLICT DO NOTHING on RLS table remains safely permitted.
+    mgr.execute_for_user(
+        "default",
+        2,
+        &rw,
+        "INSERT INTO tickets (id, dept_id, status) VALUES (1, 'D01', 'open') ON CONFLICT(id) DO NOTHING",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    mgr.shutdown().await;
+}
