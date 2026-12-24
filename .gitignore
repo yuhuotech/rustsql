@@ -17,3 +17,5 @@ web/node_modules
 web/dist
 web/coverage
 .vercel
+cos.env
+*.cos.env

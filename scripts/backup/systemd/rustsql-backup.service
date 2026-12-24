@@ -1,0 +1,12 @@
+[Unit]
+Description=RustSQL Daily Online Full Backup to COS
+After=network-online.target rustsql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/rustsql/backup.sh
+Nice=19
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal

@@ -705,7 +705,7 @@ async function queryAsEmployee(pool, empUsername, sql, params) {
    - 当 `rustsql.toml` 配置了 `[logging] dir = "/path/to/logs"` 时，服务自动输出 4 个按日轮转日志通道：`rustsql.log`、`slow.log`、`error.log` 和 **`audit.log`**（保留天数复用 `retention_days`）。
    - SIEM / ELK / Loki 日志采集 Agent 可直接监控 `audit.log`，获取全量 `AUTH_OK`、`AUTH_FAIL`、`ADMIN_SQL`、`PASSWORD_CHANGE`、`IMPERSONATE_*`、`ACCESS_DENIED` 与代理 `DATA_QUERY` 结构化事件；管理平台前端则可直接执行 `SHOW RUSTSQL AUDIT` 展示近 5 万条关键事件。
 2. **不停机全量备份与恢复必须包含 `.security/security.db`**：
-   - 单机模式或独立每日 COS 定时全量备份脚本在热备各业务库的 `main.db` 时，请一并使用 SQLite Online Backup API 备份 `<data_dir>/.security/security.db`（WAL 模式下切勿直接 `cp` 裸文件，以免遗漏 `-wal` 事务）：
+   - 仓库内已内置可直接部署到生产环境的 COS 不停机全量备份与恢复脚本：[scripts/backup/](../scripts/backup/README.md)（包含 `backup.sh`、`restore.sh`、`cos_tool.py`、`cos.env.example` 与 `systemd/rustsql-backup.{service,timer}`），已自动通过 SQLite Online Backup API 同步热备并校验还原 `<data_dir>/.security/security.db`（WAL 模式下切勿直接 `cp` 裸文件，以免遗漏 `-wal` 事务）：
 
 ```bash
 # 不停机在线一致热备安全目录（推荐集成进每日全量备份脚本）
