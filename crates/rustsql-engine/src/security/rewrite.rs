@@ -5,9 +5,10 @@ use super::{
 use crate::sqlite_util::{has_multiple_statements, split_sql_statements, strip_leading_comments};
 use datafusion::sql::sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Cte, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart, Query, Select,
-    SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableObject, TableWithJoins, Value,
-    Visit, VisitMut, Visitor, VisitorMut,
+    FunctionArgExpr, FunctionArguments, Ident, JoinConstraint, JoinOperator, LimitClause,
+    NamedWindowExpr, ObjectName, ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr,
+    Statement, TableAlias, TableFactor, TableObject, TableWithJoins, Value, Visit, VisitMut,
+    Visitor, VisitorMut,
 };
 use datafusion::sql::sqlparser::dialect::SQLiteDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -907,28 +908,112 @@ fn verify_query_rec(
         outer_alias_maps,
     )?;
 
-    // Also verify ORDER BY expressions against the top-level SELECT's FROM aliases so
-    // `SELECT id FROM orders ORDER BY cost_amt` fails fast on DENY columns.
-    if let Some(order_by) = &query.order_by
-        && let datafusion::sql::sqlparser::ast::OrderByKind::Expressions(order_exprs) =
-            &order_by.kind
-        && let SetExpr::Select(sel) = query.body.as_ref()
-    {
-        let mut top_aliases = HashMap::new();
-        for twj in &sel.from {
-            collect_table_aliases(&twj.relation, cte_scopes, &mut top_aliases);
-            for join in &twj.joins {
-                collect_table_aliases(&join.relation, cte_scopes, &mut top_aliases);
+    // Verify ORDER BY / LIMIT / OFFSET / FETCH expressions across ALL query bodies
+    // (SELECT, UNION/INTERSECT/EXCEPT, VALUES, etc.). When the body is a SELECT, push its
+    // top-level FROM aliases so `SELECT id FROM orders ORDER BY cost_amt` fails fast on DENY cols.
+    let has_tail_clauses =
+        query.order_by.is_some() || query.limit_clause.is_some() || query.fetch.is_some();
+    if has_tail_clauses {
+        let pushed_top = if let SetExpr::Select(sel) = query.body.as_ref() {
+            let mut top_aliases = HashMap::new();
+            for twj in &sel.from {
+                collect_table_aliases(&twj.relation, cte_scopes, &mut top_aliases);
+                for join in &twj.joins {
+                    collect_table_aliases(&join.relation, cte_scopes, &mut top_aliases);
+                }
             }
-        }
-        outer_alias_maps.push(top_aliases);
+            outer_alias_maps.push(top_aliases);
+            true
+        } else {
+            false
+        };
         let res = (|| -> Result<()> {
-            for ob in order_exprs {
+            if let Some(order_by) = &query.order_by
+                && let OrderByKind::Expressions(order_exprs) = &order_by.kind
+            {
+                for ob in order_exprs {
+                    verify_expr_for_denied_cols_and_subqueries(
+                        snap,
+                        auth,
+                        db_name,
+                        &ob.expr,
+                        schema,
+                        cte_scopes,
+                        outer_alias_maps,
+                    )?;
+                }
+            }
+            if let Some(limit_clause) = &query.limit_clause {
+                match limit_clause {
+                    LimitClause::LimitOffset {
+                        limit,
+                        offset,
+                        limit_by,
+                    } => {
+                        if let Some(e) = limit {
+                            verify_expr_for_denied_cols_and_subqueries(
+                                snap,
+                                auth,
+                                db_name,
+                                e,
+                                schema,
+                                cte_scopes,
+                                outer_alias_maps,
+                            )?;
+                        }
+                        if let Some(off) = offset {
+                            verify_expr_for_denied_cols_and_subqueries(
+                                snap,
+                                auth,
+                                db_name,
+                                &off.value,
+                                schema,
+                                cte_scopes,
+                                outer_alias_maps,
+                            )?;
+                        }
+                        for e in limit_by {
+                            verify_expr_for_denied_cols_and_subqueries(
+                                snap,
+                                auth,
+                                db_name,
+                                e,
+                                schema,
+                                cte_scopes,
+                                outer_alias_maps,
+                            )?;
+                        }
+                    }
+                    LimitClause::OffsetCommaLimit { offset, limit } => {
+                        verify_expr_for_denied_cols_and_subqueries(
+                            snap,
+                            auth,
+                            db_name,
+                            offset,
+                            schema,
+                            cte_scopes,
+                            outer_alias_maps,
+                        )?;
+                        verify_expr_for_denied_cols_and_subqueries(
+                            snap,
+                            auth,
+                            db_name,
+                            limit,
+                            schema,
+                            cte_scopes,
+                            outer_alias_maps,
+                        )?;
+                    }
+                }
+            }
+            if let Some(fetch) = &query.fetch
+                && let Some(qty) = &fetch.quantity
+            {
                 verify_expr_for_denied_cols_and_subqueries(
                     snap,
                     auth,
                     db_name,
-                    &ob.expr,
+                    qty,
                     schema,
                     cte_scopes,
                     outer_alias_maps,
@@ -936,7 +1021,9 @@ fn verify_query_rec(
             }
             Ok(())
         })();
-        outer_alias_maps.pop();
+        if pushed_top {
+            outer_alias_maps.pop();
+        }
         res?;
     }
 
@@ -994,6 +1081,22 @@ fn verify_set_expr(
         SetExpr::SetOperation { left, right, .. } => {
             verify_set_expr(snap, auth, db_name, left, schema, cte_scopes, outer_alias_maps)?;
             verify_set_expr(snap, auth, db_name, right, schema, cte_scopes, outer_alias_maps)
+        }
+        SetExpr::Values(values) => {
+            for row in &values.rows {
+                for expr in row.iter() {
+                    verify_expr_for_denied_cols_and_subqueries(
+                        snap,
+                        auth,
+                        db_name,
+                        expr,
+                        schema,
+                        cte_scopes,
+                        outer_alias_maps,
+                    )?;
+                }
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -1059,36 +1162,15 @@ fn verify_select(
             }
         }
         for twj in &sel.from {
-            for join in &twj.joins {
-                match &join.join_operator {
-                    datafusion::sql::sqlparser::ast::JoinOperator::Join(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::Inner(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::Left(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::LeftOuter(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::Right(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::RightOuter(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::FullOuter(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::Semi(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::LeftSemi(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::RightSemi(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::Anti(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::LeftAnti(c)
-                    | datafusion::sql::sqlparser::ast::JoinOperator::RightAnti(c) => {
-                        if let datafusion::sql::sqlparser::ast::JoinConstraint::On(e) = c {
-                            verify_expr_for_denied_cols_and_subqueries(
-                                snap,
-                                auth,
-                                db_name,
-                                e,
-                                schema,
-                                cte_scopes,
-                                outer_alias_maps,
-                            )?;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            verify_join_operators_in_twj(
+                snap,
+                auth,
+                db_name,
+                twj,
+                schema,
+                cte_scopes,
+                outer_alias_maps,
+            )?;
         }
         if let Some(selection) = &sel.selection {
             verify_expr_for_denied_cols_and_subqueries(
@@ -1125,11 +1207,156 @@ fn verify_select(
                 outer_alias_maps,
             )?;
         }
+        if let Some(qualify) = &sel.qualify {
+            verify_expr_for_denied_cols_and_subqueries(
+                snap,
+                auth,
+                db_name,
+                qualify,
+                schema,
+                cte_scopes,
+                outer_alias_maps,
+            )?;
+        }
+        for nw in &sel.named_window {
+            if let NamedWindowExpr::WindowSpec(spec) = &nw.1 {
+                for e in &spec.partition_by {
+                    verify_expr_for_denied_cols_and_subqueries(
+                        snap,
+                        auth,
+                        db_name,
+                        e,
+                        schema,
+                        cte_scopes,
+                        outer_alias_maps,
+                    )?;
+                }
+                for ob in &spec.order_by {
+                    verify_expr_for_denied_cols_and_subqueries(
+                        snap,
+                        auth,
+                        db_name,
+                        &ob.expr,
+                        schema,
+                        cte_scopes,
+                        outer_alias_maps,
+                    )?;
+                }
+            }
+        }
         Ok(())
     })();
 
     outer_alias_maps.pop();
     check_res
+}
+
+fn verify_join_operators_in_twj(
+    snap: &SecuritySnapshot,
+    auth: &SessionAuthContext,
+    db_name: &str,
+    twj: &TableWithJoins,
+    schema: &dyn DbSchemaProvider,
+    cte_scopes: &mut Vec<HashSet<String>>,
+    outer_alias_maps: &mut Vec<HashMap<String, String>>,
+) -> Result<()> {
+    if let TableFactor::NestedJoin {
+        table_with_joins, ..
+    } = &twj.relation
+    {
+        verify_join_operators_in_twj(
+            snap,
+            auth,
+            db_name,
+            table_with_joins,
+            schema,
+            cte_scopes,
+            outer_alias_maps,
+        )?;
+    }
+    for join in &twj.joins {
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = &join.relation
+        {
+            verify_join_operators_in_twj(
+                snap,
+                auth,
+                db_name,
+                table_with_joins,
+                schema,
+                cte_scopes,
+                outer_alias_maps,
+            )?;
+        }
+        let constraint = match &join.join_operator {
+            JoinOperator::Join(c)
+            | JoinOperator::Inner(c)
+            | JoinOperator::Left(c)
+            | JoinOperator::LeftOuter(c)
+            | JoinOperator::Right(c)
+            | JoinOperator::RightOuter(c)
+            | JoinOperator::FullOuter(c)
+            | JoinOperator::CrossJoin(c)
+            | JoinOperator::Semi(c)
+            | JoinOperator::LeftSemi(c)
+            | JoinOperator::RightSemi(c)
+            | JoinOperator::Anti(c)
+            | JoinOperator::LeftAnti(c)
+            | JoinOperator::RightAnti(c)
+            | JoinOperator::StraightJoin(c) => Some(c),
+            JoinOperator::AsOf {
+                match_condition,
+                constraint,
+            } => {
+                verify_expr_for_denied_cols_and_subqueries(
+                    snap,
+                    auth,
+                    db_name,
+                    match_condition,
+                    schema,
+                    cte_scopes,
+                    outer_alias_maps,
+                )?;
+                Some(constraint)
+            }
+            _ => None,
+        };
+        if let Some(c) = constraint {
+            match c {
+                JoinConstraint::On(e) => {
+                    verify_expr_for_denied_cols_and_subqueries(
+                        snap,
+                        auth,
+                        db_name,
+                        e,
+                        schema,
+                        cte_scopes,
+                        outer_alias_maps,
+                    )?;
+                }
+                JoinConstraint::Using(cols) => {
+                    if let Some(cur_scope) = outer_alias_maps.last() {
+                        for col_obj in cols {
+                            let col = object_name_last(col_obj).to_ascii_lowercase();
+                            for tbl in cur_scope.values() {
+                                if is_col_denied_on_table_or_view(
+                                    snap, auth, db_name, tbl, &col, schema,
+                                ) {
+                                    return Err(RustSqlError::Permission(format!(
+                                        "permission denied: column '{db_name}.{tbl}.{col}' is restricted for user '{}'",
+                                        auth.effective_user
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1280,8 +1507,9 @@ fn verify_expr_for_denied_cols_and_subqueries(
                 }
                 Expr::Identifier(id) => {
                     let col = id.value.to_ascii_lowercase();
-                    if let Some(cur_scope) = self.outer_alias_maps.last() {
-                        for tbl in cur_scope.values() {
+                    for scope in self.outer_alias_maps.iter().rev() {
+                        let mut bound_in_scope = false;
+                        for tbl in scope.values() {
                             if is_col_denied_on_table_or_view(
                                 self.snap,
                                 self.auth,
@@ -1296,6 +1524,12 @@ fn verify_expr_for_denied_cols_and_subqueries(
                                 )));
                                 return ControlFlow::Break(());
                             }
+                            if table_or_view_has_column(self.schema, tbl, &col) {
+                                bound_in_scope = true;
+                            }
+                        }
+                        if bound_in_scope {
+                            break;
                         }
                     }
                 }
@@ -1448,10 +1682,187 @@ fn expand_views_query_rec(
         changed = true;
     }
 
+    if query.order_by.is_some() || query.limit_clause.is_some() || query.fetch.is_some() {
+        let mut exp = SubqueryViewExpander {
+            snap,
+            auth,
+            db_name,
+            schema,
+            restricted,
+            visiting,
+            cte_scopes,
+            query_depth: 0,
+            changed: false,
+            err: None,
+        };
+        visit_query_tail_clauses_mut(query, &mut exp);
+        if let Some(e) = exp.err.take() {
+            if pushed {
+                cte_scopes.pop();
+            }
+            return Err(e);
+        }
+        if exp.changed {
+            changed = true;
+        }
+    }
+
     if pushed {
         cte_scopes.pop();
     }
     Ok(changed)
+}
+
+struct SubqueryViewExpander<'a> {
+    snap: &'a SecuritySnapshot,
+    auth: &'a SessionAuthContext,
+    db_name: &'a str,
+    schema: &'a dyn DbSchemaProvider,
+    restricted: bool,
+    visiting: &'a mut Vec<String>,
+    cte_scopes: &'a mut Vec<HashSet<String>>,
+    query_depth: usize,
+    changed: bool,
+    err: Option<RustSqlError>,
+}
+
+impl VisitorMut for SubqueryViewExpander<'_> {
+    type Break = ();
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        let top_level = self.query_depth == 0;
+        self.query_depth += 1;
+        if top_level {
+            match expand_views_query_rec(
+                self.snap,
+                self.auth,
+                self.db_name,
+                query,
+                self.schema,
+                self.restricted,
+                self.visiting,
+                self.cte_scopes,
+            ) {
+                Ok(c) => {
+                    if c {
+                        self.changed = true;
+                    }
+                }
+                Err(e) => {
+                    self.err = Some(e);
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.query_depth = self.query_depth.saturating_sub(1);
+        ControlFlow::Continue(())
+    }
+}
+
+fn visit_join_operators_mut_in_twj<V: VisitorMut>(twj: &mut TableWithJoins, visitor: &mut V) {
+    if let TableFactor::NestedJoin {
+        table_with_joins, ..
+    } = &mut twj.relation
+    {
+        visit_join_operators_mut_in_twj(table_with_joins, visitor);
+    }
+    for join in &mut twj.joins {
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = &mut join.relation
+        {
+            visit_join_operators_mut_in_twj(table_with_joins, visitor);
+        }
+        let constraint = match &mut join.join_operator {
+            JoinOperator::Join(c)
+            | JoinOperator::Inner(c)
+            | JoinOperator::Left(c)
+            | JoinOperator::LeftOuter(c)
+            | JoinOperator::Right(c)
+            | JoinOperator::RightOuter(c)
+            | JoinOperator::FullOuter(c)
+            | JoinOperator::CrossJoin(c)
+            | JoinOperator::Semi(c)
+            | JoinOperator::LeftSemi(c)
+            | JoinOperator::RightSemi(c)
+            | JoinOperator::Anti(c)
+            | JoinOperator::LeftAnti(c)
+            | JoinOperator::RightAnti(c)
+            | JoinOperator::StraightJoin(c) => Some(c),
+            JoinOperator::AsOf {
+                match_condition,
+                constraint,
+            } => {
+                let _ = VisitMut::visit(match_condition, visitor);
+                Some(constraint)
+            }
+            _ => None,
+        };
+        if let Some(JoinConstraint::On(e)) = constraint {
+            let _ = VisitMut::visit(e, visitor);
+        }
+    }
+}
+
+fn visit_query_tail_clauses_mut<V: VisitorMut>(query: &mut Query, visitor: &mut V) {
+    if let Some(ob) = &mut query.order_by
+        && let OrderByKind::Expressions(exprs) = &mut ob.kind
+    {
+        for item in exprs {
+            let _ = VisitMut::visit(&mut item.expr, visitor);
+        }
+    }
+    if let Some(lc) = &mut query.limit_clause {
+        match lc {
+            LimitClause::LimitOffset {
+                limit,
+                offset,
+                limit_by,
+            } => {
+                if let Some(e) = limit {
+                    let _ = VisitMut::visit(e, visitor);
+                }
+                if let Some(off) = offset {
+                    let _ = VisitMut::visit(&mut off.value, visitor);
+                }
+                for e in limit_by {
+                    let _ = VisitMut::visit(e, visitor);
+                }
+            }
+            LimitClause::OffsetCommaLimit { offset, limit } => {
+                let _ = VisitMut::visit(offset, visitor);
+                let _ = VisitMut::visit(limit, visitor);
+            }
+        }
+    }
+    if let Some(f) = &mut query.fetch
+        && let Some(qty) = &mut f.quantity
+    {
+        let _ = VisitMut::visit(qty, visitor);
+    }
+}
+
+fn visit_select_extra_clauses_mut<V: VisitorMut>(sel: &mut Select, visitor: &mut V) {
+    if let datafusion::sql::sqlparser::ast::GroupByExpr::Expressions(exprs, _) = &mut sel.group_by {
+        for e in exprs {
+            let _ = VisitMut::visit(e, visitor);
+        }
+    }
+    if let Some(q) = &mut sel.qualify {
+        let _ = VisitMut::visit(q, visitor);
+    }
+    for nw in &mut sel.named_window {
+        if let NamedWindowExpr::WindowSpec(spec) = &mut nw.1 {
+            for e in &mut spec.partition_by {
+                let _ = VisitMut::visit(e, visitor);
+            }
+            for ob in &mut spec.order_by {
+                let _ = VisitMut::visit(&mut ob.expr, visitor);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1494,6 +1905,29 @@ fn expand_views_set_expr(
                 snap, auth, db_name, right, schema, restricted, visiting, cte_scopes,
             )?;
             Ok(a || b)
+        }
+        SetExpr::Values(values) => {
+            let mut exp = SubqueryViewExpander {
+                snap,
+                auth,
+                db_name,
+                schema,
+                restricted,
+                visiting,
+                cte_scopes,
+                query_depth: 0,
+                changed: false,
+                err: None,
+            };
+            for row in &mut values.rows {
+                for e in row.iter_mut() {
+                    let _ = VisitMut::visit(e, &mut exp);
+                    if let Some(err) = exp.err.take() {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(exp.changed)
         }
         _ => Ok(false),
     }
@@ -1540,55 +1974,7 @@ fn expand_views_select(
         }
     }
 
-    // Also expand views inside subqueries appearing in WHERE / SELECT / HAVING expressions.
-    struct SubqueryViewExpander<'a> {
-        snap: &'a SecuritySnapshot,
-        auth: &'a SessionAuthContext,
-        db_name: &'a str,
-        schema: &'a dyn DbSchemaProvider,
-        restricted: bool,
-        visiting: &'a mut Vec<String>,
-        cte_scopes: &'a mut Vec<HashSet<String>>,
-        query_depth: usize,
-        changed: bool,
-        err: Option<RustSqlError>,
-    }
-
-    impl VisitorMut for SubqueryViewExpander<'_> {
-        type Break = ();
-        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-            let top_level = self.query_depth == 0;
-            self.query_depth += 1;
-            if top_level {
-                match expand_views_query_rec(
-                    self.snap,
-                    self.auth,
-                    self.db_name,
-                    query,
-                    self.schema,
-                    self.restricted,
-                    self.visiting,
-                    self.cte_scopes,
-                ) {
-                    Ok(c) => {
-                        if c {
-                            self.changed = true;
-                        }
-                    }
-                    Err(e) => {
-                        self.err = Some(e);
-                        return ControlFlow::Break(());
-                    }
-                }
-            }
-            ControlFlow::Continue(())
-        }
-        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
-            self.query_depth = self.query_depth.saturating_sub(1);
-            ControlFlow::Continue(())
-        }
-    }
-
+    // Also expand views inside subqueries appearing in SELECT/JOIN ON/WHERE/GROUP BY/HAVING/QUALIFY/WINDOW.
     let mut exp = SubqueryViewExpander {
         snap,
         auth,
@@ -1603,7 +1989,9 @@ fn expand_views_select(
     };
     for item in &mut sel.projection {
         match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            SelectItem::UnnamedExpr(e)
+            | SelectItem::ExprWithAlias { expr: e, .. }
+            | SelectItem::ExprWithAliases { expr: e, .. } => {
                 let _ = e.visit(&mut exp);
             }
             _ => {}
@@ -1612,17 +2000,27 @@ fn expand_views_select(
             return Err(e);
         }
     }
+    for twj in &mut sel.from {
+        visit_join_operators_mut_in_twj(twj, &mut exp);
+        if let Some(e) = exp.err.take() {
+            return Err(e);
+        }
+    }
     if let Some(w) = &mut sel.selection {
-        let _ = w.visit(&mut exp);
+        let _ = VisitMut::visit(w, &mut exp);
         if let Some(e) = exp.err.take() {
             return Err(e);
         }
     }
     if let Some(h) = &mut sel.having {
-        let _ = h.visit(&mut exp);
+        let _ = VisitMut::visit(h, &mut exp);
         if let Some(e) = exp.err.take() {
             return Err(e);
         }
+    }
+    visit_select_extra_clauses_mut(sel, &mut exp);
+    if let Some(e) = exp.err.take() {
+        return Err(e);
     }
     Ok(changed || exp.changed)
 }
@@ -1896,10 +2294,76 @@ fn wrap_query_rec(
     if wrap_set_expr(snap, auth, db_name, &mut query.body, schema, cte_scopes)? {
         changed = true;
     }
+    if query.order_by.is_some() || query.limit_clause.is_some() || query.fetch.is_some() {
+        let mut w = ExprSubqueryWrapper {
+            snap,
+            auth,
+            db_name,
+            schema,
+            cte_scopes,
+            query_depth: 0,
+            changed: false,
+            err: None,
+        };
+        visit_query_tail_clauses_mut(query, &mut w);
+        if let Some(e) = w.err.take() {
+            if pushed {
+                cte_scopes.pop();
+            }
+            return Err(e);
+        }
+        if w.changed {
+            changed = true;
+        }
+    }
     if pushed {
         cte_scopes.pop();
     }
     Ok(changed)
+}
+
+struct ExprSubqueryWrapper<'a> {
+    snap: &'a SecuritySnapshot,
+    auth: &'a SessionAuthContext,
+    db_name: &'a str,
+    schema: &'a dyn DbSchemaProvider,
+    cte_scopes: &'a mut Vec<HashSet<String>>,
+    query_depth: usize,
+    changed: bool,
+    err: Option<RustSqlError>,
+}
+
+impl VisitorMut for ExprSubqueryWrapper<'_> {
+    type Break = ();
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        let top_level = self.query_depth == 0;
+        self.query_depth += 1;
+        if top_level {
+            match wrap_query_rec(
+                self.snap,
+                self.auth,
+                self.db_name,
+                query,
+                self.schema,
+                self.cte_scopes,
+            ) {
+                Ok(c) => {
+                    if c {
+                        self.changed = true;
+                    }
+                }
+                Err(e) => {
+                    self.err = Some(e);
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.query_depth = self.query_depth.saturating_sub(1);
+        ControlFlow::Continue(())
+    }
 }
 
 fn wrap_cte(
@@ -1929,6 +2393,27 @@ fn wrap_set_expr(
             let b = wrap_set_expr(snap, auth, db_name, right, schema, cte_scopes)?;
             Ok(a || b)
         }
+        SetExpr::Values(values) => {
+            let mut w = ExprSubqueryWrapper {
+                snap,
+                auth,
+                db_name,
+                schema,
+                cte_scopes,
+                query_depth: 0,
+                changed: false,
+                err: None,
+            };
+            for row in &mut values.rows {
+                for e in row.iter_mut() {
+                    let _ = VisitMut::visit(e, &mut w);
+                    if let Some(err) = w.err.take() {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(w.changed)
+        }
         _ => Ok(false),
     }
 }
@@ -1945,50 +2430,6 @@ fn wrap_select(
 
     // 1. Recurse into user subqueries inside expressions BEFORE wrapping FROM tables,
     // so RLS subqueries injected in step 2 are treated as SECURITY DEFINER and untouched.
-    struct ExprSubqueryWrapper<'a> {
-        snap: &'a SecuritySnapshot,
-        auth: &'a SessionAuthContext,
-        db_name: &'a str,
-        schema: &'a dyn DbSchemaProvider,
-        cte_scopes: &'a mut Vec<HashSet<String>>,
-        query_depth: usize,
-        changed: bool,
-        err: Option<RustSqlError>,
-    }
-
-    impl VisitorMut for ExprSubqueryWrapper<'_> {
-        type Break = ();
-        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-            let top_level = self.query_depth == 0;
-            self.query_depth += 1;
-            if top_level {
-                match wrap_query_rec(
-                    self.snap,
-                    self.auth,
-                    self.db_name,
-                    query,
-                    self.schema,
-                    self.cte_scopes,
-                ) {
-                    Ok(c) => {
-                        if c {
-                            self.changed = true;
-                        }
-                    }
-                    Err(e) => {
-                        self.err = Some(e);
-                        return ControlFlow::Break(());
-                    }
-                }
-            }
-            ControlFlow::Continue(())
-        }
-        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
-            self.query_depth = self.query_depth.saturating_sub(1);
-            ControlFlow::Continue(())
-        }
-    }
-
     let mut w = ExprSubqueryWrapper {
         snap,
         auth,
@@ -2001,7 +2442,9 @@ fn wrap_select(
     };
     for item in &mut sel.projection {
         match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            SelectItem::UnnamedExpr(e)
+            | SelectItem::ExprWithAlias { expr: e, .. }
+            | SelectItem::ExprWithAliases { expr: e, .. } => {
                 let _ = e.visit(&mut w);
             }
             _ => {}
@@ -2010,17 +2453,27 @@ fn wrap_select(
             return Err(e);
         }
     }
+    for twj in &mut sel.from {
+        visit_join_operators_mut_in_twj(twj, &mut w);
+        if let Some(e) = w.err.take() {
+            return Err(e);
+        }
+    }
     if let Some(selection) = &mut sel.selection {
-        let _ = selection.visit(&mut w);
+        let _ = VisitMut::visit(selection, &mut w);
         if let Some(e) = w.err.take() {
             return Err(e);
         }
     }
     if let Some(having) = &mut sel.having {
-        let _ = having.visit(&mut w);
+        let _ = VisitMut::visit(having, &mut w);
         if let Some(e) = w.err.take() {
             return Err(e);
         }
+    }
+    visit_select_extra_clauses_mut(sel, &mut w);
+    if let Some(e) = w.err.take() {
+        return Err(e);
     }
     if w.changed {
         changed = true;
@@ -2289,6 +2742,20 @@ impl VisitorMut for SessionFnFolder<'_> {
         }
         ControlFlow::Continue(())
     }
+}
+
+fn table_or_view_has_column(
+    schema: &dyn DbSchemaProvider,
+    tbl_or_view: &str,
+    col_lower: &str,
+) -> bool {
+    if let Some(cols) = schema.table_columns(tbl_or_view) {
+        return cols.iter().any(|c| c.eq_ignore_ascii_case(col_lower));
+    }
+    if let Some(cols) = schema.view_columns(tbl_or_view) {
+        return cols.iter().any(|c| c.eq_ignore_ascii_case(col_lower));
+    }
+    false
 }
 
 /// Check whether `col` on `tbl_or_view` is denied either directly (via a COLUMN POLICY on

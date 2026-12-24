@@ -1899,3 +1899,150 @@ fn nonexistent_user_policy_lookups_fail_closed() {
     assert!(!snap.has_table_privilege("ghost_dropped", "default", "orders", PRIV_SELECT));
     assert!(snap.is_restricted_for_db("ghost_dropped", "default"));
 }
+
+#[tokio::test]
+async fn query_subquery_bypass_vectors_values_order_limit_join_on_using_and_correlated_deny() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = bootstrap_cfg(dir.path());
+    let mgr = DatabaseManager::open(cfg).unwrap();
+    let admin = SessionAuthContext::new("admin");
+    let emp = SessionAuthContext::new("emp_d1");
+
+    for sql in [
+        "CREATE TABLE dwd_orders (id INTEGER PRIMARY KEY, dept_id TEXT, phone TEXT, cost_amt REAL)",
+        "CREATE TABLE dim_dept (dept_id TEXT PRIMARY KEY, dept_name TEXT)",
+        "CREATE TABLE orders_extra (id INTEGER PRIMARY KEY, cost_amt REAL)",
+        "CREATE TABLE secret_tbl (id INTEGER PRIMARY KEY, secret TEXT)",
+        "INSERT INTO dwd_orders VALUES (1, 'D01', '13811112222', 10.0), (2, 'D02', '13999998888', 999.0), (3, 'D01', '13700001111', 20.0)",
+        "INSERT INTO dim_dept VALUES ('D01', 'Sales'), ('D02', 'Finance')",
+        "INSERT INTO orders_extra VALUES (1, 10.0), (2, 999.0)",
+        "INSERT INTO secret_tbl VALUES (1, 'top-secret')",
+        "CREATE USER emp_d1 IDENTIFIED BY 'pw'",
+        "SET USER ATTRIBUTE emp_d1 dept_id = 'D01'",
+        "GRANT SELECT ON default.dwd_orders TO USER emp_d1",
+        "GRANT SELECT ON default.dim_dept TO USER emp_d1",
+        "GRANT SELECT ON default.orders_extra TO USER emp_d1",
+        "CREATE ROW POLICY p_ord ON default.dwd_orders FOR USER emp_d1 USING (dept_id = CURRENT_ATTR('dept_id'))",
+        "CREATE COLUMN POLICY c_cost ON default.dwd_orders.cost_amt FOR ALL DENY",
+        "CREATE COLUMN POLICY c_phone ON default.dwd_orders.phone FOR ALL MASK PHONE",
+    ] {
+        mgr.execute_for_user("default", 1, &admin, sql, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+    }
+
+    // 1. SetExpr::Values bypasses: unauthorized table, DENY column, and RLS/CLS bypass!
+    for forbidden_sql in [
+        "VALUES ((SELECT secret FROM secret_tbl LIMIT 1))",
+        "SELECT * FROM (VALUES ((SELECT secret FROM secret_tbl LIMIT 1)))",
+        "SELECT * FROM (VALUES ((SELECT cost_amt FROM dwd_orders LIMIT 1)))",
+        "SELECT 1 UNION SELECT 2 ORDER BY (SELECT secret FROM secret_tbl LIMIT 1)",
+        "SELECT id FROM dwd_orders LIMIT (SELECT id FROM secret_tbl LIMIT 1)",
+        "SELECT a.id FROM dwd_orders a JOIN orders_extra b USING (cost_amt)",
+        "SELECT id FROM dwd_orders WHERE EXISTS (SELECT 1 FROM dim_dept WHERE dim_dept.dept_id = cost_amt)",
+    ] {
+        let res = mgr
+            .execute_for_user("default", 2, &emp, forbidden_sql, QueryParams::None, EngineHint::Auto)
+            .await;
+        assert!(
+            matches!(res, Err(RustSqlError::Permission(_))),
+            "expected Permission error for `{forbidden_sql}`, got {res:?}"
+        );
+    }
+
+    // 2. VALUES scalar subquery against authorized table MUST still enforce RLS & CLS masking!
+    let (_, _, v_rows) = extract_rows(
+        mgr.execute_for_user(
+            "default",
+            2,
+            &emp,
+            "SELECT * FROM (VALUES ((SELECT phone FROM dwd_orders WHERE id = 2), (SELECT phone FROM dwd_orders WHERE id = 1)))",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        v_rows,
+        vec![vec![SqlValue::Null, SqlValue::Text("138****2222".into())]],
+        "VALUES subquery must enforce RLS (id=2 hidden -> NULL) and MASK PHONE (id=1 masked)"
+    );
+
+    // 3. JOIN ON subquery MUST enforce RLS & CLS (probing D02 or plaintext phone must yield 0 rows).
+    let (_, _, j_rows) = extract_rows(
+        mgr.execute_for_user(
+            "default",
+            2,
+            &emp,
+            "SELECT a.id FROM dwd_orders a JOIN dim_dept d \
+             ON a.dept_id = d.dept_id AND EXISTS (SELECT 1 FROM dwd_orders x WHERE x.id = 2 AND x.phone = '13999998888')",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(
+        j_rows.is_empty(),
+        "JOIN ON subquery must not bypass RLS/CLS, got {j_rows:?}"
+    );
+
+    // 4. ORDER BY subquery MUST enforce RLS & CLS (cannot probe D02 plaintext phone via sort order).
+    let (_, _, ob_rows) = extract_rows(
+        mgr.execute_for_user(
+            "default",
+            2,
+            &emp,
+            "SELECT id FROM dwd_orders ORDER BY \
+             CASE WHEN EXISTS (SELECT 1 FROM dwd_orders x WHERE x.id = 2 AND x.phone = '13999998888') THEN -id ELSE id END",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        ob_rows,
+        vec![vec![SqlValue::Integer(1)], vec![SqlValue::Integer(3)]],
+        "ORDER BY subquery must enforce RLS/CLS (EXISTS must be false -> ascending order)"
+    );
+
+    // 5. LIMIT subquery MUST enforce RLS & CLS (probing D02 row count must see 0 rows).
+    let (_, _, lim_rows) = extract_rows(
+        mgr.execute_for_user(
+            "default",
+            2,
+            &emp,
+            "SELECT id FROM dwd_orders ORDER BY id LIMIT (SELECT COUNT(*) FROM dwd_orders WHERE id = 2)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(
+        lim_rows.is_empty(),
+        "LIMIT subquery must enforce RLS (COUNT of id=2 must be 0), got {lim_rows:?}"
+    );
+
+    // 6. Inner table column sharing a name with outer table's DENY column must NOT false-positive.
+    let (_, _, non_fp_rows) = extract_rows(
+        mgr.execute_for_user(
+            "default",
+            2,
+            &emp,
+            "SELECT id FROM dwd_orders WHERE EXISTS (SELECT 1 FROM orders_extra WHERE cost_amt = 10.0) ORDER BY id",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        non_fp_rows,
+        vec![vec![SqlValue::Integer(1)], vec![SqlValue::Integer(3)]]
+    );
+
+    mgr.shutdown().await;
+}
