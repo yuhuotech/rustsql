@@ -58,6 +58,16 @@ pub(crate) async fn prepare_mysql_exec_plan(
     sql: &str,
 ) -> Result<MysqlExecPlan> {
     let sql_norm = dialect::normalize_mysql_hash_comments(sql);
+    // Preserve security governance DDL (`GRANT ... ON db.tbl`, `CREATE ROW/COLUMN POLICY ...`)
+    // verbatim without stripping `db.` qualifiers or applying MySQL DDL normalization.
+    if rustsql_engine::security::admin::is_security_admin_sql(&sql_norm)
+        || rustsql_engine::security::admin::is_self_password_change_sql(&sql_norm)
+    {
+        return Ok(MysqlExecPlan::Statements {
+            target_db: current_db.to_string(),
+            statements: vec![sql_norm.into_owned()],
+        });
+    }
     let (target_db, dialect_sql) = rewrite_db_qualified_sql(mgr, current_db, &sql_norm)?;
     match normalize_mysql_ddl_and_upsert(mgr, &target_db, &dialect_sql).await? {
         DdlRewriteResult::Statements(statements) => Ok(MysqlExecPlan::Statements {
@@ -478,6 +488,15 @@ pub(crate) async fn intercept_mysql_compat_with_metrics(
     }
     let upper = normalize_upper_outside_quotes(clean);
 
+    // 0. Never swallow RustSQL security governance DDL (`SET USER ATTRIBUTE`, `CREATE/DROP USER`,
+    //    `GRANT/REVOKE`, `SHOW RUSTSQL USERS/ROLES/GRANTS/POLICIES`) or `SET SESSION AUTHORIZATION`.
+    if rustsql_engine::security::admin::is_security_admin_sql(clean)
+        || rustsql_engine::security::admin::is_self_password_change_sql(clean)
+        || rustsql_engine::security::admin::parse_session_auth_command(clean).is_some()
+    {
+        return Ok(CompatOutcome::PassThrough(raw_sql.to_string()));
+    }
+
     // 1. Virtual `information_schema` queries (supports both plain and parameterized SELECTs!)
     //    Strictly gated to single read-only queries referencing `information_schema.` outside
     //    quotes/comments (or read-only SELECTs while `USE information_schema` is active),
@@ -760,6 +779,26 @@ pub(super) fn ok_exec(start: Instant) -> QueryResult {
         engine: EngineKind::Sqlite,
         elapsed_us: start.elapsed().as_micros() as u64,
     }
+}
+
+pub(super) fn check_db_access_with_mgr(
+    mgr: &DatabaseManager,
+    user: &UserConfig,
+    db_name: &str,
+) -> Result<()> {
+    let snap = mgr.security().snapshot();
+    let allowed = if snap.user(&user.username).is_some() {
+        snap.can_access_db(&user.username, db_name)
+    } else {
+        user.can_access_db(db_name)
+    };
+    if !allowed {
+        return Err(RustSqlError::Permission(format!(
+            "user '{}' cannot access database '{db_name}'",
+            user.username
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn check_db_access(user: &UserConfig, db_name: &str) -> Result<()> {

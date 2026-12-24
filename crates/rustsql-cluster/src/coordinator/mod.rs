@@ -16,7 +16,7 @@ use openraft::{ReadPolicy, SnapshotPolicy};
 use parking_lot::Mutex;
 use rustsql_common::{
     ClusterConfig, ClusterRole, ColumnMeta, Config, EngineHint, EngineKind, QueryParams,
-    QueryResult, Result, RustSqlError, SqlValue,
+    QueryResult, ReadConsistency, Result, RustSqlError, SqlValue,
 };
 use rustsql_engine::router::{
     AdminCommand, SqlAccess, classify_sql_access, parse_admin_command, parse_cluster_admin_sql,
@@ -600,6 +600,218 @@ impl QueryBackend for ClusterCoordinator {
         &self.mgr
     }
 
+    async fn execute_for_user(
+        &self,
+        db_name: &str,
+        session_id: u64,
+        auth: &rustsql_engine::SessionAuthContext,
+        sql: &str,
+        params: QueryParams,
+        hint: EngineHint,
+    ) -> Result<QueryResult> {
+        if rustsql_engine::security::admin::is_self_password_change_sql(sql) {
+            if self.cfg.read_consistency == ReadConsistency::Linearizable {
+                self.ensure_read_consistency(session_id, "SELECT 1").await?;
+            }
+            let Some(canonical_sql) =
+                rustsql_engine::security::admin::prepare_self_password_change_sql(
+                    self.mgr.security(),
+                    auth,
+                    sql,
+                )?
+            else {
+                return Err(RustSqlError::Protocol(
+                    "invalid ALTER CURRENT USER statement".to_string(),
+                ));
+            };
+            if self.is_session_in_tx(db_name, session_id) {
+                return Err(RustSqlError::Protocol(
+                    "cannot execute ALTER CURRENT USER inside an active transaction; COMMIT or ROLLBACK first"
+                        .to_string(),
+                ));
+            }
+            let session_key = self.local_session_key(session_id);
+            if self.aborted_tx_sessions.lock().contains(&session_key) {
+                return Err(RustSqlError::Cluster(
+                    "explicit transaction was aborted (leader change or timeout); issue ROLLBACK or BEGIN to continue"
+                        .to_string(),
+                ));
+            }
+            let res = self
+                .dispatch_write(
+                    db_name,
+                    session_id,
+                    &canonical_sql,
+                    QueryParams::None,
+                    EngineHint::Auto,
+                )
+                .await?;
+            self.mgr.security().record_audit(
+                "PASSWORD_CHANGE",
+                "cluster",
+                &auth.auth_user,
+                &auth.effective_user,
+                db_name,
+                &auth.auth_user,
+                "OK",
+                "ALTER CURRENT USER IDENTIFIED BY '***'",
+            );
+            return Ok(res);
+        }
+
+        if let Some(is_purge) =
+            rustsql_engine::security::admin::parse_orphan_policies_command(sql)
+        {
+            if self.cfg.read_consistency == ReadConsistency::Linearizable
+                || !self.mgr.security().snapshot().is_admin(&auth.effective_user)
+            {
+                self.ensure_read_consistency(session_id, "SELECT 1").await?;
+            }
+            if !self.mgr.security().snapshot().is_admin(&auth.effective_user) {
+                return Err(RustSqlError::Permission(format!(
+                    "user '{}' requires admin privilege for security management statements",
+                    auth.effective_user
+                )));
+            }
+            if !is_purge {
+                let start = Instant::now();
+                self.ensure_read_consistency(session_id, sql).await?;
+                let orphans = self.mgr.find_orphan_security_policies();
+                return Ok(rustsql_engine::security::admin::format_orphan_policies_result(
+                    orphans, start,
+                ));
+            }
+            let session_key = self.local_session_key(session_id);
+            if self.is_session_in_tx(db_name, session_id) {
+                return Err(RustSqlError::Protocol(
+                    "cannot execute PURGE RUSTSQL ORPHAN POLICIES inside an active transaction; COMMIT or ROLLBACK first"
+                        .to_string(),
+                ));
+            }
+            if self.aborted_tx_sessions.lock().contains(&session_key) {
+                return Err(RustSqlError::Cluster(
+                    "explicit transaction was aborted (leader change or timeout); issue ROLLBACK or BEGIN to continue"
+                        .to_string(),
+                ));
+            }
+            return self
+                .dispatch_write(db_name, session_id, sql, QueryParams::None, EngineHint::Auto)
+                .await;
+        }
+
+        if rustsql_engine::security::admin::is_security_admin_sql(sql) {
+            // Read-only security catalog queries (`SHOW RUSTSQL USERS/ROLES/GRANTS/POLICIES`)
+            // sync local Raft state first under configured consistency, then read lock-free snapshot.
+            if rustsql_engine::security::admin::is_security_read_sql(sql) {
+                self.ensure_read_consistency(session_id, sql).await?;
+                if let Some(res) = self
+                    .mgr
+                    .security()
+                    .try_execute_admin_sql(&auth.effective_user, db_name, sql)?
+                {
+                    return Ok(res);
+                }
+            }
+            // Mutating security DDL/DCL: verify admin privilege (syncing first if needed),
+            // reject multi-statement payloads and active transactions, then replicate via Raft!
+            if self.cfg.read_consistency == ReadConsistency::Linearizable
+                || !self.mgr.security().snapshot().is_admin(&auth.effective_user)
+            {
+                self.ensure_read_consistency(session_id, "SELECT 1").await?;
+            }
+            if !self.mgr.security().snapshot().is_admin(&auth.effective_user) {
+                return Err(RustSqlError::Permission(format!(
+                    "user '{}' requires admin privilege for security management statements",
+                    auth.effective_user
+                )));
+            }
+            if rustsql_engine::sqlite_util::has_multiple_statements(sql) {
+                return Err(RustSqlError::Protocol(
+                    "security management statements cannot contain multiple statements".to_string(),
+                ));
+            }
+            let session_key = self.local_session_key(session_id);
+            if self.is_session_in_tx(db_name, session_id) {
+                return Err(RustSqlError::Protocol(
+                    "cannot execute security management statements inside an active transaction; COMMIT or ROLLBACK first"
+                        .to_string(),
+                ));
+            }
+            if self.aborted_tx_sessions.lock().contains(&session_key) {
+                return Err(RustSqlError::Cluster(
+                    "explicit transaction was aborted (leader change or timeout); issue ROLLBACK or BEGIN to continue"
+                        .to_string(),
+                ));
+            }
+            return self
+                .dispatch_write(db_name, session_id, sql, QueryParams::None, EngineHint::Auto)
+                .await;
+        }
+        if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
+            return self.execute(db_name, session_id, sql, params, hint).await;
+        }
+
+        // Synchronize read consistency BEFORE reading `SecuritySnapshot` and `ColumnarStore`
+        // view/column metadata so newly replicated policies, attributes, and grants take effect
+        // immediately on Followers under Session / Linearizable consistency.
+        let in_tx = self.is_session_in_tx(db_name, session_id);
+        let is_read_like = !in_tx
+            && (matches!(classify_sql_access(sql), SqlAccess::ReadOnly)
+                || matches!(
+                    parse_admin_command(sql),
+                    Some(
+                        AdminCommand::ShowRustSqlStatus
+                            | AdminCommand::ShowRustSqlTables
+                            | AdminCommand::ShowRustSqlDatabases
+                            | AdminCommand::ShowRustSqlCdc
+                    )
+                ));
+        if !in_tx && (is_read_like || self.cfg.read_consistency == ReadConsistency::Linearizable) {
+            self.ensure_read_consistency(session_id, sql).await?;
+        }
+
+        let snap = self.mgr.security().snapshot();
+        if !snap.can_access_db(&auth.effective_user, db_name) {
+            return Err(RustSqlError::Permission(format!(
+                "user '{}' cannot access database '{db_name}'",
+                auth.effective_user
+            )));
+        }
+        let governed_sql = if let Ok(db) = self.mgr.get_db(db_name) {
+            rustsql_engine::security::rewrite::govern_and_rewrite_sql(
+                &snap,
+                auth,
+                db_name,
+                sql,
+                db.columnar.as_ref(),
+            )?
+            .into_owned()
+        } else {
+            sql.to_string()
+        };
+        let mut res = self
+            .execute(db_name, session_id, &governed_sql, params, hint)
+            .await?;
+        if let Some(AdminCommand::ShowRustSqlTables) = parse_admin_command(sql)
+            && let QueryResult::Rows { ref mut rows, .. } = res
+        {
+            rows.retain(|r| {
+                r.first()
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|tbl| snap.is_table_visible(&auth.effective_user, db_name, tbl))
+            });
+        } else if let Some(AdminCommand::ShowRustSqlDatabases) = parse_admin_command(sql)
+            && let QueryResult::Rows { ref mut rows, .. } = res
+        {
+            rows.retain(|r| {
+                r.first()
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|db| snap.can_access_db(&auth.effective_user, db))
+            });
+        }
+        Ok(res)
+    }
+
     async fn execute(
         &self,
         db_name: &str,
@@ -688,6 +900,9 @@ impl QueryBackend for ClusterCoordinator {
             SqlAccess::Forbidden(reason) => Err(RustSqlError::Permission(reason)),
             SqlAccess::AdminBulkLoad => Err(RustSqlError::Protocol(
                 "server-side COPY FROM / LOAD DATA INFILE is only supported in standalone mode; use parameterized batch INSERT in cluster mode".to_string(),
+            )),
+            SqlAccess::AdminSecurity | SqlAccess::SessionAuth => Err(RustSqlError::Protocol(
+                "security management and session authorization statements must be executed via authenticated session context".to_string(),
             )),
             SqlAccess::Write | SqlAccess::AdminDb { .. } | SqlAccess::AdminCluster => {
                 self.dispatch_write(db_name, session_id, sql, params, hint)

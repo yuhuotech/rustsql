@@ -9,6 +9,9 @@ pub const SLOW_QUERY_LOG_TARGET: &str = "rustsql::slow_query";
 /// Tracing target dedicated to client query / protocol / auth error logs (`error.log`, `source=query`).
 pub const QUERY_ERROR_LOG_TARGET: &str = "rustsql::query_error";
 
+/// Tracing target dedicated to structured security & governance audit logs (`audit.log`).
+pub const SECURITY_AUDIT_LOG_TARGET: &str = "rustsql::security_audit";
+
 /// Normalize newlines/excess whitespace and truncate SQL safely on a UTF-8 char boundary for logs.
 pub fn truncate_sql_for_log(sql: &str, max_bytes: usize) -> String {
     let limit = max_bytes.max(64);

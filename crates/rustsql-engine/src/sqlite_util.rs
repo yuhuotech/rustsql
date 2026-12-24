@@ -123,12 +123,18 @@ fn is_plain_vacuum_statement(sql: &str) -> bool {
 }
 
 pub fn map_sqlite_err(err: rusqlite::Error) -> RustSqlError {
+    let raw_msg = match &err {
+        rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.clone(),
+        _ => err.to_string(),
+    };
+    if let Some(pos) = raw_msg.find("__RUSTSQL_RLS_DENIED__:") {
+        let reason = raw_msg[pos + "__RUSTSQL_RLS_DENIED__:".len()..].trim();
+        return RustSqlError::Permission(reason.to_string());
+    }
     match &err {
         rusqlite::Error::SqliteFailure(ffi_err, msg) => RustSqlError::Sqlite {
             code: ffi_err.extended_code,
-            message: msg
-                .clone()
-                .unwrap_or_else(|| err.to_string()),
+            message: msg.clone().unwrap_or_else(|| err.to_string()),
         },
         _ => RustSqlError::Sqlite {
             code: 1,

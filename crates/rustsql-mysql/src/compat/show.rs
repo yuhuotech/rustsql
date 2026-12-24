@@ -1,14 +1,15 @@
 use super::dialect::unwrap_mysql_versioned_comments;
 use super::info_schema::{VIRTUAL_INFO_SCHEMA_TABLES, parse_trigger_timing_and_event};
 use super::{
-    CompatOutcome, check_db_access, extract_from_db, normalize_upper_outside_quotes,
+    CompatOutcome, check_db_access_with_mgr, extract_from_db, normalize_upper_outside_quotes,
     parse_qualified_table, parse_table_and_opt_db, split_ci_once, unquote_ident,
 };
 use rusqlite::Connection;
 use rustsql_common::{
-    ColumnMeta, EngineKind, QueryParams, QueryResult, Result, SqlValue, UserConfig,
+    ColumnMeta, EngineKind, QueryParams, QueryResult, Result, RustSqlError, SqlValue, UserConfig,
 };
 use rustsql_engine::DatabaseManager;
+use rustsql_engine::security::PRIV_SELECT;
 use rustsql_engine::sqlite_util::{
     execute_on_conn, install_strict_readonly_authorizer, map_sqlite_err,
 };
@@ -67,7 +68,16 @@ pub(super) async fn handle_show_command(
             .map(|(_, r)| r)
             .unwrap_or("");
         let (tbl, target_db) = parse_table_and_opt_db(after_from, current_db);
-        check_db_access(user, &target_db)?;
+        check_db_access_with_mgr(mgr, user, &target_db)?;
+        let snap = mgr.security().snapshot();
+        if snap.user(&user.username).is_some()
+            && !snap.has_table_privilege(&user.username, &target_db, &tbl, PRIV_SELECT)
+        {
+            return Err(RustSqlError::Permission(format!(
+                "permission denied: user '{}' lacks SELECT privilege on '{target_db}.{tbl}'",
+                user.username
+            )));
+        }
         let raw = show_indexes_for_table(mgr, &target_db, &tbl, start).await?;
         filter_show_result(raw, sql, 2).await?
     } else if upper.starts_with("SHOW TABLE STATUS") {
@@ -107,10 +117,18 @@ pub(super) async fn handle_show_command(
 }
 
 fn show_databases(mgr: &DatabaseManager, user: &UserConfig, start: Instant) -> QueryResult {
+    let snap = mgr.security().snapshot();
+    let has_sec = snap.user(&user.username).is_some();
     let rows = mgr
         .list_databases()
         .into_iter()
-        .filter(|d| user.can_access_db(d))
+        .filter(|d| {
+            if has_sec {
+                snap.can_access_db(&user.username, d)
+            } else {
+                user.can_access_db(d)
+            }
+        })
         .map(|d| vec![SqlValue::Text(d)])
         .collect();
     rows_result(vec![ColumnMeta::new("Database", "TEXT")], rows, start)
@@ -147,7 +165,9 @@ async fn show_tables(
         return Ok(rows_result(columns, rows, start));
     }
 
-    check_db_access(user, &target_db)?;
+    check_db_access_with_mgr(mgr, user, &target_db)?;
+    let snap = mgr.security().snapshot();
+    let has_sec = snap.user(&user.username).is_some();
     let db = mgr.get_db(&target_db)?;
     let res = db
         .readers
@@ -166,6 +186,12 @@ async fn show_tables(
     if let QueryResult::Rows { rows: raw, .. } = res {
         for r in raw {
             let name = r.first().cloned().unwrap_or(SqlValue::Null);
+            if has_sec
+                && let Some(n_str) = name.as_str()
+                && !snap.is_table_visible(&user.username, &target_db, n_str)
+            {
+                continue;
+            }
             if full {
                 let typ = match r.get(1).and_then(|v| v.as_str()) {
                     Some("view") => "VIEW",
@@ -212,7 +238,21 @@ async fn show_create_table(
 ) -> Result<QueryResult> {
     let rest = extract_show_create_target(sql);
     let (tbl, target_db) = parse_qualified_table(&rest, current_db);
-    check_db_access(user, &target_db)?;
+    check_db_access_with_mgr(mgr, user, &target_db)?;
+    let snap = mgr.security().snapshot();
+    if snap.user(&user.username).is_some() {
+        if !snap.has_table_privilege(&user.username, &target_db, &tbl, PRIV_SELECT) {
+            return Err(RustSqlError::Permission(format!(
+                "permission denied: user '{}' lacks SELECT privilege on '{target_db}.{tbl}'",
+                user.username
+            )));
+        }
+        if snap.has_denied_columns(&user.username, &target_db, &tbl) {
+            return Err(RustSqlError::Permission(format!(
+                "permission denied: SHOW CREATE TABLE restricted on '{target_db}.{tbl}' due to column policies"
+            )));
+        }
+    }
     let columns = vec![
         ColumnMeta::new("Table", "TEXT"),
         ColumnMeta::new("Create Table", "TEXT"),
@@ -245,7 +285,21 @@ async fn show_create_view(
 ) -> Result<QueryResult> {
     let rest = extract_show_create_target(sql);
     let (view_name, target_db) = parse_qualified_table(&rest, current_db);
-    check_db_access(user, &target_db)?;
+    check_db_access_with_mgr(mgr, user, &target_db)?;
+    let snap = mgr.security().snapshot();
+    if snap.user(&user.username).is_some() {
+        if !snap.has_table_privilege(&user.username, &target_db, &view_name, PRIV_SELECT) {
+            return Err(RustSqlError::Permission(format!(
+                "permission denied: user '{}' lacks SELECT privilege on '{target_db}.{view_name}'",
+                user.username
+            )));
+        }
+        if snap.is_restricted_for_db(&user.username, &target_db) {
+            return Err(RustSqlError::Permission(format!(
+                "permission denied: SHOW CREATE VIEW restricted on '{target_db}.{view_name}' under active security policies"
+            )));
+        }
+    }
     let columns = vec![
         ColumnMeta::new("View", "TEXT"),
         ColumnMeta::new("Create View", "TEXT"),
@@ -289,7 +343,7 @@ async fn show_create_trigger(
 ) -> Result<QueryResult> {
     let rest = extract_show_create_target(sql);
     let (trig_name, target_db) = parse_qualified_table(&rest, current_db);
-    check_db_access(user, &target_db)?;
+    check_db_access_with_mgr(mgr, user, &target_db)?;
     let columns = vec![
         ColumnMeta::new("Trigger", "TEXT"),
         ColumnMeta::new("sql_mode", "TEXT"),
@@ -306,16 +360,25 @@ async fn show_create_trigger(
     let res = db
         .readers
         .query(
-            "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type='trigger' AND lower(name)=lower(?)"
+            "SELECT name, tbl_name, COALESCE(sql, '') FROM sqlite_master WHERE type='trigger' AND lower(name)=lower(?)"
                 .to_string(),
             QueryParams::Positional(vec![SqlValue::Text(trig_name)]),
         )
         .await?;
+    let snap = mgr.security().snapshot();
+    let has_sec = snap.user(&user.username).is_some();
     let mut rows = Vec::new();
     if let QueryResult::Rows { rows: raw, .. } = res {
         for r in raw {
+            let tbl = r.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            if has_sec && !snap.is_table_visible(&user.username, &target_db, tbl) {
+                return Err(RustSqlError::Permission(format!(
+                    "permission denied: user '{}' lacks SELECT privilege on trigger table '{target_db}.{tbl}'",
+                    user.username
+                )));
+            }
             let name = r.first().cloned().unwrap_or(SqlValue::Null);
-            let ddl = r.get(1).cloned().unwrap_or(SqlValue::Text(String::new()));
+            let ddl = r.get(2).cloned().unwrap_or(SqlValue::Text(String::new()));
             rows.push(vec![
                 name,
                 SqlValue::Text("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into()),
@@ -337,7 +400,7 @@ fn show_create_database(
     start: Instant,
 ) -> Result<QueryResult> {
     let db_name = unquote_ident(&extract_show_create_target(sql));
-    check_db_access(user, &db_name)?;
+    check_db_access_with_mgr(mgr, user, &db_name)?;
     let _ = mgr.get_db(&db_name)?;
     let ddl = format!(
         "CREATE DATABASE `{db_name}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci */"
@@ -380,7 +443,9 @@ async fn show_triggers(
     if target_db.eq_ignore_ascii_case("information_schema") {
         return Ok(rows_result(columns, vec![], start));
     }
-    check_db_access(user, &target_db)?;
+    check_db_access_with_mgr(mgr, user, &target_db)?;
+    let snap = mgr.security().snapshot();
+    let has_sec = snap.user(&user.username).is_some();
     let db = mgr.get_db(&target_db)?;
     let res = db
         .readers
@@ -399,6 +464,9 @@ async fn show_triggers(
         for r in raw {
             let name = r.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
             let tbl = r.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if has_sec && !snap.is_table_visible(&user.username, &target_db, &tbl) {
+                continue;
+            }
             let ddl = r.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
             let (timing, event) = parse_trigger_timing_and_event(&ddl);
             rows.push(vec![
@@ -552,7 +620,9 @@ async fn show_table_status(
         return Ok(rows_result(columns, rows, start));
     }
 
-    check_db_access(user, &target_db)?;
+    check_db_access_with_mgr(mgr, user, &target_db)?;
+    let snap = mgr.security().snapshot();
+    let has_sec = snap.user(&user.username).is_some();
     let db = mgr.get_db(&target_db)?;
     let row_counts: std::collections::HashMap<String, i64> = db
         .columnar
@@ -578,6 +648,9 @@ async fn show_table_status(
             let Some(tbl_name) = r.first().and_then(|v| v.as_str()) else {
                 continue;
             };
+            if has_sec && !snap.is_table_visible(&user.username, &target_db, tbl_name) {
+                continue;
+            }
             let cnt = row_counts
                 .get(&tbl_name.to_ascii_lowercase())
                 .copied()
@@ -1362,7 +1435,15 @@ pub(crate) async fn show_columns_for_table(
     full: bool,
     start: Instant,
 ) -> Result<QueryResult> {
-    check_db_access(user, db_name)?;
+    check_db_access_with_mgr(mgr, user, db_name)?;
+    let snap = mgr.security().snapshot();
+    let has_sec = snap.user(&user.username).is_some();
+    if has_sec && !snap.has_table_privilege(&user.username, db_name, table, PRIV_SELECT) {
+        return Err(RustSqlError::Permission(format!(
+            "permission denied: user '{}' lacks SELECT privilege on '{db_name}.{table}'",
+            user.username
+        )));
+    }
     let mut columns = vec![
         ColumnMeta::new("Field", "TEXT"),
         ColumnMeta::new("Type", "TEXT"),
@@ -1394,6 +1475,12 @@ pub(crate) async fn show_columns_for_table(
     if let QueryResult::Rows { rows: raw, .. } = res {
         for r in raw {
             let name = r.get(1).cloned().unwrap_or(SqlValue::Null);
+            if has_sec
+                && let Some(col_name) = name.as_str()
+                && snap.is_column_denied(&user.username, db_name, table, col_name)
+            {
+                continue;
+            }
             let decl = r
                 .get(2)
                 .and_then(|v| v.as_str())

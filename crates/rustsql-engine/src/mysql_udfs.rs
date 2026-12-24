@@ -40,6 +40,31 @@ pub fn register_mysql_compat_functions(conn: &Connection) -> Result<()> {
     register_string_and_control_functions(conn, det)?;
     register_regex_functions(conn, det)?;
     register_crypto_net_math_functions(conn, det, nondet)?;
+    // Deterministic RLS WITH CHECK enforcement UDF: aborts atomic INSERT/UPDATE with a
+    // tagged error mapped to `RustSqlError::Permission` whenever a row violates WITH CHECK.
+    conn.create_scalar_function("_rustsql_rls_check", 2, det, |ctx| {
+        let passed = match ctx.get_raw(0) {
+            ValueRef::Integer(v) => v != 0,
+            ValueRef::Real(v) => v != 0.0 && !v.is_nan(),
+            ValueRef::Text(s) => std::str::from_utf8(s)
+                .ok()
+                .and_then(|t| t.trim().parse::<f64>().ok())
+                .is_some_and(|n| n != 0.0 && !n.is_nan()),
+            _ => false,
+        };
+        if passed {
+            Ok(1i64)
+        } else {
+            let msg = match ctx.get_raw(1) {
+                ValueRef::Text(s) => String::from_utf8_lossy(s).into_owned(),
+                _ => "row violates ROW POLICY WITH CHECK constraint".to_string(),
+            };
+            Err(rusqlite::Error::UserFunctionError(
+                format!("__RUSTSQL_RLS_DENIED__:{msg}").into(),
+            ))
+        }
+    })
+    .map_err(map_sqlite_err)?;
     Ok(())
 }
 

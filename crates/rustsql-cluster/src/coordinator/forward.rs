@@ -7,6 +7,7 @@ use rustsql_common::{
     EngineHint, EngineKind, QueryParams, QueryResult, ReadConsistency, Result, RustSqlError,
 };
 use rustsql_engine::router::{parse_consistency_hint, parse_db_admin_sql};
+use rustsql_engine::security::admin::is_security_mutation_sql;
 use std::time::Duration;
 
 const MAX_FORWARD_RETRIES: usize = 12;
@@ -283,7 +284,9 @@ impl ClusterCoordinator {
 
             if reply.committed_log_index > 0 {
                 self.record_session_lsn(local_sid, reply.committed_log_index);
-                if !is_local && parse_db_admin_sql(sql).is_some() {
+                if !is_local
+                    && (parse_db_admin_sql(sql).is_some() || is_security_mutation_sql(sql))
+                {
                     let wait_t = Duration::from_millis(self.cfg.sync_read_timeout_ms.max(500));
                     let _ = self
                         .wait_for_applied_index(reply.committed_log_index, wait_t)

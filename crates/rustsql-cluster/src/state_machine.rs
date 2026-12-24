@@ -224,9 +224,10 @@ impl RaftSnapshotBuilder<TypeConfig> for RustSqlStateMachine {
     type SnapshotData = SnapshotFileHandle;
 
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<TypeConfig, Self::SnapshotData>, io::Error> {
-        // Hold `sm_op_lock` only while capturing the exact `(meta, SQLite dumps)` point-in-time view;
-        // release it immediately before zstd compression & SHA-256 hashing so writes continue concurrently.
-        let (meta, dumps) = {
+        // Hold `sm_op_lock` only while capturing the exact `(meta, SQLite dumps, security dump)`
+        // point-in-time view; release it immediately before zstd compression & SHA-256 hashing so
+        // writes continue concurrently.
+        let (meta, dumps, sec_dump) = {
             let _op = self.sm_op_lock.lock().await;
             let (last_applied_log, last_membership) = {
                 let m = self.meta.read();
@@ -241,7 +242,12 @@ impl RaftSnapshotBuilder<TypeConfig> for RustSqlStateMachine {
                 .export_all_databases_for_snapshot()
                 .await
                 .map_err(io_err)?;
-            (meta, dumps)
+            let sec_mgr = Arc::clone(self.mgr.security());
+            let sec_dump = tokio::task::spawn_blocking(move || sec_mgr.export_for_snapshot())
+                .await
+                .map_err(io_err)?
+                .map_err(io_err)?;
+            (meta, dumps, sec_dump)
         };
 
         let snap_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -257,7 +263,7 @@ impl RaftSnapshotBuilder<TypeConfig> for RustSqlStateMachine {
         let meta_for_pack = meta.clone();
         let dest_for_pack = dest_path.clone();
         tokio::task::spawn_blocking(move || {
-            pack_databases_snapshot(&meta_for_pack, dumps, &dest_for_pack)
+            pack_databases_snapshot(&meta_for_pack, dumps, Some(sec_dump), &dest_for_pack)
         })
         .await
         .map_err(io_err)??;
@@ -432,6 +438,47 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
                                 };
                                 Some(res)
                             }
+                            EntryPayload::Normal(ClusterCommand::ExecSecurityAdmin {
+                                default_db,
+                                sql,
+                            }) => {
+                                let sec_mgr = Arc::clone(self.mgr.security());
+                                let log_idx = log_id.index;
+                                let res = tokio::task::spawn_blocking(move || {
+                                    sec_mgr.apply_replicated_admin_sql(log_idx, &default_db, &sql)
+                                })
+                                .await
+                                .map_err(io_err)?;
+                                Some(res)
+                            }
+                            EntryPayload::Normal(ClusterCommand::PurgeOrphanSecurityPolicies) => {
+                                let mgr = Arc::clone(&self.mgr);
+                                let log_idx = log_id.index;
+                                let start = Instant::now();
+                                let res = tokio::task::spawn_blocking(move || {
+                                    mgr.purge_orphan_security_policies(Some(log_idx)).map(|removed| {
+                                        mgr.security().record_audit(
+                                            "ADMIN_SQL",
+                                            "cluster",
+                                            "raft",
+                                            "raft",
+                                            "*",
+                                            "orphan_policies",
+                                            "OK",
+                                            &format!("PURGE RUSTSQL ORPHAN POLICIES (removed={removed})"),
+                                        );
+                                        QueryResult::Exec {
+                                            rows_affected: removed,
+                                            last_insert_rowid: 0,
+                                            engine: EngineKind::Sqlite,
+                                            elapsed_us: start.elapsed().as_micros() as u64,
+                                        }
+                                    })
+                                })
+                                .await
+                                .map_err(io_err)?;
+                                Some(res)
+                            }
                             EntryPayload::Normal(ClusterCommand::Noop) => Some(Ok(
                                 QueryResult::Exec {
                                     rows_affected: 0,
@@ -492,11 +539,14 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
         let extract_path = extract_dir.path().to_path_buf();
         let src_path = snapshot.path.clone();
 
-        let (archive_meta, extracted_dbs) = tokio::task::spawn_blocking(move || {
+        let unpacked = tokio::task::spawn_blocking(move || {
             unpack_and_verify_snapshot(&src_path, &extract_path)
         })
         .await
         .map_err(io_err)??;
+        let archive_meta = unpacked.meta;
+        let extracted_dbs = unpacked.databases;
+        let extracted_sec_db = unpacked.security_db;
 
         if archive_meta.last_log_id != meta.last_log_id
             || archive_meta.last_membership != meta.last_membership
@@ -518,6 +568,13 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
             .replace_all_databases_from_snapshot(extracted_dbs)
             .await
             .map_err(io_err)?;
+        if let Some(sec_path) = extracted_sec_db {
+            let sec_mgr = Arc::clone(self.mgr.security());
+            tokio::task::spawn_blocking(move || sec_mgr.replace_from_snapshot(&sec_path))
+                .await
+                .map_err(io_err)?
+                .map_err(io_err)?;
+        }
 
         let snap_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let snap_tag = format!(
@@ -666,8 +723,9 @@ mod tests {
             let expected_val = snap_idx.saturating_sub(2) as i64;
 
             let extract_dir = tempfile::tempdir().unwrap();
-            let (_meta, dbs) =
+            let unpacked =
                 unpack_and_verify_snapshot(&snap.snapshot.path, extract_dir.path()).unwrap();
+            let dbs = unpacked.databases;
             let (_, db_path) = dbs.iter().find(|(n, _)| n == "default").unwrap();
             let conn = rusqlite::Connection::open(db_path).unwrap();
             let actual_val: i64 = conn
@@ -923,5 +981,85 @@ mod tests {
             _ => panic!("expected rows"),
         }
         mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replicated_security_admin_apply_idempotency_and_snapshot_install() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let mut cfg1 = Config::default();
+        cfg1.server.data_dir = dir1.path().to_path_buf();
+        cfg1.columnar.enabled = false;
+        cfg1.sqlite.read_pool_size = 1;
+        let mgr1 = DatabaseManager::open(cfg1).unwrap();
+        let mut sm1 = RustSqlStateMachine::open(Arc::clone(&mgr1), dir1.path().join(".cluster"))
+            .unwrap();
+
+        let make_sec_entry = |idx: u64, sql: &str| -> EntryResponder<TypeConfig> {
+            let lid = LeaderId::new(1, 1);
+            let entry = Entry {
+                log_id: LogId::new(lid, idx),
+                payload: EntryPayload::Normal(ClusterCommand::ExecSecurityAdmin {
+                    default_db: "default".to_string(),
+                    sql: sql.to_string(),
+                }),
+            };
+            (entry, None)
+        };
+
+        let entries = vec![
+            Ok(make_sec_entry(1, "CREATE ROLE r_sm")),
+            Ok(make_sec_entry(2, "CREATE USER emp_sm IDENTIFIED BY 'sm_pw'")),
+            Ok(make_sec_entry(3, "SET USER ATTRIBUTE emp_sm dept_id = 'D42'")),
+            Ok(make_sec_entry(4, "GRANT ROLE r_sm TO USER emp_sm")),
+            Ok(make_sec_entry(5, "GRANT SELECT ON default.orders TO ROLE r_sm")),
+            Ok(make_sec_entry(
+                6,
+                "CREATE ROW POLICY p_sm ON default.orders FOR ROLE r_sm USING (dept_id = CURRENT_ATTR('dept_id'))",
+            )),
+            Ok(make_sec_entry(
+                7,
+                "CREATE COLUMN POLICY c_sm ON default.orders.phone FOR ALL MASK PHONE",
+            )),
+        ];
+        sm1.apply(futures::stream::iter(entries)).await.unwrap();
+        assert!(mgr1.security().snapshot().user("emp_sm").is_some());
+
+        let mut builder = sm1.get_snapshot_builder().await;
+        let snap = builder.build_snapshot().await.unwrap();
+
+        // Install snapshot onto a brand-new node 2 state machine and verify security catalog copied.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut cfg2 = Config::default();
+        cfg2.server.data_dir = dir2.path().to_path_buf();
+        cfg2.columnar.enabled = false;
+        cfg2.sqlite.read_pool_size = 1;
+        let mgr2 = DatabaseManager::open(cfg2).unwrap();
+        let mut sm2 = RustSqlStateMachine::open(Arc::clone(&mgr2), dir2.path().join(".cluster"))
+            .unwrap();
+
+        sm2.install_snapshot(&snap.meta, snap.snapshot).await.unwrap();
+        let snap2 = mgr2.security().snapshot();
+        assert!(snap2.user("emp_sm").is_some());
+        assert_eq!(
+            snap2
+                .user_attrs
+                .get("emp_sm")
+                .and_then(|m| m.get("dept_id"))
+                .map(String::as_str),
+            Some("D42")
+        );
+        assert!(snap2.effective_row_filter("emp_sm", "default", "orders").is_some());
+        assert!(snap2.effective_column_action("emp_sm", "default", "orders", "phone").is_some());
+
+        // Crash-recovery replay of an already-applied index on node 2 stays idempotent.
+        sm2.apply(futures::stream::iter(vec![Ok(make_sec_entry(
+            2,
+            "CREATE USER emp_sm IDENTIFIED BY 'sm_pw'",
+        ))]))
+        .await
+        .unwrap();
+
+        mgr1.shutdown().await;
+        mgr2.shutdown().await;
     }
 }

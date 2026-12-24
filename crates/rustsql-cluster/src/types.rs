@@ -49,6 +49,15 @@ pub enum ClusterCommand {
         name: String,
         if_exists: bool,
     },
+    /// Cluster-wide security governance mutation (`CREATE/ALTER/DROP USER/ROLE/POLICY`,
+    /// `GRANT/REVOKE`, `SET/DROP USER ATTRIBUTE`) applied atomically to `.security/security.db`.
+    ExecSecurityAdmin {
+        default_db: String,
+        sql: String,
+    },
+    /// Cluster-wide deterministic cleanup of orphan governance grants/policies whose target
+    /// databases, tables/views, or columns no longer exist at this Raft log index.
+    PurgeOrphanSecurityPolicies,
     /// Barrier / no-op entry.
     Noop,
 }
@@ -80,6 +89,10 @@ impl fmt::Display for ClusterCommand {
             Self::ExecTx { db, steps } => write!(f, "ExecTx(db={db}, steps={})", steps.len()),
             Self::CreateDatabase { name, .. } => write!(f, "CreateDatabase({name})"),
             Self::DropDatabase { name, .. } => write!(f, "DropDatabase({name})"),
+            Self::ExecSecurityAdmin { default_db, .. } => {
+                write!(f, "ExecSecurityAdmin(db={default_db})")
+            }
+            Self::PurgeOrphanSecurityPolicies => write!(f, "PurgeOrphanSecurityPolicies"),
             Self::Noop => write!(f, "Noop"),
         }
     }

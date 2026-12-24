@@ -4,9 +4,10 @@ use rustsql_common::{
     EngineHint, QUERY_ERROR_LOG_TARGET, QueryParams, QueryResult, Result, RustSqlError,
     SLOW_QUERY_LOG_TARGET, SqlValue, UserConfig, truncate_sql_for_log,
 };
-use rustsql_engine::{DatabaseManager, QueryBackend, StandaloneBackend};
+use rustsql_engine::{DatabaseManager, QueryBackend, SessionAuthContext, StandaloneBackend};
 use rustsql_engine::manager::sanitize_db_name;
 use rustsql_engine::router::{SqlAccess, classify_sql_access};
+use rustsql_engine::security::admin::{SessionAuthCommand, parse_session_auth_command};
 use rustsql_proto::{
     CAP_CDC, CAP_ZSTD, ColumnDef, MAX_HANDSHAKE_PAYLOAD_LEN, MAX_PAYLOAD_LEN, Message,
     PROTO_VERSION, RowChunkData, read_message_limited, write_message,
@@ -38,7 +39,7 @@ impl Drop for SessionGuard {
 
 struct NativeSession {
     backend: Arc<dyn QueryBackend>,
-    user: UserConfig,
+    auth: SessionAuthContext,
     current_db: String,
     session_id: u64,
     allow_zstd: bool,
@@ -103,7 +104,7 @@ pub async fn handle_native_connection_with_backend<S: AsyncRead + AsyncWrite + U
     let max_sql_len = mgr.config().logging.max_sql_len;
     let mut session = NativeSession {
         backend,
-        user,
+        auth: SessionAuthContext::new(user.username),
         current_db,
         session_id,
         allow_zstd,
@@ -188,20 +189,52 @@ async fn perform_native_auth<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    let user: UserConfig = match mgr.config().find_user(&username) {
-        Some(u) if verify_native_auth(&u.password_hash, &nonce, &client_mac) => u.clone(),
-        Some(_) => {
-            send_error(
-                stream,
-                &RustSqlError::Auth(format!("authentication failed for user '{username}'")),
-                false,
-            )
-            .await?;
+    if mgr.config().cluster.enabled {
+        let is_bootstrap = mgr
+            .security()
+            .snapshot()
+            .user(&username)
+            .is_some_and(|u| u.is_bootstrap);
+        if !is_bootstrap
+            && mgr.config().cluster.read_consistency
+                == rustsql_common::ReadConsistency::Linearizable
+            && let Err(e) = backend.sync_read(session_id, "SELECT 1").await
+        {
+            send_error(stream, &e, false).await?;
             return Ok(None);
         }
+    }
+
+    let mut matched = mgr
+        .security()
+        .find_user_for_auth(&username)
+        .filter(|u| verify_native_auth(&u.password_hash, &nonce, &client_mac));
+    if matched.is_none() && mgr.config().cluster.enabled {
+        // Retry once after catching up with leader in case user/password was just replicated.
+        let _ = backend.sync_read(session_id, "SELECT 1").await;
+        matched = mgr
+            .security()
+            .find_user_for_auth(&username)
+            .filter(|u| verify_native_auth(&u.password_hash, &nonce, &client_mac));
+    }
+
+    let user: UserConfig = match matched {
+        Some(u) => u,
         None => {
-            // Execute constant-work dummy verification to reduce username enumeration timing side-channels.
-            verify_native_auth_dummy(&nonce, &client_mac);
+            if mgr.security().find_user_for_auth(&username).is_none() {
+                // Execute constant-work dummy verification to reduce username enumeration timing side-channels.
+                verify_native_auth_dummy(&nonce, &client_mac);
+            }
+            mgr.security().record_audit(
+                "AUTH_FAIL",
+                "native",
+                &username,
+                &username,
+                &req_db,
+                "",
+                "DENIED",
+                "invalid credentials or disabled user",
+            );
             send_error(
                 stream,
                 &RustSqlError::Auth(format!("authentication failed for user '{username}'")),
@@ -225,7 +258,22 @@ async fn perform_native_auth<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    if !user.can_access_db(&current_db) {
+    if !mgr.security().snapshot().can_access_db(&user.username, &current_db)
+        && mgr.config().cluster.enabled
+    {
+        let _ = backend.sync_read(session_id, "SELECT 1").await;
+    }
+    if !mgr.security().snapshot().can_access_db(&user.username, &current_db) {
+        mgr.security().record_audit(
+            "ACCESS_DENIED",
+            "native",
+            &user.username,
+            &user.username,
+            &current_db,
+            &current_db,
+            "DENIED",
+            "database access denied during login",
+        );
         send_error(
             stream,
             &RustSqlError::Permission(format!(
@@ -255,6 +303,16 @@ async fn perform_native_auth<S: AsyncRead + AsyncWrite + Unpin>(
     )
     .await?;
 
+    mgr.security().log_audit_stream(
+        "AUTH_OK",
+        "native",
+        &user.username,
+        &user.username,
+        &current_db,
+        "",
+        "OK",
+        "login succeeded",
+    );
     Ok(Some((user, current_db, allow_zstd)))
 }
 
@@ -340,12 +398,13 @@ impl NativeSession {
         &self,
         stream: &mut S,
     ) -> Result<()> {
-        if !self.user.can_access_db(&self.current_db) {
+        let snap = self.backend.local_manager().security().snapshot();
+        if !snap.can_cdc_db(&self.auth.effective_user, &self.current_db, &[]) {
             return send_error(
                 stream,
                 &RustSqlError::Permission(format!(
-                    "user '{}' cannot access database '{}'",
-                    self.user.username, self.current_db
+                    "user '{}' cannot access CDC for database '{}'",
+                    self.auth.effective_user, self.current_db
                 )),
                 self.allow_zstd,
             )
@@ -373,12 +432,13 @@ impl NativeSession {
         wait_ms: u32,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        if !self.user.can_access_db(&self.current_db) {
+        let snap = self.backend.local_manager().security().snapshot();
+        if !snap.can_cdc_db(&self.auth.effective_user, &self.current_db, &tables) {
             return send_error(
                 stream,
                 &RustSqlError::Permission(format!(
-                    "user '{}' cannot access database '{}'",
-                    self.user.username, self.current_db
+                    "user '{}' cannot fetch CDC for database '{}'",
+                    self.auth.effective_user, self.current_db
                 )),
                 self.allow_zstd,
             )
@@ -438,6 +498,18 @@ impl NativeSession {
         &self,
         stream: &mut S,
     ) -> Result<()> {
+        let snap = self.backend.local_manager().security().snapshot();
+        if !snap.can_dump_db(&self.auth.effective_user, &self.current_db) {
+            return send_error(
+                stream,
+                &RustSqlError::Permission(format!(
+                    "user '{}' cannot DumpDb on '{}' while table/row/column policies apply",
+                    self.auth.effective_user, self.current_db
+                )),
+                self.allow_zstd,
+            )
+            .await;
+        }
         if let Err(e) = self.backend.sync_read(self.session_id, "").await {
             return send_error(stream, &e, self.allow_zstd).await;
         }
@@ -469,7 +541,8 @@ impl NativeSession {
             Ok(db) => db,
             Err(e) => return send_error(stream, &e, self.allow_zstd).await,
         };
-        if !self.user.can_access_db(&target_db) {
+        let snap = self.backend.local_manager().security().snapshot();
+        if !snap.can_access_db(&self.auth.effective_user, &target_db) {
             return send_error(
                 stream,
                 &RustSqlError::Permission(format!("access denied to '{target_db}'")),
@@ -558,10 +631,10 @@ impl NativeSession {
         match self
             .backend
             .local_manager()
-            .prepare_param_count(&self.current_db, &sql)
+            .prepare_for_user(&self.current_db, &self.auth, &sql)
             .await
         {
-            Ok(param_count) => {
+            Ok((param_count, _)) => {
                 let mut stmt_id = self.next_stmt_id;
                 while self.prepared.contains_key(&stmt_id) {
                     stmt_id = stmt_id.wrapping_add(1).max(1);
@@ -593,7 +666,7 @@ impl NativeSession {
     }
 
     async fn handle_execute<S: AsyncRead + AsyncWrite + Unpin>(
-        &self,
+        &mut self,
         stream: &mut S,
         stmt_id: u32,
         hint: EngineHint,
@@ -611,54 +684,191 @@ impl NativeSession {
     }
 
     async fn run_and_send<S: AsyncRead + AsyncWrite + Unpin>(
-        &self,
+        &mut self,
         stream: &mut S,
         sql: &str,
         params: QueryParams,
         hint: EngineHint,
     ) -> Result<()> {
+        // Handle SET / RESET SESSION AUTHORIZATION directly on the session before DB routing.
+        if let Some(cmd) = parse_session_auth_command(sql) {
+            if self
+                .backend
+                .is_session_in_tx(&self.current_db, self.session_id)
+            {
+                let err = RustSqlError::Protocol(
+                    "cannot change session authorization inside an active transaction; COMMIT or ROLLBACK first"
+                        .to_string(),
+                );
+                self.log_query_error(sql, &err);
+                return send_error(stream, &err, self.allow_zstd).await;
+            }
+            match cmd {
+                SessionAuthCommand::ResetAuthorization => {
+                    let prev = self.auth.effective_user.clone();
+                    self.auth.effective_user = self.auth.auth_user.clone();
+                    self.prepared.clear();
+                    self.prepared_total_bytes = 0;
+                    self.backend.local_manager().security().record_audit(
+                        "IMPERSONATE_RESET",
+                        "native",
+                        &self.auth.auth_user,
+                        &self.auth.effective_user,
+                        &self.current_db,
+                        &prev,
+                        "OK",
+                        "RESET SESSION AUTHORIZATION",
+                    );
+                }
+                SessionAuthCommand::SetAuthorization(target) => {
+                    let cluster_cfg = &self.backend.local_manager().config().cluster;
+                    if cluster_cfg.enabled
+                        && cluster_cfg.read_consistency
+                            == rustsql_common::ReadConsistency::Linearizable
+                        && let Err(e) = self.backend.sync_read(self.session_id, "SELECT 1").await
+                    {
+                        self.log_query_error(sql, &e);
+                        return send_error(stream, &e, self.allow_zstd).await;
+                    }
+                    let mut res = self
+                        .backend
+                        .local_manager()
+                        .security()
+                        .validate_impersonation(&self.auth.auth_user, &target);
+                    if res.is_err() && cluster_cfg.enabled {
+                        let _ = self.backend.sync_read(self.session_id, "SELECT 1").await;
+                        res = self
+                            .backend
+                            .local_manager()
+                            .security()
+                            .validate_impersonation(&self.auth.auth_user, &target);
+                    }
+                    match res {
+                        Ok(rec) => {
+                            self.auth.effective_user = rec.username;
+                            self.prepared.clear();
+                            self.prepared_total_bytes = 0;
+                            self.backend.local_manager().security().record_audit(
+                                "IMPERSONATE_SET",
+                                "native",
+                                &self.auth.auth_user,
+                                &self.auth.effective_user,
+                                &self.current_db,
+                                &self.auth.effective_user,
+                                "OK",
+                                sql,
+                            );
+                        }
+                        Err(e) => {
+                            self.backend.local_manager().security().record_audit(
+                                "IMPERSONATE_DENY",
+                                "native",
+                                &self.auth.auth_user,
+                                &self.auth.effective_user,
+                                &self.current_db,
+                                &target,
+                                "DENIED",
+                                &e.to_string(),
+                            );
+                            self.log_query_error(sql, &e);
+                            return send_error(stream, &e, self.allow_zstd).await;
+                        }
+                    }
+                }
+            }
+            return send_query_result(
+                stream,
+                QueryResult::Exec {
+                    rows_affected: 0,
+                    last_insert_rowid: 0,
+                    engine: rustsql_common::EngineKind::Sqlite,
+                    elapsed_us: 0,
+                },
+                self.allow_zstd,
+            )
+            .await;
+        }
+
+        {
+            let mgr = self.backend.local_manager();
+            let cluster_cfg = &mgr.config().cluster;
+            if cluster_cfg.enabled
+                && cluster_cfg.read_consistency == rustsql_common::ReadConsistency::Linearizable
+                && !mgr
+                    .security()
+                    .snapshot()
+                    .user(&self.auth.effective_user)
+                    .is_some_and(|u| u.is_bootstrap)
+                && let Err(e) = self.backend.sync_read(self.session_id, "SELECT 1").await
+            {
+                self.log_query_error(sql, &e);
+                return send_error(stream, &e, self.allow_zstd).await;
+            }
+        }
+
+        let snap = self.backend.local_manager().security().snapshot();
+        let Some(eff_user) = snap.user(&self.auth.effective_user).filter(|u| u.enabled) else {
+            let err = RustSqlError::Permission(format!(
+                "user '{}' is disabled or no longer exists",
+                self.auth.effective_user
+            ));
+            self.log_query_error(sql, &err);
+            return send_error(stream, &err, self.allow_zstd).await;
+        };
+
         match classify_sql_access(sql) {
-            SqlAccess::ReadOnly => {}
+            SqlAccess::ReadOnly | SqlAccess::SessionAuth => {}
             SqlAccess::Forbidden(reason) => {
                 let err = RustSqlError::Permission(reason);
                 self.log_query_error(sql, &err);
                 return send_error(stream, &err, self.allow_zstd).await;
             }
             SqlAccess::Write => {
-                if !self.user.role.can_write() {
+                if !eff_user.base_role.can_write() {
                     let err = RustSqlError::Permission(format!(
                         "user '{}' is read-only",
-                        self.user.username
+                        eff_user.username
                     ));
                     self.log_query_error(sql, &err);
                     return send_error(stream, &err, self.allow_zstd).await;
                 }
             }
             SqlAccess::AdminDb { target } => {
-                if !self.user.role.is_admin() || !self.user.can_access_db(&target) {
+                if !eff_user.base_role.is_admin() || !snap.can_access_db(&eff_user.username, &target)
+                {
                     let err = RustSqlError::Permission(format!(
                         "user '{}' requires admin privilege for database '{target}'",
-                        self.user.username
+                        eff_user.username
                     ));
                     self.log_query_error(sql, &err);
                     return send_error(stream, &err, self.allow_zstd).await;
                 }
             }
             SqlAccess::AdminCluster => {
-                if !self.user.role.is_admin() {
+                if !eff_user.base_role.is_admin() {
                     let err = RustSqlError::Permission(format!(
                         "user '{}' requires admin privilege for cluster operations",
-                        self.user.username
+                        eff_user.username
                     ));
                     self.log_query_error(sql, &err);
                     return send_error(stream, &err, self.allow_zstd).await;
                 }
             }
             SqlAccess::AdminBulkLoad => {
-                if !self.user.role.is_admin() {
+                if !eff_user.base_role.is_admin() {
                     let err = RustSqlError::Permission(format!(
                         "user '{}' requires admin privilege for server-side COPY FROM / LOAD DATA INFILE",
-                        self.user.username
+                        eff_user.username
+                    ));
+                    self.log_query_error(sql, &err);
+                    return send_error(stream, &err, self.allow_zstd).await;
+                }
+            }
+            SqlAccess::AdminSecurity => {
+                if !eff_user.base_role.is_admin() {
+                    let err = RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for security management statements",
+                        eff_user.username
                     ));
                     self.log_query_error(sql, &err);
                     return send_error(stream, &err, self.allow_zstd).await;
@@ -668,7 +878,14 @@ impl NativeSession {
 
         match self
             .backend
-            .execute(&self.current_db, self.session_id, sql, params, hint)
+            .execute_for_user(
+                &self.current_db,
+                self.session_id,
+                &self.auth,
+                sql,
+                params,
+                hint,
+            )
             .await
         {
             Ok(mut res) => {
@@ -676,10 +893,11 @@ impl NativeSession {
                 if is_show_rustsql_databases(sql)
                     && let QueryResult::Rows { ref mut rows, .. } = res
                 {
+                    let live_snap = self.backend.local_manager().security().snapshot();
                     rows.retain(|r| {
                         r.first()
                             .and_then(|v| v.as_str())
-                            .is_some_and(|db| self.user.can_access_db(db))
+                            .is_some_and(|db| live_snap.can_access_db(&self.auth.effective_user, db))
                     });
                 }
                 let elapsed_us = res.elapsed_us();
@@ -688,13 +906,25 @@ impl NativeSession {
                         target: SLOW_QUERY_LOG_TARGET,
                         protocol = "native",
                         session_id = self.session_id,
-                        user = %self.user.username,
+                        user = %self.auth.effective_user,
                         db = %self.current_db,
                         engine = res.engine().as_str(),
                         elapsed_ms = elapsed_us / 1000,
                         elapsed_us,
                         sql = %truncate_sql_for_log(sql, self.max_sql_len),
                         "slow query"
+                    );
+                }
+                if self.auth.is_impersonating() {
+                    self.backend.local_manager().security().log_audit_stream(
+                        "DATA_QUERY",
+                        "native",
+                        &self.auth.auth_user,
+                        &self.auth.effective_user,
+                        &self.current_db,
+                        "",
+                        "OK",
+                        sql,
                     );
                 }
                 send_query_result(stream, res, self.allow_zstd).await
@@ -712,13 +942,25 @@ impl NativeSession {
             source = "query",
             protocol = "native",
             session_id = self.session_id,
-            user = %self.user.username,
+            user = %self.auth.effective_user,
             db = %self.current_db,
             code = err.error_code(),
             sql = %truncate_sql_for_log(sql, self.max_sql_len),
             error = %err,
             "query error"
         );
+        if matches!(err, RustSqlError::Permission(_)) {
+            self.backend.local_manager().security().record_audit(
+                "ACCESS_DENIED",
+                "native",
+                &self.auth.auth_user,
+                &self.auth.effective_user,
+                &self.current_db,
+                "",
+                "DENIED",
+                &format!("{err} | sql={sql}"),
+            );
+        }
     }
 }
 

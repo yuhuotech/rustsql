@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 
 // Serialize multi-node cluster integration tests so default macOS `ulimit -n 256`
 // does not exhaust file descriptors when all 6 integration tests run concurrently.
-static CLUSTER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static CLUSTER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn reserve_free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");

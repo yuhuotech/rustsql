@@ -558,11 +558,25 @@ pub(super) fn query_virtual_information_schema(
 
     if references_dynamic_info_schema_tables(sql) {
         let grantee = format!("'{}'@'%'", user.username);
+        let snap = mgr.security().snapshot();
+        let has_sec = snap.user(&user.username).is_some();
         for db_name in mgr.list_databases() {
-            if !user.can_access_db(&db_name) {
+            let allowed = if has_sec {
+                snap.can_access_db(&user.username, &db_name)
+            } else {
+                user.can_access_db(&db_name)
+            };
+            if !allowed {
                 continue;
             }
-            populate_database_metadata(&mem, mgr, &db_name, &grantee, user.role.can_write())?;
+            populate_database_metadata(
+                &mem,
+                mgr,
+                &db_name,
+                &user.username,
+                &grantee,
+                user.role.can_write(),
+            )?;
         }
     }
 
@@ -589,9 +603,12 @@ fn populate_database_metadata(
     mem: &Connection,
     mgr: &DatabaseManager,
     db_name: &str,
+    username: &str,
     grantee: &str,
     can_write: bool,
 ) -> Result<()> {
+    let snap = mgr.security().snapshot();
+    let has_sec = snap.user(username).is_some();
     mem.execute(
         "INSERT INTO SCHEMATA VALUES ('def', ?, 'utf8mb4', 'utf8mb4_general_ci', NULL, 'NO')",
         rusqlite::params![db_name],
@@ -633,6 +650,9 @@ fn populate_database_metadata(
 
     let tables = introspect_user_tables(&conn)?;
     for tbl in tables {
+        if has_sec && !snap.is_table_visible(username, db_name, &tbl.name) {
+            continue;
+        }
         let row_cnt = table_rows_map
             .get(&tbl.name.to_ascii_lowercase())
             .copied()
@@ -647,7 +667,12 @@ fn populate_database_metadata(
         .map_err(map_sqlite_err)?;
 
         let mut has_pk = false;
-        for (pos, col) in tbl.columns.iter().enumerate() {
+        let mut visible_pos = 0i64;
+        for col in &tbl.columns {
+            if has_sec && snap.is_column_denied(username, db_name, &tbl.name, &col.name) {
+                continue;
+            }
+            visible_pos += 1;
             let decl = if col.decl_type.is_empty() {
                 "TEXT"
             } else {
@@ -666,7 +691,7 @@ fn populate_database_metadata(
                     db_name,
                     tbl.name,
                     col.name,
-                    (pos + 1) as i64,
+                    visible_pos,
                     col.default_value,
                     is_nullable,
                     data_type,
@@ -744,6 +769,11 @@ fn populate_database_metadata(
                     let non_unique = if is_unique != 0 { 0i64 } else { 1i64 };
                     for (seqno, col_opt) in col_rows.flatten() {
                         if let Some(col_name) = col_opt {
+                            if has_sec
+                                && snap.is_column_denied(username, db_name, &tbl.name, &col_name)
+                            {
+                                continue;
+                            }
                             mem.execute(
                                 "INSERT INTO STATISTICS VALUES (
                                     'def', ?, ?, ?, ?, ?, ?, ?, 'A', 0, NULL, NULL, 'YES', 'BTREE', '', '', 'YES', NULL
@@ -784,6 +814,14 @@ fn populate_database_metadata(
             for (fk_id, seq, ref_table, from_col, to_col_opt, on_update, on_delete) in
                 fk_rows.flatten()
             {
+                let to_col = to_col_opt.unwrap_or_else(|| "id".into());
+                if has_sec
+                    && (snap.is_column_denied(username, db_name, &tbl.name, &from_col)
+                        || !snap.is_table_visible(username, db_name, &ref_table)
+                        || snap.is_column_denied(username, db_name, &ref_table, &to_col))
+                {
+                    continue;
+                }
                 let fk_name = format!("fk_{}_{fk_id}", tbl.name);
                 if seen_fk_ids.insert(fk_id) {
                     mem.execute(
@@ -817,7 +855,7 @@ fn populate_database_metadata(
                         seq + 1,
                         db_name,
                         ref_table,
-                        to_col_opt.unwrap_or_else(|| "id".into()),
+                        to_col,
                     ],
                 )
                 .map_err(map_sqlite_err)?;
@@ -834,11 +872,21 @@ fn populate_database_metadata(
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     }) {
         for (vname, vsql) in view_rows.flatten() {
+            if has_sec && !snap.is_table_visible(username, db_name, &vname) {
+                continue;
+            }
+            // Hide underlying view DDL from restricted non-admin users (prevents disclosing
+            // ungranted physical base-table names or business SQL logic).
+            let safe_vsql = if has_sec && snap.is_restricted_for_db(username, db_name) {
+                String::new()
+            } else {
+                vsql
+            };
             mem.execute(
                 "INSERT INTO VIEWS VALUES (
                     'def', ?, ?, ?, 'NONE', 'NO', 'root@%', 'DEFINER', 'utf8mb4', 'utf8mb4_general_ci'
                 )",
-                rusqlite::params![db_name, vname, vsql],
+                rusqlite::params![db_name, vname, safe_vsql],
             )
             .map_err(map_sqlite_err)?;
             mem.execute(

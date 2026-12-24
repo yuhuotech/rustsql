@@ -3,6 +3,7 @@ pub mod table;
 
 use crate::columnar::segment::SegmentCacheBudget;
 use crate::columnar::table::{ColumnarTable, TableSnapshot};
+use crate::security::rewrite::DbSchemaProvider;
 use crate::sqlite_util::{TableSchemaInfo, get_schema_version, introspect_user_tables};
 use crate::writer::{ChangeSink, RowChange, read_meta_seqs};
 use parking_lot::RwLock;
@@ -23,6 +24,13 @@ pub struct ColumnarStore {
     tables: RwLock<HashMap<String, Arc<ColumnarTable>>>,
     /// Tracks known table schemas to distinguish pure ADD COLUMN from breaking DDL.
     known_schemas: RwLock<HashMap<String, TableSchemaInfo>>,
+    /// Ordered column names per physical table (maintained even when `columnar.enabled == false`
+    /// so CLS/masking always has an authoritative column list without per-query SQLite probes).
+    table_columns: RwLock<HashMap<String, Vec<String>>>,
+    /// Cached `CREATE VIEW ...` definitions keyed by lowercase view name (refreshed on DDL).
+    views: RwLock<HashMap<String, String>>,
+    /// Ordered output column names per user `VIEW` keyed by lowercase view name (refreshed on DDL).
+    view_columns: RwLock<HashMap<String, Vec<String>>>,
     /// Lightweight cross-table snapshot barrier preventing torn reads across multi-table commits
     /// during concurrent OLAP JOIN snapshot acquisition.
     snapshot_barrier: RwLock<()>,
@@ -54,13 +62,57 @@ impl ColumnarStore {
             budget,
             tables: RwLock::new(HashMap::new()),
             known_schemas: RwLock::new(HashMap::new()),
+            table_columns: RwLock::new(HashMap::new()),
+            views: RwLock::new(HashMap::new()),
+            view_columns: RwLock::new(HashMap::new()),
             snapshot_barrier: RwLock::new(()),
         });
 
+        store.refresh_catalog_metadata(conn);
         if store.cfg.enabled {
             store.initial_sync(conn)?;
         }
         Ok(store)
+    }
+
+    /// Refresh cached physical-table column lists and user `VIEW` definitions from `sqlite_master`.
+    /// Runs at open and on every DDL `schema_version` change (O(1) memory read on query hot path).
+    pub fn refresh_catalog_metadata(&self, conn: &Connection) {
+        if let Ok(user_tables) = introspect_user_tables(conn) {
+            let mut cols_map = HashMap::with_capacity(user_tables.len());
+            for info in user_tables {
+                let key = info.name.to_ascii_lowercase();
+                let cols = info.columns.into_iter().map(|c| c.name).collect();
+                cols_map.insert(key, cols);
+            }
+            *self.table_columns.write() = cols_map;
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT name, COALESCE(sql, '') FROM sqlite_master \
+             WHERE type = 'view' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_rustsql_%'",
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            let mut vmap = HashMap::new();
+            let mut vcols_map = HashMap::new();
+            for (vname, vsql) in rows.flatten() {
+                if !vsql.is_empty() {
+                    let key = vname.to_ascii_lowercase();
+                    let escaped = vname.replace('"', "\"\"");
+                    if let Ok(mut p) = conn.prepare(&format!("PRAGMA table_info(\"{escaped}\")"))
+                        && let Ok(crows) = p.query_map([], |r| r.get::<_, String>(1))
+                    {
+                        let cols: Vec<String> = crows.flatten().collect();
+                        if !cols.is_empty() {
+                            vcols_map.insert(key.clone(), cols);
+                        }
+                    }
+                    vmap.insert(key, vsql);
+                }
+            }
+            *self.views.write() = vmap;
+            *self.view_columns.write() = vcols_map;
+        }
     }
 
     /// Acquire a shared barrier guard while taking point-in-time snapshots across multiple tables.
@@ -261,6 +313,7 @@ impl ChangeSink for ColumnarStore {
     }
 
     fn on_schema_change(&self, conn: &Connection, new_schema_version: i64) {
+        self.refresh_catalog_metadata(conn);
         if !self.cfg.enabled {
             return;
         }
@@ -458,6 +511,24 @@ impl ChangeSink for ColumnarStore {
                 schemas_guard.insert(key, info);
             }
         }
+    }
+}
+
+impl DbSchemaProvider for ColumnarStore {
+    fn table_columns(&self, table_name_lower: &str) -> Option<Vec<String>> {
+        self.table_columns.read().get(table_name_lower).cloned()
+    }
+
+    fn view_definition(&self, view_name_lower: &str) -> Option<String> {
+        self.views.read().get(view_name_lower).cloned()
+    }
+
+    fn view_columns(&self, view_name_lower: &str) -> Option<Vec<String>> {
+        self.view_columns.read().get(view_name_lower).cloned()
+    }
+
+    fn has_any_views(&self) -> bool {
+        !self.views.read().is_empty()
     }
 }
 

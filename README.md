@@ -94,7 +94,7 @@ SQLite 在本地开发与中小型项目中极其优雅，但一旦进入生产�
         └── columnar/                    # 派生列存加速目录（Parquet + manifest）
 ```
 
-详细架构、协议字节布局与设计取舍见 [docs/DESIGN.md](docs/DESIGN.md)，内置 2+1 OpenRaft 高可用集群架构与一致性设计见 [docs/CLUSTER_DESIGN.md](docs/CLUSTER_DESIGN.md)。
+详细架构、协议字节布局与设计取舍见 [docs/DESIGN.md](docs/DESIGN.md)，内置 2+1 OpenRaft 高可用集群架构与一致性设计见 [docs/CLUSTER_DESIGN.md](docs/CLUSTER_DESIGN.md)，原生多用户与行列级数据安全治理见 [docs/SECURITY_GOVERNANCE_DESIGN.md](docs/SECURITY_GOVERNANCE_DESIGN.md) 与定制 SQL 使用手册 [docs/SECURITY_GOVERNANCE_GUIDE.md](docs/SECURITY_GOVERNANCE_GUIDE.md)。
 
 ---
 

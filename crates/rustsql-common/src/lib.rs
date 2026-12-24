@@ -12,7 +12,8 @@ pub use config::{
     ServerConfig, SqliteConfig, TlsConfig, UserConfig, UserRole,
 };
 pub use error::{
-    QUERY_ERROR_LOG_TARGET, Result, RustSqlError, SLOW_QUERY_LOG_TARGET, truncate_sql_for_log,
+    QUERY_ERROR_LOG_TARGET, Result, RustSqlError, SECURITY_AUDIT_LOG_TARGET,
+    SLOW_QUERY_LOG_TARGET, truncate_sql_for_log,
 };
 pub use types::{
     CdcBatch, CdcEvent, CdcOp, CdcStatus, ColumnAffinity, ColumnMeta, DatabaseStats, EngineHint,

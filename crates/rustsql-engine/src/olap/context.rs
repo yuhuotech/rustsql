@@ -514,7 +514,8 @@ fn append_batch_rows(batch: &RecordBatch, out: &mut Vec<Vec<SqlValue>>) -> Resul
 }
 
 pub fn arrow_value_to_sql(col: &ArrayRef, row: usize) -> SqlValue {
-    if col.is_null(row) {
+    // Arrow `NullArray` has no validity bitmap so `col.is_null(row)` is false; check `DataType::Null` first.
+    if matches!(col.data_type(), DataType::Null) || col.is_null(row) {
         return SqlValue::Null;
     }
     match col.data_type() {
@@ -617,7 +618,13 @@ pub fn arrow_value_to_sql(col: &ArrayRef, row: usize) -> SqlValue {
                 .to_vec(),
         ),
         _ => datafusion::common::ScalarValue::try_from_array(col, row)
-            .map(|sv| SqlValue::Text(sv.to_string()))
+            .map(|sv| {
+                if sv.is_null() {
+                    SqlValue::Null
+                } else {
+                    SqlValue::Text(sv.to_string())
+                }
+            })
             .unwrap_or(SqlValue::Null),
     }
 }

@@ -21,8 +21,12 @@ use rustsql_common::{
     ColumnMeta, EngineHint, QUERY_ERROR_LOG_TARGET, QueryParams, QueryResult, Result, RustSqlError,
     SLOW_QUERY_LOG_TARGET, UserConfig, truncate_sql_for_log,
 };
-use rustsql_engine::QueryBackend;
+use rustsql_engine::{QueryBackend, SessionAuthContext};
 use rustsql_engine::manager::sanitize_db_name;
+use rustsql_engine::security::admin::{
+    SessionAuthCommand, is_security_admin_sql, is_self_password_change_sql,
+    parse_session_auth_command,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -47,7 +51,8 @@ struct PreparedStmt {
 
 pub(super) struct MysqlSession {
     backend: Arc<dyn QueryBackend>,
-    user: UserConfig,
+    auth: SessionAuthContext,
+    fallback_user: UserConfig,
     current_db: String,
     session_id: u64,
     deprecate_eof: bool,
@@ -68,9 +73,11 @@ impl MysqlSession {
         deprecate_eof: bool,
         client_multi_statements: bool,
     ) -> Self {
+        let auth = SessionAuthContext::new(user.username.clone());
         Self {
             backend,
-            user,
+            auth,
+            fallback_user: user,
             current_db,
             session_id,
             deprecate_eof,
@@ -81,6 +88,40 @@ impl MysqlSession {
             total_long_data_bytes: 0,
             next_stmt_id: 1,
         }
+    }
+
+    fn effective_user_config(&self) -> Result<UserConfig> {
+        let snap = self.backend.local_manager().security().snapshot();
+        if let Some(rec) = snap.user(&self.auth.effective_user) {
+            if !rec.enabled {
+                return Err(RustSqlError::Permission(format!(
+                    "user '{}' is disabled",
+                    rec.username
+                )));
+            }
+            return Ok(rec.to_user_config());
+        }
+        // Fallback for unit tests that construct MysqlSession directly with an ad-hoc UserConfig
+        // not registered in rustsql.toml / security.db.
+        if self
+            .fallback_user
+            .username
+            .eq_ignore_ascii_case(&self.auth.effective_user)
+        {
+            return Ok(self.fallback_user.clone());
+        }
+        Err(RustSqlError::Permission(format!(
+            "user '{}' does not exist",
+            self.auth.effective_user
+        )))
+    }
+
+    fn can_access_db_effective(&self, db_name: &str) -> bool {
+        let snap = self.backend.local_manager().security().snapshot();
+        if snap.user(&self.auth.effective_user).is_some() {
+            return snap.can_access_db(&self.auth.effective_user, db_name);
+        }
+        self.fallback_user.can_access_db(db_name)
     }
 
     fn clear_all_stmts(&mut self) {
@@ -148,6 +189,7 @@ impl MysqlSession {
                 COM_RESET_CONNECTION => {
                     self.clear_all_stmts();
                     self.metrics = SessionMetrics::default();
+                    self.auth.effective_user = self.auth.auth_user.clone();
                     if self
                         .backend
                         .is_session_in_tx(&self.current_db, self.session_id)
@@ -205,7 +247,7 @@ impl MysqlSession {
             return ps.flush().await;
         };
         let is_virtual_is = db_name.eq_ignore_ascii_case("information_schema");
-        if !is_virtual_is && !self.user.can_access_db(&db_name) {
+        if !is_virtual_is && !self.can_access_db_effective(&db_name) {
             ps.write_packet(&build_err_packet(
                 1044,
                 b"42000",
@@ -265,10 +307,18 @@ impl MysqlSession {
                 .await?;
             return ps.flush().await;
         }
+        let eff_user = match self.effective_user_config() {
+            Ok(u) => u,
+            Err(e) => {
+                ps.write_packet(&build_err_packet(1142, b"42000", &e.to_string()))
+                    .await?;
+                return ps.flush().await;
+            }
+        };
         let res = show_columns_for_table(
             self.backend.local_manager(),
             &self.current_db,
-            &self.user,
+            &eff_user,
             &tbl,
             false,
             Instant::now(),
@@ -350,6 +400,18 @@ impl MysqlSession {
         let prev_db = self.current_db.clone();
         match self.execute_mysql_sql(&sql, QueryParams::None).await {
             Ok(res) => {
+                if self.auth.is_impersonating() {
+                    self.backend.local_manager().security().log_audit_stream(
+                        "DATA_QUERY",
+                        "mysql",
+                        &self.auth.auth_user,
+                        &self.auth.effective_user,
+                        &self.current_db,
+                        "",
+                        "OK",
+                        &sql,
+                    );
+                }
                 if self.current_db != prev_db {
                     self.clear_all_stmts();
                 }
@@ -397,7 +459,15 @@ impl MysqlSession {
             .await?;
             return ps.flush().await;
         }
-        if let Err(e) = check_sql_permission(&self.user, &sql) {
+        let eff_user = match self.effective_user_config() {
+            Ok(u) => u,
+            Err(e) => {
+                ps.write_packet(&build_err_packet(1142, b"42000", &e.to_string()))
+                    .await?;
+                return ps.flush().await;
+            }
+        };
+        if let Err(e) = check_sql_permission(&eff_user, &sql) {
             ps.write_packet(&build_err_packet(1142, b"42000", &e.to_string()))
                 .await?;
             return ps.flush().await;
@@ -409,7 +479,7 @@ impl MysqlSession {
         }
         let prepare_res = if is_virtual_info_schema_query(&self.current_db, &sql) {
             let db_owned = self.current_db.clone();
-            let user_owned = self.user.username.clone();
+            let user_owned = eff_user.username.clone();
             let sql_owned = sql.clone();
             tokio::task::spawn_blocking(move || {
                 prepare_virtual_info_schema_stmt(&db_owned, &user_owned, &sql_owned)
@@ -420,7 +490,7 @@ impl MysqlSession {
             let with_session = substitute_session_functions(
                 &sql,
                 &self.current_db,
-                &self.user.username,
+                &eff_user.username,
                 self.session_id,
                 self.metrics,
             );
@@ -435,7 +505,7 @@ impl MysqlSession {
                     target_db,
                     statements,
                 }) => {
-                    if target_db != self.current_db && !self.user.can_access_db(&target_db) {
+                    if target_db != self.current_db && !self.can_access_db_effective(&target_db) {
                         Err(RustSqlError::Permission(format!(
                             "access denied to database '{target_db}'"
                         )))
@@ -444,12 +514,12 @@ impl MysqlSession {
                             "multi-statement DDL cannot be prepared via COM_STMT_PREPARE"
                                 .to_string(),
                         ))
-                    } else if let Err(e) = check_sql_permission(&self.user, &statements[0]) {
+                    } else if let Err(e) = check_sql_permission(&eff_user, &statements[0]) {
                         Err(e)
                     } else {
                         self.backend
                             .local_manager()
-                            .prepare_stmt_info(&target_db, &statements[0])
+                            .prepare_for_user(&target_db, &self.auth, &statements[0])
                             .await
                     }
                 }
@@ -681,10 +751,112 @@ impl MysqlSession {
     }
 
     async fn execute_mysql_sql(&mut self, sql: &str, params: QueryParams) -> Result<QueryResult> {
+        // Handle SET / RESET SESSION AUTHORIZATION directly on the MySQL session.
+        if let Some(cmd) = parse_session_auth_command(sql) {
+            if self
+                .backend
+                .is_session_in_tx(&self.current_db, self.session_id)
+            {
+                return Err(RustSqlError::Protocol(
+                    "cannot change session authorization inside an active transaction; COMMIT or ROLLBACK first"
+                        .to_string(),
+                ));
+            }
+            match cmd {
+                SessionAuthCommand::ResetAuthorization => {
+                    let prev = self.auth.effective_user.clone();
+                    self.auth.effective_user = self.auth.auth_user.clone();
+                    self.clear_all_stmts();
+                    self.backend.local_manager().security().record_audit(
+                        "IMPERSONATE_RESET",
+                        "mysql",
+                        &self.auth.auth_user,
+                        &self.auth.effective_user,
+                        &self.current_db,
+                        &prev,
+                        "OK",
+                        "RESET SESSION AUTHORIZATION",
+                    );
+                }
+                SessionAuthCommand::SetAuthorization(target) => {
+                    let cluster_cfg = &self.backend.local_manager().config().cluster;
+                    if cluster_cfg.enabled
+                        && cluster_cfg.read_consistency
+                            == rustsql_common::ReadConsistency::Linearizable
+                    {
+                        self.backend.sync_read(self.session_id, "SELECT 1").await?;
+                    }
+                    let mut res = self
+                        .backend
+                        .local_manager()
+                        .security()
+                        .validate_impersonation(&self.auth.auth_user, &target);
+                    if res.is_err() && cluster_cfg.enabled {
+                        let _ = self.backend.sync_read(self.session_id, "SELECT 1").await;
+                        res = self
+                            .backend
+                            .local_manager()
+                            .security()
+                            .validate_impersonation(&self.auth.auth_user, &target);
+                    }
+                    let rec = match res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.backend.local_manager().security().record_audit(
+                                "IMPERSONATE_DENY",
+                                "mysql",
+                                &self.auth.auth_user,
+                                &self.auth.effective_user,
+                                &self.current_db,
+                                &target,
+                                "DENIED",
+                                &e.to_string(),
+                            );
+                            return Err(e);
+                        }
+                    };
+                    self.auth.effective_user = rec.username;
+                    self.clear_all_stmts();
+                    self.backend.local_manager().security().record_audit(
+                        "IMPERSONATE_SET",
+                        "mysql",
+                        &self.auth.auth_user,
+                        &self.auth.effective_user,
+                        &self.current_db,
+                        &self.auth.effective_user,
+                        "OK",
+                        sql,
+                    );
+                }
+            }
+            return Ok(QueryResult::Exec {
+                rows_affected: 0,
+                last_insert_rowid: 0,
+                engine: rustsql_common::EngineKind::Sqlite,
+                elapsed_us: 0,
+            });
+        }
+
+        {
+            let mgr = self.backend.local_manager();
+            let cluster_cfg = &mgr.config().cluster;
+            if cluster_cfg.enabled
+                && cluster_cfg.read_consistency == rustsql_common::ReadConsistency::Linearizable
+                && !mgr
+                    .security()
+                    .snapshot()
+                    .user(&self.auth.effective_user)
+                    .is_some_and(|u| u.is_bootstrap)
+            {
+                self.backend.sync_read(self.session_id, "SELECT 1").await?;
+            }
+        }
+
+        let eff_user = self.effective_user_config()?;
         match intercept_mysql_compat_with_metrics(
             &self.backend,
             &self.current_db,
-            &self.user,
+            &eff_user,
             self.session_id,
             sql,
             &params,
@@ -696,7 +868,7 @@ impl MysqlSession {
             CompatOutcome::SwitchDb(target_raw) => {
                 let target = sanitize_db_name(&target_raw)?;
                 let is_virtual_is = target.eq_ignore_ascii_case("information_schema");
-                if !is_virtual_is && !self.user.can_access_db(&target) {
+                if !is_virtual_is && !self.can_access_db_effective(&target) {
                     return Err(RustSqlError::Permission(format!(
                         "access denied to database '{target}'"
                     )));
@@ -729,13 +901,23 @@ impl MysqlSession {
                 })
             }
             CompatOutcome::PassThrough(rewritten) => {
-                let with_session = substitute_session_functions(
-                    &rewritten,
-                    &self.current_db,
-                    &self.user.username,
-                    self.session_id,
-                    self.metrics,
-                );
+                // Preserve `CURRENT_USER()` / `SESSION_USER()` verbatim inside security policy
+                // definitions and `CREATE [OR REPLACE] VIEW` DDL so they evaluate dynamically
+                // per querying user rather than baking the admin's username at creation time.
+                let skip_session_sub = is_security_admin_sql(&rewritten)
+                    || is_self_password_change_sql(&rewritten)
+                    || is_create_view_ddl(&rewritten);
+                let with_session = if skip_session_sub {
+                    rewritten
+                } else {
+                    substitute_session_functions(
+                        &rewritten,
+                        &self.current_db,
+                        &eff_user.username,
+                        self.session_id,
+                        self.metrics,
+                    )
+                };
                 let plan = prepare_mysql_exec_plan(
                     self.backend.local_manager(),
                     &self.current_db,
@@ -747,7 +929,7 @@ impl MysqlSession {
                     | MysqlExecPlan::NoOpAlterTable { target_db, .. } => target_db.clone(),
                 };
                 if target_db != self.current_db {
-                    if !self.user.can_access_db(&target_db) {
+                    if !self.can_access_db_effective(&target_db) {
                         return Err(RustSqlError::Permission(format!(
                             "access denied to database '{target_db}'"
                         )));
@@ -765,10 +947,10 @@ impl MysqlSession {
 
                 match plan {
                     MysqlExecPlan::NoOpAlterTable { table, .. } => {
-                        if !self.user.role.can_write() {
+                        if !eff_user.role.can_write() {
                             return Err(RustSqlError::Permission(format!(
                                 "user '{}' has read-only privileges",
-                                self.user.username
+                                eff_user.username
                             )));
                         }
                         self.backend.sync_read(self.session_id, "").await?;
@@ -803,19 +985,39 @@ impl MysqlSession {
                     }
                     MysqlExecPlan::Statements { statements, .. } => {
                         for stmt in &statements {
-                            check_sql_permission(&self.user, stmt)?;
+                            check_sql_permission(&eff_user, stmt)?;
                         }
                         let start = Instant::now();
+                        let use_user_governance = self
+                            .backend
+                            .local_manager()
+                            .security()
+                            .snapshot()
+                            .user(&self.auth.effective_user)
+                            .is_some();
                         let mut res = if statements.len() == 1 {
-                            self.backend
-                                .execute(
-                                    &target_db,
-                                    self.session_id,
-                                    &statements[0],
-                                    params,
-                                    EngineHint::Auto,
-                                )
-                                .await?
+                            if use_user_governance {
+                                self.backend
+                                    .execute_for_user(
+                                        &target_db,
+                                        self.session_id,
+                                        &self.auth,
+                                        &statements[0],
+                                        params,
+                                        EngineHint::Auto,
+                                    )
+                                    .await?
+                            } else {
+                                self.backend
+                                    .execute(
+                                        &target_db,
+                                        self.session_id,
+                                        &statements[0],
+                                        params,
+                                        EngineHint::Auto,
+                                    )
+                                    .await?
+                            }
                         } else {
                             if !params.is_empty() {
                                 return Err(RustSqlError::Protocol(
@@ -829,16 +1031,28 @@ impl MysqlSession {
                                 elapsed_us: 0,
                             };
                             for stmt in &statements {
-                                last_res = self
-                                    .backend
-                                    .execute(
-                                        &target_db,
-                                        self.session_id,
-                                        stmt,
-                                        QueryParams::None,
-                                        EngineHint::Auto,
-                                    )
-                                    .await?;
+                                last_res = if use_user_governance {
+                                    self.backend
+                                        .execute_for_user(
+                                            &target_db,
+                                            self.session_id,
+                                            &self.auth,
+                                            stmt,
+                                            QueryParams::None,
+                                            EngineHint::Auto,
+                                        )
+                                        .await?
+                                } else {
+                                    self.backend
+                                        .execute(
+                                            &target_db,
+                                            self.session_id,
+                                            stmt,
+                                            QueryParams::None,
+                                            EngineHint::Auto,
+                                        )
+                                        .await?
+                                };
                             }
                             last_res
                         };
@@ -849,7 +1063,7 @@ impl MysqlSession {
                             rows.retain(|r| {
                                 r.first()
                                     .and_then(|v| v.as_str())
-                                    .is_some_and(|db| self.user.can_access_db(db))
+                                    .is_some_and(|db| self.can_access_db_effective(db))
                             });
                         }
                         match &res {
@@ -877,7 +1091,7 @@ impl MysqlSession {
                                 target: SLOW_QUERY_LOG_TARGET,
                                 protocol = "mysql",
                                 session_id = self.session_id,
-                                user = %self.user.username,
+                                user = %eff_user.username,
                                 db = %target_db,
                                 engine = res.engine().as_str(),
                                 elapsed_ms = elapsed_us / 1000,
@@ -894,19 +1108,32 @@ impl MysqlSession {
     }
 
     fn log_query_error(&self, code: u16, sql: &str, err: &RustSqlError) {
-        let max_sql_len = self.backend.local_manager().config().logging.max_sql_len;
+        let mgr = self.backend.local_manager();
+        let max_sql_len = mgr.config().logging.max_sql_len;
         error!(
             target: QUERY_ERROR_LOG_TARGET,
             source = "query",
             protocol = "mysql",
             session_id = self.session_id,
-            user = %self.user.username,
+            user = %self.auth.effective_user,
             db = %self.current_db,
             code,
             sql = %truncate_sql_for_log(sql, max_sql_len),
             error = %err,
             "query error"
         );
+        if matches!(err, RustSqlError::Permission(_)) {
+            mgr.security().record_audit(
+                "ACCESS_DENIED",
+                "mysql",
+                &self.auth.auth_user,
+                &self.auth.effective_user,
+                &self.current_db,
+                "",
+                "DENIED",
+                &format!("{err} | sql={sql}"),
+            );
+        }
     }
 }
 
@@ -1021,6 +1248,18 @@ async fn send_binary_result<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     Ok(())
+}
+
+fn is_create_view_ddl(sql: &str) -> bool {
+    let clean = rustsql_engine::sqlite_util::strip_leading_comments(sql).trim();
+    let mut words = clean.split_whitespace();
+    let Some(w0) = words.next() else {
+        return false;
+    };
+    if !w0.eq_ignore_ascii_case("CREATE") {
+        return false;
+    }
+    words.take(10).any(|w| w.eq_ignore_ascii_case("VIEW"))
 }
 
 fn is_show_rustsql_databases(sql: &str) -> bool {

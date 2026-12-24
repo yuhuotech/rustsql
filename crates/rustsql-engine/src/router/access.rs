@@ -41,6 +41,8 @@ pub enum SqlAccess {
     AdminDb { target: String },
     AdminCluster,
     AdminBulkLoad,
+    AdminSecurity,
+    SessionAuth,
     Forbidden(String),
 }
 
@@ -385,6 +387,14 @@ pub fn classify_sql_access(sql: &str) -> SqlAccess {
         return SqlAccess::Write;
     }
     let clean = strip_leading_comments(trimmed);
+    if crate::security::admin::parse_session_auth_command(clean).is_some()
+        || crate::security::admin::is_self_password_change_sql(clean)
+    {
+        return SqlAccess::SessionAuth;
+    }
+    if crate::security::admin::is_security_admin_sql(clean) {
+        return SqlAccess::AdminSecurity;
+    }
     if crate::writer::bulk_load::is_bulk_load_statement(clean) {
         return SqlAccess::AdminBulkLoad;
     }

@@ -8,6 +8,8 @@ use crate::router::{
     AdminCommand, DbAdminCommand, RouteDecision, parse_cluster_admin_sql, parse_db_admin_sql,
     route_sql,
 };
+use crate::security::rewrite::govern_and_rewrite_sql;
+use crate::security::{SecurityManager, SessionAuthContext};
 use crate::sqlite_util::{
     BG_WAL_CHECKPOINT_THRESHOLD_BYTES, BG_WAL_IDLE_CHECKPOINT_BYTES,
     DEFAULT_JOURNAL_SIZE_LIMIT_BYTES, WalCheckpointStats, open_sqlite_conn, wal_checkpoint,
@@ -750,6 +752,8 @@ impl Database {
 /// Manages all databases stored under `config.server.data_dir`.
 pub struct DatabaseManager {
     cfg: Config,
+    /// Dynamic RBAC / RLS / CLS security catalog persisted in `<data_dir>/.security/security.db`.
+    security: Arc<SecurityManager>,
     /// Single process-wide columnar hot-cache budget shared across every managed database
     /// so `columnar.cache_memory_mb` bounds total server RAM regardless of database count.
     columnar_budget: Arc<SegmentCacheBudget>,
@@ -766,10 +770,12 @@ pub struct DatabaseManager {
 impl DatabaseManager {
     pub fn open(cfg: Config) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.server.data_dir)?;
+        let security = SecurityManager::open(&cfg.server.data_dir, &cfg.users)?;
         let columnar_budget = SegmentCacheBudget::new(cfg.columnar.cache_memory_mb);
         let olap_memory_pool = OlapEngine::build_memory_pool(cfg.olap.memory_limit_mb);
         let mgr = Arc::new(Self {
             cfg,
+            security,
             columnar_budget,
             olap_memory_pool,
             dbs: RwLock::new(HashMap::new()),
@@ -806,6 +812,10 @@ impl DatabaseManager {
 
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    pub fn security(&self) -> &Arc<SecurityManager> {
+        &self.security
     }
 
     pub fn inc_connections(&self) {
@@ -976,6 +986,185 @@ impl DatabaseManager {
             .await
     }
 
+    /// Inspect live database schemas/views/columns and list any orphan governance grants or policies.
+    pub fn find_orphan_security_policies(&self) -> Vec<crate::security::OrphanPolicyEntry> {
+        use crate::security::rewrite::DbSchemaProvider;
+        self.security.find_orphan_policies(|db_name, obj_name| {
+            let Ok(db) = self.get_db(db_name) else {
+                return (false, None);
+            };
+            if obj_name.is_empty() {
+                return (true, None);
+            }
+            let obj_l = obj_name.to_ascii_lowercase();
+            let cols = db
+                .columnar
+                .table_columns(&obj_l)
+                .or_else(|| db.columnar.view_columns(&obj_l))
+                .or_else(|| {
+                    if db.columnar.view_definition(&obj_l).is_some() {
+                        Some(Vec::new())
+                    } else {
+                        None
+                    }
+                });
+            (true, cols)
+        })
+    }
+
+    /// Purge all orphan governance grants and row/column policies whose target objects no longer exist.
+    pub fn purge_orphan_security_policies(&self, log_index: Option<u64>) -> Result<u64> {
+        let orphans = self.find_orphan_security_policies();
+        self.security.purge_orphan_policies(log_index, &orphans)
+    }
+
+    /// Execute SQL under the authenticated/effective session identity, enforcing dynamic
+    /// security management DDL, table/view RBAC, view OLAP expansion, row-level security (RLS),
+    /// column-level deny/masking (CLS), and `CURRENT_USER()`/`CURRENT_ATTR()` folding.
+    pub async fn execute_for_user(
+        &self,
+        db_name: &str,
+        session_id: u64,
+        auth: &SessionAuthContext,
+        sql: &str,
+        params: QueryParams,
+        hint: EngineHint,
+    ) -> Result<QueryResult> {
+        if let Some(canonical_sql) = crate::security::admin::prepare_self_password_change_sql(
+            &self.security,
+            auth,
+            sql,
+        )? {
+            if self.is_session_in_tx(db_name, session_id) {
+                return Err(RustSqlError::Protocol(
+                    "cannot execute ALTER CURRENT USER inside an active transaction; COMMIT or ROLLBACK first"
+                        .to_string(),
+                ));
+            }
+            let res = self
+                .security
+                .apply_replicated_admin_sql(0, db_name, &canonical_sql)?;
+            self.security.record_audit(
+                "PASSWORD_CHANGE",
+                "local",
+                &auth.auth_user,
+                &auth.effective_user,
+                db_name,
+                &auth.auth_user,
+                "OK",
+                "ALTER CURRENT USER IDENTIFIED BY '***'",
+            );
+            return Ok(res);
+        }
+
+        if let Some(is_purge) = crate::security::admin::parse_orphan_policies_command(sql) {
+            if !self.security.snapshot().is_admin(&auth.effective_user) {
+                return Err(RustSqlError::Permission(format!(
+                    "user '{}' requires admin privilege for security management statements",
+                    auth.effective_user
+                )));
+            }
+            let start = Instant::now();
+            if is_purge {
+                if self.is_session_in_tx(db_name, session_id) {
+                    return Err(RustSqlError::Protocol(
+                        "cannot execute PURGE RUSTSQL ORPHAN POLICIES inside an active transaction; COMMIT or ROLLBACK first"
+                            .to_string(),
+                    ));
+                }
+                let removed = self.purge_orphan_security_policies(None)?;
+                self.security.record_audit(
+                    "ADMIN_SQL",
+                    "local",
+                    &auth.auth_user,
+                    &auth.effective_user,
+                    db_name,
+                    "orphan_policies",
+                    "OK",
+                    &format!("PURGE RUSTSQL ORPHAN POLICIES (removed={removed})"),
+                );
+                return Ok(QueryResult::Exec {
+                    rows_affected: removed,
+                    last_insert_rowid: 0,
+                    engine: EngineKind::Sqlite,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                });
+            }
+            let orphans = self.find_orphan_security_policies();
+            return Ok(crate::security::admin::format_orphan_policies_result(
+                orphans, start,
+            ));
+        }
+
+        if crate::security::admin::is_security_admin_sql(sql) {
+            if self.is_session_in_tx(db_name, session_id) {
+                return Err(RustSqlError::Protocol(
+                    "cannot execute security management statements inside an active transaction; COMMIT or ROLLBACK first"
+                        .to_string(),
+                ));
+            }
+            if let Some(res) =
+                self.security
+                    .try_execute_admin_sql(&auth.effective_user, db_name, sql)?
+            {
+                return Ok(res);
+            }
+        }
+
+        if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
+            return self.execute(db_name, session_id, sql, params, hint).await;
+        }
+
+        let snap = self.security.snapshot();
+        if !snap.can_access_db(&auth.effective_user, db_name) {
+            return Err(RustSqlError::Permission(format!(
+                "user '{}' cannot access database '{db_name}'",
+                auth.effective_user
+            )));
+        }
+
+        let db = self.get_db(db_name)?;
+
+        if matches!(
+            route_sql(sql, &params, hint, false, &db.columnar, 0),
+            RouteDecision::Admin(AdminCommand::ShowRustSqlDatabases)
+        ) {
+            let start = Instant::now();
+            let rows = self
+                .list_databases()
+                .into_iter()
+                .filter(|d| snap.can_access_db(&auth.effective_user, d))
+                .map(|d| vec![SqlValue::Text(d)])
+                .collect();
+            return Ok(QueryResult::Rows {
+                columns: vec![ColumnMeta::new("database", "TEXT")],
+                rows,
+                engine: EngineKind::Sqlite,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            });
+        }
+
+        let governed_sql = govern_and_rewrite_sql(&snap, auth, db_name, sql, db.columnar.as_ref())?;
+        let active = self.active_connections.load(Ordering::Relaxed);
+        let mut res = db
+            .execute(session_id, &governed_sql, params, hint, Some(active))
+            .await?;
+
+        if matches!(
+            route_sql(sql, &QueryParams::None, hint, false, &db.columnar, 0),
+            RouteDecision::Admin(AdminCommand::ShowRustSqlTables)
+        ) && let QueryResult::Rows { ref mut rows, .. } = res
+        {
+            rows.retain(|r| {
+                r.first()
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|tbl| snap.is_table_visible(&auth.effective_user, db_name, tbl))
+            });
+        }
+
+        Ok(res)
+    }
+
     pub async fn prepare_param_count(&self, db_name: &str, sql: &str) -> Result<u32> {
         let db = self.get_db(db_name)?;
         db.readers.prepare_param_count(sql.to_string()).await
@@ -984,6 +1173,35 @@ impl DatabaseManager {
     pub async fn prepare_stmt_info(&self, db_name: &str, sql: &str) -> Result<(u32, Vec<ColumnMeta>)> {
         let db = self.get_db(db_name)?;
         db.readers.prepare_stmt_info(sql.to_string()).await
+    }
+
+    /// Governance-enforced `PREPARE`: validates table RBAC / `DENY` columns and rewrites
+    /// RLS/CLS/views BEFORE invoking SQLite `prepare` so unauthorized tables or hidden column
+    /// metadata can never be probed through prepared statements.
+    pub async fn prepare_for_user(
+        &self,
+        db_name: &str,
+        auth: &SessionAuthContext,
+        sql: &str,
+    ) -> Result<(u32, Vec<ColumnMeta>)> {
+        if crate::security::admin::is_security_admin_sql(sql)
+            || crate::security::admin::parse_session_auth_command(sql).is_some()
+        {
+            return Err(RustSqlError::Protocol(
+                "security management or session authorization statements cannot be prepared"
+                    .to_string(),
+            ));
+        }
+        let snap = self.security.snapshot();
+        if !snap.can_access_db(&auth.effective_user, db_name) {
+            return Err(RustSqlError::Permission(format!(
+                "user '{}' cannot access database '{db_name}'",
+                auth.effective_user
+            )));
+        }
+        let db = self.get_db(db_name)?;
+        let governed_sql = govern_and_rewrite_sql(&snap, auth, db_name, sql, db.columnar.as_ref())?;
+        db.readers.prepare_stmt_info(governed_sql.into_owned()).await
     }
 
     pub async fn dump_database_tempfile(&self, db_name: &str) -> Result<TempDumpFile> {

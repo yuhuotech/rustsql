@@ -11,6 +11,7 @@ use rustsql_engine::router::{
     ClusterAdminCommand, DbAdminCommand, SqlAccess, classify_sql_access, parse_cluster_admin_sql,
     parse_db_admin_sql,
 };
+use rustsql_engine::security::admin::{is_security_mutation_sql, parse_orphan_policies_command};
 use rustsql_engine::sqlite_util::{has_multiple_statements, split_sql_statements};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -162,7 +163,10 @@ impl ClusterCoordinator {
                     drop(old_tx._gate_guard);
                 }
             } else {
-                if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
+                if parse_cluster_admin_sql(sql).is_some()
+                    || parse_db_admin_sql(sql).is_some()
+                    || is_security_mutation_sql(sql)
+                {
                     return ForwardExecReply {
                         result: Err(admin_in_tx_err()),
                         committed_log_index: 0,
@@ -235,6 +239,51 @@ impl ClusterCoordinator {
                         if_exists,
                     }
                 }
+            };
+            return match self.propose_command(cmd).await {
+                Ok((res, idx)) => ForwardExecReply {
+                    result: res,
+                    committed_log_index: idx,
+                    in_tx: false,
+                    forward_to_leader: None,
+                    retryable_not_leader: false,
+                },
+                Err((fwd, retryable, msg)) => ForwardExecReply {
+                    result: Err(RustSqlError::Cluster(msg)),
+                    committed_log_index: 0,
+                    in_tx: false,
+                    forward_to_leader: fwd,
+                    retryable_not_leader: retryable,
+                },
+            };
+        }
+
+        if parse_orphan_policies_command(sql) == Some(true) {
+            return match self
+                .propose_command(ClusterCommand::PurgeOrphanSecurityPolicies)
+                .await
+            {
+                Ok((res, idx)) => ForwardExecReply {
+                    result: res,
+                    committed_log_index: idx,
+                    in_tx: false,
+                    forward_to_leader: None,
+                    retryable_not_leader: false,
+                },
+                Err((fwd, retryable, msg)) => ForwardExecReply {
+                    result: Err(RustSqlError::Cluster(msg)),
+                    committed_log_index: 0,
+                    in_tx: false,
+                    forward_to_leader: fwd,
+                    retryable_not_leader: retryable,
+                },
+            };
+        }
+
+        if is_security_mutation_sql(sql) {
+            let cmd = ClusterCommand::ExecSecurityAdmin {
+                default_db: db_name.to_string(),
+                sql: sql.to_string(),
             };
             return match self.propose_command(cmd).await {
                 Ok((res, idx)) => ForwardExecReply {

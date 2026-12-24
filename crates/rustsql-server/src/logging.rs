@@ -12,7 +12,8 @@
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
 use parking_lot::Mutex;
 use rustsql_common::{
-    LoggingConfig, QUERY_ERROR_LOG_TARGET, Result, RustSqlError, SLOW_QUERY_LOG_TARGET,
+    LoggingConfig, QUERY_ERROR_LOG_TARGET, Result, RustSqlError, SECURITY_AUDIT_LOG_TARGET,
+    SLOW_QUERY_LOG_TARGET,
 };
 use std::fmt as stdfmt;
 use std::fs::{self, File, OpenOptions};
@@ -265,13 +266,16 @@ pub fn build_subscriber(cfg: &LoggingConfig) -> Result<Box<dyn Subscriber + Send
             DailyRotatingWriter::open(&cfg.dir, "rustsql.log", cfg.retention_days)?;
         let slow_writer = DailyRotatingWriter::open(&cfg.dir, "slow.log", cfg.retention_days)?;
         let error_writer = DailyRotatingWriter::open(&cfg.dir, "error.log", cfg.retention_days)?;
+        let audit_writer = DailyRotatingWriter::open(&cfg.dir, "audit.log", cfg.retention_days)?;
 
-        // 1. Operational server log (`rustsql.log`): excludes slow queries & client query errors
+        // 1. Operational server log (`rustsql.log`): excludes slow queries, query errors & security audit
         let server_layer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_writer(server_writer)
             .with_filter(FilterFn::new(|meta| {
-                meta.target() != SLOW_QUERY_LOG_TARGET && meta.target() != QUERY_ERROR_LOG_TARGET
+                meta.target() != SLOW_QUERY_LOG_TARGET
+                    && meta.target() != QUERY_ERROR_LOG_TARGET
+                    && meta.target() != SECURITY_AUDIT_LOG_TARGET
             }))
             .with_filter(build_env_filter(&cfg.level));
         layers.push(Box::new(server_layer));
@@ -295,6 +299,16 @@ pub fn build_subscriber(cfg: &LoggingConfig) -> Result<Box<dyn Subscriber + Send
                 meta.target() == QUERY_ERROR_LOG_TARGET || *meta.level() == Level::ERROR
             }));
         layers.push(Box::new(error_layer));
+
+        // 4. Dedicated security & governance audit log (`audit.log`)
+        let audit_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(audit_writer)
+            .with_filter(FilterFn::new(|meta| {
+                meta.target() == SECURITY_AUDIT_LOG_TARGET
+            }));
+        layers.push(Box::new(audit_layer));
     }
 
     // 4. Stdout mirror (always active when `logging.dir` is empty; optional when `logging.dir` is set)
@@ -484,5 +498,48 @@ mod tests {
         fs::write(&archive, b"keep-me\n").unwrap();
         prune_expired_archives(dir.path(), "rustsql.log", d0, u32::MAX);
         assert!(archive.exists());
+    }
+
+    #[test]
+    fn four_channel_logging_routes_security_audit_to_audit_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = LoggingConfig {
+            dir: dir.path().to_path_buf(),
+            level: "info".to_string(),
+            stdout: false,
+            retention_days: 7,
+            max_sql_len: 1024,
+        };
+        let sub = build_subscriber(&cfg).unwrap();
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!("regular server info");
+            tracing::info!(
+                target: SECURITY_AUDIT_LOG_TARGET,
+                event_type = "ACCESS_DENIED",
+                protocol = "mysql",
+                auth_user = "api_gw",
+                effective_user = "emp_d1",
+                db = "default",
+                target = "dwd_orders",
+                status = "DENY",
+                detail = "column 'cost_amt' is denied",
+                "security audit"
+            );
+        });
+
+        let server_log = fs::read_to_string(dir.path().join("rustsql.log")).unwrap();
+        let slow_log = fs::read_to_string(dir.path().join("slow.log")).unwrap();
+        let error_log = fs::read_to_string(dir.path().join("error.log")).unwrap();
+        let audit_log = fs::read_to_string(dir.path().join("audit.log")).unwrap();
+
+        assert!(server_log.contains("regular server info"));
+        assert!(!server_log.contains("ACCESS_DENIED"));
+        assert!(!slow_log.contains("ACCESS_DENIED"));
+        assert!(!error_log.contains("ACCESS_DENIED"));
+
+        assert!(audit_log.contains("ACCESS_DENIED"));
+        assert!(audit_log.contains("effective_user=\"emp_d1\""));
+        assert!(audit_log.contains("column 'cost_amt' is denied"));
+        assert!(!audit_log.contains("regular server info"));
     }
 }

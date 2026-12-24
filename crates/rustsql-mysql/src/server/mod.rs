@@ -325,10 +325,16 @@ async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
                     resp.auth_response.clone(),
                 )));
             }
-            let cfg = backend.local_manager().config();
-            let fast_auth_ok = cfg.find_user(&resp.username).is_some_and(|u| {
+            let mgr = backend.local_manager();
+            let mut fast_auth_ok = mgr.security().find_user_for_auth(&resp.username).is_some_and(|u| {
                 verify_caching_sha2_password(&u.password_hash, scramble, &resp.auth_response)
             });
+            if !fast_auth_ok && mgr.config().cluster.enabled {
+                let _ = backend.sync_read(0, "SELECT 1").await;
+                fast_auth_ok = mgr.security().find_user_for_auth(&resp.username).is_some_and(|u| {
+                    verify_caching_sha2_password(&u.password_hash, scramble, &resp.auth_response)
+                });
+            }
             if fast_auth_ok {
                 return Ok(Some((
                     MysqlAuthMethod::CachingSha2Fast {
@@ -352,9 +358,11 @@ async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
                 };
                 return Ok(Some((MysqlAuthMethod::CachingSha2FullPlaintext, pkt)));
             }
-            let has_any_legacy_sha1 = cfg
+            let has_any_legacy_sha1 = mgr
+                .security()
+                .snapshot()
                 .users
-                .iter()
+                .values()
                 .any(|u| u.password_hash.starts_with("mysql_sha1:"));
             if has_any_legacy_sha1 {
                 let switch = build_auth_switch_request(scramble);
@@ -384,8 +392,8 @@ async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
             let is_empty_password_user = resp.auth_response.is_empty()
                 && backend
                     .local_manager()
-                    .config()
-                    .find_user(&resp.username)
+                    .security()
+                    .find_user_for_auth(&resp.username)
                     .is_some_and(|u| verify_mysql_native_password(&u.password_hash, scramble, &[]));
             if resp.auth_plugin.as_deref() == Some("mysql_native_password")
                 && resp.auth_response.is_empty()
@@ -432,8 +440,25 @@ async fn authenticate_session<S: AsyncRead + AsyncWrite + Unpin>(
     auth_bytes: &[u8],
 ) -> Result<Option<MysqlSession>> {
     let mgr = backend.local_manager();
-    let verified_user = match mgr.config().find_user(&resp.username) {
-        Some(u) => {
+    if mgr.config().cluster.enabled {
+        let is_bootstrap = mgr
+            .security()
+            .snapshot()
+            .user(&resp.username)
+            .is_some_and(|u| u.is_bootstrap);
+        if !is_bootstrap
+            && mgr.config().cluster.read_consistency == rustsql_common::ReadConsistency::Linearizable
+            && let Err(e) = backend.sync_read(session_id, "SELECT 1").await
+        {
+            let (code, state) = crate::packet::mysql_error_for_rustsql(&e);
+            ps.write_packet(&build_err_packet(code, state, &e.to_string()))
+                .await?;
+            ps.flush().await?;
+            return Ok(None);
+        }
+    }
+    let verify_once = || -> Option<UserConfig> {
+        mgr.security().find_user_for_auth(&resp.username).and_then(|u| {
             let ok = match auth_method {
                 MysqlAuthMethod::MysqlNative => {
                     verify_mysql_native_password(&u.password_hash, scramble, auth_bytes)
@@ -446,25 +471,39 @@ async fn authenticate_session<S: AsyncRead + AsyncWrite + Unpin>(
                     verify_plain_password(&u.password_hash, plain)
                 }
             };
-            ok.then(|| u.clone())
-        }
-        None => {
-            match auth_method {
-                MysqlAuthMethod::MysqlNative => {
-                    verify_mysql_native_password_dummy(scramble, auth_bytes);
-                }
-                MysqlAuthMethod::CachingSha2Fast { .. } => {
-                    verify_caching_sha2_password_dummy(scramble, auth_bytes);
-                }
-                MysqlAuthMethod::CachingSha2FullPlaintext => {
-                    let plain = auth_bytes.strip_suffix(&[0]).unwrap_or(auth_bytes);
-                    verify_plain_password_dummy(plain);
-                }
-            }
-            None
-        }
+            ok.then_some(u)
+        })
     };
+    let mut verified_user = verify_once();
+    if verified_user.is_none() && mgr.config().cluster.enabled {
+        let _ = backend.sync_read(session_id, "SELECT 1").await;
+        verified_user = verify_once();
+    }
+    if verified_user.is_none() && mgr.security().find_user_for_auth(&resp.username).is_none() {
+        match auth_method {
+            MysqlAuthMethod::MysqlNative => {
+                verify_mysql_native_password_dummy(scramble, auth_bytes);
+            }
+            MysqlAuthMethod::CachingSha2Fast { .. } => {
+                verify_caching_sha2_password_dummy(scramble, auth_bytes);
+            }
+            MysqlAuthMethod::CachingSha2FullPlaintext => {
+                let plain = auth_bytes.strip_suffix(&[0]).unwrap_or(auth_bytes);
+                verify_plain_password_dummy(plain);
+            }
+        }
+    }
     let Some(user): Option<UserConfig> = verified_user else {
+        mgr.security().record_audit(
+            "AUTH_FAIL",
+            "mysql",
+            &resp.username,
+            &resp.username,
+            resp.database.as_deref().unwrap_or(""),
+            "",
+            "DENIED",
+            "invalid credentials or disabled user",
+        );
         send_auth_err(
             ps,
             1045,
@@ -489,7 +528,22 @@ async fn authenticate_session<S: AsyncRead + AsyncWrite + Unpin>(
     let current_db = if is_virtual_is {
         "information_schema".to_string()
     } else {
-        if !user.can_access_db(&current_db) {
+        if !mgr.security().snapshot().can_access_db(&user.username, &current_db)
+            && mgr.config().cluster.enabled
+        {
+            let _ = backend.sync_read(session_id, "SELECT 1").await;
+        }
+        if !mgr.security().snapshot().can_access_db(&user.username, &current_db) {
+            mgr.security().record_audit(
+                "ACCESS_DENIED",
+                "mysql",
+                &user.username,
+                &user.username,
+                &current_db,
+                &current_db,
+                "DENIED",
+                "database access denied during login",
+            );
             send_auth_err(
                 ps,
                 1044,
@@ -533,6 +587,16 @@ async fn authenticate_session<S: AsyncRead + AsyncWrite + Unpin>(
 
     let deprecate_eof = (resp.capabilities & CLIENT_DEPRECATE_EOF) != 0;
     let client_multi_statements = (resp.capabilities & CLIENT_MULTI_STATEMENTS) != 0;
+    mgr.security().log_audit_stream(
+        "AUTH_OK",
+        "mysql",
+        &user.username,
+        &user.username,
+        &current_db,
+        "",
+        "OK",
+        "login succeeded",
+    );
     Ok(Some(MysqlSession::new(
         backend,
         user,
@@ -567,7 +631,7 @@ pub(super) fn status_flags_for(
 
 pub(super) fn check_sql_permission(user: &UserConfig, sql: &str) -> Result<()> {
     match classify_sql_access(sql) {
-        SqlAccess::ReadOnly => Ok(()),
+        SqlAccess::ReadOnly | SqlAccess::SessionAuth => Ok(()),
         SqlAccess::Write => {
             if !user.role.can_write() {
                 return Err(RustSqlError::Permission(format!(
@@ -599,6 +663,15 @@ pub(super) fn check_sql_permission(user: &UserConfig, sql: &str) -> Result<()> {
             if !user.role.is_admin() {
                 return Err(RustSqlError::Permission(format!(
                     "user '{}' requires admin privilege for server-side COPY FROM / LOAD DATA INFILE",
+                    user.username
+                )));
+            }
+            Ok(())
+        }
+        SqlAccess::AdminSecurity => {
+            if !user.role.is_admin() {
+                return Err(RustSqlError::Permission(format!(
+                    "user '{}' requires admin privilege for security management statements",
                     user.username
                 )));
             }

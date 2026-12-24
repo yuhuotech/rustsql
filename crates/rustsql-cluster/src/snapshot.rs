@@ -2,6 +2,7 @@ use crate::types::TypeConfig;
 use openraft::type_config::alias::SnapshotMetaOf;
 use parking_lot::Mutex;
 use rustsql_engine::reader_pool::TempDumpFile;
+use rustsql_engine::security::SecuritySnapshotDump;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -166,6 +167,8 @@ pub fn cleanup_orphan_snapshots(snapshots_dir: &Path, keep_file_name: Option<&st
 struct SnapshotArchiveHeader {
     meta: SnapshotMetaOf<TypeConfig>,
     db_names: Vec<String>,
+    #[serde(default)]
+    has_security_db: bool,
 }
 
 struct TempPathGuard(Option<PathBuf>);
@@ -188,11 +191,12 @@ impl Drop for TempPathGuard {
     }
 }
 
-/// Pack consistent SQLite database dump tempfiles into a single zstd-compressed,
-/// SHA-256 checksummed snapshot file atomically placed at `dest_path`.
+/// Pack consistent SQLite database dump tempfiles (plus optional `.security/security.db` dump)
+/// into a single zstd-compressed, SHA-256 checksummed snapshot file atomically placed at `dest_path`.
 pub fn pack_databases_snapshot(
     meta: &SnapshotMetaOf<TypeConfig>,
     dumps: Vec<(String, TempDumpFile)>,
+    security_dump: Option<SecuritySnapshotDump>,
     dest_path: &Path,
 ) -> io::Result<()> {
     let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
@@ -202,6 +206,7 @@ pub fn pack_databases_snapshot(
     let header = SnapshotArchiveHeader {
         meta: meta.clone(),
         db_names,
+        has_security_db: security_dump.is_some(),
     };
     let header_json = serde_json::to_vec(&header).map_err(io::Error::other)?;
 
@@ -237,6 +242,24 @@ pub fn pack_databases_snapshot(
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         format!("truncated dump file for database '{name}'"),
+                    ));
+                }
+                encoder.write_all(&buf[..n])?;
+                remaining -= n as u64;
+            }
+        }
+        if let Some(ref sec_dump) = security_dump {
+            let mut src = File::open(sec_dump.path())?;
+            let file_len = src.metadata()?.len();
+            encoder.write_all(&file_len.to_be_bytes())?;
+            let mut remaining = file_len;
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                let n = src.read(&mut buf[..to_read])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated security.db dump file",
                     ));
                 }
                 encoder.write_all(&buf[..n])?;
@@ -284,11 +307,15 @@ pub fn pack_databases_snapshot(
     Ok(())
 }
 
-/// Result of unpacking and verifying a snapshot archive: `(meta, Vec<(db_name, extracted_db_path)>)`.
-pub type UnpackedSnapshot = (SnapshotMetaOf<TypeConfig>, Vec<(String, PathBuf)>);
+/// Result of unpacking and verifying a snapshot archive.
+pub struct UnpackedSnapshot {
+    pub meta: SnapshotMetaOf<TypeConfig>,
+    pub databases: Vec<(String, PathBuf)>,
+    pub security_db: Option<PathBuf>,
+}
 
 /// Verify magic & SHA-256 integrity of a snapshot file and extract every database `main.db`
-/// into `extract_dir`, returning `(meta, Vec<(db_name, extracted_db_path)>)`.
+/// (and optional `.security/security.db`) into `extract_dir`.
 pub fn unpack_and_verify_snapshot(
     snapshot_path: &Path,
     extract_dir: &Path,
@@ -401,7 +428,28 @@ pub fn unpack_and_verify_snapshot(
         extracted.push((name, out_path));
     }
 
-    Ok((header.meta, extracted))
+    let security_db = if header.has_security_db {
+        let sec_len = read_u64_be(&mut decoder)?;
+        let out_path = extract_dir.join("__security.db");
+        let mut out_file = File::create(&out_path)?;
+        let mut remaining = sec_len;
+        while remaining > 0 {
+            let to_read = remaining.min(buf.len() as u64) as usize;
+            decoder.read_exact(&mut buf[..to_read])?;
+            out_file.write_all(&buf[..to_read])?;
+            remaining -= to_read as u64;
+        }
+        out_file.sync_all()?;
+        Some(out_path)
+    } else {
+        None
+    };
+
+    Ok(UnpackedSnapshot {
+        meta: header.meta,
+        databases: extracted,
+        security_db,
+    })
 }
 
 fn read_u32_be<R: Read>(r: &mut R) -> io::Result<u32> {
