@@ -54,10 +54,19 @@ pub enum ClusterCommand {
     ExecSecurityAdmin {
         default_db: String,
         sql: String,
+        #[serde(default)]
+        auth_user: String,
+        #[serde(default)]
+        effective_user: String,
     },
     /// Cluster-wide deterministic cleanup of orphan governance grants/policies whose target
     /// databases, tables/views, or columns no longer exist at this Raft log index.
-    PurgeOrphanSecurityPolicies,
+    PurgeOrphanSecurityPolicies {
+        #[serde(default)]
+        auth_user: String,
+        #[serde(default)]
+        effective_user: String,
+    },
     /// Barrier / no-op entry.
     Noop,
 }
@@ -92,7 +101,7 @@ impl fmt::Display for ClusterCommand {
             Self::ExecSecurityAdmin { default_db, .. } => {
                 write!(f, "ExecSecurityAdmin(db={default_db})")
             }
-            Self::PurgeOrphanSecurityPolicies => write!(f, "PurgeOrphanSecurityPolicies"),
+            Self::PurgeOrphanSecurityPolicies { .. } => write!(f, "PurgeOrphanSecurityPolicies"),
             Self::Noop => write!(f, "Noop"),
         }
     }

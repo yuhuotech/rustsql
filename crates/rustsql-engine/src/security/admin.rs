@@ -252,6 +252,54 @@ pub fn is_security_mutation_sql(sql: &str) -> bool {
     is_security_admin_sql(sql) && !is_security_read_sql(sql)
 }
 
+/// Canonicalize `CREATE USER ... IDENTIFIED BY '<plain>'` and `ALTER USER ... IDENTIFIED BY '<plain>'`
+/// into `IDENTIFIED BY HASH '<hash>'` BEFORE forwarding over cluster RPC or proposing into OpenRaft,
+/// ensuring plaintext passwords are NEVER persisted into `.cluster/raft_log.db` on any node.
+pub fn canonicalize_security_mutation_sql(sql: &str) -> Result<String> {
+    let toks = tokenize(sql)?;
+    if toks.len() < 3 {
+        return Ok(sql.to_string());
+    }
+    let is_user_stmt = (toks[0].is_word("CREATE") || toks[0].is_word("ALTER"))
+        && toks[1].is_word("USER");
+    if !is_user_stmt {
+        return Ok(sql.to_string());
+    }
+
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 2usize;
+    while i < toks.len() {
+        if toks[i].is_word("IDENTIFIED") && toks.get(i + 1).is_some_and(|t| t.is_word("BY")) {
+            if toks.get(i + 2).is_some_and(|t| t.is_word("HASH")) {
+                let h = expect_quoted_string(&toks, i + 3, "hash after IDENTIFIED BY HASH")?;
+                validate_password_hash(h)?;
+                i += 4;
+                continue;
+            }
+            let pw = expect_quoted_string(&toks, i + 2, "password after IDENTIFIED BY")?;
+            let pw_tok = &toks[i + 2];
+            let hash = hash_password(pw).replace('\'', "''");
+            replacements.push((
+                pw_tok.start,
+                pw_tok.start + pw_tok.raw.len(),
+                format!("HASH '{hash}'"),
+            ));
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+
+    if replacements.is_empty() {
+        return Ok(sql.to_string());
+    }
+    let mut out = sql.to_string();
+    for (start, end, rep) in replacements.into_iter().rev() {
+        out.replace_range(start..end, &rep);
+    }
+    Ok(out)
+}
+
 /// Detect whether a SQL statement starts with a security governance admin command
 /// (used by `router::classify_sql_access` to enforce admin-only RBAC before execution).
 /// Multi-statement or malformed payloads (e.g., unterminated quotes) starting with a security

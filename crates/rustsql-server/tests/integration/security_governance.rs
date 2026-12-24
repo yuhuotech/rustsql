@@ -1100,7 +1100,57 @@ async fn cluster_2plus1_security_replication_follower_forwarding_failover_and_sn
         .unwrap();
     assert_eq!(fo_cnt, 2);
 
+    // 7. Verify cluster audit log attributes real admin actor (`admin`, not hardcoded `"raft"`)
+    // and Raft log storage on disk contains ZERO plaintext user passwords!
+    let cluster_aud = adm_surv
+        .query("SHOW RUSTSQL AUDIT LIMIT 100", QueryParams::None)
+        .await
+        .unwrap();
+    let cluster_aud_rows = match cluster_aud {
+        QueryResult::Rows { rows, .. } => rows,
+        other => panic!("expected audit rows, got {other:?}"),
+    };
+    let has_admin_create = cluster_aud_rows.iter().any(|r| {
+        r.get(2).and_then(|v| v.as_str()) == Some("ADMIN_SQL")
+            && r.get(4).and_then(|v| v.as_str()) == Some("admin")
+            && r.get(5).and_then(|v| v.as_str()) == Some("admin")
+            && r.get(9)
+                .and_then(|v| v.as_str())
+                .is_some_and(|d| d.contains("CREATE USER emp_failover"))
+    });
+    assert!(
+        has_admin_create,
+        "cluster ADMIN_SQL audit must preserve real actor 'admin' instead of 'raft'; rows={cluster_aud_rows:?}"
+    );
+    let has_admin_purge = cluster_aud_rows.iter().any(|r| {
+        r.get(2).and_then(|v| v.as_str()) == Some("ADMIN_SQL")
+            && r.get(4).and_then(|v| v.as_str()) == Some("admin")
+            && r.get(9)
+                .and_then(|v| v.as_str())
+                .is_some_and(|d| d.contains("PURGE RUSTSQL ORPHAN POLICIES"))
+    });
+    assert!(
+        has_admin_purge,
+        "cluster PURGE ORPHAN POLICIES audit must preserve real actor 'admin'; rows={cluster_aud_rows:?}"
+    );
+
     surv1.shutdown().await;
     surv2.shutdown().await;
     voter.shutdown().await;
+
+    // Inspect Raft log SQLite files on disk (including Voter node d3) to verify zero plaintext passwords!
+    for dir in [d1.path(), d2.path(), d3.path(), d4.path()] {
+        let raft_db = dir.join(".cluster/raft_log.db");
+        if raft_db.exists() {
+            let bytes = std::fs::read(&raft_db).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            for secret in ["emp1_pw", "emp2_pw", "emp2_pw_v2", "gw_pw", "fo_pw"] {
+                assert!(
+                    !text.contains(secret),
+                    "plaintext password `{secret}` persisted in Raft log {}",
+                    raft_db.display()
+                );
+            }
+        }
+    }
 }

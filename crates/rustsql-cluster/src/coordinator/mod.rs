@@ -551,6 +551,8 @@ impl ClusterForwardHandler for ClusterCoordinator {
         params: QueryParams,
         hint: EngineHint,
         expect_in_tx: bool,
+        auth_user: String,
+        effective_user: String,
     ) -> ForwardExecReply {
         if *self.shutdown_tx.borrow() {
             return ForwardExecReply {
@@ -564,8 +566,17 @@ impl ClusterForwardHandler for ClusterCoordinator {
                 retryable_not_leader: !expect_in_tx,
             };
         }
-        self.execute_write_on_leader(&db, session, &sql, params, hint, expect_in_tx)
-            .await
+        self.execute_write_on_leader(
+            &db,
+            session,
+            &sql,
+            params,
+            hint,
+            expect_in_tx,
+            &auth_user,
+            &effective_user,
+        )
+        .await
     }
 
     async fn handle_forward_session_closed(&self, session: GlobalSessionKey) {
@@ -638,12 +649,14 @@ impl QueryBackend for ClusterCoordinator {
                 ));
             }
             let res = self
-                .dispatch_write(
+                .dispatch_write_with_actor(
                     db_name,
                     session_id,
                     &canonical_sql,
                     QueryParams::None,
                     EngineHint::Auto,
+                    &auth.auth_user,
+                    &auth.effective_user,
                 )
                 .await?;
             self.mgr.security().record_audit(
@@ -695,7 +708,15 @@ impl QueryBackend for ClusterCoordinator {
                 ));
             }
             return self
-                .dispatch_write(db_name, session_id, sql, QueryParams::None, EngineHint::Auto)
+                .dispatch_write_with_actor(
+                    db_name,
+                    session_id,
+                    sql,
+                    QueryParams::None,
+                    EngineHint::Auto,
+                    &auth.auth_user,
+                    &auth.effective_user,
+                )
                 .await;
         }
 
@@ -743,8 +764,18 @@ impl QueryBackend for ClusterCoordinator {
                         .to_string(),
                 ));
             }
+            let canonical_sql =
+                rustsql_engine::security::admin::canonicalize_security_mutation_sql(sql)?;
             return self
-                .dispatch_write(db_name, session_id, sql, QueryParams::None, EngineHint::Auto)
+                .dispatch_write_with_actor(
+                    db_name,
+                    session_id,
+                    &canonical_sql,
+                    QueryParams::None,
+                    EngineHint::Auto,
+                    &auth.auth_user,
+                    &auth.effective_user,
+                )
                 .await;
         }
         if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
@@ -870,7 +901,7 @@ impl QueryBackend for ClusterCoordinator {
 
         if is_in_local_tx {
             let reply = self
-                .execute_write_on_leader(db_name, session_key, sql, params, hint, true)
+                .execute_write_on_leader(db_name, session_key, sql, params, hint, true, "", "")
                 .await;
             if reply.committed_log_index > 0 {
                 self.record_session_lsn(session_id, reply.committed_log_index);

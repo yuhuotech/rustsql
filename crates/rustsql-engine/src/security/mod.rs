@@ -308,8 +308,9 @@ pub fn format_ts_ms(ms: i64) -> String {
         .unwrap_or_default()
 }
 
-/// Redact plaintext password literals inside `IDENTIFIED BY '...'` and `OLD PASSWORD '...'`
-/// before writing SQL text to audit logs or persistent audit tables.
+/// Redact plaintext password literals inside `IDENTIFIED BY '...'`, `IDENTIFIED BY HASH '...'`,
+/// and `OLD PASSWORD '...'` (including when SQL comments appear between keywords) before writing
+/// SQL text to error logs, slow logs, audit logs, or persistent audit tables.
 pub fn redact_sensitive_sql(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let n = bytes.len();
@@ -319,6 +320,27 @@ pub fn redact_sensitive_sql(sql: &str) -> String {
     let mut prev_word2 = String::new();
     while i < n {
         let b = bytes[i];
+        // Skip SQL line comments without perturbing keyword state.
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        // Skip SQL block comments without perturbing keyword state.
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            out.push_str(&sql[start..i]);
+            continue;
+        }
         if b == b'\'' {
             let should_redact = (prev_word1 == "IDENTIFIED" && prev_word2 == "BY")
                 || (prev_word1 == "OLD" && prev_word2 == "PASSWORD");
@@ -340,6 +362,26 @@ pub fn redact_sensitive_sql(sql: &str) -> String {
             } else {
                 out.push_str(&sql[start..i]);
             }
+            prev_word1.clear();
+            prev_word2.clear();
+            continue;
+        }
+        if b == b'"' || b == b'`' {
+            let q = b;
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == q {
+                    if i + 1 < n && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
             prev_word1.clear();
             prev_word2.clear();
             continue;
@@ -983,13 +1025,39 @@ impl SecurityManager {
         admin::try_execute_admin_sql(self, effective_user, default_db, sql)
     }
 
+    /// Apply a canonical local security mutation (e.g., standalone `ALTER CURRENT USER`)
+    /// atomically without recording a duplicate `"cluster"` audit entry (caller logs `PASSWORD_CHANGE`).
+    pub fn apply_local_canonical_mutation(
+        &self,
+        default_db: &str,
+        sql: &str,
+    ) -> Result<QueryResult> {
+        let _op = self.store.lock_op();
+        self.store.begin_immediate()?;
+        match admin::execute_replicated_mutation_in_tx(self, default_db, sql) {
+            Ok(res) => {
+                self.store.commit_tx()?;
+                self.reload_snapshot()?;
+                Ok(res)
+            }
+            Err(e) => {
+                let _ = self.store.rollback_tx();
+                Err(e)
+            }
+        }
+    }
+
     /// Apply a Raft-committed security governance mutation atomically with crash-recovery
-    /// idempotency (`last_raft_index` persisted in the same SQLite transaction).
+    /// idempotency (`last_raft_index` persisted in the same SQLite transaction) and real actor
+    /// attribution (`actor_auth_user` / `actor_effective_user`, falling back to `"raft"` for
+    /// legacy log entries without actor metadata).
     pub fn apply_replicated_admin_sql(
         &self,
         log_index: u64,
         default_db: &str,
         sql: &str,
+        actor_auth_user: &str,
+        actor_effective_user: &str,
     ) -> Result<QueryResult> {
         let _op = self.store.lock_op();
         if log_index > 0 && log_index <= self.store.last_raft_index()? {
@@ -1012,11 +1080,21 @@ impl SecurityManager {
                 self.store.commit_tx()?;
                 self.reload_snapshot()?;
                 drop(_op);
+                let auth_actor = if actor_auth_user.is_empty() {
+                    "raft"
+                } else {
+                    actor_auth_user
+                };
+                let eff_actor = if actor_effective_user.is_empty() {
+                    auth_actor
+                } else {
+                    actor_effective_user
+                };
                 self.record_audit(
                     "ADMIN_SQL",
                     "cluster",
-                    "raft",
-                    "raft",
+                    auth_actor,
+                    eff_actor,
                     default_db,
                     "",
                     "OK",

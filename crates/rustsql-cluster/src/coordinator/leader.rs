@@ -11,7 +11,9 @@ use rustsql_engine::router::{
     ClusterAdminCommand, DbAdminCommand, SqlAccess, classify_sql_access, parse_cluster_admin_sql,
     parse_db_admin_sql,
 };
-use rustsql_engine::security::admin::{is_security_mutation_sql, parse_orphan_policies_command};
+use rustsql_engine::security::admin::{
+    canonicalize_security_mutation_sql, is_security_mutation_sql, parse_orphan_policies_command,
+};
 use rustsql_engine::sqlite_util::{has_multiple_statements, split_sql_statements};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -140,6 +142,7 @@ impl ClusterCoordinator {
 
     /// Core Leader-side execution path for writes, DDL, interactive preview TXs,
     /// DB lifecycle DDL, and cluster membership admin commands.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_write_on_leader(
         &self,
         db_name: &str,
@@ -148,6 +151,8 @@ impl ClusterCoordinator {
         params: QueryParams,
         hint: EngineHint,
         expect_in_tx: bool,
+        auth_user: &str,
+        effective_user: &str,
     ) -> ForwardExecReply {
         let in_leader_tx = self.leader_txs.lock().contains_key(&session);
         if in_leader_tx {
@@ -260,7 +265,10 @@ impl ClusterCoordinator {
 
         if parse_orphan_policies_command(sql) == Some(true) {
             return match self
-                .propose_command(ClusterCommand::PurgeOrphanSecurityPolicies)
+                .propose_command(ClusterCommand::PurgeOrphanSecurityPolicies {
+                    auth_user: auth_user.to_string(),
+                    effective_user: effective_user.to_string(),
+                })
                 .await
             {
                 Ok((res, idx)) => ForwardExecReply {
@@ -281,9 +289,23 @@ impl ClusterCoordinator {
         }
 
         if is_security_mutation_sql(sql) {
+            let canonical_sql = match canonicalize_security_mutation_sql(sql) {
+                Ok(s) => s,
+                Err(e) => {
+                    return ForwardExecReply {
+                        result: Err(e),
+                        committed_log_index: 0,
+                        in_tx: false,
+                        forward_to_leader: None,
+                        retryable_not_leader: false,
+                    };
+                }
+            };
             let cmd = ClusterCommand::ExecSecurityAdmin {
                 default_db: db_name.to_string(),
-                sql: sql.to_string(),
+                sql: canonical_sql,
+                auth_user: auth_user.to_string(),
+                effective_user: effective_user.to_string(),
             };
             return match self.propose_command(cmd).await {
                 Ok((res, idx)) => ForwardExecReply {

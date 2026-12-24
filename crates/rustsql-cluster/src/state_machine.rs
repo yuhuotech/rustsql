@@ -441,27 +441,48 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
                             EntryPayload::Normal(ClusterCommand::ExecSecurityAdmin {
                                 default_db,
                                 sql,
+                                auth_user,
+                                effective_user,
                             }) => {
                                 let sec_mgr = Arc::clone(self.mgr.security());
                                 let log_idx = log_id.index;
                                 let res = tokio::task::spawn_blocking(move || {
-                                    sec_mgr.apply_replicated_admin_sql(log_idx, &default_db, &sql)
+                                    sec_mgr.apply_replicated_admin_sql(
+                                        log_idx,
+                                        &default_db,
+                                        &sql,
+                                        &auth_user,
+                                        &effective_user,
+                                    )
                                 })
                                 .await
                                 .map_err(io_err)?;
                                 Some(res)
                             }
-                            EntryPayload::Normal(ClusterCommand::PurgeOrphanSecurityPolicies) => {
+                            EntryPayload::Normal(ClusterCommand::PurgeOrphanSecurityPolicies {
+                                auth_user,
+                                effective_user,
+                            }) => {
                                 let mgr = Arc::clone(&self.mgr);
                                 let log_idx = log_id.index;
                                 let start = Instant::now();
                                 let res = tokio::task::spawn_blocking(move || {
                                     mgr.purge_orphan_security_policies(Some(log_idx)).map(|removed| {
+                                        let au = if auth_user.is_empty() {
+                                            "raft"
+                                        } else {
+                                            &auth_user
+                                        };
+                                        let eu = if effective_user.is_empty() {
+                                            au
+                                        } else {
+                                            &effective_user
+                                        };
                                         mgr.security().record_audit(
                                             "ADMIN_SQL",
                                             "cluster",
-                                            "raft",
-                                            "raft",
+                                            au,
+                                            eu,
                                             "*",
                                             "orphan_policies",
                                             "OK",
@@ -1001,6 +1022,8 @@ mod tests {
                 payload: EntryPayload::Normal(ClusterCommand::ExecSecurityAdmin {
                     default_db: "default".to_string(),
                     sql: sql.to_string(),
+                    auth_user: "admin".to_string(),
+                    effective_user: "admin".to_string(),
                 }),
             };
             (entry, None)

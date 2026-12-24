@@ -1114,7 +1114,7 @@ impl MysqlSession {
                                 engine = res.engine().as_str(),
                                 elapsed_ms = elapsed_us / 1000,
                                 elapsed_us,
-                                sql = %truncate_sql_for_log(&statements[0], max_sql_len),
+                                sql = %truncate_sql_for_log(&rustsql_engine::security::redact_sensitive_sql(&statements[0]), max_sql_len),
                                 "slow query"
                             );
                         }
@@ -1136,7 +1136,7 @@ impl MysqlSession {
             user = %self.auth.effective_user,
             db = %self.current_db,
             code,
-            sql = %truncate_sql_for_log(sql, max_sql_len),
+            sql = %truncate_sql_for_log(&rustsql_engine::security::redact_sensitive_sql(sql), max_sql_len),
             error = %err,
             "query error"
         );

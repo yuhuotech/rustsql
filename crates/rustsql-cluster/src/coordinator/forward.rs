@@ -21,8 +21,32 @@ impl ClusterCoordinator {
         params: QueryParams,
         hint: EngineHint,
     ) -> Result<QueryResult> {
-        self.forward_write_to_leader(db_name, session_id, sql, params, hint)
+        self.dispatch_write_with_actor(db_name, session_id, sql, params, hint, "", "")
             .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn dispatch_write_with_actor(
+        &self,
+        db_name: &str,
+        session_id: u64,
+        sql: &str,
+        params: QueryParams,
+        hint: EngineHint,
+        auth_user: &str,
+        effective_user: &str,
+    ) -> Result<QueryResult> {
+        self.forward_write_to_leader_with_hint_and_actor(
+            db_name,
+            session_id,
+            sql,
+            params,
+            hint,
+            None,
+            auth_user,
+            effective_user,
+        )
+        .await
     }
 
     pub(super) async fn wait_for_applied_index(&self, target_index: u64, timeout: Duration) -> bool {
@@ -117,6 +141,31 @@ impl ClusterCoordinator {
         hint: EngineHint,
         initial_hint: Option<(u64, String)>,
     ) -> Result<QueryResult> {
+        self.forward_write_to_leader_with_hint_and_actor(
+            db_name,
+            local_sid,
+            sql,
+            params,
+            hint,
+            initial_hint,
+            "",
+            "",
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_write_to_leader_with_hint_and_actor(
+        &self,
+        db_name: &str,
+        local_sid: u64,
+        sql: &str,
+        params: QueryParams,
+        hint: EngineHint,
+        initial_hint: Option<(u64, String)>,
+        auth_user: &str,
+        effective_user: &str,
+    ) -> Result<QueryResult> {
         let session_key = self.local_session_key(local_sid);
         let timeout = Duration::from_millis(self.cfg.forward_timeout_ms.max(1000));
 
@@ -161,6 +210,8 @@ impl ClusterCoordinator {
                     params.clone(),
                     hint,
                     expect_in_tx,
+                    auth_user,
+                    effective_user,
                 )
                 .await
             } else {
@@ -171,6 +222,8 @@ impl ClusterCoordinator {
                     params: params.clone(),
                     hint,
                     expect_in_tx,
+                    auth_user: auth_user.to_string(),
+                    effective_user: effective_user.to_string(),
                 };
                 match self.rpc_client.call_checked(&target_addr, &req, timeout).await {
                     Ok(ClusterRpcResponse::ForwardExec(r)) => r,

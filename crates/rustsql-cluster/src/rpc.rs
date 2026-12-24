@@ -105,6 +105,10 @@ pub enum ClusterRpcRequest {
         hint: EngineHint,
         #[serde(default)]
         expect_in_tx: bool,
+        #[serde(default)]
+        auth_user: String,
+        #[serde(default)]
+        effective_user: String,
     },
     ForwardSessionClosed {
         session: GlobalSessionKey,
@@ -136,6 +140,7 @@ pub enum ClusterRpcResponse {
 /// Callbacks provided by `ClusterCoordinator` to handle non-Raft forwarding RPCs on the server.
 #[async_trait::async_trait]
 pub trait ClusterForwardHandler: Send + Sync + 'static {
+    #[allow(clippy::too_many_arguments)]
     async fn handle_forward_exec(
         &self,
         db: String,
@@ -144,6 +149,8 @@ pub trait ClusterForwardHandler: Send + Sync + 'static {
         params: QueryParams,
         hint: EngineHint,
         expect_in_tx: bool,
+        auth_user: String,
+        effective_user: String,
     ) -> ForwardExecReply;
 
     async fn handle_forward_session_closed(&self, session: GlobalSessionKey);
@@ -743,9 +750,20 @@ async fn handle_cluster_conn(
                 params,
                 hint,
                 expect_in_tx,
+                auth_user,
+                effective_user,
             } => {
                 let reply = fwd
-                    .handle_forward_exec(db, session, sql, params, hint, expect_in_tx)
+                    .handle_forward_exec(
+                        db,
+                        session,
+                        sql,
+                        params,
+                        hint,
+                        expect_in_tx,
+                        auth_user,
+                        effective_user,
+                    )
                     .await;
                 ClusterRpcResponse::ForwardExec(reply)
             }

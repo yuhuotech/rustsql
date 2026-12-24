@@ -1173,24 +1173,39 @@ fn replicated_admin_sql_idempotency_and_snapshot_roundtrip() {
         ),
     ];
     for (idx, sql) in replicated_steps {
-        mgr1.apply_replicated_admin_sql(idx, "default", sql).unwrap();
+        mgr1.apply_replicated_admin_sql(idx, "default", sql, "admin", "admin")
+            .unwrap();
     }
 
     // Crash-recovery replay of already-applied Raft indices must be 100% idempotent
     // (must NOT fail with "user already exists" or "role already exists").
     for (idx, sql) in replicated_steps {
-        let res = mgr1.apply_replicated_admin_sql(idx, "default", sql).unwrap();
+        let res = mgr1
+            .apply_replicated_admin_sql(idx, "default", sql, "admin", "admin")
+            .unwrap();
         assert!(matches!(res, QueryResult::Exec { rows_affected: 0, .. }));
     }
 
     // Deterministic user error on a new index rolls back cleanly and advances watermark
     // so subsequent replay of that index stays idempotent.
     assert!(
-        mgr1.apply_replicated_admin_sql(17, "default", "CREATE USER emp_c1 IDENTIFIED BY 'dup'")
-            .is_err()
+        mgr1.apply_replicated_admin_sql(
+            17,
+            "default",
+            "CREATE USER emp_c1 IDENTIFIED BY 'dup'",
+            "admin",
+            "admin"
+        )
+        .is_err()
     );
     let replay_err_idx = mgr1
-        .apply_replicated_admin_sql(17, "default", "CREATE USER emp_c1 IDENTIFIED BY 'dup'")
+        .apply_replicated_admin_sql(
+            17,
+            "default",
+            "CREATE USER emp_c1 IDENTIFIED BY 'dup'",
+            "admin",
+            "admin",
+        )
         .unwrap();
     assert!(matches!(
         replay_err_idx,
@@ -1232,7 +1247,13 @@ fn replicated_admin_sql_idempotency_and_snapshot_roundtrip() {
     );
     // Watermark `last_raft_index = 17` also carried over via snapshot!
     let skip_after_snap = mgr2
-        .apply_replicated_admin_sql(16, "default", "CREATE COLUMN POLICY c_c1 ON default.orders.phone FOR ALL DENY")
+        .apply_replicated_admin_sql(
+            16,
+            "default",
+            "CREATE COLUMN POLICY c_c1 ON default.orders.phone FOR ALL DENY",
+            "admin",
+            "admin",
+        )
         .unwrap();
     assert!(matches!(
         skip_after_snap,
@@ -2594,4 +2615,47 @@ async fn chained_ctes_nested_views_deny_taint_all_denied_view_quoted_ident_and_u
     );
 
     mgr.shutdown().await;
+}
+
+#[test]
+fn redact_sensitive_sql_handles_sql_comments_and_quotes() {
+    let cases = [
+        (
+            "CREATE USER u1 IDENTIFIED /* note */ BY 'Secret_Block_1' COMMENT 'ok'",
+            "Secret_Block_1",
+        ),
+        (
+            "CREATE USER u2 IDENTIFIED BY -- inline comment\n'Secret_Line_2' ROLE readonly",
+            "Secret_Line_2",
+        ),
+        (
+            "ALTER CURRENT USER IDENTIFIED /* a */ BY 'New_Pw_3' OLD /* b */ PASSWORD 'Old_Pw_4'",
+            "Old_Pw_4",
+        ),
+        (
+            "ALTER USER u3 IDENTIFIED /* x */ BY /* y */ HASH 'rustsql$deadbeef'",
+            "rustsql$deadbeef",
+        ),
+    ];
+    for (sql, secret) in cases {
+        let out = redact_sensitive_sql(sql);
+        assert!(
+            !out.contains(secret),
+            "secret `{secret}` leaked after redaction of `{sql}` -> `{out}`"
+        );
+    }
+    let out_alt = redact_sensitive_sql(
+        "ALTER CURRENT USER IDENTIFIED /* a */ BY 'New_Pw_3' OLD /* b */ PASSWORD 'Old_Pw_4'",
+    );
+    assert!(!out_alt.contains("New_Pw_3"), "new password leaked: {out_alt}");
+
+    // Also verify canonicalize_security_mutation_sql hashes plaintext passwords before Raft proposal.
+    let canon = super::admin::canonicalize_security_mutation_sql(
+        "CREATE USER alice.smith IDENTIFIED /* note */ BY 'TopSecret!' ROLE readonly",
+    )
+    .unwrap();
+    assert!(!canon.contains("TopSecret!"), "plaintext leaked in canonical SQL: {canon}");
+    assert!(canon.contains("IDENTIFIED /* note */ BY HASH 'rustsql:"));
+    let canon_idempotent = super::admin::canonicalize_security_mutation_sql(&canon).unwrap();
+    assert_eq!(canon, canon_idempotent);
 }

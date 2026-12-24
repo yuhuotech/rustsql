@@ -1043,7 +1043,7 @@ impl DatabaseManager {
             }
             let res = self
                 .security
-                .apply_replicated_admin_sql(0, db_name, &canonical_sql)?;
+                .apply_local_canonical_mutation(db_name, &canonical_sql)?;
             self.security.record_audit(
                 "PASSWORD_CHANGE",
                 "local",

@@ -911,7 +911,7 @@ impl NativeSession {
                         engine = res.engine().as_str(),
                         elapsed_ms = elapsed_us / 1000,
                         elapsed_us,
-                        sql = %truncate_sql_for_log(sql, self.max_sql_len),
+                        sql = %truncate_sql_for_log(&rustsql_engine::security::redact_sensitive_sql(sql), self.max_sql_len),
                         "slow query"
                     );
                 }
@@ -945,7 +945,7 @@ impl NativeSession {
             user = %self.auth.effective_user,
             db = %self.current_db,
             code = err.error_code(),
-            sql = %truncate_sql_for_log(sql, self.max_sql_len),
+            sql = %truncate_sql_for_log(&rustsql_engine::security::redact_sensitive_sql(sql), self.max_sql_len),
             error = %err,
             "query error"
         );
