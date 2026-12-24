@@ -279,10 +279,15 @@ pub fn canonicalize_security_mutation_sql(sql: &str) -> Result<String> {
             let pw = expect_quoted_string(&toks, i + 2, "password after IDENTIFIED BY")?;
             let pw_tok = &toks[i + 2];
             let hash = hash_password(pw).replace('\'', "''");
+            let prefix = if pw_tok.start > 0 && !sql.as_bytes()[pw_tok.start - 1].is_ascii_whitespace() {
+                " "
+            } else {
+                ""
+            };
             replacements.push((
                 pw_tok.start,
                 pw_tok.start + pw_tok.raw.len(),
-                format!("HASH '{hash}'"),
+                format!("{prefix}HASH '{hash}'"),
             ));
             i += 3;
             continue;

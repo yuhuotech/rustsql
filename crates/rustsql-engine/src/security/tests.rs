@@ -2658,6 +2658,19 @@ fn redact_sensitive_sql_handles_sql_comments_and_quotes() {
     assert!(canon.contains("IDENTIFIED /* note */ BY HASH 'rustsql:"));
     let canon_idempotent = super::admin::canonicalize_security_mutation_sql(&canon).unwrap();
     assert_eq!(canon, canon_idempotent);
+
+    // Adjacent `BY'pw'` without intervening whitespace must produce valid `BY HASH '...'` (not `BYHASH`).
+    let dir = tempfile::tempdir().unwrap();
+    let sec = SecurityManager::open(dir.path(), &bootstrap_cfg(dir.path()).users).unwrap();
+    let canon_nospace = super::admin::canonicalize_security_mutation_sql(
+        "CREATE USER nospace_u IDENTIFIED BY'NoSpacePw!' ROLE readonly",
+    )
+    .unwrap();
+    assert!(!canon_nospace.contains("NoSpacePw!"));
+    sec.try_execute_admin_sql("admin", "default", &canon_nospace)
+        .unwrap()
+        .unwrap();
+    assert!(sec.find_user_for_auth("nospace_u").is_some());
 }
 
 #[tokio::test]
