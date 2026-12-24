@@ -943,6 +943,11 @@ impl SecurityManager {
                 "target authorization user '{target_username}' is disabled"
             )));
         }
+        if !auth.base_role.is_admin() && target.base_role.is_admin() {
+            return Err(RustSqlError::Permission(format!(
+                "non-admin user '{auth_username}' cannot impersonate admin user '{target_username}'"
+            )));
+        }
         Ok(target.clone())
     }
 

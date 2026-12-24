@@ -1802,3 +1802,77 @@ async fn enterprise_features_view_cls_role_hierarchy_attr_list_with_check_audit_
 
     mgr.shutdown().await;
 }
+
+#[test]
+fn impersonation_blocks_admin_privilege_escalation_and_demoted_admin_residual_privilege() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = bootstrap_cfg(dir.path());
+    let mgr = SecurityManager::open(dir.path(), &cfg.users).unwrap();
+
+    for sql in [
+        "CREATE USER api_gw IDENTIFIED BY 'gw_pw' ROLE readonly DATABASES ('default') ALLOW IMPERSONATE",
+        "CREATE USER emp_ro IDENTIFIED BY 'emp_pw' ROLE readonly",
+        "CREATE USER emp_rw IDENTIFIED BY 'emp_pw' ROLE readwrite",
+        "CREATE USER dyn_admin IDENTIFIED BY 'adm_pw' ROLE admin",
+        "CREATE USER temp_admin IDENTIFIED BY 'tmp_pw' ROLE admin",
+        "CREATE USER temp_admin_explicit IDENTIFIED BY 'tmp_pw' ROLE admin ALLOW IMPERSONATE",
+    ] {
+        mgr.try_execute_admin_sql("admin", "default", sql)
+            .unwrap()
+            .unwrap();
+    }
+
+    // Non-admin impersonation gateway can impersonate non-admin business users...
+    assert!(mgr.validate_impersonation("api_gw", "emp_ro").is_ok());
+    assert!(mgr.validate_impersonation("api_gw", "emp_rw").is_ok());
+
+    // ...but MUST NEVER escalate to bootstrap or dynamic admin users!
+    assert!(matches!(
+        mgr.validate_impersonation("api_gw", "admin").unwrap_err(),
+        RustSqlError::Permission(_)
+    ));
+    assert!(matches!(
+        mgr.validate_impersonation("api_gw", "dyn_admin").unwrap_err(),
+        RustSqlError::Permission(_)
+    ));
+
+    // Admins retain full impersonation ability (including other admins).
+    assert!(mgr.validate_impersonation("admin", "dyn_admin").is_ok());
+    assert!(mgr.validate_impersonation("dyn_admin", "emp_ro").is_ok());
+
+    // Demoting a dynamic admin created WITHOUT explicit ALLOW IMPERSONATE must revoke
+    // implicit admin impersonation privilege immediately.
+    assert!(mgr.snapshot().user("temp_admin").unwrap().can_impersonate);
+    mgr.try_execute_admin_sql("admin", "default", "ALTER USER temp_admin ROLE readonly")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !mgr.snapshot().user("temp_admin").unwrap().can_impersonate,
+        "demoted admin must not retain implicit can_impersonate"
+    );
+    assert!(matches!(
+        mgr.validate_impersonation("temp_admin", "emp_ro").unwrap_err(),
+        RustSqlError::Permission(_)
+    ));
+    assert!(matches!(
+        mgr.validate_impersonation("temp_admin", "admin").unwrap_err(),
+        RustSqlError::Permission(_)
+    ));
+
+    // Demoting an admin that WAS explicitly granted ALLOW IMPERSONATE keeps non-admin impersonation
+    // while still blocking escalation back to admin.
+    mgr.try_execute_admin_sql(
+        "admin",
+        "default",
+        "ALTER USER temp_admin_explicit ROLE readonly",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(mgr.snapshot().user("temp_admin_explicit").unwrap().can_impersonate);
+    assert!(mgr.validate_impersonation("temp_admin_explicit", "emp_ro").is_ok());
+    assert!(matches!(
+        mgr.validate_impersonation("temp_admin_explicit", "admin")
+            .unwrap_err(),
+        RustSqlError::Permission(_)
+    ));
+}

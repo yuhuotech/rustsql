@@ -881,7 +881,7 @@ fn handle_create_user(
         base_role,
         &databases,
         default_deny,
-        can_impersonate || base_role.is_admin(),
+        can_impersonate,
         &comment,
         if_not_exists,
     )?;
