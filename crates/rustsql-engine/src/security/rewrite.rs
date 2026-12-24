@@ -1043,7 +1043,12 @@ fn rewrite_delete_with_rls(
     Ok(())
 }
 
-fn substitute_assignments_in_expr(expr: &mut Expr, assignments: &[Assignment]) -> Result<()> {
+fn substitute_assignments_in_expr(
+    expr: &mut Expr,
+    assignments: &[Assignment],
+    target_tbl: &str,
+    target_alias: Option<&str>,
+) -> Result<()> {
     let mut subst_map: HashMap<String, Expr> = HashMap::new();
     for a in assignments {
         match &a.target {
@@ -1060,6 +1065,8 @@ fn substitute_assignments_in_expr(expr: &mut Expr, assignments: &[Assignment]) -
     }
     struct ColSubstitutor<'a> {
         map: &'a HashMap<String, Expr>,
+        target_tbl: &'a str,
+        target_alias: Option<&'a str>,
         query_depth: usize,
     }
     impl VisitorMut for ColSubstitutor<'_> {
@@ -1072,14 +1079,20 @@ fn substitute_assignments_in_expr(expr: &mut Expr, assignments: &[Assignment]) -
             self.query_depth = self.query_depth.saturating_sub(1);
             ControlFlow::Continue(())
         }
-        fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        // Perform substitution in `post_visit_expr` (after children have been visited) so
+        // self-referencing (`SET dept_id = dept_id`) and swap (`SET a = b, b = a`) assignments
+        // are NEVER re-visited recursively, preserving SQL simultaneous old-row evaluation.
+        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
             if self.query_depth > 0 {
                 return ControlFlow::Continue(());
             }
             let col_opt = match e {
                 Expr::Identifier(id) => Some(id.value.to_ascii_lowercase()),
-                Expr::CompoundIdentifier(parts) if !parts.is_empty() => {
-                    Some(parts.last().unwrap().value.to_ascii_lowercase())
+                Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                    let qual = parts[parts.len() - 2].value.to_ascii_lowercase();
+                    let matches_target = qual == self.target_tbl
+                        || self.target_alias.is_some_and(|a| qual == a);
+                    matches_target.then(|| parts.last().unwrap().value.to_ascii_lowercase())
                 }
                 _ => None,
             };
@@ -1093,6 +1106,8 @@ fn substitute_assignments_in_expr(expr: &mut Expr, assignments: &[Assignment]) -
     }
     let mut sub = ColSubstitutor {
         map: &subst_map,
+        target_tbl,
+        target_alias,
         query_depth: 0,
     };
     let _ = expr.visit(&mut sub);
@@ -1106,9 +1121,18 @@ fn rewrite_update_with_rls(
     using_filter: &str,
     check_filter: &str,
 ) -> Result<()> {
+    let target_alias = match &upd.table.relation {
+        TableFactor::Table { alias, .. } => alias.as_ref().map(|a| a.name.value.to_ascii_lowercase()),
+        _ => None,
+    };
     let using_expr = parse_sql_expr_ast(using_filter)?;
     let mut check_expr = parse_sql_expr_ast(check_filter)?;
-    substitute_assignments_in_expr(&mut check_expr, &upd.assignments)?;
+    substitute_assignments_in_expr(
+        &mut check_expr,
+        &upd.assignments,
+        target_tbl,
+        target_alias.as_deref(),
+    )?;
     let check_call = build_rls_check_call_expr(
         &check_expr.to_string(),
         &format!("UPDATE violates ROW POLICY WITH CHECK on '{db_name}.{target_tbl}'"),

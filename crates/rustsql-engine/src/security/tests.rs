@@ -2270,3 +2270,78 @@ fn admin_parser_dotted_identifiers_trailing_tokens_quotes_comments_and_expr_vali
                 .is_err()
     );
 }
+
+#[tokio::test]
+async fn rls_update_self_referencing_and_swap_assignments_do_not_overflow_and_preserve_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = bootstrap_cfg(dir.path());
+    let mgr = DatabaseManager::open(cfg).unwrap();
+    let admin = SessionAuthContext::new("admin");
+    let rw = SessionAuthContext::new("ops_d1");
+
+    for sql in [
+        "CREATE TABLE tickets (id INTEGER PRIMARY KEY, dept_id TEXT, backup_dept TEXT, status TEXT)",
+        "INSERT INTO tickets VALUES (1, 'D01', 'D01', 'open'), (2, 'D01', 'D02', 'open')",
+        "CREATE USER ops_d1 IDENTIFIED BY 'pw' ROLE readwrite",
+        "SET USER ATTRIBUTE ops_d1 dept_id = 'D01'",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON default.tickets TO USER ops_d1",
+        "CREATE ROW POLICY p_tkt ON default.tickets FOR USER ops_d1 USING (dept_id = CURRENT_ATTR('dept_id')) WITH CHECK (dept_id = CURRENT_ATTR('dept_id') AND status != 'closed')",
+    ] {
+        mgr.execute_for_user("default", 1, &admin, sql, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+    }
+
+    // 1. Direct self-reference (`SET dept_id = dept_id`) previously caused infinite recursion stack overflow!
+    mgr.execute_for_user(
+        "default",
+        2,
+        &rw,
+        "UPDATE tickets SET dept_id = dept_id, status = 'in_progress' WHERE id = 1",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // 2. Function-wrapped self-reference (`SET dept_id = upper(trim(dept_id))`) must work cleanly.
+    mgr.execute_for_user(
+        "default",
+        2,
+        &rw,
+        "UPDATE tickets SET dept_id = upper(trim(dept_id)) WHERE id = 1",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // 3. Cross-swap assignment (`SET dept_id = backup_dept, backup_dept = dept_id`):
+    //    For id = 1, backup_dept is 'D01' -> new dept_id is 'D01' -> passes WITH CHECK!
+    mgr.execute_for_user(
+        "default",
+        2,
+        &rw,
+        "UPDATE tickets SET dept_id = backup_dept, backup_dept = dept_id WHERE id = 1",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    //    For id = 2, backup_dept is 'D02' -> new dept_id would become 'D02' -> MUST fail WITH CHECK!
+    assert!(matches!(
+        mgr.execute_for_user(
+            "default",
+            2,
+            &rw,
+            "UPDATE tickets SET dept_id = backup_dept, backup_dept = dept_id WHERE id = 2",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await,
+        Err(RustSqlError::Permission(_))
+    ));
+
+    mgr.shutdown().await;
+}
