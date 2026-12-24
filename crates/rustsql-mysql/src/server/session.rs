@@ -53,6 +53,10 @@ pub(super) struct MysqlSession {
     backend: Arc<dyn QueryBackend>,
     auth: SessionAuthContext,
     fallback_user: UserConfig,
+    /// True whenever the authenticated user existed in `SecurityManager` at login time
+    /// (always true in production). Once true, a later `DROP USER` MUST fail closed instead
+    /// of falling back to `fallback_user` or ungoverned `backend.execute`.
+    registered_in_security: bool,
     current_db: String,
     session_id: u64,
     deprecate_eof: bool,
@@ -74,10 +78,17 @@ impl MysqlSession {
         client_multi_statements: bool,
     ) -> Self {
         let auth = SessionAuthContext::new(user.username.clone());
+        let registered_in_security = backend
+            .local_manager()
+            .security()
+            .snapshot()
+            .user(&user.username)
+            .is_some();
         Self {
             backend,
             auth,
             fallback_user: user,
+            registered_in_security,
             current_db,
             session_id,
             deprecate_eof,
@@ -101,12 +112,13 @@ impl MysqlSession {
             }
             return Ok(rec.to_user_config());
         }
-        // Fallback for unit tests that construct MysqlSession directly with an ad-hoc UserConfig
-        // not registered in rustsql.toml / security.db.
-        if self
-            .fallback_user
-            .username
-            .eq_ignore_ascii_case(&self.auth.effective_user)
+        // Fallback ONLY for unit tests that construct MysqlSession directly with an ad-hoc
+        // UserConfig that was never registered in rustsql.toml / security.db.
+        if !self.registered_in_security
+            && self
+                .fallback_user
+                .username
+                .eq_ignore_ascii_case(&self.auth.effective_user)
         {
             return Ok(self.fallback_user.clone());
         }
@@ -118,7 +130,7 @@ impl MysqlSession {
 
     fn can_access_db_effective(&self, db_name: &str) -> bool {
         let snap = self.backend.local_manager().security().snapshot();
-        if snap.user(&self.auth.effective_user).is_some() {
+        if self.registered_in_security || snap.user(&self.auth.effective_user).is_some() {
             return snap.can_access_db(&self.auth.effective_user, db_name);
         }
         self.fallback_user.can_access_db(db_name)
@@ -246,6 +258,11 @@ impl MysqlSession {
             .await?;
             return ps.flush().await;
         };
+        if let Err(e) = self.effective_user_config() {
+            ps.write_packet(&build_err_packet(1044, b"42000", &e.to_string()))
+                .await?;
+            return ps.flush().await;
+        }
         let is_virtual_is = db_name.eq_ignore_ascii_case("information_schema");
         if !is_virtual_is && !self.can_access_db_effective(&db_name) {
             ps.write_packet(&build_err_packet(
@@ -988,13 +1005,14 @@ impl MysqlSession {
                             check_sql_permission(&eff_user, stmt)?;
                         }
                         let start = Instant::now();
-                        let use_user_governance = self
-                            .backend
-                            .local_manager()
-                            .security()
-                            .snapshot()
-                            .user(&self.auth.effective_user)
-                            .is_some();
+                        let use_user_governance = self.registered_in_security
+                            || self
+                                .backend
+                                .local_manager()
+                                .security()
+                                .snapshot()
+                                .user(&self.auth.effective_user)
+                                .is_some();
                         let mut res = if statements.len() == 1 {
                             if use_user_governance {
                                 self.backend
@@ -1604,5 +1622,88 @@ mod tests {
             vec![vec!["default".to_string()]],
             "SHOW RUSTSQL DATABASES over MySQL protocol must filter out unauthorized databases"
         );
+    }
+
+    #[tokio::test]
+    async fn dropped_dynamic_user_active_mysql_session_must_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.columnar.enabled = false;
+        cfg.sqlite.read_pool_size = 1;
+        cfg.users = vec![UserConfig {
+            username: "admin".into(),
+            password_hash: rustsql_common::auth::hash_password("adm"),
+            role: UserRole::Admin,
+            databases: vec!["*".into()],
+        }];
+        let mgr = rustsql_engine::DatabaseManager::open(cfg).unwrap();
+        let backend: Arc<dyn QueryBackend> =
+            rustsql_engine::StandaloneBackend::new(Arc::clone(&mgr));
+
+        backend
+            .execute(
+                "default",
+                1,
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY, dept_id TEXT, cost_amt REAL); \
+                 INSERT INTO orders VALUES (1, 'D01', 100.0), (2, 'D02', 200.0);",
+                QueryParams::None,
+                EngineHint::Auto,
+            )
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE USER emp_drop IDENTIFIED BY 'pw' ROLE readonly DATABASES ('default')",
+            "CREATE ROW POLICY p_drop ON default.orders FOR USER emp_drop USING (dept_id = 'D01')",
+            "CREATE COLUMN POLICY c_drop ON default.orders.cost_amt FOR ALL DENY",
+        ] {
+            mgr.security()
+                .try_execute_admin_sql("admin", "default", sql)
+                .unwrap()
+                .unwrap();
+        }
+
+        let emp_cfg = mgr.security().find_user_for_auth("emp_drop").unwrap();
+        let mut emp_sess =
+            MysqlSession::new(Arc::clone(&backend), emp_cfg, "default".into(), 10, false, false);
+
+        // Before DROP USER: active session sees only D01 and no cost_amt.
+        let (mut c_before, s_before) = tokio::io::duplex(8192);
+        let mut ps_before = PacketStream::new(s_before);
+        emp_sess
+            .handle_query(&mut ps_before, b"SELECT * FROM orders")
+            .await
+            .unwrap();
+        let mut cps_before = PacketStream::new(&mut c_before);
+        let (rows_before, _) = read_resultset_packets(&mut cps_before).await;
+        assert_eq!(rows_before, vec![vec!["1".to_string(), "D01".to_string()]]);
+
+        // Admin drops the user while their MySQL connection remains open.
+        mgr.security()
+            .try_execute_admin_sql("admin", "default", "DROP USER emp_drop")
+            .unwrap()
+            .unwrap();
+
+        // After DROP USER: active session MUST fail closed (never fall back to ungoverned execute!).
+        for sql in [
+            &b"SELECT * FROM orders"[..],
+            &b"SHOW TABLES"[..],
+            &b"USE default"[..],
+        ] {
+            let (mut c_after, s_after) = tokio::io::duplex(8192);
+            let mut ps_after = PacketStream::new(s_after);
+            emp_sess.handle_query(&mut ps_after, sql).await.unwrap();
+            let mut cps_after = PacketStream::new(&mut c_after);
+            let pkt = cps_after.read_packet().await.unwrap().unwrap();
+            assert_eq!(
+                pkt[0],
+                0xFF,
+                "dropped user query `{}` must return MySQL ERR packet, got 0x{:02x}",
+                String::from_utf8_lossy(sql),
+                pkt[0]
+            );
+        }
+
+        mgr.shutdown().await;
     }
 }

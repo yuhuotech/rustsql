@@ -616,7 +616,9 @@ impl SecuritySnapshot {
         db_name: &str,
         table_name: &str,
     ) -> Option<String> {
-        let u = self.user(username)?;
+        let Some(u) = self.user(username) else {
+            return Some("1 = 0".to_string());
+        };
         if !u.enabled {
             return Some("1 = 0".to_string());
         }
@@ -678,7 +680,9 @@ impl SecuritySnapshot {
         table_name: &str,
         column_name: &str,
     ) -> Option<ColumnPolicyAction> {
-        let u = self.user(username)?;
+        let Some(u) = self.user(username) else {
+            return Some(ColumnPolicyAction::Deny);
+        };
         if !u.enabled {
             return Some(ColumnPolicyAction::Deny);
         }
@@ -783,7 +787,9 @@ impl SecuritySnapshot {
         db_name: &str,
         table_name: &str,
     ) -> Option<Option<String>> {
-        let u = self.user(username)?;
+        let Some(u) = self.user(username) else {
+            return Some(None);
+        };
         if !u.enabled {
             return Some(None);
         }

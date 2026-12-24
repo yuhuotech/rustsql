@@ -1876,3 +1876,26 @@ fn impersonation_blocks_admin_privilege_escalation_and_demoted_admin_residual_pr
         RustSqlError::Permission(_)
     ));
 }
+
+#[test]
+fn nonexistent_user_policy_lookups_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = bootstrap_cfg(dir.path());
+    let mgr = SecurityManager::open(dir.path(), &cfg.users).unwrap();
+    let snap = mgr.snapshot();
+
+    assert_eq!(
+        snap.effective_row_filter("ghost_dropped", "default", "orders").as_deref(),
+        Some("1 = 0")
+    );
+    assert_eq!(
+        snap.effective_column_action("ghost_dropped", "default", "orders", "cost_amt"),
+        Some(ColumnPolicyAction::Deny)
+    );
+    assert_eq!(
+        snap.effective_row_check_filter("ghost_dropped", "default", "orders"),
+        Some(None)
+    );
+    assert!(!snap.has_table_privilege("ghost_dropped", "default", "orders", PRIV_SELECT));
+    assert!(snap.is_restricted_for_db("ghost_dropped", "default"));
+}
