@@ -2705,3 +2705,72 @@ async fn prepare_for_user_rejects_self_password_change_and_disabled_user() {
 
     mgr.shutdown().await;
 }
+
+#[test]
+fn audit_append_and_query_do_not_race_with_open_store_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(SecurityManager::open(dir.path(), &[]).unwrap());
+
+    // Simulate an in-flight replicated admin / orphan-purge transaction holding `op_lock` + `BEGIN IMMEDIATE`.
+    let op_guard = mgr.store.lock_op();
+    mgr.store.begin_immediate().unwrap();
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let mgr_bg = Arc::clone(&mgr);
+    let bg = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        mgr_bg.record_audit(
+            "AUTH_FAIL",
+            "native",
+            "intruder",
+            "intruder",
+            "default",
+            "",
+            "DENIED",
+            "must_survive_concurrent_rollback",
+        );
+    });
+
+    started_rx.recv().unwrap();
+    // Give the background thread time to hit `append_audit_event` while our transaction is open.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+
+    // Roll back the open transaction and release `op_lock`.
+    // Without `op_lock` serialization in `append_audit_event`, the concurrent audit INSERT ran
+    // inside our uncommitted transaction and is silently wiped out by `rollback_tx()`!
+    mgr.store.rollback_tx().unwrap();
+    drop(op_guard);
+    bg.join().unwrap();
+
+    let entries = mgr.query_audit_log(Some("intruder"), Some("AUTH_FAIL"), 10).unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.detail.contains("must_survive_concurrent_rollback")),
+        "audit event written concurrently with a rolled-back store transaction was silently lost! entries={entries:?}"
+    );
+
+    // Also verify `query_audit_log` blocks until an open transaction finishes rather than
+    // observing uncommitted dirty state on the shared connection.
+    let op_guard2 = mgr.store.lock_op();
+    mgr.store.begin_immediate().unwrap();
+    let (q_done_tx, q_done_rx) = std::sync::mpsc::channel();
+    let mgr_q = Arc::clone(&mgr);
+    let q_thread = std::thread::spawn(move || {
+        let res = mgr_q.query_audit_log(Some("intruder"), Some("AUTH_FAIL"), 10).unwrap();
+        q_done_tx.send(res.len()).unwrap();
+    });
+    assert!(
+        q_done_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err(),
+        "query_audit_log must wait for op_lock instead of reading while a transaction is open"
+    );
+    mgr.store.rollback_tx().unwrap();
+    drop(op_guard2);
+    let count = q_done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(count, 1);
+    q_thread.join().unwrap();
+}

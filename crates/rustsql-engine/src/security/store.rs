@@ -1224,6 +1224,9 @@ impl SecurityStore {
         status: &str,
         detail: &str,
     ) -> Result<()> {
+        // Serialize with `op_lock` (before `conn`) so concurrent audit inserts can never
+        // interleave inside an open replicated/purge transaction and get silently rolled back.
+        let _op = self.op_lock.lock();
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO sec_audit_log \
@@ -1258,6 +1261,9 @@ impl SecurityStore {
         type_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AuditLogEntry>> {
+        // Serialize with `op_lock` (before `conn`) so `SHOW RUSTSQL AUDIT` never observes
+        // uncommitted rows from an in-flight transaction on the shared SQLite connection.
+        let _op = self.op_lock.lock();
         let conn = self.conn.lock();
         let capped = (limit.clamp(1, 1000)) as i64;
         let u_pat = user_filter.map(|s| s.to_ascii_lowercase());
