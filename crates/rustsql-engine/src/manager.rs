@@ -1185,6 +1185,7 @@ impl DatabaseManager {
         sql: &str,
     ) -> Result<(u32, Vec<ColumnMeta>)> {
         if crate::security::admin::is_security_admin_sql(sql)
+            || crate::security::admin::is_self_password_change_sql(sql)
             || crate::security::admin::parse_session_auth_command(sql).is_some()
         {
             return Err(RustSqlError::Protocol(
@@ -1193,6 +1194,12 @@ impl DatabaseManager {
             ));
         }
         let snap = self.security.snapshot();
+        if !snap.user(&auth.effective_user).is_some_and(|u| u.enabled) {
+            return Err(RustSqlError::Permission(format!(
+                "user '{}' is disabled or no longer exists",
+                auth.effective_user
+            )));
+        }
         if !snap.can_access_db(&auth.effective_user, db_name) {
             return Err(RustSqlError::Permission(format!(
                 "user '{}' cannot access database '{db_name}'",

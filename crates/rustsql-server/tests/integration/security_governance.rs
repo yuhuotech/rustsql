@@ -1154,3 +1154,65 @@ async fn cluster_2plus1_security_replication_follower_forwarding_failover_and_sn
         }
     }
 }
+
+#[tokio::test]
+async fn native_prepare_enforces_role_and_disabled_user_checks() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.server.native_listen = "127.0.0.1:0".to_string();
+    cfg.server.mysql_listen = String::new();
+    cfg.users = vec![UserConfig {
+        username: "admin".to_string(),
+        password_hash: hash_password("adm_pass"),
+        role: UserRole::Admin,
+        databases: vec!["*".to_string()],
+    }];
+    let server = start_server(cfg).await.unwrap();
+    let native_addr = server.native_addr.unwrap();
+
+    let mut admin = Client::connect(&format!("rustsql://admin:adm_pass@{native_addr}/default"))
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+        "CREATE USER ro_prep IDENTIFIED BY 'ro_pw' ROLE readonly DATABASES ('default')",
+    ] {
+        admin.execute(sql, QueryParams::None).await.unwrap();
+    }
+
+    let mut ro = Client::connect(&format!("rustsql://ro_prep:ro_pw@{native_addr}/default"))
+        .await
+        .unwrap();
+
+    // Legitimate SELECT prepare works.
+    ro.prepare("SELECT id, label FROM items WHERE id = ?")
+        .await
+        .unwrap();
+
+    // Read-only user must NOT be able to prepare write DML, DB admin DDL, or self password change.
+    for blocked in [
+        "INSERT INTO items VALUES (?, ?)",
+        "UPDATE items SET label = ? WHERE id = ?",
+        "DELETE FROM items WHERE id = ?",
+        "ALTER CURRENT USER IDENTIFIED BY 'x'",
+    ] {
+        let res = ro.prepare(blocked).await;
+        assert!(
+            res.is_err(),
+            "readonly user must not be allowed to prepare `{blocked}`, got {res:?}"
+        );
+    }
+
+    // Disabling user immediately blocks subsequent `prepare` on the live Native connection.
+    admin
+        .execute("ALTER USER ro_prep DISABLE", QueryParams::None)
+        .await
+        .unwrap();
+    assert!(
+        ro.prepare("SELECT id FROM items").await.is_err(),
+        "disabled user must be rejected on Native prepare"
+    );
+
+    server.shutdown().await;
+}

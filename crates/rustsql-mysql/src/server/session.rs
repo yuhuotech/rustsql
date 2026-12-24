@@ -476,6 +476,11 @@ impl MysqlSession {
             .await?;
             return ps.flush().await;
         }
+        if let Err(e) = self.backend.sync_read(self.session_id, &sql).await {
+            ps.write_packet(&build_err_packet(1105, b"HY000", &e.to_string()))
+                .await?;
+            return ps.flush().await;
+        }
         let eff_user = match self.effective_user_config() {
             Ok(u) => u,
             Err(e) => {
@@ -486,11 +491,6 @@ impl MysqlSession {
         };
         if let Err(e) = check_sql_permission(&eff_user, &sql) {
             ps.write_packet(&build_err_packet(1142, b"42000", &e.to_string()))
-                .await?;
-            return ps.flush().await;
-        }
-        if let Err(e) = self.backend.sync_read(self.session_id, &sql).await {
-            ps.write_packet(&build_err_packet(1105, b"HY000", &e.to_string()))
                 .await?;
             return ps.flush().await;
         }

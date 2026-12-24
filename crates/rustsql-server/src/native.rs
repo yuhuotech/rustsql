@@ -398,6 +398,9 @@ impl NativeSession {
         &self,
         stream: &mut S,
     ) -> Result<()> {
+        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
+            return send_error(stream, &e, self.allow_zstd).await;
+        }
         let snap = self.backend.local_manager().security().snapshot();
         if !snap.can_cdc_db(&self.auth.effective_user, &self.current_db, &[]) {
             return send_error(
@@ -409,9 +412,6 @@ impl NativeSession {
                 self.allow_zstd,
             )
             .await;
-        }
-        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
-            return send_error(stream, &e, self.allow_zstd).await;
         }
         let db = match self.backend.local_manager().get_db(&self.current_db) {
             Ok(db) => db,
@@ -432,6 +432,9 @@ impl NativeSession {
         wait_ms: u32,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) -> Result<()> {
+        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
+            return send_error(stream, &e, self.allow_zstd).await;
+        }
         let snap = self.backend.local_manager().security().snapshot();
         if !snap.can_cdc_db(&self.auth.effective_user, &self.current_db, &tables) {
             return send_error(
@@ -443,9 +446,6 @@ impl NativeSession {
                 self.allow_zstd,
             )
             .await;
-        }
-        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
-            return send_error(stream, &e, self.allow_zstd).await;
         }
         let db = match self.backend.local_manager().get_db(&self.current_db) {
             Ok(db) => db,
@@ -498,6 +498,9 @@ impl NativeSession {
         &self,
         stream: &mut S,
     ) -> Result<()> {
+        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
+            return send_error(stream, &e, self.allow_zstd).await;
+        }
         let snap = self.backend.local_manager().security().snapshot();
         if !snap.can_dump_db(&self.auth.effective_user, &self.current_db) {
             return send_error(
@@ -509,9 +512,6 @@ impl NativeSession {
                 self.allow_zstd,
             )
             .await;
-        }
-        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
-            return send_error(stream, &e, self.allow_zstd).await;
         }
         match self
             .backend
@@ -541,15 +541,6 @@ impl NativeSession {
             Ok(db) => db,
             Err(e) => return send_error(stream, &e, self.allow_zstd).await,
         };
-        let snap = self.backend.local_manager().security().snapshot();
-        if !snap.can_access_db(&self.auth.effective_user, &target_db) {
-            return send_error(
-                stream,
-                &RustSqlError::Permission(format!("access denied to '{target_db}'")),
-                self.allow_zstd,
-            )
-            .await;
-        }
         if self.current_db != target_db
             && self
                 .backend
@@ -567,6 +558,15 @@ impl NativeSession {
         }
         if let Err(e) = self.backend.sync_read(self.session_id, "").await {
             return send_error(stream, &e, self.allow_zstd).await;
+        }
+        let snap = self.backend.local_manager().security().snapshot();
+        if !snap.can_access_db(&self.auth.effective_user, &target_db) {
+            return send_error(
+                stream,
+                &RustSqlError::Permission(format!("access denied to '{target_db}'")),
+                self.allow_zstd,
+            )
+            .await;
         }
         match self.backend.local_manager().get_db(&target_db) {
             Ok(_) => {
@@ -622,11 +622,13 @@ impl NativeSession {
             )
             .await;
         }
-        if let SqlAccess::Forbidden(reason) = classify_sql_access(&sql) {
-            return send_error(stream, &RustSqlError::Permission(reason), self.allow_zstd).await;
-        }
         if let Err(e) = self.backend.sync_read(self.session_id, &sql).await {
             return send_error(stream, &e, self.allow_zstd).await;
+        }
+        let snap = self.backend.local_manager().security().snapshot();
+        if let Err(err) = self.authorize_sql_for_session(&snap, &sql) {
+            self.log_query_error(&sql, &err);
+            return send_error(stream, &err, self.allow_zstd).await;
         }
         match self
             .backend
@@ -807,73 +809,9 @@ impl NativeSession {
         }
 
         let snap = self.backend.local_manager().security().snapshot();
-        let Some(eff_user) = snap.user(&self.auth.effective_user).filter(|u| u.enabled) else {
-            let err = RustSqlError::Permission(format!(
-                "user '{}' is disabled or no longer exists",
-                self.auth.effective_user
-            ));
+        if let Err(err) = self.authorize_sql_for_session(&snap, sql) {
             self.log_query_error(sql, &err);
             return send_error(stream, &err, self.allow_zstd).await;
-        };
-
-        match classify_sql_access(sql) {
-            SqlAccess::ReadOnly | SqlAccess::SessionAuth => {}
-            SqlAccess::Forbidden(reason) => {
-                let err = RustSqlError::Permission(reason);
-                self.log_query_error(sql, &err);
-                return send_error(stream, &err, self.allow_zstd).await;
-            }
-            SqlAccess::Write => {
-                if !eff_user.base_role.can_write() {
-                    let err = RustSqlError::Permission(format!(
-                        "user '{}' is read-only",
-                        eff_user.username
-                    ));
-                    self.log_query_error(sql, &err);
-                    return send_error(stream, &err, self.allow_zstd).await;
-                }
-            }
-            SqlAccess::AdminDb { target } => {
-                if !eff_user.base_role.is_admin() || !snap.can_access_db(&eff_user.username, &target)
-                {
-                    let err = RustSqlError::Permission(format!(
-                        "user '{}' requires admin privilege for database '{target}'",
-                        eff_user.username
-                    ));
-                    self.log_query_error(sql, &err);
-                    return send_error(stream, &err, self.allow_zstd).await;
-                }
-            }
-            SqlAccess::AdminCluster => {
-                if !eff_user.base_role.is_admin() {
-                    let err = RustSqlError::Permission(format!(
-                        "user '{}' requires admin privilege for cluster operations",
-                        eff_user.username
-                    ));
-                    self.log_query_error(sql, &err);
-                    return send_error(stream, &err, self.allow_zstd).await;
-                }
-            }
-            SqlAccess::AdminBulkLoad => {
-                if !eff_user.base_role.is_admin() {
-                    let err = RustSqlError::Permission(format!(
-                        "user '{}' requires admin privilege for server-side COPY FROM / LOAD DATA INFILE",
-                        eff_user.username
-                    ));
-                    self.log_query_error(sql, &err);
-                    return send_error(stream, &err, self.allow_zstd).await;
-                }
-            }
-            SqlAccess::AdminSecurity => {
-                if !eff_user.base_role.is_admin() {
-                    let err = RustSqlError::Permission(format!(
-                        "user '{}' requires admin privilege for security management statements",
-                        eff_user.username
-                    ));
-                    self.log_query_error(sql, &err);
-                    return send_error(stream, &err, self.allow_zstd).await;
-                }
-            }
         }
 
         match self
@@ -932,6 +870,75 @@ impl NativeSession {
             Err(e) => {
                 self.log_query_error(sql, &e);
                 send_error(stream, &e, self.allow_zstd).await
+            }
+        }
+    }
+
+    fn authorize_sql_for_session(
+        &self,
+        snap: &rustsql_engine::security::SecuritySnapshot,
+        sql: &str,
+    ) -> Result<()> {
+        let Some(eff_user) = snap.user(&self.auth.effective_user).filter(|u| u.enabled) else {
+            return Err(RustSqlError::Permission(format!(
+                "user '{}' is disabled or no longer exists",
+                self.auth.effective_user
+            )));
+        };
+        match classify_sql_access(sql) {
+            SqlAccess::ReadOnly | SqlAccess::SessionAuth => Ok(()),
+            SqlAccess::Forbidden(reason) => Err(RustSqlError::Permission(reason)),
+            SqlAccess::Write => {
+                if !eff_user.base_role.can_write() {
+                    Err(RustSqlError::Permission(format!(
+                        "user '{}' is read-only",
+                        eff_user.username
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+            SqlAccess::AdminDb { target } => {
+                if !eff_user.base_role.is_admin()
+                    || !snap.can_access_db(&eff_user.username, &target)
+                {
+                    Err(RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for database '{target}'",
+                        eff_user.username
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+            SqlAccess::AdminCluster => {
+                if !eff_user.base_role.is_admin() {
+                    Err(RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for cluster operations",
+                        eff_user.username
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+            SqlAccess::AdminBulkLoad => {
+                if !eff_user.base_role.is_admin() {
+                    Err(RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for server-side COPY FROM / LOAD DATA INFILE",
+                        eff_user.username
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+            SqlAccess::AdminSecurity => {
+                if !eff_user.base_role.is_admin() {
+                    Err(RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for security management statements",
+                        eff_user.username
+                    )))
+                } else {
+                    Ok(())
+                }
             }
         }
     }

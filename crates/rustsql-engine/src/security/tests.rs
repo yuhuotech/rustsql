@@ -2659,3 +2659,49 @@ fn redact_sensitive_sql_handles_sql_comments_and_quotes() {
     let canon_idempotent = super::admin::canonicalize_security_mutation_sql(&canon).unwrap();
     assert_eq!(canon, canon_idempotent);
 }
+
+#[tokio::test]
+async fn prepare_for_user_rejects_self_password_change_and_disabled_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = bootstrap_cfg(dir.path());
+    let mgr = DatabaseManager::open(cfg).unwrap();
+    let admin = SessionAuthContext::new("admin");
+    let emp = SessionAuthContext::new("emp_prep");
+
+    for sql in [
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE USER emp_prep IDENTIFIED BY 'pw' ROLE readonly DATABASES ('default')",
+    ] {
+        mgr.execute_for_user("default", 1, &admin, sql, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+    }
+
+    // 1. `ALTER CURRENT USER` must be rejected by `prepare_for_user` as Protocol (not leaked to SQLite).
+    let self_pw_res = mgr
+        .prepare_for_user("default", &emp, "ALTER CURRENT USER IDENTIFIED BY 'newpw'")
+        .await;
+    assert!(
+        matches!(self_pw_res, Err(RustSqlError::Protocol(_))),
+        "expected Protocol error preparing ALTER CURRENT USER, got {self_pw_res:?}"
+    );
+
+    // 2. Disabled user must be rejected with Permission by `prepare_for_user`.
+    mgr.execute_for_user(
+        "default",
+        1,
+        &admin,
+        "ALTER USER emp_prep DISABLE",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    let dis_res = mgr.prepare_for_user("default", &emp, "SELECT 1").await;
+    assert!(
+        matches!(dis_res, Err(RustSqlError::Permission(_))),
+        "expected Permission error for disabled user prepare, got {dis_res:?}"
+    );
+
+    mgr.shutdown().await;
+}

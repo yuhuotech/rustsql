@@ -786,10 +786,11 @@ impl QueryBackend for ClusterCoordinator {
         // view/column metadata so newly replicated policies, attributes, and grants take effect
         // immediately on Followers under Session / Linearizable consistency.
         let in_tx = self.is_session_in_tx(db_name, session_id);
+        let admin_cmd = parse_admin_command(sql);
         let is_read_like = !in_tx
             && (matches!(classify_sql_access(sql), SqlAccess::ReadOnly)
                 || matches!(
-                    parse_admin_command(sql),
+                    admin_cmd,
                     Some(
                         AdminCommand::ShowRustSqlStatus
                             | AdminCommand::ShowRustSqlTables
@@ -800,6 +801,19 @@ impl QueryBackend for ClusterCoordinator {
         if !in_tx && (is_read_like || self.cfg.read_consistency == ReadConsistency::Linearizable) {
             self.ensure_read_consistency(session_id, sql).await?;
         }
+        // If a lagging Follower does not yet have `db_name` locally, force a linearizable sync
+        // so we can apply governance against the real database schema rather than ever forwarding
+        // ungoverned raw SQL to the Leader.
+        if !in_tx
+            && !matches!(admin_cmd, Some(AdminCommand::ShowRustSqlCluster))
+            && self.mgr.get_db(db_name).is_err()
+        {
+            self.ensure_read_consistency(
+                session_id,
+                "/*+ CONSISTENCY(LINEARIZABLE) */ SELECT 1",
+            )
+            .await?;
+        }
 
         let snap = self.mgr.security().snapshot();
         if !snap.can_access_db(&auth.effective_user, db_name) {
@@ -808,7 +822,12 @@ impl QueryBackend for ClusterCoordinator {
                 auth.effective_user
             )));
         }
-        let governed_sql = if let Ok(db) = self.mgr.get_db(db_name) {
+        let governed_sql = if matches!(admin_cmd, Some(AdminCommand::ShowRustSqlCluster)) {
+            sql.to_string()
+        } else {
+            // Fail closed if `db_name` still does not exist: NEVER fall back to forwarding
+            // ungoverned raw SQL to the Leader!
+            let db = self.mgr.get_db(db_name)?;
             rustsql_engine::security::rewrite::govern_and_rewrite_sql(
                 &snap,
                 auth,
@@ -817,8 +836,6 @@ impl QueryBackend for ClusterCoordinator {
                 db.columnar.as_ref(),
             )?
             .into_owned()
-        } else {
-            sql.to_string()
         };
         let mut res = self
             .execute(db_name, session_id, &governed_sql, params, hint)
