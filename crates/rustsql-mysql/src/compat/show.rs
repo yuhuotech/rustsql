@@ -78,7 +78,7 @@ pub(super) async fn handle_show_command(
                 user.username
             )));
         }
-        let raw = show_indexes_for_table(mgr, &target_db, &tbl, start).await?;
+        let raw = show_indexes_for_table(mgr, &target_db, user, &tbl, start).await?;
         filter_show_result(raw, sql, 2).await?
     } else if upper.starts_with("SHOW TABLE STATUS") {
         let raw = show_table_status(mgr, current_db, user, sql, start).await?;
@@ -1477,7 +1477,14 @@ pub(crate) async fn show_columns_for_table(
             let name = r.get(1).cloned().unwrap_or(SqlValue::Null);
             if has_sec
                 && let Some(col_name) = name.as_str()
-                && snap.is_column_denied(&user.username, db_name, table, col_name)
+                && rustsql_engine::security::rewrite::is_col_denied_on_table_or_view(
+                    &snap,
+                    &user.username,
+                    db_name,
+                    table,
+                    col_name,
+                    db.columnar.as_ref(),
+                )
             {
                 continue;
             }
@@ -1513,6 +1520,7 @@ pub(crate) async fn show_columns_for_table(
 async fn show_indexes_for_table(
     mgr: &DatabaseManager,
     db_name: &str,
+    user: &UserConfig,
     table: &str,
     start: Instant,
 ) -> Result<QueryResult> {
@@ -1538,6 +1546,8 @@ async fn show_indexes_for_table(
         return Ok(rows_result(columns, vec![], start));
     }
 
+    let snap = mgr.security().snapshot();
+    let has_sec = snap.user(&user.username).is_some();
     let db = mgr.get_db(db_name)?;
     let escaped = table.replace('"', "\"\"");
     let mut rows = Vec::new();
@@ -1557,6 +1567,9 @@ async fn show_indexes_for_table(
                     return None;
                 }
                 let name = r.get(1).and_then(SqlValue::as_str)?.to_string();
+                if has_sec && snap.is_column_denied(&user.username, db_name, table, &name) {
+                    return None;
+                }
                 let not_null = r.get(3).and_then(SqlValue::as_i64).unwrap_or(0) != 0;
                 Some((pk_ord, name, not_null))
             })
@@ -1612,6 +1625,12 @@ async fn show_indexes_for_table(
                 for c in c_rows {
                     let seqno = c.first().and_then(|v| v.as_i64()).unwrap_or(0) + 1;
                     let col_name = c.get(2).cloned().unwrap_or(SqlValue::Null);
+                    if has_sec
+                        && let Some(col_str) = col_name.as_str()
+                        && snap.is_column_denied(&user.username, db_name, table, col_str)
+                    {
+                        continue;
+                    }
                     rows.push(vec![
                         SqlValue::Text(table.to_string()),
                         SqlValue::Integer(if unique { 0 } else { 1 }),

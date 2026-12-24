@@ -159,10 +159,11 @@ pub(super) fn references_information_schema_outside_literals(sql: &str) -> bool 
 fn create_virtual_info_schema_conn(
     current_db: &str,
     username: &str,
+    auth_user: &str,
     populate_static: bool,
 ) -> Result<Connection> {
     let mem = Connection::open_in_memory().map_err(map_sqlite_err)?;
-    register_mysql_compat_functions(&mem, current_db, username)?;
+    register_mysql_compat_functions(&mem, current_db, username, auth_user)?;
     mem.execute_batch(
         "CREATE TABLE SCHEMATA (
             CATALOG_NAME TEXT, SCHEMA_NAME TEXT, DEFAULT_CHARACTER_SET_NAME TEXT,
@@ -442,6 +443,7 @@ fn register_mysql_compat_functions(
     mem: &Connection,
     current_db: &str,
     username: &str,
+    auth_user: &str,
 ) -> Result<()> {
     rustsql_engine::mysql_udfs::register_mysql_compat_functions(mem)?;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
@@ -451,12 +453,15 @@ fn register_mysql_compat_functions(
     let schema_val = current_db.to_string();
     mem.create_scalar_function("SCHEMA", 0, flags, move |_| Ok(schema_val.clone()))
         .map_err(map_sqlite_err)?;
-    let user_val = format!("{username}@%");
-    for fname in ["USER", "CURRENT_USER", "SESSION_USER", "SYSTEM_USER"] {
-        let uv = user_val.clone();
+    let eff_val = format!("{username}@%");
+    for fname in ["USER", "CURRENT_USER", "SYSTEM_USER"] {
+        let uv = eff_val.clone();
         mem.create_scalar_function(fname, 0, flags, move |_| Ok(uv.clone()))
             .map_err(map_sqlite_err)?;
     }
+    let session_val = format!("{auth_user}@%");
+    mem.create_scalar_function("SESSION_USER", 0, flags, move |_| Ok(session_val.clone()))
+        .map_err(map_sqlite_err)?;
     mem.create_scalar_function("CONNECTION_ID", 0, flags, |_| Ok(1i64))
         .map_err(map_sqlite_err)?;
     Ok(())
@@ -533,7 +538,7 @@ pub(super) fn prepare_virtual_info_schema_stmt(
     username: &str,
     sql: &str,
 ) -> Result<(u32, Vec<ColumnMeta>)> {
-    let mut mem = create_virtual_info_schema_conn(current_db, username, false)?;
+    let mut mem = create_virtual_info_schema_conn(current_db, username, username, false)?;
     install_strict_readonly_authorizer(&mut mem)?;
     let rewritten = rewrite_mysql_dialect_sql(&strip_information_schema_qualifier(sql));
     let stmt = mem.prepare(&rewritten).map_err(map_sqlite_err)?;
@@ -551,10 +556,11 @@ pub(super) fn query_virtual_information_schema(
     mgr: &DatabaseManager,
     current_db: &str,
     user: &UserConfig,
+    auth_user: &str,
     sql: &str,
     params: &QueryParams,
 ) -> Result<QueryResult> {
-    let mut mem = create_virtual_info_schema_conn(current_db, &user.username, true)?;
+    let mut mem = create_virtual_info_schema_conn(current_db, &user.username, auth_user, true)?;
 
     if references_dynamic_info_schema_tables(sql) {
         let grantee = format!("'{}'@'%'", user.username);
@@ -747,16 +753,8 @@ fn populate_database_metadata(
                     continue;
                 }
                 let display_idx = super::ddl::unscope_index_display_name(&idx_name);
-                if is_unique != 0 {
-                    mem.execute(
-                        "INSERT INTO TABLE_CONSTRAINTS VALUES (
-                            'def', ?, ?, ?, ?, 'UNIQUE', 'YES'
-                        )",
-                        rusqlite::params![db_name, display_idx, db_name, tbl.name],
-                    )
-                    .map_err(map_sqlite_err)?;
-                }
                 let escaped_idx = idx_name.replace('"', "\"\"");
+                let mut visible_cols: Vec<(i64, String)> = Vec::new();
                 if let Ok(mut col_stmt) =
                     conn.prepare(&format!("PRAGMA index_info(\"{escaped_idx}\")"))
                     && let Ok(col_rows) = col_stmt.query_map([], |r| {
@@ -766,7 +764,6 @@ fn populate_database_metadata(
                         ))
                     })
                 {
-                    let non_unique = if is_unique != 0 { 0i64 } else { 1i64 };
                     for (seqno, col_opt) in col_rows.flatten() {
                         if let Some(col_name) = col_opt {
                             if has_sec
@@ -774,23 +771,41 @@ fn populate_database_metadata(
                             {
                                 continue;
                             }
-                            mem.execute(
-                                "INSERT INTO STATISTICS VALUES (
-                                    'def', ?, ?, ?, ?, ?, ?, ?, 'A', 0, NULL, NULL, 'YES', 'BTREE', '', '', 'YES', NULL
-                                )",
-                                rusqlite::params![
-                                    db_name,
-                                    tbl.name,
-                                    non_unique,
-                                    db_name,
-                                    display_idx,
-                                    seqno + 1,
-                                    col_name,
-                                ],
-                            )
-                            .map_err(map_sqlite_err)?;
+                            visible_cols.push((seqno, col_name));
                         }
                     }
+                }
+                // Only emit UNIQUE TABLE_CONSTRAINTS / STATISTICS when at least one indexed column
+                // is visible to the querying user (never leak DENY-only unique constraints).
+                if visible_cols.is_empty() {
+                    continue;
+                }
+                if is_unique != 0 {
+                    mem.execute(
+                        "INSERT INTO TABLE_CONSTRAINTS VALUES (
+                            'def', ?, ?, ?, ?, 'UNIQUE', 'YES'
+                        )",
+                        rusqlite::params![db_name, display_idx, db_name, tbl.name],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+                let non_unique = if is_unique != 0 { 0i64 } else { 1i64 };
+                for (seqno, col_name) in visible_cols {
+                    mem.execute(
+                        "INSERT INTO STATISTICS VALUES (
+                            'def', ?, ?, ?, ?, ?, ?, ?, 'A', 0, NULL, NULL, 'YES', 'BTREE', '', '', 'YES', NULL
+                        )",
+                        rusqlite::params![
+                            db_name,
+                            tbl.name,
+                            non_unique,
+                            db_name,
+                            display_idx,
+                            seqno + 1,
+                            col_name,
+                        ],
+                    )
+                    .map_err(map_sqlite_err)?;
                 }
             }
         }
@@ -913,14 +928,22 @@ fn populate_database_metadata(
         ))
     }) {
         for (tname, tbl_name, tsql) in trig_rows.flatten() {
+            if has_sec && !snap.is_table_visible(username, db_name, &tbl_name) {
+                continue;
+            }
             let (timing, event) = parse_trigger_timing_and_event(&tsql);
+            let safe_tsql = if has_sec && snap.is_restricted_for_db(username, db_name) {
+                String::new()
+            } else {
+                tsql
+            };
             mem.execute(
                 "INSERT INTO TRIGGERS VALUES (
                     'def', ?, ?, ?, 'def', ?, ?, 1, NULL, ?, 'ROW', ?,
                     NULL, NULL, 'OLD', 'NEW', NULL, 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION',
                     'root@%', 'utf8mb4', 'utf8mb4_general_ci', 'utf8mb4_general_ci'
                 )",
-                rusqlite::params![db_name, tname, event, db_name, tbl_name, tsql, timing],
+                rusqlite::params![db_name, tname, event, db_name, tbl_name, safe_tsql, timing],
             )
             .map_err(map_sqlite_err)?;
         }

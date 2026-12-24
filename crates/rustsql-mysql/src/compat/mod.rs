@@ -88,6 +88,7 @@ pub(crate) fn substitute_session_functions(
     sql: &str,
     current_db: &str,
     username: &str,
+    auth_user: &str,
     session_id: u64,
     metrics: SessionMetrics,
 ) -> String {
@@ -96,6 +97,7 @@ pub(crate) fn substitute_session_functions(
         &norm,
         current_db,
         username,
+        auth_user,
         session_id,
         metrics.last_insert_id,
         metrics.last_rows_affected,
@@ -442,6 +444,7 @@ pub async fn intercept_mysql_compat(
         backend,
         current_db,
         user,
+        &user.username,
         session_id,
         raw_sql,
         params,
@@ -450,10 +453,12 @@ pub async fn intercept_mysql_compat(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn intercept_mysql_compat_with_metrics(
     backend: &Arc<dyn QueryBackend>,
     current_db: &str,
     user: &UserConfig,
+    auth_user: &str,
     session_id: u64,
     raw_sql: &str,
     params: &QueryParams,
@@ -512,10 +517,18 @@ pub(crate) async fn intercept_mysql_compat_with_metrics(
         let mgr_c = Arc::clone(mgr);
         let db_owned = current_db.to_string();
         let user_c = user.clone();
+        let auth_owned = auth_user.to_string();
         let sql_owned = clean.to_string();
         let params_owned = params.clone();
         let res = tokio::task::spawn_blocking(move || {
-            query_virtual_information_schema(&mgr_c, &db_owned, &user_c, &sql_owned, &params_owned)
+            query_virtual_information_schema(
+                &mgr_c,
+                &db_owned,
+                &user_c,
+                &auth_owned,
+                &sql_owned,
+                &params_owned,
+            )
         })
         .await
         .map_err(|e| RustSqlError::Internal(format!("information_schema task error: {e}")))??;
@@ -561,6 +574,7 @@ pub(crate) async fn intercept_mysql_compat_with_metrics(
             clean,
             current_db,
             &user.username,
+            auth_user,
             session_id,
             metrics,
             start,
@@ -613,7 +627,7 @@ pub(crate) async fn intercept_mysql_compat_with_metrics(
     if upper.starts_with("ALTER DATABASE ") || upper.starts_with("ALTER SCHEMA ") {
         let target = clean.split_whitespace().nth(2).unwrap_or("");
         let db = unquote_ident(target);
-        if !user.role.is_admin() || !user.can_access_db(&db) {
+        if !user.role.is_admin() || check_db_access_with_mgr(mgr, user, &db).is_err() {
             return Err(RustSqlError::Permission(format!(
                 "user '{}' requires admin privilege for database '{db}'",
                 user.username
@@ -641,7 +655,21 @@ pub(crate) async fn intercept_mysql_compat_with_metrics(
         }
         let target = clean.split_whitespace().nth(2).unwrap_or("");
         let (tbl, target_db) = parse_qualified_table(target, current_db);
-        check_db_access(user, &target_db)?;
+        check_db_access_with_mgr(mgr, user, &target_db)?;
+        let snap = mgr.security().snapshot();
+        if snap.user(&user.username).is_some()
+            && !snap.has_table_privilege(
+                &user.username,
+                &target_db,
+                &tbl,
+                rustsql_engine::security::PRIV_SELECT,
+            )
+        {
+            return Err(RustSqlError::Permission(format!(
+                "permission denied: user '{}' lacks SELECT privilege on '{target_db}.{tbl}'",
+                user.username
+            )));
+        }
         let _ = mgr.get_db(&target_db)?;
         return Ok(CompatOutcome::Handled(QueryResult::Rows {
             columns: vec![
@@ -801,20 +829,11 @@ pub(super) fn check_db_access_with_mgr(
     Ok(())
 }
 
-pub(super) fn check_db_access(user: &UserConfig, db_name: &str) -> Result<()> {
-    if !user.can_access_db(db_name) {
-        return Err(RustSqlError::Permission(format!(
-            "user '{}' cannot access database '{db_name}'",
-            user.username
-        )));
-    }
-    Ok(())
-}
-
 fn eval_mysql_probe_select(
     sql: &str,
     current_db: &str,
     username: &str,
+    auth_user: &str,
     session_id: u64,
     metrics: SessionMetrics,
     start: Instant,
@@ -899,9 +918,10 @@ fn eval_mysql_probe_select(
                     concat!("8.0.36-rustsql-", env!("CARGO_PKG_VERSION")).to_string(),
                 ),
                 "DATABASE()" | "SCHEMA()" => SqlValue::Text(current_db.to_string()),
-                "USER()" | "CURRENT_USER()" | "SESSION_USER()" | "SYSTEM_USER()" => {
+                "USER()" | "CURRENT_USER()" | "SYSTEM_USER()" => {
                     SqlValue::Text(format!("{username}@%"))
                 }
+                "SESSION_USER()" => SqlValue::Text(format!("{auth_user}@%")),
                 "CONNECTION_ID()" => SqlValue::Integer(session_id as i64),
                 "LAST_INSERT_ID()" => SqlValue::Integer(metrics.last_insert_id),
                 "ROW_COUNT()" => SqlValue::Integer(metrics.last_rows_affected),
@@ -1812,6 +1832,7 @@ mod tests {
             "SELECT @@version AS '中中中a'",
             "default",
             "root",
+            "root",
             1,
             SessionMetrics::default(),
             Instant::now(),
@@ -1983,6 +2004,7 @@ mod tests {
         let sub_db = substitute_session_functions(
             "# don't break\nSELECT DATABASE(), ?",
             "app",
+            "root",
             "root",
             1,
             SessionMetrics::default(),

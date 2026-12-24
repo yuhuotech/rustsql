@@ -201,7 +201,22 @@ impl MysqlSession {
                 COM_RESET_CONNECTION => {
                     self.clear_all_stmts();
                     self.metrics = SessionMetrics::default();
-                    self.auth.effective_user = self.auth.auth_user.clone();
+                    if self.auth.is_impersonating() {
+                        let prev_eff = self.auth.effective_user.clone();
+                        self.auth.effective_user = self.auth.auth_user.clone();
+                        self.backend.local_manager().security().record_audit(
+                            "IMPERSONATE_RESET",
+                            "mysql",
+                            &self.auth.auth_user,
+                            &self.auth.effective_user,
+                            &self.current_db,
+                            &prev_eff,
+                            "OK",
+                            "COM_RESET_CONNECTION",
+                        );
+                    } else {
+                        self.auth.effective_user = self.auth.auth_user.clone();
+                    }
                     if self
                         .backend
                         .is_session_in_tx(&self.current_db, self.session_id)
@@ -390,6 +405,18 @@ impl MysqlSession {
                     let prev_db = self.current_db.clone();
                     match self.execute_mysql_sql(stmt, QueryParams::None).await {
                         Ok(res) => {
+                            if self.auth.is_impersonating() {
+                                self.backend.local_manager().security().log_audit_stream(
+                                    "DATA_QUERY",
+                                    "mysql",
+                                    &self.auth.auth_user,
+                                    &self.auth.effective_user,
+                                    &self.current_db,
+                                    "",
+                                    "OK",
+                                    stmt,
+                                );
+                            }
                             if self.current_db != prev_db {
                                 self.clear_all_stmts();
                             }
@@ -508,6 +535,7 @@ impl MysqlSession {
                 &sql,
                 &self.current_db,
                 &eff_user.username,
+                &self.auth.auth_user,
                 self.session_id,
                 self.metrics,
             );
@@ -695,6 +723,18 @@ impl MysqlSession {
                     .await
                 {
                     Ok(res) => {
+                        if self.auth.is_impersonating() {
+                            self.backend.local_manager().security().log_audit_stream(
+                                "DATA_QUERY",
+                                "mysql",
+                                &self.auth.auth_user,
+                                &self.auth.effective_user,
+                                &self.current_db,
+                                "",
+                                "OK",
+                                &sql,
+                            );
+                        }
                         if self.current_db != prev_db {
                             self.stmts.clear();
                             self.stmts_sql_bytes = 0;
@@ -874,6 +914,7 @@ impl MysqlSession {
             &self.backend,
             &self.current_db,
             &eff_user,
+            &self.auth.auth_user,
             self.session_id,
             sql,
             &params,
@@ -931,6 +972,7 @@ impl MysqlSession {
                         &rewritten,
                         &self.current_db,
                         &eff_user.username,
+                        &self.auth.auth_user,
                         self.session_id,
                         self.metrics,
                     )

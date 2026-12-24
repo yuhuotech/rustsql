@@ -1216,3 +1216,136 @@ async fn native_prepare_enforces_role_and_disabled_user_checks() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn mysql_metadata_isolation_session_user_and_impersonation_audit() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.server.native_listen = "127.0.0.1:0".to_string();
+    cfg.server.mysql_listen = "127.0.0.1:0".to_string();
+    cfg.users = vec![UserConfig {
+        username: "admin".to_string(),
+        password_hash: hash_password("adm_pass"),
+        role: UserRole::Admin,
+        databases: vec!["*".to_string()],
+    }];
+    let server = start_server(cfg).await.unwrap();
+    let native_addr = server.native_addr.unwrap();
+    let mysql_addr = server.mysql_addr.unwrap();
+
+    let mut admin = Client::connect(&format!("rustsql://admin:adm_pass@{native_addr}/default"))
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE dwd_orders (id INTEGER PRIMARY KEY, dept_id TEXT, cost_amt REAL UNIQUE, order_amt REAL)",
+        "CREATE INDEX idx_dwd_cost ON dwd_orders(cost_amt)",
+        "CREATE INDEX idx_dwd_dept ON dwd_orders(dept_id)",
+        "CREATE TABLE internal_audit (id INTEGER PRIMARY KEY, secret TEXT)",
+        "CREATE TRIGGER trg_secret AFTER INSERT ON internal_audit BEGIN SELECT 1; END",
+        "CREATE TRIGGER trg_orders AFTER INSERT ON dwd_orders BEGIN SELECT 1; END",
+        "INSERT INTO dwd_orders VALUES (1, 'D01', 10.0, 100.0), (2, 'D02', 20.0, 200.0)",
+        "CREATE VIEW v_sales_taint AS SELECT id, cost_amt AS secret_c, order_amt - cost_amt AS profit, order_amt FROM dwd_orders",
+        "CREATE USER emp_d1 IDENTIFIED BY 'e1_pw'",
+        "CREATE USER emp_d2 IDENTIFIED BY 'e2_pw'",
+        "CREATE USER api_gw IDENTIFIED BY 'gw_pw' ROLE readonly DATABASES ('default') ALLOW IMPERSONATE",
+        "SET USER ATTRIBUTE emp_d1 dept_id = 'D01'",
+        "SET USER ATTRIBUTE emp_d2 dept_id = 'D02'",
+        "GRANT SELECT ON default.dwd_orders TO USER emp_d1",
+        "GRANT SELECT ON default.v_sales_taint TO USER emp_d1",
+        "GRANT SELECT ON default.dwd_orders TO USER emp_d2",
+        "CREATE ROW POLICY p_ord ON default.dwd_orders FOR ALL USING (dept_id = CURRENT_ATTR('dept_id'))",
+        "CREATE COLUMN POLICY c_cost ON default.dwd_orders.cost_amt FOR ALL DENY",
+    ] {
+        admin.execute(sql, QueryParams::None).await.unwrap();
+    }
+
+    let mut emp1 = MysqlWireClient::connect(mysql_addr, "emp_d1", "e1_pw", "default")
+        .await
+        .unwrap();
+
+    // 1. SHOW INDEX must omit DENY column `cost_amt` while keeping `id` and `dept_id`.
+    let (_, idx_rows) = emp1.query("SHOW INDEX FROM dwd_orders").await.unwrap();
+    let idx_cols: Vec<&str> = idx_rows.iter().filter_map(|r| r.get(4).and_then(|v| v.as_deref())).collect();
+    assert!(
+        !idx_cols.contains(&"cost_amt"),
+        "SHOW INDEX leaked DENY column cost_amt: {idx_rows:?}"
+    );
+    assert!(idx_cols.contains(&"id") && idx_cols.contains(&"dept_id"));
+
+    // 2. information_schema.TRIGGERS hides triggers on ungranted tables and redacts ACTION_STATEMENT.
+    let (_, trg_rows) = emp1
+        .query("SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_STATEMENT FROM information_schema.TRIGGERS")
+        .await
+        .unwrap();
+    assert!(
+        !trg_rows.iter().any(|r| r[0].as_deref() == Some("trg_secret")),
+        "information_schema.TRIGGERS leaked trigger on ungranted table: {trg_rows:?}"
+    );
+    let visible_trg = trg_rows
+        .iter()
+        .find(|r| r[0].as_deref() == Some("trg_orders"))
+        .expect("trigger on visible table dwd_orders should appear");
+    assert_eq!(
+        visible_trg[2].as_deref(),
+        Some(""),
+        "trigger ACTION_STATEMENT must be redacted for restricted non-admin users"
+    );
+
+    // 3. information_schema.TABLE_CONSTRAINTS must NOT expose UNIQUE constraint built solely on DENY column.
+    let (_, tc_rows) = emp1
+        .query("SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'dwd_orders' AND CONSTRAINT_TYPE = 'UNIQUE'")
+        .await
+        .unwrap();
+    assert!(
+        tc_rows.is_empty(),
+        "TABLE_CONSTRAINTS leaked UNIQUE constraint on DENY-only column: {tc_rows:?}"
+    );
+
+    // 4. SHOW COLUMNS on a view must omit columns tainted by base-table DENY columns.
+    let (_, vcols) = emp1.query("SHOW COLUMNS FROM v_sales_taint").await.unwrap();
+    let vcol_names: Vec<&str> = vcols.iter().filter_map(|r| r[0].as_deref()).collect();
+    assert_eq!(vcol_names, vec!["id", "order_amt"]);
+
+    // 5. CHECK TABLE respects check_db_access_with_mgr + table SELECT privilege.
+    emp1.query("CHECK TABLE dwd_orders").await.unwrap();
+    assert!(
+        emp1.query("CHECK TABLE internal_audit").await.is_err(),
+        "CHECK TABLE must deny ungranted table"
+    );
+
+    // 6. Under MySQL impersonation, CURRENT_USER() is effective user while SESSION_USER() is auth_user,
+    //    and COM_RESET_CONNECTION logs IMPERSONATE_RESET.
+    let mut gw = MysqlWireClient::connect(mysql_addr, "api_gw", "gw_pw", "default")
+        .await
+        .unwrap();
+    gw.query("SET SESSION AUTHORIZATION 'emp_d2'").await.unwrap();
+    let (_, probe_u) = gw.query("SELECT CURRENT_USER(), SESSION_USER()").await.unwrap();
+    assert_eq!(probe_u[0][0].as_deref(), Some("emp_d2@%"));
+    assert_eq!(probe_u[0][1].as_deref(), Some("api_gw@%"));
+    let (_, tbl_u) = gw
+        .query("SELECT CURRENT_USER(), SESSION_USER() FROM dwd_orders LIMIT 1")
+        .await
+        .unwrap();
+    assert_eq!(tbl_u[0][0].as_deref(), Some("emp_d2@%"));
+    assert_eq!(tbl_u[0][1].as_deref(), Some("api_gw@%"));
+
+    gw.reset_connection().await.unwrap();
+    let aud = admin
+        .query("SHOW RUSTSQL AUDIT TYPE IMPERSONATE_RESET LIMIT 10", QueryParams::None)
+        .await
+        .unwrap();
+    let aud_rows = match aud {
+        QueryResult::Rows { rows, .. } => rows,
+        other => panic!("expected audit rows, got {other:?}"),
+    };
+    assert!(
+        aud_rows.iter().any(|r| {
+            r.get(3).and_then(|v| v.as_str()) == Some("mysql")
+                && r.get(4).and_then(|v| v.as_str()) == Some("api_gw")
+        }),
+        "COM_RESET_CONNECTION during impersonation must record IMPERSONATE_RESET audit; rows={aud_rows:?}"
+    );
+
+    server.shutdown().await;
+}

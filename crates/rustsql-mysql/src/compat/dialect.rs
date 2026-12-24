@@ -1857,10 +1857,12 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
 /// `ROW_COUNT()`, `FOUND_ROWS()`) outside quotes/comments so they work in arbitrary expressions,
 /// business-table SELECTs, and DML (e.g. `SELECT DATABASE(), COUNT(*) FROM t`,
 /// `INSERT INTO log VALUES (CURRENT_USER(), NOW())`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn substitute_mysql_session_funcs(
     sql: &str,
     current_db: &str,
     username: &str,
+    auth_user: &str,
     session_id: u64,
     last_insert_id: i64,
     last_rows_affected: i64,
@@ -1981,8 +1983,11 @@ pub(super) fn substitute_mysql_session_funcs(
                             "DATABASE" | "SCHEMA" => {
                                 Some(format!("'{}'", current_db.replace('\'', "''")))
                             }
-                            "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => {
+                            "USER" | "CURRENT_USER" | "SYSTEM_USER" => {
                                 Some(format!("'{}@%'", username.replace('\'', "''")))
+                            }
+                            "SESSION_USER" => {
+                                Some(format!("'{}@%'", auth_user.replace('\'', "''")))
                             }
                             "CONNECTION_ID" => Some(session_id.to_string()),
                             "LAST_INSERT_ID" => Some(last_insert_id.to_string()),
@@ -2186,15 +2191,16 @@ mod tests {
         // Session function substitution outside quotes/comments
         assert_eq!(
             substitute_mysql_session_funcs(
-                "-- DATABASE()\n/* USER() */ SELECT DATABASE(), SCHEMA(), CURRENT_USER(), CONNECTION_ID(), LAST_INSERT_ID(), ROW_COUNT(), FOUND_ROWS(), 'DATABASE()', \"a\", `b`",
+                "-- DATABASE()\n/* USER() */ SELECT DATABASE(), SCHEMA(), CURRENT_USER(), SESSION_USER(), CONNECTION_ID(), LAST_INSERT_ID(), ROW_COUNT(), FOUND_ROWS(), 'DATABASE()', \"a\", `b`",
                 "app",
                 "alice",
+                "gw",
                 7,
                 42,
                 3,
                 10,
             ),
-            "-- DATABASE()\n/* USER() */ SELECT 'app', 'app', 'alice@%', 7, 42, 3, 10, 'DATABASE()', \"a\", `b`"
+            "-- DATABASE()\n/* USER() */ SELECT 'app', 'app', 'alice@%', 'gw@%', 7, 42, 3, 10, 'DATABASE()', \"a\", `b`"
         );
     }
 
