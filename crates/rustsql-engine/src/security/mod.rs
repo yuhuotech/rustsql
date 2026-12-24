@@ -647,12 +647,19 @@ impl SecuritySnapshot {
             return Some("1 = 0".to_string());
         }
 
+        let wrap_expr = |e: &str| {
+            if e.contains("--") {
+                format!("({e}\n)")
+            } else {
+                format!("({e})")
+            }
+        };
         let perm_clause = if permissive.len() == 1 {
-            format!("({})", permissive[0])
+            wrap_expr(permissive[0])
         } else {
             let joined = permissive
                 .iter()
-                .map(|e| format!("({e})"))
+                .map(|e| wrap_expr(e))
                 .collect::<Vec<_>>()
                 .join(" OR ");
             format!("({joined})")
@@ -663,7 +670,7 @@ impl SecuritySnapshot {
         } else {
             let restr_joined = restrictive
                 .iter()
-                .map(|e| format!("({e})"))
+                .map(|e| wrap_expr(e))
                 .collect::<Vec<_>>()
                 .join(" AND ");
             Some(format!("({perm_clause} AND {restr_joined})"))
@@ -824,12 +831,19 @@ impl SecuritySnapshot {
         if permissive_checks.is_empty() {
             return Some(None);
         }
+        let wrap_expr = |e: &str| {
+            if e.contains("--") {
+                format!("({e}\n)")
+            } else {
+                format!("({e})")
+            }
+        };
         let perm_clause = if permissive_checks.len() == 1 {
-            format!("({})", permissive_checks[0])
+            wrap_expr(permissive_checks[0])
         } else {
             let joined = permissive_checks
                 .iter()
-                .map(|e| format!("({e})"))
+                .map(|e| wrap_expr(e))
                 .collect::<Vec<_>>()
                 .join(" OR ");
             format!("({joined})")
@@ -839,7 +853,7 @@ impl SecuritySnapshot {
         } else {
             let restr_joined = restrictive_checks
                 .iter()
-                .map(|e| format!("({e})"))
+                .map(|e| wrap_expr(e))
                 .collect::<Vec<_>>()
                 .join(" AND ");
             Some(Some(format!("({perm_clause} AND {restr_joined})")))

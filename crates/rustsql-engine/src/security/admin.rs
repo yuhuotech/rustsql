@@ -5,9 +5,9 @@ use super::{
 };
 use crate::manager::sanitize_db_name;
 use crate::sqlite_util::{has_multiple_statements, strip_leading_comments};
-use datafusion::sql::sqlparser::ast::{SetExpr, Statement};
 use datafusion::sql::sqlparser::dialect::SQLiteDialect;
 use datafusion::sql::sqlparser::parser::Parser;
+use datafusion::sql::sqlparser::tokenizer::Token;
 use rustsql_common::auth::{hash_password, validate_password_hash, verify_plain_password};
 use rustsql_common::{
     ColumnMeta, EngineKind, QueryResult, Result, RustSqlError, SqlValue, UserRole,
@@ -40,19 +40,22 @@ pub fn parse_session_auth_command(sql: &str) -> Option<SessionAuthCommand> {
         && toks[1].is_word("SESSION")
         && toks[2].is_word("AUTHORIZATION")
     {
-        let idx = if toks.len() == 5 && toks[3].raw == "=" {
+        let mut idx = if toks.get(3).map(|t| t.raw.as_str()) == Some("=") {
             4
-        } else if toks.len() == 4 {
-            3
         } else {
-            return None;
+            3
         };
-        if toks[idx].is_word("DEFAULT") {
+        if idx >= toks.len() {
+            return None;
+        }
+        if idx + 1 == toks.len() && toks[idx].is_word("DEFAULT") {
             return Some(SessionAuthCommand::ResetAuthorization);
         }
-        return Some(SessionAuthCommand::SetAuthorization(
-            toks[idx].val.to_ascii_lowercase(),
-        ));
+        let target = parse_sec_ident_token("username", &toks, &mut idx).ok()?;
+        if idx != toks.len() {
+            return None;
+        }
+        return Some(SessionAuthCommand::SetAuthorization(target));
     }
     None
 }
@@ -141,26 +144,20 @@ pub fn prepare_self_password_change_sql(
             pos += 2;
             if toks.get(pos).is_some_and(|t| t.is_word("HASH")) {
                 pos += 1;
-                let h = toks.get(pos).ok_or_else(|| {
-                    RustSqlError::Protocol("expected hash after IDENTIFIED BY HASH".into())
-                })?;
-                validate_password_hash(&h.val)?;
-                new_hash = Some(h.val.clone());
+                let h = expect_quoted_string(&toks, pos, "hash after IDENTIFIED BY HASH")?;
+                validate_password_hash(h)?;
+                new_hash = Some(h.to_string());
                 pos += 1;
             } else {
-                let p = toks.get(pos).ok_or_else(|| {
-                    RustSqlError::Protocol("expected password after IDENTIFIED BY".into())
-                })?;
-                new_hash = Some(hash_password(&p.val));
+                let p = expect_quoted_string(&toks, pos, "password after IDENTIFIED BY")?;
+                new_hash = Some(hash_password(p));
                 pos += 1;
             }
         } else if toks[pos].is_word("OLD")
             && toks.get(pos + 1).is_some_and(|t| t.is_word("PASSWORD"))
         {
-            let p = toks.get(pos + 2).ok_or_else(|| {
-                RustSqlError::Protocol("expected password literal after OLD PASSWORD".into())
-            })?;
-            old_pw = Some(p.val.clone());
+            let p = expect_quoted_string(&toks, pos + 2, "password literal after OLD PASSWORD")?;
+            old_pw = Some(p.to_string());
             pos += 3;
         } else {
             return Err(RustSqlError::Protocol(format!(
@@ -401,6 +398,8 @@ fn tokenize(sql: &str) -> Result<Vec<Tok>> {
                 bytes[i],
                 b'(' | b')' | b',' | b'=' | b'.' | b'*' | b';' | b'\'' | b'"' | b'`'
             )
+            && !(bytes[i] == b'-' && i + 1 < n && bytes[i + 1] == b'-')
+            && !(bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*')
         {
             let ch = sql[i..].chars().next().unwrap();
             i += ch.len_utf8();
@@ -438,6 +437,32 @@ fn extract_paren_expr(sql: &str, open_paren_byte: usize) -> Result<(String, usiz
             i += 1;
             continue;
         }
+        // Skip SQL line and block comments so `)` inside comments never truncates expressions.
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < n {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(RustSqlError::Protocol(
+                    "unterminated block comment in policy expression".into(),
+                ));
+            }
+            continue;
+        }
         if matches!(b, b'\'' | b'"' | b'`') {
             quote = Some(b);
             i += 1;
@@ -470,28 +495,71 @@ fn validate_sql_expr(label: &str, expr: &str) -> Result<()> {
             "{label} expression cannot contain multiple statements"
         )));
     }
-    let wrapped = format!("SELECT ({expr})");
-    let stmts = Parser::parse_sql(&SQLiteDialect {}, &wrapped).map_err(|e| {
-        RustSqlError::Protocol(format!("invalid {label} SQL expression '{expr}': {e}"))
-    })?;
-    if stmts.len() != 1 {
+    let dialect = SQLiteDialect {};
+    let mut parser = Parser::new(&dialect)
+        .try_with_sql(expr)
+        .map_err(|e| RustSqlError::Protocol(format!("invalid {label} SQL expression '{expr}': {e}")))?;
+    parser
+        .parse_expr()
+        .map_err(|e| RustSqlError::Protocol(format!("invalid {label} SQL expression '{expr}': {e}")))?;
+    if parser.peek_token().token != Token::EOF {
         return Err(RustSqlError::Protocol(format!(
-            "invalid {label} SQL expression"
+            "invalid {label} SQL expression '{expr}': unexpected trailing tokens"
         )));
     }
-    match &stmts[0] {
-        Statement::Query(q) => {
-            if !matches!(q.body.as_ref(), SetExpr::Select(_)) {
-                return Err(RustSqlError::Protocol(format!(
-                    "invalid {label} SQL expression"
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(RustSqlError::Protocol(format!(
-            "invalid {label} SQL expression"
-        ))),
+    Ok(())
+}
+
+/// Parse a security identifier (username, role name, policy name, attribute key) allowing
+/// contiguous unquoted dotted segments such as `alice.smith` or `rls.v1` as documented in
+/// `^[a-zA-Z0-9_.-]{1,64}$`.
+fn parse_sec_ident_token(kind: &str, toks: &[Tok], pos: &mut usize) -> Result<String> {
+    let first = toks
+        .get(*pos)
+        .ok_or_else(|| RustSqlError::Protocol(format!("expected {kind}")))?;
+    if first.quoted {
+        *pos += 1;
+        return validate_sec_ident(kind, &first.val);
     }
+    let mut combined = first.val.clone();
+    let mut cur_end = first.start + first.raw.len();
+    *pos += 1;
+    while *pos + 1 < toks.len()
+        && !toks[*pos].quoted
+        && toks[*pos].raw == "."
+        && toks[*pos].start == cur_end
+        && !toks[*pos + 1].quoted
+        && toks[*pos + 1].start == cur_end + 1
+    {
+        combined.push('.');
+        combined.push_str(&toks[*pos + 1].val);
+        cur_end = toks[*pos + 1].start + toks[*pos + 1].raw.len();
+        *pos += 2;
+    }
+    validate_sec_ident(kind, &combined)
+}
+
+fn expect_quoted_string<'a>(toks: &'a [Tok], pos: usize, expected: &str) -> Result<&'a str> {
+    let tok = toks
+        .get(pos)
+        .ok_or_else(|| RustSqlError::Protocol(format!("expected quoted {expected}")))?;
+    if !tok.quoted {
+        return Err(RustSqlError::Protocol(format!(
+            "expected quoted string literal for {expected}, got '{}'",
+            tok.raw
+        )));
+    }
+    Ok(tok.val.as_str())
+}
+
+fn ensure_no_trailing_tokens(toks: &[Tok], pos: usize, ctx: &str) -> Result<()> {
+    if pos < toks.len() {
+        return Err(RustSqlError::Protocol(format!(
+            "unexpected trailing token '{}' in {ctx}",
+            toks[pos].raw
+        )));
+    }
+    Ok(())
 }
 
 fn exec_ok(start: Instant) -> QueryResult {
@@ -625,47 +693,35 @@ fn parse_grantee_clause(
         return Ok(Grantee::All);
     }
     if cur.is_word("ROLE") {
-        let name_tok = toks
-            .get(*pos + 1)
-            .ok_or_else(|| RustSqlError::Protocol("expected role name after ROLE".into()))?;
-        let role = validate_sec_ident("role name", &name_tok.val)?;
+        *pos += 1;
+        let role = parse_sec_ident_token("role name", toks, pos)?;
         if !mgr.snapshot().roles.contains_key(&role) {
             return Err(RustSqlError::Sqlite {
                 code: 1,
                 message: format!("role '{role}' does not exist"),
             });
         }
-        *pos += 2;
         return Ok(Grantee::Role(role));
     }
     if cur.is_word("USER") {
-        let name_tok = toks
-            .get(*pos + 1)
-            .ok_or_else(|| RustSqlError::Protocol("expected username after USER".into()))?;
-        let user = validate_sec_ident("username", &name_tok.val)?;
+        *pos += 1;
+        let user = parse_sec_ident_token("username", toks, pos)?;
         if mgr.snapshot().user(&user).is_none() {
             return Err(RustSqlError::Sqlite {
                 code: 1,
                 message: format!("user '{user}' does not exist"),
             });
         }
-        *pos += 2;
         return Ok(Grantee::User(user));
     }
     // Unqualified name: resolve unambiguously against existing roles/users.
-    let ident = validate_sec_ident("grantee", &cur.val)?;
+    let ident = parse_sec_ident_token("grantee", toks, pos)?;
     let snap = mgr.snapshot();
     let is_role = snap.roles.contains_key(&ident);
     let is_user = snap.user(&ident).is_some();
     match (is_user, is_role) {
-        (true, false) => {
-            *pos += 1;
-            Ok(Grantee::User(ident))
-        }
-        (false, true) => {
-            *pos += 1;
-            Ok(Grantee::Role(ident))
-        }
+        (true, false) => Ok(Grantee::User(ident)),
+        (false, true) => Ok(Grantee::Role(ident)),
         (true, true) => Err(RustSqlError::Protocol(format!(
             "ambiguous grantee '{ident}' matches both a user and a role; specify USER {ident} or ROLE {ident}"
         ))),
@@ -783,15 +839,22 @@ fn dispatch_admin_mutation(
         ("CREATE", "COLUMN") => {
             handle_create_col_policy(mgr, clean, toks, default_db, false, start).map(Some)
         }
-        ("CREATE", "OR") => {
+        ("CREATE", "OR") if toks.get(2).is_some_and(|t| t.is_word("REPLACE")) => {
             if toks.get(3).is_some_and(|t| t.is_word("ROW")) {
                 handle_create_row_policy(mgr, clean, toks, default_db, true, start).map(Some)
-            } else {
+            } else if toks.get(3).is_some_and(|t| t.is_word("COLUMN")) {
                 handle_create_col_policy(mgr, clean, toks, default_db, true, start).map(Some)
+            } else {
+                Err(RustSqlError::Protocol(
+                    "expected CREATE OR REPLACE ROW/COLUMN POLICY".into(),
+                ))
             }
         }
         ("DROP", "ROW") => handle_drop_row_policy(mgr, toks, default_db, start).map(Some),
         ("DROP", "COLUMN") => handle_drop_col_policy(mgr, toks, default_db, start).map(Some),
+        ("PURGE", "RUSTSQL") => Err(RustSqlError::Protocol(
+            "syntax: PURGE RUSTSQL ORPHAN POLICIES".into(),
+        )),
         _ => Ok(None),
     }
 }
@@ -811,11 +874,7 @@ fn handle_create_user(
     } else {
         false
     };
-    let uname_tok = toks
-        .get(pos)
-        .ok_or_else(|| RustSqlError::Protocol("expected username in CREATE USER".into()))?;
-    let username = validate_sec_ident("username", &uname_tok.val)?;
-    pos += 1;
+    let username = parse_sec_ident_token("username", toks, &mut pos)?;
 
     let mut password_hash: Option<String> = None;
     let mut base_role = UserRole::ReadOnly;
@@ -829,17 +888,13 @@ fn handle_create_user(
             pos += 2;
             if toks.get(pos).is_some_and(|t| t.is_word("HASH")) {
                 pos += 1;
-                let h = toks
-                    .get(pos)
-                    .ok_or_else(|| RustSqlError::Protocol("expected hash after IDENTIFIED BY HASH".into()))?;
-                validate_password_hash(&h.val)?;
-                password_hash = Some(h.val.clone());
+                let h = expect_quoted_string(toks, pos, "hash after IDENTIFIED BY HASH")?;
+                validate_password_hash(h)?;
+                password_hash = Some(h.to_string());
                 pos += 1;
             } else {
-                let p = toks
-                    .get(pos)
-                    .ok_or_else(|| RustSqlError::Protocol("expected password after IDENTIFIED BY".into()))?;
-                password_hash = Some(hash_password(&p.val));
+                let p = expect_quoted_string(toks, pos, "password after IDENTIFIED BY")?;
+                password_hash = Some(hash_password(p));
                 pos += 1;
             }
         } else if toks[pos].is_word("ROLE") {
@@ -858,10 +913,8 @@ fn handle_create_user(
             can_impersonate = true;
             pos += 2;
         } else if toks[pos].is_word("COMMENT") {
-            let c = toks
-                .get(pos + 1)
-                .ok_or_else(|| RustSqlError::Protocol("expected string after COMMENT".into()))?;
-            comment = c.val.clone();
+            let c = expect_quoted_string(toks, pos + 1, "string after COMMENT")?;
+            comment = c.to_string();
             pos += 2;
         } else {
             return Err(RustSqlError::Protocol(format!(
@@ -889,11 +942,8 @@ fn handle_create_user(
 }
 
 fn handle_alter_user(mgr: &SecurityManager, toks: &[Tok], start: Instant) -> Result<QueryResult> {
-    let uname_tok = toks
-        .get(2)
-        .ok_or_else(|| RustSqlError::Protocol("expected username in ALTER USER".into()))?;
-    let username = validate_sec_ident("username", &uname_tok.val)?;
-    let mut pos = 3usize;
+    let mut pos = 2usize;
+    let username = parse_sec_ident_token("username", toks, &mut pos)?;
     let mut pw_hash: Option<String> = None;
     let mut base_role: Option<UserRole> = None;
     let mut databases: Option<Vec<String>> = None;
@@ -906,17 +956,13 @@ fn handle_alter_user(mgr: &SecurityManager, toks: &[Tok], start: Instant) -> Res
             pos += 2;
             if toks.get(pos).is_some_and(|t| t.is_word("HASH")) {
                 pos += 1;
-                let h = toks
-                    .get(pos)
-                    .ok_or_else(|| RustSqlError::Protocol("expected hash after IDENTIFIED BY HASH".into()))?;
-                validate_password_hash(&h.val)?;
-                pw_hash = Some(h.val.clone());
+                let h = expect_quoted_string(toks, pos, "hash after IDENTIFIED BY HASH")?;
+                validate_password_hash(h)?;
+                pw_hash = Some(h.to_string());
                 pos += 1;
             } else {
-                let p = toks
-                    .get(pos)
-                    .ok_or_else(|| RustSqlError::Protocol("expected password after IDENTIFIED BY".into()))?;
-                pw_hash = Some(hash_password(&p.val));
+                let p = expect_quoted_string(toks, pos, "password after IDENTIFIED BY")?;
+                pw_hash = Some(hash_password(p));
                 pos += 1;
             }
         } else if toks[pos].is_word("ROLE") {
@@ -945,10 +991,8 @@ fn handle_alter_user(mgr: &SecurityManager, toks: &[Tok], start: Instant) -> Res
             enabled = Some(false);
             pos += 1;
         } else if toks[pos].is_word("COMMENT") {
-            let c = toks
-                .get(pos + 1)
-                .ok_or_else(|| RustSqlError::Protocol("expected string after COMMENT".into()))?;
-            comment = Some(c.val.clone());
+            let c = expect_quoted_string(toks, pos + 1, "string after COMMENT")?;
+            comment = Some(c.to_string());
             pos += 2;
         } else {
             return Err(RustSqlError::Protocol(format!(
@@ -956,6 +1000,18 @@ fn handle_alter_user(mgr: &SecurityManager, toks: &[Tok], start: Instant) -> Res
                 toks[pos].raw
             )));
         }
+    }
+
+    if pw_hash.is_none()
+        && base_role.is_none()
+        && databases.is_none()
+        && can_impersonate.is_none()
+        && enabled.is_none()
+        && comment.is_none()
+    {
+        return Err(RustSqlError::Protocol(
+            "ALTER USER requires at least one modification clause".into(),
+        ));
     }
 
     mgr.store.alter_user(
@@ -980,10 +1036,8 @@ fn handle_drop_user(mgr: &SecurityManager, toks: &[Tok], start: Instant) -> Resu
     } else {
         false
     };
-    let uname_tok = toks
-        .get(pos)
-        .ok_or_else(|| RustSqlError::Protocol("expected username in DROP USER".into()))?;
-    let username = validate_sec_ident("username", &uname_tok.val)?;
+    let username = parse_sec_ident_token("username", toks, &mut pos)?;
+    ensure_no_trailing_tokens(toks, pos, "DROP USER")?;
     mgr.store.drop_user(&username, if_exists)?;
     Ok(exec_ok(start))
 }
@@ -994,20 +1048,30 @@ fn handle_set_user_attr(
     start: Instant,
 ) -> Result<QueryResult> {
     // SET USER ATTRIBUTE <username> <key> = '<value>'
-    if !toks.get(2).is_some_and(|t| t.is_word("ATTRIBUTE")) || toks.len() != 7 || toks[5].raw != "=" {
+    if !toks.get(2).is_some_and(|t| t.is_word("ATTRIBUTE")) {
         return Err(RustSqlError::Protocol(
             "syntax: SET USER ATTRIBUTE <username> <key> = '<value>'".into(),
         ));
     }
-    let username = validate_sec_ident("username", &toks[3].val)?;
+    let mut pos = 3usize;
+    let username = parse_sec_ident_token("username", toks, &mut pos)?;
+    let key = parse_sec_ident_token("attribute key", toks, &mut pos)?;
+    if toks.get(pos).map(|t| t.raw.as_str()) != Some("=") {
+        return Err(RustSqlError::Protocol(
+            "syntax: SET USER ATTRIBUTE <username> <key> = '<value>'".into(),
+        ));
+    }
+    pos += 1;
+    let val = expect_quoted_string(toks, pos, "attribute value after '='")?;
+    pos += 1;
+    ensure_no_trailing_tokens(toks, pos, "SET USER ATTRIBUTE")?;
     if mgr.snapshot().user(&username).is_none() {
         return Err(RustSqlError::Sqlite {
             code: 1,
             message: format!("user '{username}' does not exist"),
         });
     }
-    let key = validate_sec_ident("attribute key", &toks[4].val)?;
-    mgr.store.set_user_attribute(&username, &key, &toks[6].val)?;
+    mgr.store.set_user_attribute(&username, &key, val)?;
     Ok(exec_ok(start))
 }
 
@@ -1017,13 +1081,10 @@ fn handle_drop_user_attr(
     start: Instant,
 ) -> Result<QueryResult> {
     // DROP USER ATTRIBUTE <username> <key>
-    if toks.len() != 5 {
-        return Err(RustSqlError::Protocol(
-            "syntax: DROP USER ATTRIBUTE <username> <key>".into(),
-        ));
-    }
-    let username = validate_sec_ident("username", &toks[3].val)?;
-    let key = validate_sec_ident("attribute key", &toks[4].val)?;
+    let mut pos = 3usize;
+    let username = parse_sec_ident_token("username", toks, &mut pos)?;
+    let key = parse_sec_ident_token("attribute key", toks, &mut pos)?;
+    ensure_no_trailing_tokens(toks, pos, "DROP USER ATTRIBUTE")?;
     mgr.store.drop_user_attribute(&username, &key)?;
     Ok(exec_ok(start))
 }
@@ -1039,26 +1100,15 @@ fn handle_create_role(mgr: &SecurityManager, toks: &[Tok], start: Instant) -> Re
     } else {
         false
     };
-    let rtok = toks
-        .get(pos)
-        .ok_or_else(|| RustSqlError::Protocol("expected role name in CREATE ROLE".into()))?;
-    let role = validate_sec_ident("role name", &rtok.val)?;
-    pos += 1;
+    let role = parse_sec_ident_token("role name", toks, &mut pos)?;
     let mut description = String::new();
     if pos < toks.len() {
         if toks[pos].is_word("COMMENT") {
-            let c = toks
-                .get(pos + 1)
-                .ok_or_else(|| RustSqlError::Protocol("expected string after COMMENT".into()))?;
-            description = c.val.clone();
+            let c = expect_quoted_string(toks, pos + 1, "string after COMMENT")?;
+            description = c.to_string();
             pos += 2;
         }
-        if pos < toks.len() {
-            return Err(RustSqlError::Protocol(format!(
-                "unexpected token '{}' in CREATE ROLE",
-                toks[pos].raw
-            )));
-        }
+        ensure_no_trailing_tokens(toks, pos, "CREATE ROLE")?;
     }
     mgr.store.create_role(&role, &description, if_not_exists)?;
     Ok(exec_ok(start))
@@ -1074,10 +1124,8 @@ fn handle_drop_role(mgr: &SecurityManager, toks: &[Tok], start: Instant) -> Resu
     } else {
         false
     };
-    let rtok = toks
-        .get(pos)
-        .ok_or_else(|| RustSqlError::Protocol("expected role name in DROP ROLE".into()))?;
-    let role = validate_sec_ident("role name", &rtok.val)?;
+    let role = parse_sec_ident_token("role name", toks, &mut pos)?;
+    ensure_no_trailing_tokens(toks, pos, "DROP ROLE")?;
     mgr.store.drop_role(&role, if_exists)?;
     Ok(exec_ok(start))
 }
@@ -1091,21 +1139,22 @@ fn handle_grant_revoke_role(
     // GRANT ROLE <parent_role> TO [USER <user> | ROLE <child_role> | <user>]
     // REVOKE ROLE <parent_role> FROM [USER <user> | ROLE <child_role> | <user>]
     let prep = if is_grant { "TO" } else { "FROM" };
-    if toks.len() < 5 || !toks[3].is_word(prep) {
+    let verb = if is_grant { "GRANT" } else { "REVOKE" };
+    let mut pos = 2usize;
+    let parent_role = parse_sec_ident_token("role name", toks, &mut pos)?;
+    if !toks.get(pos).is_some_and(|t| t.is_word(prep)) {
         return Err(RustSqlError::Protocol(format!(
-            "syntax: {} ROLE <role_name> {prep} [USER <username> | ROLE <child_role>]",
-            if is_grant { "GRANT" } else { "REVOKE" }
+            "syntax: {verb} ROLE <role_name> {prep} [USER <username> | ROLE <child_role>]"
         )));
     }
-    let parent_role = validate_sec_ident("role name", &toks[2].val)?;
+    pos += 1;
     let snap = mgr.snapshot();
 
     // Nested role inheritance: `GRANT/REVOKE ROLE <parent> TO/FROM ROLE <child>`
-    if toks.get(4).is_some_and(|t| t.is_word("ROLE")) {
-        let ctok = toks
-            .get(5)
-            .ok_or_else(|| RustSqlError::Protocol("expected child role name after ROLE".into()))?;
-        let child_role = validate_sec_ident("role name", &ctok.val)?;
+    if toks.get(pos).is_some_and(|t| t.is_word("ROLE")) {
+        pos += 1;
+        let child_role = parse_sec_ident_token("role name", toks, &mut pos)?;
+        ensure_no_trailing_tokens(toks, pos, &format!("{verb} ROLE"))?;
         if is_grant {
             if !snap.roles.contains_key(&parent_role) {
                 return Err(RustSqlError::Sqlite {
@@ -1132,15 +1181,11 @@ fn handle_grant_revoke_role(
         return Ok(exec_ok(start));
     }
 
-    let user_idx = if toks.get(4).is_some_and(|t| t.is_word("USER")) {
-        5
-    } else {
-        4
-    };
-    let utok = toks
-        .get(user_idx)
-        .ok_or_else(|| RustSqlError::Protocol("expected username".into()))?;
-    let username = validate_sec_ident("username", &utok.val)?;
+    if toks.get(pos).is_some_and(|t| t.is_word("USER")) {
+        pos += 1;
+    }
+    let username = parse_sec_ident_token("username", toks, &mut pos)?;
+    ensure_no_trailing_tokens(toks, pos, &format!("{verb} ROLE"))?;
     if is_grant {
         if !snap.roles.contains_key(&parent_role) {
             return Err(RustSqlError::Sqlite {
@@ -1207,6 +1252,7 @@ fn handle_grant_revoke_table(
     }
     pos += 1;
     let grantee = parse_grantee_clause(mgr, toks, &mut pos, false)?;
+    ensure_no_trailing_tokens(toks, pos, if is_grant { "GRANT" } else { "REVOKE" })?;
     if is_grant {
         mgr.store
             .grant_table_privs(&grantee, &db_name, &object_name, mask)?;
@@ -1232,11 +1278,7 @@ fn handle_create_row_policy(
         return Err(RustSqlError::Protocol("expected ROW POLICY".into()));
     }
     pos += 2;
-    let pname_tok = toks
-        .get(pos)
-        .ok_or_else(|| RustSqlError::Protocol("expected policy name".into()))?;
-    let policy_name = validate_sec_ident("policy name", &pname_tok.val)?;
-    pos += 1;
+    let policy_name = parse_sec_ident_token("policy name", toks, &mut pos)?;
     if !toks.get(pos).is_some_and(|t| t.is_word("ON")) {
         return Err(RustSqlError::Protocol("expected ON [db.]<table>".into()));
     }
@@ -1302,11 +1344,9 @@ fn handle_create_row_policy(
             check_expr = Some(expr);
             cursor_byte += end_rel;
         } else if rest_toks[0].is_word("COMMENT") {
-            let ctok = rest_toks.get(1).ok_or_else(|| {
-                RustSqlError::Protocol("expected string literal after COMMENT".into())
-            })?;
-            comment = ctok.val.clone();
-            cursor_byte += ctok.start + ctok.raw.len();
+            let cval = expect_quoted_string(&rest_toks, 1, "string literal after COMMENT")?;
+            comment = cval.to_string();
+            cursor_byte += rest_toks[1].start + rest_toks[1].raw.len();
         } else {
             return Err(RustSqlError::Protocol(format!(
                 "unexpected trailing tokens after USING (...): '{}'",
@@ -1349,16 +1389,13 @@ fn handle_drop_row_policy(
     } else {
         false
     };
-    let pname_tok = toks
-        .get(pos)
-        .ok_or_else(|| RustSqlError::Protocol("expected policy name".into()))?;
-    let policy_name = validate_sec_ident("policy name", &pname_tok.val)?;
-    pos += 1;
+    let policy_name = parse_sec_ident_token("policy name", toks, &mut pos)?;
     if !toks.get(pos).is_some_and(|t| t.is_word("ON")) {
         return Err(RustSqlError::Protocol("expected ON [db.]<table>".into()));
     }
     pos += 1;
     let (db_name, table_name) = parse_db_table_ref(toks, &mut pos, default_db)?;
+    ensure_no_trailing_tokens(toks, pos, "DROP ROW POLICY")?;
     mgr.store
         .drop_row_policy(&db_name, &table_name, &policy_name, if_exists)?;
     Ok(exec_ok(start))
@@ -1379,11 +1416,7 @@ fn handle_create_col_policy(
         return Err(RustSqlError::Protocol("expected COLUMN POLICY".into()));
     }
     pos += 2;
-    let pname_tok = toks
-        .get(pos)
-        .ok_or_else(|| RustSqlError::Protocol("expected policy name".into()))?;
-    let policy_name = validate_sec_ident("policy name", &pname_tok.val)?;
-    pos += 1;
+    let policy_name = parse_sec_ident_token("policy name", toks, &mut pos)?;
     if !toks.get(pos).is_some_and(|t| t.is_word("ON")) {
         return Err(RustSqlError::Protocol(
             "expected ON [db.]<table>.<column>".into(),
@@ -1447,7 +1480,7 @@ fn handle_create_col_policy(
     let tail = clean_sql[tail_byte..].trim();
     if !tail.is_empty() {
         let tail_toks = tokenize(tail)?;
-        if tail_toks.len() == 2 && tail_toks[0].is_word("COMMENT") {
+        if tail_toks.len() == 2 && tail_toks[0].is_word("COMMENT") && tail_toks[1].quoted {
             comment = tail_toks[1].val.clone();
         } else {
             return Err(RustSqlError::Protocol(format!(
@@ -1489,11 +1522,7 @@ fn handle_drop_col_policy(
     } else {
         false
     };
-    let pname_tok = toks
-        .get(pos)
-        .ok_or_else(|| RustSqlError::Protocol("expected policy name".into()))?;
-    let policy_name = validate_sec_ident("policy name", &pname_tok.val)?;
-    pos += 1;
+    let policy_name = parse_sec_ident_token("policy name", toks, &mut pos)?;
     if !toks.get(pos).is_some_and(|t| t.is_word("ON")) {
         return Err(RustSqlError::Protocol(
             "expected ON [db.]<table>.<column>".into(),
@@ -1501,6 +1530,7 @@ fn handle_drop_col_policy(
     }
     pos += 1;
     let (db_name, table_name, column_name) = parse_db_table_col_ref(toks, &mut pos, default_db)?;
+    ensure_no_trailing_tokens(toks, pos, "DROP COLUMN POLICY")?;
     mgr.store
         .drop_column_policy(&db_name, &table_name, &column_name, &policy_name, if_exists)?;
     Ok(exec_ok(start))
@@ -1514,6 +1544,7 @@ fn handle_show_security(
     let snap = mgr.snapshot();
     match toks[2].upper().as_str() {
         "USERS" => {
+            ensure_no_trailing_tokens(toks, 3, "SHOW RUSTSQL USERS")?;
             let mut rows = Vec::new();
             for u in snap.users.values() {
                 let mut roles: Vec<String> = snap
@@ -1572,6 +1603,7 @@ fn handle_show_security(
             })
         }
         "ROLES" => {
+            ensure_no_trailing_tokens(toks, 3, "SHOW RUSTSQL ROLES")?;
             let rows = snap
                 .roles
                 .values()
@@ -1616,14 +1648,25 @@ fn handle_show_security(
         "GRANTS" => {
             let mut filter_kind: Option<&str> = None;
             let mut filter_name: Option<String> = None;
-            if toks.get(3).is_some_and(|t| t.is_word("FOR")) {
-                if toks.get(4).is_some_and(|t| t.is_word("USER")) && toks.len() >= 6 {
-                    filter_kind = Some("user");
-                    filter_name = Some(toks[5].val.to_ascii_lowercase());
-                } else if toks.get(4).is_some_and(|t| t.is_word("ROLE")) && toks.len() >= 6 {
-                    filter_kind = Some("role");
-                    filter_name = Some(toks[5].val.to_ascii_lowercase());
+            let mut pos = 3usize;
+            if pos < toks.len() {
+                if toks[pos].is_word("FOR") {
+                    pos += 1;
+                    if toks.get(pos).is_some_and(|t| t.is_word("USER")) {
+                        pos += 1;
+                        filter_kind = Some("user");
+                        filter_name = Some(parse_sec_ident_token("username", toks, &mut pos)?);
+                    } else if toks.get(pos).is_some_and(|t| t.is_word("ROLE")) {
+                        pos += 1;
+                        filter_kind = Some("role");
+                        filter_name = Some(parse_sec_ident_token("role name", toks, &mut pos)?);
+                    } else {
+                        return Err(RustSqlError::Protocol(
+                            "expected USER or ROLE after FOR in SHOW RUSTSQL GRANTS".into(),
+                        ));
+                    }
                 }
+                ensure_no_trailing_tokens(toks, pos, "SHOW RUSTSQL GRANTS")?;
             }
             let rows = snap
                 .table_grants
@@ -1658,13 +1701,25 @@ fn handle_show_security(
         "POLICIES" => {
             let mut filter_db: Option<String> = None;
             let mut filter_tbl: Option<String> = None;
-            if toks.get(3).is_some_and(|t| t.is_word("ON")) && toks.len() >= 5 {
-                if toks.get(5).map(|t| t.raw.as_str()) == Some(".") && toks.len() >= 7 {
-                    filter_db = Some(toks[4].val.to_ascii_lowercase());
-                    filter_tbl = Some(toks[6].val.to_ascii_lowercase());
-                } else {
-                    filter_db = Some(toks[4].val.to_ascii_lowercase());
+            let mut pos = 3usize;
+            if pos < toks.len() {
+                if toks[pos].is_word("ON") {
+                    pos += 1;
+                    let db_tok = toks.get(pos).ok_or_else(|| {
+                        RustSqlError::Protocol("expected database name after ON in SHOW RUSTSQL POLICIES".into())
+                    })?;
+                    filter_db = Some(db_tok.val.to_ascii_lowercase());
+                    pos += 1;
+                    if toks.get(pos).map(|t| t.raw.as_str()) == Some(".") {
+                        pos += 1;
+                        let tbl_tok = toks.get(pos).ok_or_else(|| {
+                            RustSqlError::Protocol("expected table name after '.' in SHOW RUSTSQL POLICIES".into())
+                        })?;
+                        filter_tbl = Some(tbl_tok.val.to_ascii_lowercase());
+                        pos += 1;
+                    }
                 }
+                ensure_no_trailing_tokens(toks, pos, "SHOW RUSTSQL POLICIES")?;
             }
             let mut rows = Vec::new();
             for policies in snap.row_policies.values() {
@@ -1754,11 +1809,8 @@ fn handle_show_security(
             while pos < toks.len() {
                 if toks[pos].is_word("FOR") && toks.get(pos + 1).is_some_and(|t| t.is_word("USER"))
                 {
-                    let u = toks.get(pos + 2).ok_or_else(|| {
-                        RustSqlError::Protocol("expected username after FOR USER".into())
-                    })?;
-                    user_filter = Some(u.val.to_ascii_lowercase());
-                    pos += 3;
+                    pos += 2;
+                    user_filter = Some(parse_sec_ident_token("username", toks, &mut pos)?);
                 } else if toks[pos].is_word("TYPE") {
                     let t = toks.get(pos + 1).ok_or_else(|| {
                         RustSqlError::Protocol("expected event type after TYPE".into())

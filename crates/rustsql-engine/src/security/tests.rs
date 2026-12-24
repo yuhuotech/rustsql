@@ -2170,3 +2170,103 @@ async fn dml_bypass_vectors_upsert_replace_returning_update_from_and_optimize_ta
 
     mgr.shutdown().await;
 }
+
+#[test]
+fn admin_parser_dotted_identifiers_trailing_tokens_quotes_comments_and_expr_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = bootstrap_cfg(dir.path());
+    let mgr = SecurityManager::open(dir.path(), &cfg.users).unwrap();
+
+    // 1. Dotted identifiers (documented as [a-zA-Z0-9_.-]) MUST work and MUST NEVER collide with
+    //    prefix usernames/roles!
+    for sql in [
+        "CREATE USER alice IDENTIFIED BY 'pw1'",
+        "CREATE USER alice.smith IDENTIFIED BY 'pw2' COMMENT 'dotted user'",
+        "CREATE ROLE sales.cn COMMENT 'dotted role'",
+        "GRANT ROLE sales.cn TO USER alice.smith",
+        "SET USER ATTRIBUTE alice.smith org.dept = 'D01'",
+        "GRANT SELECT ON default.orders TO USER alice.smith",
+        "CREATE ROW POLICY rls.v1 ON default.orders FOR USER alice.smith USING (dept_id = 'D01' /* ) */)",
+        "CREATE ROW POLICY rls.v2 ON default.orders FOR USER alice.smith USING (dept_id = 'D01' -- trailing comment\n)",
+        "CREATE COLUMN POLICY cls.v1 ON default.orders.phone FOR ROLE sales.cn MASK PHONE",
+    ] {
+        mgr.try_execute_admin_sql("admin", "default", sql)
+            .unwrap_or_else(|e| panic!("expected dotted/comment admin SQL to succeed: `{sql}`, got {e:?}"))
+            .unwrap();
+    }
+
+    // Grant to `alice.smith` must NOT leak to `alice`!
+    assert!(
+        mgr.snapshot()
+            .has_table_privilege("alice.smith", "default", "orders", PRIV_SELECT)
+    );
+    assert!(
+        !mgr.snapshot()
+            .has_table_privilege("alice", "default", "orders", PRIV_SELECT),
+        "GRANT to alice.smith must never grant to prefix user alice"
+    );
+
+    // DROP USER alice.smith must drop `alice.smith` and leave `alice` completely intact!
+    mgr.try_execute_admin_sql("admin", "default", "DROP USER alice.smith")
+        .unwrap()
+        .unwrap();
+    assert!(mgr.snapshot().user("alice.smith").is_none());
+    assert!(
+        mgr.snapshot().user("alice").is_some(),
+        "DROP USER alice.smith must never drop prefix user alice"
+    );
+
+    // Cleanup dotted role works too.
+    mgr.try_execute_admin_sql("admin", "default", "DROP ROLE sales.cn")
+        .unwrap()
+        .unwrap();
+    assert!(!mgr.snapshot().roles.contains_key("sales.cn"));
+
+    // 2. Trailing garbage tokens, empty ALTER USER, unquoted secret/comment/attr literals,
+    //    and malformed expressions MUST all be rejected!
+    for bad in [
+        "DROP USER alice EXTRA",
+        "DROP ROLE missing_r EXTRA",
+        "GRANT SELECT ON default.orders TO USER alice EXTRA",
+        "REVOKE SELECT ON default.orders FROM USER alice EXTRA",
+        "CREATE ROLE r_ok",
+        "ALTER USER alice",
+        "CREATE USER bad_pw IDENTIFIED BY ROLE admin",
+        "CREATE USER bad_cmt IDENTIFIED BY 'pw' COMMENT unquoted_word",
+        "SET USER ATTRIBUTE alice k = unquoted_val",
+        "SHOW RUSTSQL USERS EXTRA",
+        "SHOW RUSTSQL ROLES EXTRA",
+        "SHOW RUSTSQL GRANTS FOR BOGUS",
+        "SHOW RUSTSQL GRANTS FOR USER alice EXTRA",
+        "SHOW RUSTSQL POLICIES ON default.orders EXTRA",
+        "SHOW RUSTSQL POLICIES BOGUS",
+        "DROP ROW POLICY rls.v1 ON default.orders EXTRA",
+        "DROP COLUMN POLICY cls.v1 ON default.orders.phone EXTRA",
+        "PURGE RUSTSQL ORPHAN POLICIES EXTRA",
+    ] {
+        if bad == "CREATE ROLE r_ok" {
+            mgr.try_execute_admin_sql("admin", "default", bad).unwrap();
+            continue;
+        }
+        let res = mgr.try_execute_admin_sql("admin", "default", bad);
+        assert!(
+            res.is_err(),
+            "expected malformed admin SQL `{bad}` to be rejected, got {res:?}"
+        );
+    }
+
+    assert!(
+        mgr.try_execute_admin_sql("admin", "default", "GRANT ROLE r_ok TO USER alice EXTRA")
+            .is_err()
+    );
+    assert!(
+        mgr.try_execute_admin_sql("admin", "default", "REVOKE ROLE r_ok FROM USER alice EXTRA")
+            .is_err()
+    );
+    assert!(
+        !admin::is_security_mutation_sql("PURGE RUSTSQL ORPHAN POLICIES EXTRA")
+            || mgr
+                .try_execute_admin_sql("admin", "default", "PURGE RUSTSQL ORPHAN POLICIES EXTRA")
+                .is_err()
+    );
+}

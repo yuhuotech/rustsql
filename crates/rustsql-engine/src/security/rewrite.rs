@@ -1006,18 +1006,18 @@ fn check_write_target(
 
 fn parse_sql_expr_ast(expr_sql: &str) -> Result<Expr> {
     let dialect = SQLiteDialect {};
-    let wrapped = format!("SELECT ({expr_sql})");
-    let mut stmts = Parser::parse_sql(&dialect, &wrapped)
+    let mut parser = Parser::new(&dialect)
+        .try_with_sql(expr_sql)
         .map_err(|e| RustSqlError::Internal(format!("failed to parse policy expression: {e}")))?;
-    if let Some(Statement::Query(q)) = stmts.pop()
-        && let SetExpr::Select(sel) = *q.body
-        && let Some(SelectItem::UnnamedExpr(e)) = sel.projection.into_iter().next()
-    {
-        return Ok(e);
+    let expr = parser
+        .parse_expr()
+        .map_err(|e| RustSqlError::Internal(format!("failed to parse policy expression: {e}")))?;
+    if parser.peek_token().token != datafusion::sql::sqlparser::tokenizer::Token::EOF {
+        return Err(RustSqlError::Internal(
+            "failed to parse policy expression: unexpected trailing tokens".into(),
+        ));
     }
-    Err(RustSqlError::Internal(
-        "failed to extract parsed policy expression AST".into(),
-    ))
+    Ok(expr)
 }
 
 fn build_rls_check_call_expr(check_expr_sql: &str, msg: &str) -> Result<Expr> {
@@ -2772,7 +2772,13 @@ pub fn build_mask_sql_expr(col_name: &str, action: &ColumnPolicyAction) -> Strin
         ColumnPolicyAction::MaskHash => {
             format!("CASE WHEN {q} IS NULL THEN NULL ELSE md5(CAST({q} AS TEXT)) END")
         }
-        ColumnPolicyAction::MaskExpr(expr) => format!("({expr})"),
+        ColumnPolicyAction::MaskExpr(expr) => {
+            if expr.contains("--") {
+                format!("({expr}\n)")
+            } else {
+                format!("({expr})")
+            }
+        }
     }
 }
 
