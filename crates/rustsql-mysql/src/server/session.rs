@@ -273,20 +273,8 @@ impl MysqlSession {
             .await?;
             return ps.flush().await;
         };
-        if let Err(e) = self.effective_user_config() {
-            ps.write_packet(&build_err_packet(1044, b"42000", &e.to_string()))
-                .await?;
-            return ps.flush().await;
-        }
         let is_virtual_is = db_name.eq_ignore_ascii_case("information_schema");
-        if !is_virtual_is && !self.can_access_db_effective(&db_name) {
-            ps.write_packet(&build_err_packet(
-                1044,
-                b"42000",
-                &format!("Access denied to database '{db_name}'"),
-            ))
-            .await?;
-        } else if self.current_db != db_name
+        if self.current_db != db_name
             && self.backend.is_session_in_tx(&self.current_db, self.session_id)
         {
             ps.write_packet(&build_err_packet(
@@ -295,9 +283,25 @@ impl MysqlSession {
                 "Cannot switch database while a transaction is active; commit or rollback first",
             ))
             .await?;
-        } else if let Err(e) = self.backend.sync_read(self.session_id, "").await {
+            return ps.flush().await;
+        }
+        if let Err(e) = self.backend.sync_read(self.session_id, "").await {
             ps.write_packet(&build_err_packet(1105, b"HY000", &e.to_string()))
                 .await?;
+            return ps.flush().await;
+        }
+        if let Err(e) = self.effective_user_config() {
+            ps.write_packet(&build_err_packet(1044, b"42000", &e.to_string()))
+                .await?;
+            return ps.flush().await;
+        }
+        if !is_virtual_is && !self.can_access_db_effective(&db_name) {
+            ps.write_packet(&build_err_packet(
+                1044,
+                b"42000",
+                &format!("Access denied to database '{db_name}'"),
+            ))
+            .await?;
         } else if is_virtual_is || self.backend.local_manager().get_db(&db_name).is_ok() {
             let target_db = if is_virtual_is {
                 "information_schema".to_string()
@@ -926,15 +930,10 @@ impl MysqlSession {
             CompatOutcome::SwitchDb(target_raw) => {
                 let target = sanitize_db_name(&target_raw)?;
                 let is_virtual_is = target.eq_ignore_ascii_case("information_schema");
-                if !is_virtual_is && !self.can_access_db_effective(&target) {
-                    return Err(RustSqlError::Permission(format!(
-                        "access denied to database '{target}'"
-                    )));
-                }
                 let normalized = if is_virtual_is {
                     "information_schema".to_string()
                 } else {
-                    target
+                    target.clone()
                 };
                 if self.current_db != normalized
                     && self
@@ -947,6 +946,12 @@ impl MysqlSession {
                     ));
                 }
                 self.backend.sync_read(self.session_id, "").await?;
+                let _ = self.effective_user_config()?;
+                if !is_virtual_is && !self.can_access_db_effective(&target) {
+                    return Err(RustSqlError::Permission(format!(
+                        "access denied to database '{target}'"
+                    )));
+                }
                 if !is_virtual_is {
                     self.backend.local_manager().get_db(&normalized)?;
                 }
@@ -1745,6 +1750,144 @@ mod tests {
                 pkt[0]
             );
         }
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sync_read_runs_before_init_db_and_use_db_authorization() {
+        struct DisableOnSyncBackend {
+            mgr: Arc<rustsql_engine::DatabaseManager>,
+            target_user: String,
+        }
+        impl QueryBackend for DisableOnSyncBackend {
+            fn local_manager(&self) -> &Arc<rustsql_engine::DatabaseManager> {
+                &self.mgr
+            }
+            fn execute<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                db_name: &'life1 str,
+                session_id: u64,
+                sql: &'life2 str,
+                params: QueryParams,
+                hint: EngineHint,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<QueryResult>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.mgr.execute(db_name, session_id, sql, params, hint).await
+                })
+            }
+            fn sync_read<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _session_id: u64,
+                _sql: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<()>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let _ = self.mgr.security().try_execute_admin_sql(
+                        "admin",
+                        "default",
+                        &format!("ALTER USER {} DISABLE", self.target_user),
+                    );
+                    Ok(())
+                })
+            }
+            fn is_session_in_tx(&self, db_name: &str, session_id: u64) -> bool {
+                self.mgr.is_session_in_tx(db_name, session_id)
+            }
+            fn session_closed(&self, session_id: u64) {
+                self.mgr.session_closed(session_id);
+            }
+            fn shutdown<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.mgr.shutdown().await;
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.columnar.enabled = false;
+        cfg.sqlite.read_pool_size = 1;
+        cfg.users = vec![UserConfig {
+            username: "admin".into(),
+            password_hash: rustsql_common::auth::hash_password("adm"),
+            role: UserRole::Admin,
+            databases: vec!["*".into()],
+        }];
+        let mgr = rustsql_engine::DatabaseManager::open(cfg).unwrap();
+        mgr.security()
+            .try_execute_admin_sql(
+                "admin",
+                "default",
+                "CREATE USER emp_sync1 IDENTIFIED BY 'pw' ROLE readonly DATABASES ('default')",
+            )
+            .unwrap()
+            .unwrap();
+        mgr.security()
+            .try_execute_admin_sql(
+                "admin",
+                "default",
+                "CREATE USER emp_sync2 IDENTIFIED BY 'pw' ROLE readonly DATABASES ('default')",
+            )
+            .unwrap()
+            .unwrap();
+
+        // 1. COM_INIT_DB must sync_read BEFORE authorizing user/db.
+        let b1: Arc<dyn QueryBackend> = Arc::new(DisableOnSyncBackend {
+            mgr: Arc::clone(&mgr),
+            target_user: "emp_sync1".into(),
+        });
+        let u1 = mgr.security().find_user_for_auth("emp_sync1").unwrap();
+        let mut s1 = MysqlSession::new(b1, u1, "default".into(), 11, false, false);
+        let (mut c1, sv1) = tokio::io::duplex(4096);
+        let mut ps1 = PacketStream::new(sv1);
+        s1.handle_init_db(&mut ps1, b"default").await.unwrap();
+        let mut cps1 = PacketStream::new(&mut c1);
+        let pkt1 = cps1.read_packet().await.unwrap().unwrap();
+        assert_eq!(
+            pkt1[0], 0xFF,
+            "COM_INIT_DB must reject user disabled during sync_read, got 0x{:02x}",
+            pkt1[0]
+        );
+
+        // 2. USE <db> (`CompatOutcome::SwitchDb`) must sync_read BEFORE authorizing user/db.
+        let b2: Arc<dyn QueryBackend> = Arc::new(DisableOnSyncBackend {
+            mgr: Arc::clone(&mgr),
+            target_user: "emp_sync2".into(),
+        });
+        let u2 = mgr.security().find_user_for_auth("emp_sync2").unwrap();
+        let mut s2 = MysqlSession::new(b2, u2, "default".into(), 12, false, false);
+        let (mut c2, sv2) = tokio::io::duplex(4096);
+        let mut ps2 = PacketStream::new(sv2);
+        s2.handle_query(&mut ps2, b"USE default").await.unwrap();
+        let mut cps2 = PacketStream::new(&mut c2);
+        let pkt2 = cps2.read_packet().await.unwrap().unwrap();
+        assert_eq!(
+            pkt2[0], 0xFF,
+            "USE <db> must reject user disabled during sync_read, got 0x{:02x}",
+            pkt2[0]
+        );
 
         mgr.shutdown().await;
     }
