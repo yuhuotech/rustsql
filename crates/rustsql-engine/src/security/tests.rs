@@ -2345,3 +2345,68 @@ async fn rls_update_self_referencing_and_swap_assignments_do_not_overflow_and_pr
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn pragma_schema_prefix_non_whitelisted_and_pragma_tvf_bypass_are_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = bootstrap_cfg(dir.path());
+    let mgr = DatabaseManager::open(cfg).unwrap();
+    let admin = SessionAuthContext::new("admin");
+    let compat_user = SessionAuthContext::new("compat_ro");
+
+    for sql in [
+        "CREATE TABLE dwd_orders (id INTEGER PRIMARY KEY, dept_id TEXT, cost_amt REAL)",
+        "CREATE INDEX idx_dwd_cost ON dwd_orders(cost_amt)",
+        "CREATE TABLE safe_tbl (id INTEGER PRIMARY KEY, label TEXT)",
+        "INSERT INTO dwd_orders VALUES (1, 'D01', 99.0)",
+        "INSERT INTO safe_tbl VALUES (1, 'ok')",
+        // `DATABASES ('default')` gives `default_deny = false`, yet the user is restricted by RLS/CLS.
+        "CREATE USER compat_ro IDENTIFIED BY 'pw' ROLE readonly DATABASES ('default')",
+        "CREATE ROW POLICY p_ord ON default.dwd_orders FOR USER compat_ro USING (dept_id = 'D01')",
+        "CREATE COLUMN POLICY c_cost ON default.dwd_orders.cost_amt FOR ALL DENY",
+    ] {
+        mgr.execute_for_user("default", 1, &admin, sql, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+    }
+
+    for bypass_sql in [
+        "PRAGMA main.table_info('dwd_orders')",
+        "PRAGMA main.table_xinfo('dwd_orders')",
+        "PRAGMA \"table_info\"('dwd_orders')",
+        "PRAGMA main.table_list",
+        "PRAGMA main.database_list",
+        "PRAGMA temp.table_list",
+        "PRAGMA main.index_list('dwd_orders')",
+        "PRAGMA index_info('idx_dwd_cost')",
+        "PRAGMA main.foreign_key_list('dwd_orders')",
+        "PRAGMA schema_version",
+        "PRAGMA user_version",
+        "SELECT * FROM pragma_table_info('dwd_orders')",
+        "SELECT * FROM pragma_table_xinfo('dwd_orders')",
+        "SELECT * FROM pragma_table_list",
+        "SELECT * FROM pragma_database_list",
+        "SELECT * FROM pragma_index_list('dwd_orders')",
+        "SELECT * FROM sqlite_dbpage",
+    ] {
+        let res = mgr
+            .execute_for_user("default", 2, &compat_user, bypass_sql, QueryParams::None, EngineHint::Auto)
+            .await;
+        assert!(
+            matches!(res, Err(RustSqlError::Permission(_))),
+            "expected Permission error for `{bypass_sql}`, got {res:?}"
+        );
+    }
+
+    // Legitimate introspection on an accessible table with NO denied columns remains allowed.
+    for ok_sql in [
+        "PRAGMA table_info('safe_tbl')",
+        "PRAGMA main.table_info('safe_tbl')",
+    ] {
+        mgr.execute_for_user("default", 2, &compat_user, ok_sql, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap_or_else(|e| panic!("expected `{ok_sql}` to succeed, got {e:?}"));
+    }
+
+    mgr.shutdown().await;
+}

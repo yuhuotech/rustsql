@@ -103,14 +103,9 @@ fn object_name_last(name: &ObjectName) -> String {
 }
 
 fn is_system_catalog_table(lower: &str) -> bool {
-    matches!(
-        lower,
-        "sqlite_master"
-            | "sqlite_schema"
-            | "sqlite_temp_master"
-            | "sqlite_temp_schema"
-            | "_rustsql_meta"
-    )
+    lower.starts_with("sqlite_")
+        || lower.starts_with("pragma_")
+        || lower.starts_with("_rustsql_")
 }
 
 /// Core governance entry point: validates table/view RBAC, blocks catalog/EXPLAIN bypasses,
@@ -1335,43 +1330,47 @@ fn check_pragma_permission(
     db_name: &str,
     clean_sql: &str,
 ) -> Result<()> {
-    let rest = clean_sql
-        .trim_end_matches(';')
-        .trim()
-        .strip_prefix("PRAGMA")
-        .or_else(|| {
-            clean_sql
-                .trim_end_matches(';')
-                .trim()
-                .strip_prefix("pragma")
-        })
-        .unwrap_or_else(|| {
-            let idx = clean_sql.len().min(6);
-            &clean_sql[idx..]
-        })
-        .trim();
-    let lower = rest.to_ascii_lowercase();
-    let pragma_name = lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+    let trimmed = clean_sql.trim_end_matches(';').trim();
+    let rest = match trimmed.get(..6) {
+        Some(p) if p.eq_ignore_ascii_case("PRAGMA") => trimmed[6..].trim(),
+        _ => {
+            return Err(RustSqlError::Permission(
+                "permission denied: unrecognized PRAGMA under active security policies".into(),
+            ));
+        }
+    };
+    if rest.contains('=') {
+        return Err(RustSqlError::Permission(
+            "permission denied: PRAGMA assignment/equality syntax is restricted under active security policies"
+                .into(),
+        ));
+    }
+    let split_idx = rest
+        .find(|c: char| c == '(' || c.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    let name_part = &rest[..split_idx];
+    let trailing = rest[split_idx..].trim();
+    let pragma_name = name_part
+        .rsplit('.')
         .next()
-        .unwrap_or("");
-    if matches!(
-        pragma_name,
-        "table_info"
-            | "table_xinfo"
-            | "index_list"
-            | "index_info"
-            | "index_xinfo"
-            | "foreign_key_list"
-    ) {
-        if let Some(open) = rest.find('(')
-            && let Some(close) = rest[open + 1..].find(')')
-        {
-            let target = rest[open + 1..open + 1 + close]
+        .unwrap_or("")
+        .trim_matches(['"', '`', '[', ']'])
+        .to_ascii_lowercase();
+
+    // Strict allowlist for restricted users:
+    // 1. Table introspection PRAGMAs (`table_info`, `table_xinfo`) are permitted ONLY with an
+    //    explicit parenthesized target table that the user can SELECT and has NO DENY columns.
+    //    `index_info`/`index_xinfo` take an index name (not a table name) and `foreign_key_list`
+    //    can disclose ungranted referenced tables, so they are blocked under fine-grained RBAC/CLS.
+    if matches!(pragma_name.as_str(), "table_info" | "table_xinfo") {
+        if let Some(inner) = trailing.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            let target = inner
                 .trim()
-                .trim_matches(|c| matches!(c, '\'' | '"' | '`'))
+                .trim_matches(['\'', '"', '`', '[', ']'])
                 .to_ascii_lowercase();
-            if !snap.has_table_privilege(&auth.effective_user, db_name, &target, PRIV_SELECT)
+            if target.is_empty()
+                || is_system_catalog_table(&target)
+                || !snap.has_table_privilege(&auth.effective_user, db_name, &target, PRIV_SELECT)
                 || snap.has_denied_columns(&auth.effective_user, db_name, &target)
             {
                 return Err(RustSqlError::Permission(format!(
@@ -1384,12 +1383,18 @@ fn check_pragma_permission(
             "permission denied: PRAGMA {pragma_name} requires explicit accessible table"
         )));
     }
-    if matches!(pragma_name, "table_list" | "database_list") {
-        return Err(RustSqlError::Permission(format!(
-            "permission denied: PRAGMA {pragma_name} is restricted under fine-grained RBAC"
-        )));
+    // 2. Harmless parameterless session-setting queries needed by generic SQLite drivers.
+    if trailing.is_empty()
+        && matches!(
+            pragma_name.as_str(),
+            "foreign_keys" | "encoding" | "journal_mode" | "busy_timeout" | "query_only"
+        )
+    {
+        return Ok(());
     }
-    Ok(())
+    Err(RustSqlError::Permission(format!(
+        "permission denied: PRAGMA {pragma_name} is restricted under fine-grained security policies"
+    )))
 }
 
 /// Stage 1: Verify `SELECT` privilege on every referenced table/view in the user's ORIGINAL query
