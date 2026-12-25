@@ -1,3 +1,4 @@
+mod fts_vector_tests;
 mod olap_tests;
 mod regression_round1_tests;
 mod regression_round2_tests;

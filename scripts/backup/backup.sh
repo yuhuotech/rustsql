@@ -126,9 +126,18 @@ if ! [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] || [[ "$RETENTION_DAYS" -lt 1 ]]; then
   exit 1
 fi
 
-RUSTSQL_VERSION="unknown"
+RUSTSQL_BIN=""
 if [[ -x "${INSTALL_DIR}/bin/rustsql" ]]; then
-  RUSTSQL_VERSION="$("${INSTALL_DIR}/bin/rustsql" --version 2>/dev/null | awk '{print $2}' || echo unknown)"
+  RUSTSQL_BIN="${INSTALL_DIR}/bin/rustsql"
+elif [[ -x "${INSTALL_DIR}/rustsql" ]]; then
+  RUSTSQL_BIN="${INSTALL_DIR}/rustsql"
+elif command -v rustsql >/dev/null 2>&1; then
+  RUSTSQL_BIN="$(command -v rustsql)"
+fi
+
+RUSTSQL_VERSION="unknown"
+if [[ -n "$RUSTSQL_BIN" ]]; then
+  RUSTSQL_VERSION="$("$RUSTSQL_BIN" --version 2>/dev/null | awk '{print $2}' || echo unknown)"
 fi
 
 T_START="$(date +%s)"
@@ -157,7 +166,7 @@ log "开始在线全量备份: ${BACKUP_ID} (RustSQL ${RUSTSQL_VERSION}, 保留�
 # 1. 低优先级逐库在线快照（含 .security/security.db；以 rustsql 用户运行避免改变 -shm/-wal 属主）
 SNAP_CMD=(
   "${LOW_PRIO[@]}"
-  python3 - "$DATA_DIR" "${STAGE_DIR}/data" "${STAGE_DIR}/dbs_meta.json"
+  python3 - "$DATA_DIR" "${STAGE_DIR}/data" "${STAGE_DIR}/dbs_meta.json" "$RUSTSQL_BIN"
 )
 if [[ "$(id -u)" -eq 0 ]] && id "$RUN_USER" >/dev/null 2>&1; then
   SNAP_RUNNER=(sudo -u "$RUN_USER" "${SNAP_CMD[@]}")
@@ -170,11 +179,52 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 
-data_dir, out_dir, meta_out = sys.argv[1], sys.argv[2], sys.argv[3]
+data_dir, out_dir, meta_out, rustsql_bin = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 os.makedirs(out_dir, exist_ok=True)
+
+
+def run_quick_check(db_file: str, label: str) -> None:
+    # 优先调用内置注册了 rustsql_zh 分词器与 UDF 的 `rustsql check-db`，完整校验 FTS5 与 B-tree
+    if rustsql_bin and os.path.isfile(rustsql_bin) and os.access(rustsql_bin, os.X_OK):
+        proc = subprocess.run(
+            [rustsql_bin, "check-db", db_file],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            return
+        err_out = (proc.stderr or proc.stdout or "").strip()
+        if "unrecognized subcommand" not in err_out and "unexpected argument" not in err_out:
+            raise RuntimeError(f"数据库 {label} rustsql check-db 校验失败: {err_out}")
+
+    chk = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+    try:
+        try:
+            res = chk.execute("PRAGMA quick_check;").fetchall()
+            if res != [("ok",)]:
+                raise RuntimeError(f"数据库 {label} quick_check 校验失败: {res[:5]}")
+        except sqlite3.OperationalError:
+            # 兼容不含 rustsql_zh 分词器的裸 Python sqlite3：对所有非虚拟物理/影子表逐表 B-tree 校验
+            tbl_rows = chk.execute("PRAGMA table_list;").fetchall()
+            has_virtual = any(r[0] == "main" and r[2] == "virtual" for r in tbl_rows)
+            if not has_virtual:
+                raise
+            sys.stderr.write(
+                f"WARN: {label} 包含自定义 FTS5 虚拟表且未找到支持 check-db 的 rustsql 二进制，降级为逐表 B-tree quick_check\n"
+            )
+            for schema, name, ttype, *_ in tbl_rows:
+                if schema != "main" or ttype not in ("table", "shadow") or name.startswith("sqlite_"):
+                    continue
+                esc = name.replace('"', '""')
+                res = chk.execute(f'PRAGMA quick_check("{esc}");').fetchall()
+                if res != [("ok",)]:
+                    raise RuntimeError(f"数据库 {label} 表 {name} quick_check 校验失败: {res[:5]}")
+    finally:
+        chk.close()
 
 
 def online_snapshot_sqlite(src_db: str, dst_db: str, label: str) -> tuple[int, str, int, float]:
@@ -209,11 +259,9 @@ def online_snapshot_sqlite(src_db: str, dst_db: str, label: str) -> tuple[int, s
             os.remove(side)
 
     # 完整性校验 + 表数量统计
+    run_quick_check(dst_db, label)
     chk = sqlite3.connect(f"file:{dst_db}?mode=ro", uri=True)
     try:
-        res = chk.execute("PRAGMA quick_check;").fetchall()
-        if res != [("ok",)]:
-            raise RuntimeError(f"数据库 {label} quick_check 校验失败: {res[:5]}")
         tbl_cnt = chk.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         ).fetchone()[0]

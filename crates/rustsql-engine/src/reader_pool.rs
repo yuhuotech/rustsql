@@ -241,6 +241,8 @@ impl ReaderPool {
                 let mut mem = rusqlite::Connection::open_in_memory()
                     .map_err(crate::sqlite_util::map_sqlite_err)?;
                 crate::mysql_udfs::register_mysql_compat_functions(&mem)?;
+                crate::vector_udfs::register_vector_functions(&mem)?;
+                crate::fts_zh::register_fts5_zh_tokenizer(&mem)?;
                 crate::sqlite_util::harden_sqlite_conn(&mut mem, false)?;
                 let stmt = mem
                     .prepare(&sql)

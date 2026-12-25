@@ -517,6 +517,43 @@ sqlite3_close(db);
 
 ---
 
+## 全文检索（中文 FTS5）与向量存储检索
+
+RustSQL 原生内置**零外部词典依赖、确定性一致**的中文+英文 FTS5 分词器（`rustsql_zh`）与稠密向量计算 UDF（SQLite 与 DataFusion OLAP 引擎共用同一套数值核）：
+
+1. **中文全文检索（`tokenize = 'rustsql_zh'`）**
+   - 采用位置严格对齐的 CJK 单字 + 同位 2-gram + 完整 ASCII/数字词模型，原生支持中文多词连写（`MATCH '高净值客户'`）、短语查询（`MATCH '"中华 人民"'`）、专有名词任意 2 字子串召回、中英混排（`MATCH '腾讯云COS'`）、前缀匹配（`MATCH '预警*'`）、`bm25()` 排序及 `highlight()` / `snippet()` 高亮。
+   - FTS5 内部影子表（`*_data` / `*_idx` / `*_content` / `*_docsize` / `*_config`）会自动从列存镜像、CDC binlog 与 `SHOW TABLES` 中隔离，并对受限用户禁止直接访问；单表 FTS5 查询支持结合行级权限（RLS）。
+   - 离线备份/恢复校验可使用内置子命令 `rustsql check-db <path>`（已内置注册 `rustsql_zh` 与全部 UDF，`scripts/backup/backup.sh` 和 `restore.sh` 会自动优先调用）。
+
+   ```sql
+   CREATE VIRTUAL TABLE kb_chunk_fts USING fts5(
+     chunk_id UNINDEXED,
+     kb_id UNINDEXED,
+     title,
+     content,
+     tokenize = 'rustsql_zh'
+   );
+
+   SELECT chunk_id, title, bm25(kb_chunk_fts) AS rank,
+          snippet(kb_chunk_fts, 3, '[', ']', '...', 16) AS hit
+     FROM kb_chunk_fts
+    WHERE kb_chunk_fts MATCH '高净值客户 净ROI'
+      AND kb_id = 'team_a'
+    ORDER BY rank ASC
+    LIMIT 20;
+   ```
+
+2. **稠密向量存储与检索（`vec_*`）**
+   - 向量以紧凑 little-endian IEEE-754 `f32` BLOB 存储（`4 * dims` 字节，单向量上限 `65,536` 维 / 256 KiB，与 `Float32Array` / Arrow `Binary` 零拷贝对齐）。
+   - 支持函数（SQLite 与 DataFusion OLAP 双引擎语义一致）：
+     - `vec_cosine_similarity(a, b)` / `vec_cosine_distance(a, b)`
+     - `vec_l2_distance(a, b)` / `vec_dot(a, b)`
+     - `vec_norm(a)` / `vec_dims(a)` / `vec_from_json(json_str)` / `vec_to_json(blob)`
+   - **排序注意点**：SQLite 与 RustSQL OLAP 对 `ORDER BY ... ASC` 均遵循 **`NULLS FIRST`**；当表中存在空向量、零向量或维度不匹配行（函数返回 `NULL`）时，按距离升序取 Top-K 请显式过滤 `WHERE vec_cosine_distance(emb, ?1) IS NOT NULL` 或改用 `ORDER BY vec_cosine_similarity(emb, ?1) DESC`。大表过滤扫描可配合 `OPTIMIZE TABLE tbl ORDER BY (kb_id)` 及 `/*+ ENGINE(OLAP) */` 提示充分利用多核列存扫描。
+
+---
+
 ## 物理机生产调优建议
 
 在物理机部署时，建议重点关注 `rustsql.toml` 与系统参数的以下 4 项：

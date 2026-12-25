@@ -2,6 +2,7 @@ pub mod backend;
 pub mod cdc;
 pub mod columnar;
 pub mod det_vfs;
+pub mod fts_zh;
 pub mod manager;
 pub mod mysql_udfs;
 pub mod olap;
@@ -9,6 +10,7 @@ pub mod reader_pool;
 pub mod router;
 pub mod security;
 pub mod sqlite_util;
+pub mod vector_udfs;
 pub mod writer;
 
 pub use backend::{QueryBackend, StandaloneBackend};

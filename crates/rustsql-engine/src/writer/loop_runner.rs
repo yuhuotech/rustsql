@@ -7,7 +7,9 @@ use crate::cdc::{
     CdcBinlog, CdcColumnCache, StageMark, TxCdcStage, encode_preupdate_case, encode_staged_payload,
     lookup_cached_columns_json, refresh_schema_column_cache,
 };
-use crate::sqlite_util::{get_schema_version, rusqlite_ref_to_sql_value};
+use crate::sqlite_util::{
+    get_schema_version, introspect_shadow_tables, rusqlite_ref_to_sql_value,
+};
 use flume::Receiver;
 use parking_lot::Mutex;
 use rusqlite::Connection;
@@ -38,10 +40,13 @@ pub(super) struct HookCapture {
     pub(super) cdc_stage: Option<TxCdcStage>,
     pub(super) cdc_filter: CdcTableFilter,
     pub(super) schema_cols: CdcColumnCache,
+    pub(super) shadow_tables: HashSet<String>,
+    pub(super) suppress_vtab_ddl: bool,
     last_tbl_raw: String,
     last_tbl_arc: Arc<str>,
     last_tbl_lower: String,
     last_tbl_cdc_included: bool,
+    last_tbl_is_shadow: bool,
     before_buf: Vec<u8>,
     after_buf: Vec<u8>,
     payload_buf: Vec<u8>,
@@ -56,14 +61,23 @@ impl HookCapture {
                 .map(|b| b.table_filter().clone())
                 .unwrap_or_else(CdcTableFilter::all),
             schema_cols: HashMap::new(),
+            shadow_tables: HashSet::new(),
+            suppress_vtab_ddl: false,
             last_tbl_raw: String::new(),
             last_tbl_arc: Arc::from(""),
             last_tbl_lower: String::new(),
             last_tbl_cdc_included: true,
+            last_tbl_is_shadow: false,
             before_buf: Vec::new(),
             after_buf: Vec::new(),
             payload_buf: Vec::new(),
         }
+    }
+
+    pub(super) fn refresh_shadow_tables(&mut self, conn: &Connection) {
+        self.shadow_tables = introspect_shadow_tables(conn);
+        self.last_tbl_raw.clear();
+        self.last_tbl_is_shadow = false;
     }
 
     pub(super) fn clear_staged(&mut self) {
@@ -164,9 +178,12 @@ impl<'a> WriterRuntime<'a> {
         cdc_binlog: Option<Arc<CdcBinlog>>,
         cdc_notify: Arc<Notify>,
     ) -> Self {
-        if cdc_binlog.is_some() {
+        {
             let mut cap = capture.lock();
-            refresh_schema_column_cache(conn, &mut cap.schema_cols);
+            cap.refresh_shadow_tables(conn);
+            if cdc_binlog.is_some() {
+                refresh_schema_column_cache(conn, &mut cap.schema_cols);
+            }
         }
         let last_raft_index = read_last_raft_index(conn);
         Self {
@@ -201,6 +218,7 @@ impl<'a> WriterRuntime<'a> {
         {
             let mut cap = self.capture.lock();
             cap.reset_all();
+            cap.refresh_shadow_tables(self.conn);
             if self.cdc_binlog.is_some() {
                 refresh_schema_column_cache(self.conn, &mut cap.schema_cols);
             }
@@ -675,13 +693,20 @@ fn install_cdc_hooks(
             }
             let mut cap = cap_pre.lock();
             let cap = &mut *cap;
+            if cap.suppress_vtab_ddl {
+                return;
+            }
             if cap.last_tbl_raw != tbl_name {
                 cap.last_tbl_raw.clear();
                 cap.last_tbl_raw.push_str(tbl_name);
                 cap.last_tbl_arc = Arc::from(tbl_name);
                 cap.last_tbl_lower.clear();
                 cap.last_tbl_lower.push_str(&tbl_name.to_ascii_lowercase());
-                cap.last_tbl_cdc_included = cap.cdc_filter.matches(tbl_name);
+                cap.last_tbl_is_shadow = cap.shadow_tables.contains(&cap.last_tbl_lower);
+                cap.last_tbl_cdc_included = !cap.last_tbl_is_shadow && cap.cdc_filter.matches(tbl_name);
+            }
+            if cap.last_tbl_is_shadow {
+                return;
             }
 
             // 1. Stream directly into bounded-memory TxCdcStage (4 MiB RAM -> automatic disk spill)

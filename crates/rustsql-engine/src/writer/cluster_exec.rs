@@ -6,8 +6,7 @@ use super::{DeterministicSqlItem, ensure_raft_state_table, persist_last_raft_ind
 use crate::cdc::{PreparedTxAppend, StageMark};
 use crate::det_vfs::with_deterministic_context;
 use crate::sqlite_util::{
-    execute_on_conn, get_schema_version, has_multiple_statements, map_sqlite_err,
-    split_sql_statements,
+    get_schema_version, has_multiple_statements, map_sqlite_err, split_sql_statements,
 };
 use rustsql_common::{EngineKind, QueryResult, Result, RustSqlError};
 use std::sync::atomic::Ordering;
@@ -221,7 +220,7 @@ impl WriterRuntime<'_> {
             }
 
             let res = with_deterministic_context(item.wall_time_ms, item.rng_seed, || {
-                execute_on_conn(self.conn, &item.sql, &item.params)
+                self.exec_on_conn_vtab_aware(&item.sql, &item.params)
             });
 
             if let Err(ref err) = res
@@ -413,7 +412,7 @@ impl WriterRuntime<'_> {
                 );
             }
             let before_changes = self.conn.total_changes();
-            let res = execute_on_conn(self.conn, &item.sql, &item.params);
+            let res = self.exec_on_conn_vtab_aware(&item.sql, &item.params);
             let partial_commit = res.is_err()
                 && !res.as_ref().is_err_and(is_fatal_sqlite_storage_err)
                 && self.conn.total_changes() > before_changes;
@@ -483,7 +482,7 @@ impl WriterRuntime<'_> {
             let pre_schema_ver = get_schema_version(self.conn).unwrap_or(self.last_schema_ver);
             let step_before = self.conn.total_changes();
             let res = with_deterministic_context(step.wall_time_ms, step.rng_seed, || {
-                execute_on_conn(self.conn, &step.sql, &step.params)
+                self.exec_on_conn_vtab_aware(&step.sql, &step.params)
             });
             if let Err(err) = res
                 && (self.conn.total_changes() == step_before || is_fatal_sqlite_storage_err(&err))

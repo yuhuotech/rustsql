@@ -1,3 +1,4 @@
+use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::types::{ToSqlOutput, Value as RusqliteValue, ValueRef};
@@ -6,6 +7,7 @@ use rustsql_common::{
     ColumnMeta, EngineKind, QueryParams, QueryResult, Result, RustSqlError, SqlValue, SqliteConfig,
 };
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
@@ -163,6 +165,43 @@ pub fn rusqlite_ref_to_sql_value(val: ValueRef<'_>) -> SqlValue {
     }
 }
 
+/// Open an arbitrary SQLite database file read-only with all built-in RustSQL UDFs and
+/// FTS5 tokenizers (`rustsql_zh`) registered, then run `PRAGMA quick_check;`.
+/// Used by `rustsql check-db` (called from `backup.sh` / `restore.sh`) so databases containing
+/// custom FTS5 tokenizers or expression indexes validate cleanly without external extensions.
+pub fn check_sqlite_db_quick(path: &Path) -> Result<()> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags).map_err(map_sqlite_err)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))
+        .map_err(map_sqlite_err)?;
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(map_sqlite_err)?;
+    crate::mysql_udfs::register_mysql_compat_functions(&conn)?;
+    crate::vector_udfs::register_vector_functions(&conn)?;
+    crate::fts_zh::register_fts5_zh_tokenizer(&conn)?;
+    let mut stmt = conn.prepare("PRAGMA quick_check;").map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(map_sqlite_err)?;
+    let mut results = Vec::new();
+    for item in rows {
+        results.push(item.map_err(map_sqlite_err)?);
+    }
+    if results.len() == 1 && results[0].eq_ignore_ascii_case("ok") {
+        Ok(())
+    } else {
+        let summary = results
+            .into_iter()
+            .take(5)
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(RustSqlError::Sqlite {
+            code: 11,
+            message: format!("PRAGMA quick_check failed: {summary}"),
+        })
+    }
+}
+
 pub fn open_sqlite_conn(path: &Path, cfg: &SqliteConfig, read_only: bool) -> Result<Connection> {
     let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -182,6 +221,8 @@ pub fn open_sqlite_conn(path: &Path, cfg: &SqliteConfig, read_only: bool) -> Res
     };
     apply_pragmas(&conn, cfg, read_only)?;
     crate::mysql_udfs::register_mysql_compat_functions(&conn)?;
+    crate::vector_udfs::register_vector_functions(&conn)?;
+    crate::fts_zh::register_fts5_zh_tokenizer(&conn)?;
     harden_sqlite_conn(&mut conn, read_only)?;
     Ok(conn)
 }
@@ -246,8 +287,11 @@ fn action_targets_internal_meta(action: &AuthAction<'_>) -> bool {
 }
 
 /// Harden any engine SQLite connection against cross-DB `ATTACH`/`DETACH`, `VACUUM INTO`,
-/// user tampering with internal `_rustsql_*` metadata tables, and reader-pool PRAGMA mutations.
+/// user tampering with internal `_rustsql_*` metadata tables, direct writes to virtual-table
+/// shadow tables (`SQLITE_DBCONFIG_DEFENSIVE`), and reader-pool PRAGMA mutations.
 pub fn harden_sqlite_conn(conn: &mut Connection, read_only: bool) -> Result<()> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(map_sqlite_err)?;
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
         .map_err(map_sqlite_err)?;
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQLITE_VALUE_BYTES as i32)
@@ -889,7 +933,7 @@ impl TableSchemaInfo {
     }
 }
 
-fn is_virtual_table_ddl(create_sql: &str) -> bool {
+pub fn is_virtual_table_ddl(create_sql: &str) -> bool {
     let clean = strip_leading_comments(create_sql);
     let mut iter = clean.split_whitespace();
     matches!(
@@ -899,6 +943,40 @@ fn is_virtual_table_ddl(create_sql: &str) -> bool {
                 && b.eq_ignore_ascii_case("VIRTUAL")
                 && c.eq_ignore_ascii_case("TABLE")
     )
+}
+
+/// Authoritatively list virtual-table shadow tables (`type = 'shadow'` in `PRAGMA table_list`,
+/// e.g. FTS5 `*_data`, `*_idx`, `*_content`, `*_docsize`, `*_config`) in `main` (lowercase).
+pub fn introspect_shadow_tables(conn: &Connection) -> HashSet<String> {
+    introspect_table_list_by_type(conn, "shadow")
+}
+
+/// Authoritatively list virtual tables (`type = 'virtual'` in `PRAGMA table_list`, e.g. FTS5)
+/// in `main` (lowercase).
+pub fn introspect_virtual_tables(conn: &Connection) -> HashSet<String> {
+    introspect_table_list_by_type(conn, "virtual")
+}
+
+fn introspect_table_list_by_type(conn: &Connection, target_type: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_list") else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    }) else {
+        return out;
+    };
+    for (schema, name, tbl_type) in rows.flatten() {
+        if schema.eq_ignore_ascii_case("main") && tbl_type.eq_ignore_ascii_case(target_type) {
+            out.insert(name.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 /// Inspect a `CREATE TABLE` statement to find columns declaring non-BINARY `COLLATE` (e.g. `NOCASE`, `RTRIM`).
@@ -941,6 +1019,7 @@ fn detect_non_binary_collated_columns(create_sql: &str, columns: &[TableColumnIn
 }
 
 pub fn introspect_user_tables(conn: &Connection) -> Result<Vec<TableSchemaInfo>> {
+    let shadow_tables = introspect_shadow_tables(conn);
     let mut stmt = conn
         .prepare(
             "SELECT name, COALESCE(sql, ''), COALESCE(rootpage, 0) FROM sqlite_master \
@@ -964,8 +1043,8 @@ pub fn introspect_user_tables(conn: &Connection) -> Result<Vec<TableSchemaInfo>>
     let mut tables = Vec::new();
     for item in rows {
         let (name, create_sql, rootpage) = item.map_err(map_sqlite_err)?;
-        // Skip virtual tables (even with extra spaces or leading SQL comments)
-        if is_virtual_table_ddl(&create_sql) {
+        // Skip virtual tables (e.g. FTS5) and their internal shadow tables (`*_data`, `*_content`, etc.).
+        if is_virtual_table_ddl(&create_sql) || shadow_tables.contains(&name.to_ascii_lowercase()) {
             continue;
         }
         let (columns, has_generated) = introspect_table_columns_xinfo(conn, &name)?;

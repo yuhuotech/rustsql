@@ -642,6 +642,7 @@ fn populate_database_metadata(
         Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(map_sqlite_err)?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+    let _ = rustsql_engine::fts_zh::register_fts5_zh_tokenizer(&conn);
 
     let table_rows_map: std::collections::HashMap<String, u64> = mgr
         .get_db(db_name)

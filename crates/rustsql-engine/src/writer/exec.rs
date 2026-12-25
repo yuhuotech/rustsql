@@ -3,8 +3,8 @@ use super::loop_runner::{HookCapture, WriterRuntime};
 use super::{RowChange, bump_all_tables_committed_seq, persist_committed_seq_tables};
 use crate::cdc::{PreparedTxAppend, StageMark, refresh_schema_column_cache};
 use crate::sqlite_util::{
-    execute_on_conn, get_schema_version, has_multiple_statements, map_sqlite_err,
-    split_sql_statements, strip_leading_comments,
+    execute_on_conn, get_schema_version, has_multiple_statements, is_virtual_table_ddl,
+    map_sqlite_err, split_sql_statements, strip_leading_comments,
 };
 use parking_lot::Mutex;
 use rustsql_common::{QueryParams, QueryResult, Result, RustSqlError};
@@ -14,9 +14,60 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 
 impl WriterRuntime<'_> {
+    /// Execute SQL on the writer connection while suppressing internal `preupdate_hook`
+    /// shadow-table initialization writes during `CREATE VIRTUAL TABLE` (e.g. FTS5 `*_config`/`*_data`)
+    /// and immediately refreshing the cached shadow-table set so subsequent DML in the same
+    /// batch/transaction skips shadow tables cleanly.
+    pub(super) fn exec_on_conn_vtab_aware(
+        &self,
+        sql: &str,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
+        let trimmed = sql.trim();
+        if params.is_empty()
+            && has_multiple_statements(trimmed)
+            && trimmed
+                .as_bytes()
+                .windows(7)
+                .any(|w| w.eq_ignore_ascii_case(b"virtual"))
+        {
+            let start = Instant::now();
+            let before = self.conn.total_changes();
+            for piece in split_sql_statements(trimmed) {
+                self.exec_single_vtab_aware(piece, &QueryParams::None)?;
+            }
+            return Ok(QueryResult::Exec {
+                rows_affected: self.conn.total_changes().saturating_sub(before),
+                last_insert_rowid: self.conn.last_insert_rowid(),
+                engine: rustsql_common::EngineKind::Sqlite,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            });
+        }
+        self.exec_single_vtab_aware(sql, params)
+    }
+
+    fn exec_single_vtab_aware(&self, sql: &str, params: &QueryParams) -> Result<QueryResult> {
+        if !is_virtual_table_ddl(sql) {
+            return execute_on_conn(self.conn, sql, params);
+        }
+        struct ResetSuppress<'a>(&'a Mutex<HookCapture>);
+        impl Drop for ResetSuppress<'_> {
+            fn drop(&mut self) {
+                self.0.lock().suppress_vtab_ddl = false;
+            }
+        }
+        self.capture.lock().suppress_vtab_ddl = true;
+        let _guard = ResetSuppress(&self.capture);
+        let res = execute_on_conn(self.conn, sql, params);
+        drop(_guard);
+        self.capture.lock().refresh_shadow_tables(self.conn);
+        res
+    }
+
     pub(super) fn refresh_cdc_schema_cols(&self) {
+        let mut cap = self.capture.lock();
+        cap.refresh_shadow_tables(self.conn);
         if self.cdc_binlog.is_some() {
-            let mut cap = self.capture.lock();
             refresh_schema_column_cache(self.conn, &mut cap.schema_cols);
         }
     }
@@ -24,6 +75,7 @@ impl WriterRuntime<'_> {
     pub(super) fn reset_capture_and_refresh_cols(&self) {
         let mut cap = self.capture.lock();
         cap.reset_all();
+        cap.refresh_shadow_tables(self.conn);
         if self.cdc_binlog.is_some() {
             refresh_schema_column_cache(self.conn, &mut cap.schema_cols);
         }
@@ -88,11 +140,14 @@ impl WriterRuntime<'_> {
         pre_cdc_mark: StageMark,
         pre_schema_ver: i64,
     ) {
+        let post_schema_ver = get_schema_version(self.conn).unwrap_or(pre_schema_ver);
+        let schema_changed = post_schema_ver != pre_schema_ver;
+        if schema_changed {
+            self.capture.lock().refresh_shadow_tables(self.conn);
+        }
         let Some(ref binlog) = self.cdc_binlog else {
             return;
         };
-        let post_schema_ver = get_schema_version(self.conn).unwrap_or(pre_schema_ver);
-        let schema_changed = post_schema_ver != pre_schema_ver;
         let mut cap = self.capture.lock();
         let cap = &mut *cap;
         if schema_changed {
@@ -269,7 +324,7 @@ impl WriterRuntime<'_> {
         let (pre_exec_mark, pre_cdc_mark) = self.capture.lock().marks();
         let pre_schema_ver = get_schema_version(self.conn).unwrap_or(self.last_schema_ver);
         let before_changes = self.conn.total_changes();
-        let res = execute_on_conn(self.conn, sql, params);
+        let res = self.exec_on_conn_vtab_aware(sql, params);
 
         if res.is_ok() {
             if !self.conn.is_autocommit() {
@@ -535,7 +590,7 @@ impl WriterRuntime<'_> {
         }
 
         let before_changes = self.conn.total_changes();
-        let res = execute_on_conn(self.conn, sql, params);
+        let res = self.exec_on_conn_vtab_aware(sql, params);
 
         if !self.conn.is_autocommit() {
             self.active_tx = Some((session_id, Instant::now()));
@@ -653,7 +708,7 @@ impl WriterRuntime<'_> {
                 let pre_schema_ver =
                     get_schema_version(self.conn).unwrap_or(self.last_schema_ver);
                 let (_, pre_cdc_mark) = self.capture.lock().marks();
-                let piece_res = execute_on_conn(self.conn, piece, &QueryParams::None);
+                let piece_res = self.exec_on_conn_vtab_aware(piece, &QueryParams::None);
                 if self.conn.is_autocommit() {
                     self.capture.lock().reset_all();
                     return piece_res;
@@ -690,7 +745,7 @@ impl WriterRuntime<'_> {
             })
         } else {
             let pre_schema_ver = get_schema_version(self.conn).unwrap_or(self.last_schema_ver);
-            let res = execute_on_conn(self.conn, sql, params);
+            let res = self.exec_on_conn_vtab_aware(sql, params);
             if self.conn.is_autocommit() {
                 self.capture.lock().reset_all();
                 return res;
@@ -864,7 +919,7 @@ impl WriterRuntime<'_> {
                 continue;
             }
 
-            let res = execute_on_conn(self.conn, &sql, &params);
+            let res = self.exec_on_conn_vtab_aware(&sql, &params);
 
             if self.conn.is_autocommit() {
                 self.capture.lock().reset_all();
@@ -986,7 +1041,7 @@ impl WriterRuntime<'_> {
         }
 
         let before_changes = self.conn.total_changes();
-        let res = execute_on_conn(self.conn, sql, params);
+        let res = self.exec_on_conn_vtab_aware(sql, params);
         let partial_commit = res.is_err() && self.conn.total_changes() > before_changes;
         if res.is_ok() || partial_commit {
             let touched_tables = self.capture.lock().collect_touched_tables();

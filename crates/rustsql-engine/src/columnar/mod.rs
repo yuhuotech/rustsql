@@ -4,7 +4,10 @@ pub mod table;
 use crate::columnar::segment::SegmentCacheBudget;
 use crate::columnar::table::{ColumnarTable, TableSnapshot};
 use crate::security::rewrite::DbSchemaProvider;
-use crate::sqlite_util::{TableSchemaInfo, get_schema_version, introspect_user_tables};
+use crate::sqlite_util::{
+    TableSchemaInfo, get_schema_version, introspect_shadow_tables, introspect_user_tables,
+    introspect_virtual_tables,
+};
 use crate::writer::{ChangeSink, RowChange, read_meta_seqs};
 use parking_lot::RwLock;
 use rusqlite::Connection;
@@ -31,6 +34,10 @@ pub struct ColumnarStore {
     views: RwLock<HashMap<String, String>>,
     /// Ordered output column names per user `VIEW` keyed by lowercase view name (refreshed on DDL).
     view_columns: RwLock<HashMap<String, Vec<String>>>,
+    /// Lowercase names of virtual-table shadow tables (`type = 'shadow'`, e.g. FTS5 internals).
+    shadow_tables: RwLock<HashSet<String>>,
+    /// Lowercase names of virtual tables (`type = 'virtual'`, e.g. FTS5).
+    virtual_tables: RwLock<HashSet<String>>,
     /// Lightweight cross-table snapshot barrier preventing torn reads across multi-table commits
     /// during concurrent OLAP JOIN snapshot acquisition.
     snapshot_barrier: RwLock<()>,
@@ -65,6 +72,8 @@ impl ColumnarStore {
             table_columns: RwLock::new(HashMap::new()),
             views: RwLock::new(HashMap::new()),
             view_columns: RwLock::new(HashMap::new()),
+            shadow_tables: RwLock::new(HashSet::new()),
+            virtual_tables: RwLock::new(HashSet::new()),
             snapshot_barrier: RwLock::new(()),
         });
 
@@ -78,6 +87,8 @@ impl ColumnarStore {
     /// Refresh cached physical-table column lists and user `VIEW` definitions from `sqlite_master`.
     /// Runs at open and on every DDL `schema_version` change (O(1) memory read on query hot path).
     pub fn refresh_catalog_metadata(&self, conn: &Connection) {
+        *self.shadow_tables.write() = introspect_shadow_tables(conn);
+        *self.virtual_tables.write() = introspect_virtual_tables(conn);
         if let Ok(user_tables) = introspect_user_tables(conn) {
             let mut cols_map = HashMap::with_capacity(user_tables.len());
             for info in user_tables {
@@ -153,6 +164,14 @@ impl ColumnarStore {
 
     pub fn is_enabled(&self) -> bool {
         self.cfg.enabled
+    }
+
+    pub fn is_shadow_table(&self, table_name_lower: &str) -> bool {
+        self.shadow_tables.read().contains(table_name_lower)
+    }
+
+    pub fn is_virtual_table(&self, table_name_lower: &str) -> bool {
+        self.virtual_tables.read().contains(table_name_lower)
     }
 
     pub fn get_table(&self, name: &str) -> Option<Arc<ColumnarTable>> {
@@ -529,6 +548,14 @@ impl DbSchemaProvider for ColumnarStore {
 
     fn has_any_views(&self) -> bool {
         !self.views.read().is_empty()
+    }
+
+    fn is_shadow_table(&self, table_name_lower: &str) -> bool {
+        self.shadow_tables.read().contains(table_name_lower)
+    }
+
+    fn is_virtual_table(&self, table_name_lower: &str) -> bool {
+        self.virtual_tables.read().contains(table_name_lower)
     }
 }
 

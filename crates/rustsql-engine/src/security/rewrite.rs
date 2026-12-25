@@ -32,6 +32,15 @@ pub trait DbSchemaProvider {
     }
     /// O(1) fast check whether this database currently defines any user views.
     fn has_any_views(&self) -> bool;
+    /// O(1) check whether `table_name_lower` is an internal virtual-table shadow table
+    /// (e.g. FTS5 `*_data`, `*_idx`, `*_content`, `*_docsize`, `*_config`).
+    fn is_shadow_table(&self, _table_name_lower: &str) -> bool {
+        false
+    }
+    /// O(1) check whether `table_name_lower` is a SQLite virtual table (e.g. FTS5).
+    fn is_virtual_table(&self, _table_name_lower: &str) -> bool {
+        false
+    }
 }
 
 /// Extract leading `/*+ ... */` optimizer/consistency hint comments (and leading `--` comments)
@@ -107,6 +116,10 @@ fn is_system_catalog_table(lower: &str) -> bool {
     lower.starts_with("sqlite_")
         || lower.starts_with("pragma_")
         || lower.starts_with("_rustsql_")
+}
+
+fn is_restricted_internal_table(lower: &str, schema: &dyn DbSchemaProvider) -> bool {
+    is_system_catalog_table(lower) || schema.is_shadow_table(lower)
 }
 
 /// Core governance entry point: validates table/view RBAC, blocks catalog/EXPLAIN bypasses,
@@ -205,7 +218,7 @@ fn govern_single_stmt<'a>(
     // PRAGMA inspection guard for restricted users.
     if lead_word == "PRAGMA" {
         if restricted {
-            check_pragma_permission(snap, auth, db_name, clean)?;
+            check_pragma_permission(snap, auth, db_name, clean, schema)?;
         }
         return Ok(Cow::Borrowed(sql));
     }
@@ -285,7 +298,7 @@ fn govern_single_stmt<'a>(
                 }
                 let target_tbl = table_object_name(&ins.table).to_ascii_lowercase();
                 let write_mode =
-                    check_write_target(snap, auth, db_name, &target_tbl, PRIV_INSERT)?;
+                    check_write_target(snap, auth, db_name, &target_tbl, PRIV_INSERT, schema)?;
 
                 let is_replace =
                     ins.replace_into || matches!(ins.or, Some(SqliteOnConflict::Replace));
@@ -296,7 +309,8 @@ fn govern_single_stmt<'a>(
                         )));
                     }
                     // REPLACE deletes conflicting rows, so it requires DELETE privilege as well.
-                    let _ = check_write_target(snap, auth, db_name, &target_tbl, PRIV_DELETE)?;
+                    let _ =
+                        check_write_target(snap, auth, db_name, &target_tbl, PRIV_DELETE, schema)?;
                 }
 
                 let is_upsert_update = match &ins.on {
@@ -313,7 +327,8 @@ fn govern_single_stmt<'a>(
                         )));
                     }
                     // Upsert DO UPDATE mutates existing rows, so it requires UPDATE privilege.
-                    let _ = check_write_target(snap, auth, db_name, &target_tbl, PRIV_UPDATE)?;
+                    let _ =
+                        check_write_target(snap, auth, db_name, &target_tbl, PRIV_UPDATE, schema)?;
                 }
 
                 // Govern ALL user-supplied queries inside INSERT (source SELECT/VALUES,
@@ -346,14 +361,15 @@ fn govern_single_stmt<'a>(
                     _ => String::new(),
                 };
                 let write_mode =
-                    check_write_target(snap, auth, db_name, &target_tbl, PRIV_UPDATE)?;
+                    check_write_target(snap, auth, db_name, &target_tbl, PRIV_UPDATE, schema)?;
                 if matches!(upd.or, Some(SqliteOnConflict::Replace)) {
                     if matches!(write_mode, WritePolicyMode::RlsChecked { .. }) {
                         return Err(RustSqlError::Permission(format!(
                             "UPDATE OR REPLACE on RLS-protected table '{db_name}.{target_tbl}' is not permitted for non-admin users"
                         )));
                     }
-                    let _ = check_write_target(snap, auth, db_name, &target_tbl, PRIV_DELETE)?;
+                    let _ =
+                        check_write_target(snap, auth, db_name, &target_tbl, PRIV_DELETE, schema)?;
                 }
                 let has_aux_tables = upd.from.is_some() || !upd.table.joins.is_empty();
                 if matches!(write_mode, WritePolicyMode::RlsChecked { .. }) && has_aux_tables {
@@ -406,7 +422,7 @@ fn govern_single_stmt<'a>(
                 let has_aux_tables = del.using.is_some() || delete_has_joins(del);
                 let mut rls_using: Option<String> = None;
                 for t in &target_tbls {
-                    let mode = check_write_target(snap, auth, db_name, t, PRIV_DELETE)?;
+                    let mode = check_write_target(snap, auth, db_name, t, PRIV_DELETE, schema)?;
                     if let WritePolicyMode::RlsChecked { using_filter, .. } = mode {
                         if target_tbls.len() > 1 || has_aux_tables {
                             return Err(RustSqlError::Permission(format!(
@@ -518,14 +534,15 @@ fn verify_dml_aux_table_factor(
     auth: &SessionAuthContext,
     db_name: &str,
     tf: &TableFactor,
+    schema: &dyn DbSchemaProvider,
     local_aliases: &mut HashMap<String, String>,
 ) -> Result<()> {
     match tf {
         TableFactor::Table { name, alias, .. } => {
             let tbl_lower = object_name_last(name).to_ascii_lowercase();
-            if is_system_catalog_table(&tbl_lower) {
+            if is_restricted_internal_table(&tbl_lower, schema) {
                 return Err(RustSqlError::Permission(format!(
-                    "permission denied: direct access to system catalog '{tbl_lower}' is restricted"
+                    "permission denied: direct access to internal/shadow table '{tbl_lower}' is restricted"
                 )));
             }
             if !snap.has_table_privilege(&auth.effective_user, db_name, &tbl_lower, PRIV_SELECT) {
@@ -549,6 +566,7 @@ fn verify_dml_aux_table_factor(
                 auth,
                 db_name,
                 &table_with_joins.relation,
+                schema,
                 local_aliases,
             )?;
             for join in &table_with_joins.joins {
@@ -557,6 +575,7 @@ fn verify_dml_aux_table_factor(
                     auth,
                     db_name,
                     &join.relation,
+                    schema,
                     local_aliases,
                 )?;
             }
@@ -571,11 +590,12 @@ fn verify_dml_aux_twj(
     auth: &SessionAuthContext,
     db_name: &str,
     twj: &TableWithJoins,
+    schema: &dyn DbSchemaProvider,
     local_aliases: &mut HashMap<String, String>,
 ) -> Result<()> {
-    verify_dml_aux_table_factor(snap, auth, db_name, &twj.relation, local_aliases)?;
+    verify_dml_aux_table_factor(snap, auth, db_name, &twj.relation, schema, local_aliases)?;
     for join in &twj.joins {
-        verify_dml_aux_table_factor(snap, auth, db_name, &join.relation, local_aliases)?;
+        verify_dml_aux_table_factor(snap, auth, db_name, &join.relation, schema, local_aliases)?;
     }
     Ok(())
 }
@@ -591,14 +611,21 @@ fn verify_update_aux_tables_and_exprs(
     let empty_ctes: Vec<HashSet<String>> = Vec::new();
     collect_table_aliases(&upd.table.relation, &empty_ctes, &mut local_aliases);
     for join in &upd.table.joins {
-        verify_dml_aux_table_factor(snap, auth, db_name, &join.relation, &mut local_aliases)?;
+        verify_dml_aux_table_factor(
+            snap,
+            auth,
+            db_name,
+            &join.relation,
+            schema,
+            &mut local_aliases,
+        )?;
     }
     if let Some(from_kind) = &upd.from {
         let twjs = match from_kind {
             UpdateTableFromKind::BeforeSet(v) | UpdateTableFromKind::AfterSet(v) => v,
         };
         for twj in twjs {
-            verify_dml_aux_twj(snap, auth, db_name, twj, &mut local_aliases)?;
+            verify_dml_aux_twj(snap, auth, db_name, twj, schema, &mut local_aliases)?;
         }
     }
 
@@ -712,12 +739,19 @@ fn verify_delete_aux_tables_and_exprs(
     for twj in twjs {
         collect_table_aliases(&twj.relation, &empty_ctes, &mut local_aliases);
         for join in &twj.joins {
-            verify_dml_aux_table_factor(snap, auth, db_name, &join.relation, &mut local_aliases)?;
+            verify_dml_aux_table_factor(
+                snap,
+                auth,
+                db_name,
+                &join.relation,
+                schema,
+                &mut local_aliases,
+            )?;
         }
     }
     if let Some(using) = &del.using {
         for twj in using {
-            verify_dml_aux_twj(snap, auth, db_name, twj, &mut local_aliases)?;
+            verify_dml_aux_twj(snap, auth, db_name, twj, schema, &mut local_aliases)?;
         }
     }
     let mut cte_scopes = Vec::new();
@@ -965,8 +999,9 @@ fn check_write_target(
     db_name: &str,
     target_tbl: &str,
     priv_bit: u8,
+    schema: &dyn DbSchemaProvider,
 ) -> Result<WritePolicyMode> {
-    if target_tbl.is_empty() || is_system_catalog_table(target_tbl) {
+    if target_tbl.is_empty() || is_restricted_internal_table(target_tbl, schema) {
         return Err(RustSqlError::Permission(format!(
             "write access denied on '{db_name}.{target_tbl}'"
         )));
@@ -1330,6 +1365,7 @@ fn check_pragma_permission(
     auth: &SessionAuthContext,
     db_name: &str,
     clean_sql: &str,
+    schema: &dyn DbSchemaProvider,
 ) -> Result<()> {
     let trimmed = clean_sql.trim_end_matches(';').trim();
     let rest = match trimmed.get(..6) {
@@ -1370,7 +1406,7 @@ fn check_pragma_permission(
                 .trim_matches(['\'', '"', '`', '[', ']'])
                 .to_ascii_lowercase();
             if target.is_empty()
-                || is_system_catalog_table(&target)
+                || is_restricted_internal_table(&target, schema)
                 || !snap.has_table_privilege(&auth.effective_user, db_name, &target, PRIV_SELECT)
                 || snap.has_denied_columns(&auth.effective_user, db_name, &target)
             {
@@ -1956,9 +1992,9 @@ fn verify_table_factor(
             if is_cte {
                 return Ok(());
             }
-            if is_system_catalog_table(&tbl_lower) {
+            if is_restricted_internal_table(&tbl_lower, schema) {
                 return Err(RustSqlError::Permission(format!(
-                    "permission denied: direct access to system catalog '{tbl_lower}' is restricted"
+                    "permission denied: direct access to internal/shadow table '{tbl_lower}' is restricted"
                 )));
             }
             if !snap.has_table_privilege(&auth.effective_user, db_name, &tbl_lower, PRIV_SELECT) {
@@ -2930,7 +2966,22 @@ fn wrap_query_rec(
             }
         }
     }
-    if wrap_set_expr(snap, auth, db_name, &mut query.body, schema, cte_scopes)? {
+    let order_by_has_fts = query
+        .order_by
+        .as_ref()
+        .is_some_and(|ob| match &ob.kind {
+            OrderByKind::Expressions(exprs) => exprs.iter().any(|e| expr_uses_fts_syntax(&e.expr)),
+            _ => false,
+        });
+    if wrap_set_expr(
+        snap,
+        auth,
+        db_name,
+        &mut query.body,
+        schema,
+        cte_scopes,
+        order_by_has_fts,
+    )? {
         changed = true;
     }
     if query.order_by.is_some() || query.limit_clause.is_some() || query.fetch.is_some() {
@@ -3016,6 +3067,74 @@ fn wrap_cte(
     wrap_query_rec(snap, auth, db_name, &mut cte.query, schema, cte_scopes)
 }
 
+fn expr_uses_fts_syntax(expr: &Expr) -> bool {
+    struct FtsDetector {
+        found: bool,
+        subquery_depth: usize,
+    }
+    impl Visitor for FtsDetector {
+        type Break = ();
+        fn pre_visit_query(&mut self, _q: &Query) -> ControlFlow<Self::Break> {
+            self.subquery_depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _q: &Query) -> ControlFlow<Self::Break> {
+            self.subquery_depth = self.subquery_depth.saturating_sub(1);
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            if self.subquery_depth > 0 {
+                return ControlFlow::Continue(());
+            }
+            match expr {
+                Expr::BinaryOp {
+                    op: BinaryOperator::Match,
+                    ..
+                } => {
+                    self.found = true;
+                    return ControlFlow::Break(());
+                }
+                Expr::Function(f) => {
+                    let fname = object_name_last(&f.name).to_ascii_lowercase();
+                    if matches!(fname.as_str(), "bm25" | "snippet" | "highlight" | "fts5") {
+                        self.found = true;
+                        return ControlFlow::Break(());
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut det = FtsDetector {
+        found: false,
+        subquery_depth: 0,
+    };
+    let _ = Visit::visit(expr, &mut det);
+    det.found
+}
+
+fn select_uses_fts_syntax(sel: &Select) -> bool {
+    for item in &sel.projection {
+        let e = match item {
+            SelectItem::UnnamedExpr(e)
+            | SelectItem::ExprWithAlias { expr: e, .. }
+            | SelectItem::ExprWithAliases { expr: e, .. } => e,
+            _ => continue,
+        };
+        if expr_uses_fts_syntax(e) {
+            return true;
+        }
+    }
+    if sel.selection.as_ref().is_some_and(expr_uses_fts_syntax) {
+        return true;
+    }
+    if sel.having.as_ref().is_some_and(expr_uses_fts_syntax) {
+        return true;
+    }
+    false
+}
+
 fn wrap_set_expr(
     snap: &SecuritySnapshot,
     auth: &SessionAuthContext,
@@ -3023,13 +3142,22 @@ fn wrap_set_expr(
     body: &mut SetExpr,
     schema: &dyn DbSchemaProvider,
     cte_scopes: &mut Vec<HashSet<String>>,
+    order_by_has_fts: bool,
 ) -> Result<bool> {
     match body {
-        SetExpr::Select(sel) => wrap_select(snap, auth, db_name, sel, schema, cte_scopes),
+        SetExpr::Select(sel) => wrap_select(
+            snap,
+            auth,
+            db_name,
+            sel,
+            schema,
+            cte_scopes,
+            order_by_has_fts,
+        ),
         SetExpr::Query(q) => wrap_query_rec(snap, auth, db_name, q, schema, cte_scopes),
         SetExpr::SetOperation { left, right, .. } => {
-            let a = wrap_set_expr(snap, auth, db_name, left, schema, cte_scopes)?;
-            let b = wrap_set_expr(snap, auth, db_name, right, schema, cte_scopes)?;
+            let a = wrap_set_expr(snap, auth, db_name, left, schema, cte_scopes, false)?;
+            let b = wrap_set_expr(snap, auth, db_name, right, schema, cte_scopes, false)?;
             Ok(a || b)
         }
         SetExpr::Values(values) => {
@@ -3064,6 +3192,7 @@ fn wrap_select(
     sel: &mut Select,
     schema: &dyn DbSchemaProvider,
     cte_scopes: &mut Vec<HashSet<String>>,
+    order_by_has_fts: bool,
 ) -> Result<bool> {
     let mut changed = false;
 
@@ -3118,7 +3247,84 @@ fn wrap_select(
         changed = true;
     }
 
-    // 2. Wrap FROM / JOIN table scans.
+    // 2. Handle virtual FTS tables cleanly before standard FROM wrapping:
+    // SQLite FTS5 `MATCH`, `bm25()`, `snippet()`, and `highlight()` only operate directly on the
+    // physical virtual table (never on a derived subquery). For single-table RLS-only FTS queries,
+    // inject the RLS predicate directly into `WHERE`; reject CLS masking/deny combined with FTS
+    // syntax (since `snippet()`/`highlight()` read raw index text) and joined FTS queries with policies.
+    let uses_fts = order_by_has_fts || select_uses_fts_syntax(sel);
+    if sel.from.len() == 1
+        && sel.from[0].joins.is_empty()
+        && let TableFactor::Table { name, args, .. } = &sel.from[0].relation
+        && (uses_fts || args.is_some())
+    {
+        let tbl_lower = object_name_last(name).to_ascii_lowercase();
+        if !cte_scopes.iter().any(|s| s.contains(&tbl_lower)) && schema.is_virtual_table(&tbl_lower)
+        {
+            let rls_filter =
+                snap.effective_row_filter(&auth.effective_user, db_name, &tbl_lower);
+            let col_actions = snap.effective_column_actions_for_table(
+                &auth.effective_user,
+                db_name,
+                &tbl_lower,
+            );
+            if !col_actions.is_empty() {
+                return Err(RustSqlError::Permission(format!(
+                    "permission denied: column policies on virtual FTS table '{db_name}.{tbl_lower}' cannot be combined with MATCH or FTS auxiliary functions"
+                )));
+            }
+            if let Some(cond) = rls_filter {
+                let dialect = SQLiteDialect {};
+                let cond_expr = Parser::new(&dialect)
+                    .try_with_sql(&cond)
+                    .and_then(|mut p| p.parse_expr())
+                    .map_err(|e| {
+                        RustSqlError::Internal(format!(
+                            "failed to parse RLS predicate for virtual table '{db_name}.{tbl_lower}': {e}"
+                        ))
+                    })?;
+                sel.selection = Some(match sel.selection.take() {
+                    Some(existing) => Expr::BinaryOp {
+                        left: Box::new(Expr::Nested(Box::new(existing))),
+                        op: BinaryOperator::And,
+                        right: Box::new(Expr::Nested(Box::new(cond_expr))),
+                    },
+                    None => Expr::Nested(Box::new(cond_expr)),
+                });
+                changed = true;
+            }
+            return Ok(changed);
+        }
+    }
+
+    if uses_fts {
+        for twj in &sel.from {
+            for tf in std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)) {
+                if let TableFactor::Table { name, .. } = tf {
+                    let tbl_lower = object_name_last(name).to_ascii_lowercase();
+                    if !cte_scopes.iter().any(|s| s.contains(&tbl_lower))
+                        && schema.is_virtual_table(&tbl_lower)
+                        && (snap
+                            .effective_row_filter(&auth.effective_user, db_name, &tbl_lower)
+                            .is_some()
+                            || !snap
+                                .effective_column_actions_for_table(
+                                    &auth.effective_user,
+                                    db_name,
+                                    &tbl_lower,
+                                )
+                                .is_empty())
+                    {
+                        return Err(RustSqlError::Permission(format!(
+                            "permission denied: FTS MATCH/auxiliary functions with JOIN on policy-protected virtual table '{db_name}.{tbl_lower}' are not supported; query the FTS table in a CTE or standalone SELECT"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Wrap FROM / JOIN table scans.
     for twj in &mut sel.from {
         if wrap_table_factor(snap, auth, db_name, &mut twj.relation, schema, cte_scopes)? {
             changed = true;
@@ -3141,7 +3347,9 @@ fn wrap_table_factor(
     cte_scopes: &mut Vec<HashSet<String>>,
 ) -> Result<bool> {
     match tf {
-        TableFactor::Table { name, alias, .. } => {
+        TableFactor::Table {
+            name, alias, args, ..
+        } => {
             let orig_ident = object_name_last(name);
             let tbl_lower = orig_ident.to_ascii_lowercase();
             if cte_scopes.iter().any(|s| s.contains(&tbl_lower)) {
@@ -3152,6 +3360,11 @@ fn wrap_table_factor(
                 snap.effective_column_actions_for_table(&auth.effective_user, db_name, &tbl_lower);
             if rls_filter.is_none() && col_actions.is_empty() {
                 return Ok(false);
+            }
+            if args.is_some() && schema.is_virtual_table(&tbl_lower) {
+                return Err(RustSqlError::Permission(format!(
+                    "permission denied: table-valued FTS query with JOIN/auxiliary clause on policy-protected virtual table '{db_name}.{tbl_lower}' is not supported; query the FTS table in a CTE or standalone SELECT"
+                )));
             }
 
             let proj_sql = if col_actions.is_empty() {

@@ -302,14 +302,60 @@ zstd -d -c "${WORK_DIR}/${ARCHIVE_NAME}" | tar -xf - -C "${STAGE_DATA}"
 
 # 4. 逐库（及可选 .security/security.db）校验 SHA256 与 SQLite PRAGMA quick_check
 log "逐库执行 SHA256 与 SQLite quick_check 完整性校验..."
-python3 - "${WORK_DIR}/${MANIFEST_NAME}" "${STAGE_DATA}" <<'PY'
-import hashlib, json, os, sqlite3, sys
+RUSTSQL_BIN=""
+if [[ -x "${INSTALL_DIR}/bin/rustsql" ]]; then
+  RUSTSQL_BIN="${INSTALL_DIR}/bin/rustsql"
+elif [[ -x "${INSTALL_DIR}/rustsql" ]]; then
+  RUSTSQL_BIN="${INSTALL_DIR}/rustsql"
+elif command -v rustsql >/dev/null 2>&1; then
+  RUSTSQL_BIN="$(command -v rustsql)"
+fi
+python3 - "${WORK_DIR}/${MANIFEST_NAME}" "${STAGE_DATA}" "${RUSTSQL_BIN}" <<'PY'
+import hashlib, json, os, sqlite3, subprocess, sys
 
-manifest_path, data_dir = sys.argv[1], sys.argv[2]
+manifest_path, data_dir, rustsql_bin = sys.argv[1], sys.argv[2], sys.argv[3]
 m = json.load(open(manifest_path, encoding="utf-8"))
 dbs = m.get("databases", [])
 if not dbs:
     raise RuntimeError("manifest 中数据库列表为空")
+
+
+def run_quick_check(db_file: str, label: str) -> None:
+    if rustsql_bin and os.path.isfile(rustsql_bin) and os.access(rustsql_bin, os.X_OK):
+        proc = subprocess.run(
+            [rustsql_bin, "check-db", db_file],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            return
+        err_out = (proc.stderr or proc.stdout or "").strip()
+        if "unrecognized subcommand" not in err_out and "unexpected argument" not in err_out:
+            raise RuntimeError(f"{label} rustsql check-db 校验失败: {err_out}")
+
+    conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+    try:
+        try:
+            res = conn.execute("PRAGMA quick_check;").fetchall()
+            if res != [("ok",)]:
+                raise RuntimeError(f"{label} quick_check 失败: {res[:5]}")
+        except sqlite3.OperationalError:
+            tbl_rows = conn.execute("PRAGMA table_list;").fetchall()
+            has_virtual = any(r[0] == "main" and r[2] == "virtual" for r in tbl_rows)
+            if not has_virtual:
+                raise
+            sys.stderr.write(
+                f"WARN: {label} 包含自定义 FTS5 虚拟表且未找到支持 check-db 的 rustsql 二进制，降级为逐表 B-tree quick_check\n"
+            )
+            for schema, name, ttype, *_ in tbl_rows:
+                if schema != "main" or ttype not in ("table", "shadow") or name.startswith("sqlite_"):
+                    continue
+                esc = name.replace('"', '""')
+                res = conn.execute(f'PRAGMA quick_check("{esc}");').fetchall()
+                if res != [("ok",)]:
+                    raise RuntimeError(f"{label} 表 {name} quick_check 失败: {res[:5]}")
+    finally:
+        conn.close()
 
 
 def verify_sqlite(db_file: str, label: str, expected_sz: int, expected_sha: str) -> None:
@@ -327,13 +373,7 @@ def verify_sqlite(db_file: str, label: str, expected_sz: int, expected_sha: str)
             h.update(b)
     if h.hexdigest() != expected_sha:
         raise RuntimeError(f"{label} SHA256 校验失败")
-    conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
-    try:
-        res = conn.execute("PRAGMA quick_check;").fetchall()
-        if res != [("ok",)]:
-            raise RuntimeError(f"{label} quick_check 失败: {res[:5]}")
-    finally:
-        conn.close()
+    run_quick_check(db_file, label)
 
 
 for item in dbs:

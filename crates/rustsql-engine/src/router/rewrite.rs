@@ -31,6 +31,7 @@ struct OlapRewriteVisitor<'a> {
     has_join: bool,
     has_window: bool,
     has_subquery_or_setop: bool,
+    has_vector_scan: bool,
     unsupported_reason: Option<String>,
     params: &'a QueryParams,
     next_pos_idx: usize,
@@ -38,6 +39,7 @@ struct OlapRewriteVisitor<'a> {
     bare_named_map: HashMap<String, Option<&'a SqlValue>>,
     df_params: Vec<ScalarValue>,
     df_text_param_idx: HashMap<String, usize>,
+    df_blob_param_idx: HashMap<Vec<u8>, usize>,
 }
 
 impl<'a> OlapRewriteVisitor<'a> {
@@ -65,6 +67,7 @@ impl<'a> OlapRewriteVisitor<'a> {
             has_join: false,
             has_window: false,
             has_subquery_or_setop: false,
+            has_vector_scan: false,
             unsupported_reason: None,
             params,
             next_pos_idx: 0,
@@ -72,6 +75,7 @@ impl<'a> OlapRewriteVisitor<'a> {
             bare_named_map,
             df_params: Vec::new(),
             df_text_param_idx: HashMap::new(),
+            df_blob_param_idx: HashMap::new(),
         }
     }
 
@@ -82,6 +86,18 @@ impl<'a> OlapRewriteVisitor<'a> {
             self.df_params.push(ScalarValue::Utf8(Some(s.clone())));
             let new_idx = self.df_params.len();
             self.df_text_param_idx.insert(s, new_idx);
+            new_idx
+        };
+        Expr::Value(Value::Placeholder(format!("${idx}")).into())
+    }
+
+    fn push_blob_param(&mut self, b: Vec<u8>) -> Expr {
+        let idx = if let Some(&existing) = self.df_blob_param_idx.get(&b) {
+            existing
+        } else {
+            self.df_params.push(ScalarValue::Binary(Some(b.clone())));
+            let new_idx = self.df_params.len();
+            self.df_blob_param_idx.insert(b, new_idx);
             new_idx
         };
         Expr::Value(Value::Placeholder(format!("${idx}")).into())
@@ -161,6 +177,7 @@ impl<'a> OlapRewriteVisitor<'a> {
 
         match val {
             SqlValue::Text(s) => Some(self.push_text_param(s.clone())),
+            SqlValue::Blob(b) => Some(self.push_blob_param(b.clone())),
             _ => sql_value_to_ast_expr(val),
         }
     }
@@ -247,6 +264,16 @@ impl<'a> OlapRewriteVisitor<'a> {
 
         if is_aggregate_function_name(&fname) {
             self.has_agg_or_group = true;
+        }
+        if matches!(
+            fname.as_str(),
+            "vec_cosine_distance"
+                | "vec_cosine_similarity"
+                | "vec_l2_distance"
+                | "vec_dot"
+                | "vec_norm"
+        ) {
+            self.has_vector_scan = true;
         }
         if func.over.is_some() {
             self.has_window = true;
@@ -1146,7 +1173,8 @@ pub(super) fn analyze_and_rewrite_for_olap(
         let is_analytical = visitor.has_agg_or_group
             || visitor.has_window
             || visitor.has_join
-            || visitor.has_subquery_or_setop;
+            || visitor.has_subquery_or_setop
+            || visitor.has_vector_scan;
 
         if !is_analytical && max_rows < min_rows_for_olap {
             return None;

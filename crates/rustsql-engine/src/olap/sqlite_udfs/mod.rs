@@ -2,6 +2,7 @@ mod aggregate;
 mod datetime;
 mod json;
 mod scalar;
+mod vector;
 
 use datafusion::arrow::array::{Array, ArrayRef, cast::AsArray};
 use datafusion::arrow::datatypes::DataType;
@@ -37,6 +38,26 @@ pub fn build_sqlite_udfs() -> (Vec<ScalarUDF>, Vec<AggregateUDF>) {
         ScalarUDF::from(json::JsonTypeUdf::new()),
         ScalarUDF::from(json::JsonArrayLengthUdf::new()),
         ScalarUDF::from(json::JsonValidUdf::new()),
+        ScalarUDF::from(vector::VecBinaryMetricUdf::new(
+            "vec_cosine_distance",
+            vector::VecBinaryMetricOp::CosineDistance,
+        )),
+        ScalarUDF::from(vector::VecBinaryMetricUdf::new(
+            "vec_cosine_similarity",
+            vector::VecBinaryMetricOp::CosineSimilarity,
+        )),
+        ScalarUDF::from(vector::VecBinaryMetricUdf::new(
+            "vec_l2_distance",
+            vector::VecBinaryMetricOp::L2Distance,
+        )),
+        ScalarUDF::from(vector::VecBinaryMetricUdf::new(
+            "vec_dot",
+            vector::VecBinaryMetricOp::Dot,
+        )),
+        ScalarUDF::from(vector::VecNormUdf::new()),
+        ScalarUDF::from(vector::VecDimsUdf::new()),
+        ScalarUDF::from(vector::VecFromJsonUdf::new()),
+        ScalarUDF::from(vector::VecToJsonUdf::new()),
     ];
     let aggs = vec![
         AggregateUDF::from(aggregate::TotalUdaf::new()),
@@ -139,6 +160,14 @@ pub fn is_supported_olap_function(name: &str) -> bool {
             | "right"
             | "reverse"
             | "md5"
+            | "vec_cosine_distance"
+            | "vec_cosine_similarity"
+            | "vec_l2_distance"
+            | "vec_dot"
+            | "vec_norm"
+            | "vec_dims"
+            | "vec_from_json"
+            | "vec_to_json"
     )
 }
 

@@ -44,6 +44,11 @@ enum Commands {
         #[arg(long)]
         stdin: bool,
     },
+    /// Run read-only SQLite PRAGMA quick_check with built-in RustSQL UDFs and FTS5 tokenizers
+    CheckDb {
+        /// Path to a SQLite database file (e.g. main.db or security.db)
+        path: PathBuf,
+    },
 }
 
 /// Configure Linux glibc malloc before spawning worker threads to prevent multi-thread arena
@@ -97,6 +102,19 @@ fn main() {
         };
         println!("{}", hash_password(&raw));
         return;
+    }
+
+    if let Some(Commands::CheckDb { path }) = cli.command {
+        match rustsql_engine::sqlite_util::check_sqlite_db_quick(&path) {
+            Ok(()) => {
+                println!("ok");
+                return;
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     // Bound Tokio's blocking pool (default 512) to prevent thread explosion and per-thread

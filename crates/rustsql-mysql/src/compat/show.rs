@@ -186,11 +186,13 @@ async fn show_tables(
     if let QueryResult::Rows { rows: raw, .. } = res {
         for r in raw {
             let name = r.first().cloned().unwrap_or(SqlValue::Null);
-            if has_sec
-                && let Some(n_str) = name.as_str()
-                && !snap.is_table_visible(&user.username, &target_db, n_str)
-            {
-                continue;
+            if let Some(n_str) = name.as_str() {
+                if db.columnar.is_shadow_table(&n_str.to_ascii_lowercase()) {
+                    continue;
+                }
+                if has_sec && !snap.is_table_visible(&user.username, &target_db, n_str) {
+                    continue;
+                }
             }
             if full {
                 let typ = match r.get(1).and_then(|v| v.as_str()) {
@@ -648,6 +650,9 @@ async fn show_table_status(
             let Some(tbl_name) = r.first().and_then(|v| v.as_str()) else {
                 continue;
             };
+            if db.columnar.is_shadow_table(&tbl_name.to_ascii_lowercase()) {
+                continue;
+            }
             if has_sec && !snap.is_table_visible(&user.username, &target_db, tbl_name) {
                 continue;
             }
