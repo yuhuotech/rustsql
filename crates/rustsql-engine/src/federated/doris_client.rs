@@ -576,6 +576,7 @@ impl MysqlDorisUpstream {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn try_cos_export_to_parquet(
         &self,
         src_db: &str,
@@ -1463,6 +1464,7 @@ pub(crate) fn extract_s3_object_key(file_url: &str, bucket: &str) -> String {
     trimmed.trim_start_matches('/').to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_s3_sigv4_headers(
     method: &str,
     host: &str,

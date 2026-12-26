@@ -150,13 +150,16 @@ fn update_len_prefixed(h: &mut Sha256, bytes: &[u8]) {
     h.update(bytes);
 }
 
+/// `(table_name, schema_epoch, [(partition_name, visible_version)])` key binding tuple.
+pub type L1TableVersionTuple = (String, u64, Vec<(String, i64)>);
+
 /// Deterministic length-prefixed SHA-256 cache key binding normalized governed SQL
 /// (stripped of leading hint comments), canonical parameters, and exact
 /// `(table, schema_epoch, [(partition, visible_version)])` metadata.
 pub fn compute_l1_cache_key(
     governed_sql: &str,
     params: &QueryParams,
-    table_versions: &[(String, u64, Vec<(String, i64)>)],
+    table_versions: &[L1TableVersionTuple],
 ) -> String {
     let mut h = Sha256::new();
     h.update(b"rustsql_fed_l1_v2\0");
@@ -188,7 +191,7 @@ pub fn compute_l1_cache_key(
         }
     }
 
-    let mut normalized_tables: Vec<(String, u64, Vec<(String, i64)>)> = table_versions
+    let mut normalized_tables: Vec<L1TableVersionTuple> = table_versions
         .iter()
         .map(|(tbl, epoch, parts)| {
             let mut p = parts.clone();

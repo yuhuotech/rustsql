@@ -32,10 +32,12 @@ struct FakeTable {
 /// every translated Doris SQL query (`SELECT ... FROM `db`.`tbl` [PARTITION(...)] ...`)
 /// is genuinely executed against the exact partition rows so every assertion tests real
 /// computation rather than canned outputs.
+type FakeLoadRecord = (String, Option<String>, Option<String>);
+
 struct FakeDorisUpstream {
     tables: Mutex<HashMap<(String, String), FakeTable>>,
     query_log: Mutex<Vec<String>>,
-    load_log: Mutex<Vec<(String, Option<String>, Option<String>)>>,
+    load_log: Mutex<Vec<FakeLoadRecord>>,
     query_count: AtomicUsize,
     query_delay: Mutex<Option<Duration>>,
 }

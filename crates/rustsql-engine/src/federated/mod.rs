@@ -853,7 +853,7 @@ impl DorisFederatedDatabase {
         }
 
         // Prune partitions per table and build exact version-bound L1 cache key + L2 hit analysis.
-        let mut l1_version_tuples: Vec<(String, u64, Vec<(String, i64)>)> =
+        let mut l1_version_tuples: Vec<l1_cache::L1TableVersionTuple> =
             Vec::with_capacity(resolved_tables.len());
         let mut plans: Vec<TableExecutionPlan> = Vec::with_capacity(resolved_tables.len());
         let mut total_fresh_parts = 0usize;

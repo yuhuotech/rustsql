@@ -388,11 +388,13 @@ async fn handle_mock_doris_conn(
     Ok(())
 }
 
+type MockDorisEvalResult = (Vec<(String, u8)>, Vec<Vec<Option<String>>>);
+
 fn eval_mock_doris_select(
     doris_sql: &str,
     rows_p11: &[(i64, String, String, f64)],
     rows_p12: &[(i64, String, String, f64)],
-) -> (Vec<(String, u8)>, Vec<Vec<Option<String>>>) {
+) -> MockDorisEvalResult {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute(
         "CREATE TABLE `dwd_orders` (`id` INTEGER, `dt` TEXT, `region` TEXT, `amount` REAL)",
@@ -476,30 +478,30 @@ fn eval_mock_doris_select(
     let mut q = stmt.query([]).unwrap();
     while let Some(r) = q.next().unwrap() {
         let mut row = Vec::with_capacity(n);
-        for i in 0..n {
+        for (i, col_meta) in cols.iter_mut().enumerate().take(n) {
             let v = match r.get_ref(i).unwrap() {
                 rusqlite::types::ValueRef::Null => None,
                 rusqlite::types::ValueRef::Integer(x) => {
-                    if cols[i].1 == 0x00 {
-                        cols[i].1 = 0x08;
+                    if col_meta.1 == 0x00 {
+                        col_meta.1 = 0x08;
                     }
                     Some(x.to_string())
                 }
                 rusqlite::types::ValueRef::Real(x) => {
-                    if cols[i].1 == 0x00 {
-                        cols[i].1 = 0x05;
+                    if col_meta.1 == 0x00 {
+                        col_meta.1 = 0x05;
                     }
                     Some(x.to_string())
                 }
                 rusqlite::types::ValueRef::Text(b) => {
-                    if cols[i].1 == 0x00 {
-                        cols[i].1 = 0xfd;
+                    if col_meta.1 == 0x00 {
+                        col_meta.1 = 0xfd;
                     }
                     Some(String::from_utf8_lossy(b).into_owned())
                 }
                 rusqlite::types::ValueRef::Blob(b) => {
-                    if cols[i].1 == 0x00 {
-                        cols[i].1 = 0xfd;
+                    if col_meta.1 == 0x00 {
+                        col_meta.1 = 0xfd;
                     }
                     Some(String::from_utf8_lossy(b).into_owned())
                 }

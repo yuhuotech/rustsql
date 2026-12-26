@@ -403,36 +403,36 @@ impl<'a> DorisSqlTranslator<'a> {
         }
 
         // Handle `agg(...) FILTER (WHERE cond)` -> `agg(CASE WHEN cond THEN expr END)`
-        if let Some(filter_expr) = func.filter.take() {
-            if let FunctionArguments::List(ref mut list) = func.args {
-                if lower == "count"
-                    && (list.args.is_empty()
-                        || matches!(
-                            list.args.first(),
-                            Some(FunctionArg::Unnamed(FunctionArgExpr::Wildcard))
-                        ))
-                {
-                    // COUNT(*) FILTER (WHERE cond) -> COUNT(IF(cond, 1, NULL)) so empty tables return 0, not NULL!
-                    func.name = unquoted_object_name("COUNT");
-                    list.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(make_fn(
-                        "IF",
-                        vec![*filter_expr, int_expr(1), Expr::Value(Value::Null.into())],
-                    )))];
-                } else if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first_arg))) =
-                    list.args.first_mut()
-                {
-                    let inner = std::mem::replace(first_arg, Expr::Value(Value::Null.into()));
-                    *first_arg = Expr::Case {
-                        case_token: datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
-                        end_token: datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
-                        operand: None,
-                        conditions: vec![datafusion::sql::sqlparser::ast::CaseWhen {
-                            condition: *filter_expr,
-                            result: inner,
-                        }],
-                        else_result: None,
-                    };
-                }
+        if let Some(filter_expr) = func.filter.take()
+            && let FunctionArguments::List(ref mut list) = func.args
+        {
+            if lower == "count"
+                && (list.args.is_empty()
+                    || matches!(
+                        list.args.first(),
+                        Some(FunctionArg::Unnamed(FunctionArgExpr::Wildcard))
+                    ))
+            {
+                // COUNT(*) FILTER (WHERE cond) -> COUNT(IF(cond, 1, NULL)) so empty tables return 0, not NULL!
+                func.name = unquoted_object_name("COUNT");
+                list.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(make_fn(
+                    "IF",
+                    vec![*filter_expr, int_expr(1), Expr::Value(Value::Null.into())],
+                )))];
+            } else if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first_arg))) =
+                list.args.first_mut()
+            {
+                let inner = std::mem::replace(first_arg, Expr::Value(Value::Null.into()));
+                *first_arg = Expr::Case {
+                    case_token: datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+                    end_token: datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+                    operand: None,
+                    conditions: vec![datafusion::sql::sqlparser::ast::CaseWhen {
+                        condition: *filter_expr,
+                        result: inner,
+                    }],
+                    else_result: None,
+                };
             }
         }
 
@@ -2370,10 +2370,12 @@ fn union_filters(
     }
 }
 
+type PartitionRangeBound = Option<(String, bool)>;
+
 fn to_bounds(
     f: &PartitionFilterSummary,
     kind: PartitionKeyKind,
-) -> (Option<(String, bool)>, Option<(String, bool)>) {
+) -> (PartitionRangeBound, PartitionRangeBound) {
     match f {
         PartitionFilterSummary::Unbounded => (None, None),
         PartitionFilterSummary::ExactSet(s) => {

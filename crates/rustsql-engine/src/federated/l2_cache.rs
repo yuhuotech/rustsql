@@ -139,12 +139,14 @@ pub struct L2PartitionCache {
     /// Last completed/started load timestamp per partition for `refresh_cooldown_secs` debounce.
     last_load_ms: Mutex<HashMap<(String, String), i64>>,
     /// 24h sliding window of `(ts_ms, query_fingerprint)` per `(table_lower, partition_name)`.
-    hit_log: Mutex<HashMap<(String, String), VecDeque<(i64, u64)>>>,
+    hit_log: Mutex<HitLogMap>,
     /// Pending version-directory cleanup paths whose Parquet files were marked for deletion.
     pending_dir_cleanup: Mutex<Vec<PathBuf>>,
     /// Protects manifest atomic write sequencing.
     manifest_lock: Mutex<()>,
 }
+
+type HitLogMap = HashMap<(String, String), VecDeque<(i64, u64)>>;
 
 impl L2PartitionCache {
     /// No-op in-memory instance for OpenRaft voter nodes (creates zero directories/files on disk).
