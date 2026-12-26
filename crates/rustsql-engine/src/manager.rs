@@ -600,13 +600,13 @@ impl Database {
 
         // Allow local user VIEW DDL (`CREATE VIEW` / `DROP VIEW`) on the stub metadata DB so
         // `SecurityManager` can expand views seamlessly over federated Doris tables.
-        if is_view_ddl(clean) {
+        if is_federated_view_ddl(sql) {
             self.sqlite_queries.fetch_add(1, Ordering::Relaxed);
             return self.writer.execute(session_id, sql.to_string(), params).await;
         }
 
-        // Allow read-only introspection PRAGMAs (`PRAGMA table_info(...)`, etc.) and `EXPLAIN`
-        // directly against the zero-row SQLite schema stub.
+        // Allow read-only introspection PRAGMAs (`PRAGMA table_info(...)`, etc.) and read-only
+        // `EXPLAIN <SELECT>` directly against the zero-row SQLite schema stub.
         let lead = clean
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .next()
@@ -622,7 +622,7 @@ impl Database {
                 self.name
             )));
         }
-        if lead == "EXPLAIN" && !clean.to_ascii_uppercase().contains("ANALYZE") {
+        if is_federated_read_only_explain(sql) {
             self.sqlite_queries.fetch_add(1, Ordering::Relaxed);
             return self.readers.query(sql.to_string(), params).await;
         }
@@ -887,7 +887,7 @@ impl Database {
 
     pub async fn shutdown(&self) {
         if let Some(ref fed) = self.federated {
-            fed.shutdown();
+            fed.shutdown().await;
         }
         {
             let (lock, cv) = &*self.stop_signal;
@@ -1092,13 +1092,24 @@ impl DatabaseManager {
         let key = sanitize_db_name(name)?;
         options.validate()?;
         let is_voter = self.cfg.cluster.enabled && self.cfg.cluster.role == ClusterRole::Voter;
-        if !is_voter && custom_upstream.is_none() && self.cfg.find_upstream(&options.upstream).is_none()
+        // Pre-validate & build the upstream client BEFORE touching disk so invalid env refs,
+        // TLS config, or COS settings fail atomically without leaving an orphan DB directory.
+        let resolved_upstream: Option<Arc<dyn DorisUpstream>> = if let Some(custom) = custom_upstream
         {
-            return Err(RustSqlError::Config(format!(
-                "unknown upstream '{}' (configure [[upstreams]] with name = '{}' in rustsql.toml)",
-                options.upstream, options.upstream
-            )));
-        }
+            Some(custom)
+        } else if is_voter {
+            None
+        } else {
+            let up_cfg = self.cfg.find_upstream(&options.upstream).ok_or_else(|| {
+                RustSqlError::Config(format!(
+                    "unknown upstream '{}' (configure [[upstreams]] with name = '{}' in rustsql.toml)",
+                    options.upstream, options.upstream
+                ))
+            })?;
+            Some(Arc::new(
+                crate::federated::doris_client::MysqlDorisUpstream::from_config(up_cfg)?,
+            ))
+        };
 
         let _lifecycle = self.lifecycle_lock.lock().await;
         if let Some(existing) = self.dbs.read().get(&key).cloned() {
@@ -1123,21 +1134,28 @@ impl DatabaseManager {
         let columnar_budget = Arc::clone(&self.columnar_budget);
         let olap_memory_pool = Arc::clone(&self.olap_memory_pool);
         let db = tokio::task::spawn_blocking(move || -> Result<Arc<Database>> {
+            let existed_before = db_dir.exists();
             std::fs::create_dir_all(&db_dir)?;
-            let db_path = db_dir.join("main.db");
-            {
-                let conn = open_sqlite_conn(&db_path, &cfg.sqlite, false)?;
-                crate::federated::init_federated_meta_schema(&conn)?;
-                crate::federated::catalog::save_db_options(&conn, &options)?;
+            let res = (|| -> Result<Arc<Database>> {
+                let db_path = db_dir.join("main.db");
+                {
+                    let conn = open_sqlite_conn(&db_path, &cfg.sqlite, false)?;
+                    crate::federated::init_federated_meta_schema(&conn)?;
+                    crate::federated::catalog::save_db_options(&conn, &options)?;
+                }
+                Database::open_with_shared_resources_and_upstream(
+                    key_open,
+                    db_dir.clone(),
+                    &cfg,
+                    columnar_budget,
+                    olap_memory_pool,
+                    resolved_upstream,
+                )
+            })();
+            if res.is_err() && !existed_before {
+                let _ = std::fs::remove_dir_all(&db_dir);
             }
-            Database::open_with_shared_resources_and_upstream(
-                key_open,
-                db_dir,
-                &cfg,
-                columnar_budget,
-                olap_memory_pool,
-                custom_upstream,
-            )
+            res
         })
         .await
         .map_err(|e| {
@@ -1227,22 +1245,25 @@ impl DatabaseManager {
                 db_name,
                 local_table,
             } => {
-                let target = db_name.as_deref().unwrap_or(current_db);
-                let fed = self.get_federated_db(target)?;
-                fed.cmd_refresh_schema(local_table.as_deref()).await
+                let (target, tbl) =
+                    self.resolve_federated_db_or_table(current_db, db_name, local_table);
+                let fed = self.get_federated_db(&target)?;
+                fed.cmd_refresh_schema(tbl.as_deref()).await
             }
             FederatedAdminCommand::RefreshVersion {
                 db_name,
                 local_table,
             } => {
-                let target = db_name.as_deref().unwrap_or(current_db);
-                let fed = self.get_federated_db(target)?;
-                fed.cmd_refresh_version(local_table.as_deref()).await
+                let (target, tbl) =
+                    self.resolve_federated_db_or_table(current_db, db_name, local_table);
+                let fed = self.get_federated_db(&target)?;
+                fed.cmd_refresh_version(tbl.as_deref()).await
             }
             FederatedAdminCommand::WarmupTable {
                 db_name,
                 local_table,
                 partitions,
+                latest_days,
             } => {
                 let target = db_name.as_deref().unwrap_or(current_db);
                 let fed = self.get_federated_db(target)?;
@@ -1251,21 +1272,23 @@ impl DatabaseManager {
                 } else {
                     Some(partitions.as_slice())
                 };
-                fed.cmd_warmup_table(&local_table, parts_opt, None).await
+                fed.cmd_warmup_table(&local_table, parts_opt, latest_days)
+                    .await
             }
             FederatedAdminCommand::EvictCache {
                 db_name,
                 local_table,
                 partitions,
             } => {
-                let target = db_name.as_deref().unwrap_or(current_db);
-                let fed = self.get_federated_db(target)?;
+                let (target, tbl) =
+                    self.resolve_federated_db_or_table(current_db, db_name, local_table);
+                let fed = self.get_federated_db(&target)?;
                 let parts_opt = if partitions.is_empty() {
                     None
                 } else {
                     Some(partitions.as_slice())
                 };
-                fed.cmd_evict_cache(local_table.as_deref(), parts_opt)
+                fed.cmd_evict_cache(tbl.as_deref(), parts_opt)
             }
             FederatedAdminCommand::ShowStatus => {
                 let fed = self.get_federated_db(current_db)?;
@@ -1280,13 +1303,17 @@ impl DatabaseManager {
                     None => fed.cmd_show_tables(|_| true),
                 })
             }
-            FederatedAdminCommand::ShowPartitions { local_table } => {
-                let fed = self.get_federated_db(current_db)?;
+            FederatedAdminCommand::ShowPartitions {
+                db_name,
+                local_table,
+            } => {
+                let target = db_name.as_deref().unwrap_or(current_db);
+                let fed = self.get_federated_db(target)?;
                 if let Some((snap, user)) = visible_filter
-                    && !snap.is_table_visible(user, current_db, &local_table)
+                    && !snap.is_table_visible(user, target, &local_table)
                 {
                     return Err(RustSqlError::Permission(format!(
-                        "permission denied: user '{user}' lacks SELECT privilege on '{current_db}.{local_table}'"
+                        "permission denied: user '{user}' lacks SELECT privilege on '{target}.{local_table}'"
                     )));
                 }
                 fed.cmd_show_partitions(&local_table)
@@ -1523,12 +1550,24 @@ impl DatabaseManager {
 
         let snap = self.security.snapshot();
         if is_federated_sql(sql) {
+            let lead_show = crate::sqlite_util::strip_leading_comments(sql)
+                .trim_start()
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("SHOW"));
+            if !lead_show && !snap.is_admin(&auth.effective_user) {
+                return Err(RustSqlError::Permission(format!(
+                    "user '{}' requires admin privilege for federated database management",
+                    auth.effective_user
+                )));
+            }
             let fed_cmd = parse_federated_admin_sql(sql)?;
             if let Some(cmd) = fed_cmd {
                 if cmd.is_read_only() {
-                    if !snap.can_access_db(&auth.effective_user, db_name) {
+                    let target_db = cmd.explicit_db_name().unwrap_or(db_name);
+                    if !snap.can_access_db(&auth.effective_user, target_db) {
                         return Err(RustSqlError::Permission(format!(
-                            "user '{}' cannot access database '{db_name}'",
+                            "user '{}' cannot access database '{target_db}'",
                             auth.effective_user
                         )));
                     }
@@ -1552,7 +1591,26 @@ impl DatabaseManager {
                             .to_string(),
                     ));
                 }
-                if let Some(target_db) = cmd.explicit_db_name()
+                let effective_target = match &cmd {
+                    FederatedAdminCommand::RefreshSchema {
+                        db_name: d,
+                        local_table: t,
+                    }
+                    | FederatedAdminCommand::RefreshVersion {
+                        db_name: d,
+                        local_table: t,
+                    }
+                    | FederatedAdminCommand::EvictCache {
+                        db_name: d,
+                        local_table: t,
+                        ..
+                    } => Some(
+                        self.resolve_federated_db_or_table(db_name, d.clone(), t.clone())
+                            .0,
+                    ),
+                    _ => cmd.explicit_db_name().map(str::to_string),
+                };
+                if let Some(ref target_db) = effective_target
                     && !snap.can_access_db(&auth.effective_user, target_db)
                 {
                     return Err(RustSqlError::Permission(format!(
@@ -1670,7 +1728,16 @@ impl DatabaseManager {
         }
         let db = self.get_db(db_name)?;
         let governed_sql = govern_and_rewrite_sql(&snap, auth, db_name, sql, db.columnar.as_ref())?;
-        db.readers.prepare_stmt_info(governed_sql.into_owned()).await
+        match db.readers.prepare_stmt_info(governed_sql.as_ref().to_string()).await {
+            Ok(info) => Ok(info),
+            Err(sqlite_err) if db.federated.is_some() => {
+                // Federated Doris queries may invoke Doris-native functions not registered in
+                // SQLite (e.g. `DATE_TRUNC`, `BITMAP_COUNT`). Fall back to AST-based placeholder
+                // and projection inference after RBAC/RLS/CLS governance has already succeeded.
+                prepare_federated_fallback(governed_sql.as_ref()).ok_or(sqlite_err)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn dump_database_tempfile(&self, db_name: &str) -> Result<TempDumpFile> {
@@ -1753,6 +1820,10 @@ impl DatabaseManager {
                 let cdc_dir = db_dir.join("cdc");
                 if cdc_dir.exists() {
                     let _ = std::fs::remove_dir_all(&cdc_dir);
+                }
+                let cache_dir = db_dir.join("cache");
+                if cache_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&cache_dir);
                 }
                 if let Err(e) = std::fs::copy(&src_path, &tmp_path) {
                     let _ = std::fs::remove_file(&tmp_path);
@@ -1842,6 +1913,33 @@ impl DatabaseManager {
         }
     }
 
+    /// Disambiguate single-identifier `EVICT CACHE <ident>` / `REFRESH DORIS SCHEMA|VERSION <ident>`:
+    /// if `<ident>` does not match an existing database name but matches a federated table in
+    /// `current_db`, resolve it to `(current_db, Some(ident))`.
+    fn resolve_federated_db_or_table(
+        &self,
+        current_db: &str,
+        db_name: Option<String>,
+        local_table: Option<String>,
+    ) -> (String, Option<String>) {
+        match (db_name, local_table) {
+            (Some(ident), None) => {
+                let ident_l = ident.to_ascii_lowercase();
+                if self.dbs.read().contains_key(&ident_l) {
+                    (ident, None)
+                } else if let Ok(fed) = self.get_federated_db(current_db)
+                    && fed.catalog_snapshot().get(&ident).is_some()
+                {
+                    (current_db.to_string(), Some(ident))
+                } else {
+                    (ident, None)
+                }
+            }
+            (Some(d), Some(t)) => (d, Some(t)),
+            (None, t) => (current_db.to_string(), t),
+        }
+    }
+
     pub async fn shutdown(&self) {
         let dbs: Vec<Arc<Database>> = self.dbs.read().values().cloned().collect();
         for db in dbs {
@@ -1850,30 +1948,127 @@ impl DatabaseManager {
     }
 }
 
-fn is_view_ddl(clean: &str) -> bool {
-    let mut words = clean
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty());
-    let Some(w0) = words.next() else {
+/// Strict AST check for user VIEW DDL permitted on a read-only `DORIS_CACHE` federated database.
+/// Allows ONLY single-statement non-temporary `CREATE VIEW` / `DROP VIEW` on non-reserved names,
+/// preventing comment-obfuscated `CREATE /* VIEW */ TABLE`, `CREATE TEMP TABLE`, or multi-statement bypasses.
+pub fn is_federated_view_ddl(sql: &str) -> bool {
+    use datafusion::sql::sqlparser::ast::{ObjectName, ObjectType, Statement};
+    use datafusion::sql::sqlparser::dialect::SQLiteDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+
+    let is_reserved = |name: &ObjectName| -> bool {
+        let ident = name
+            .0
+            .last()
+            .and_then(|p| p.as_ident())
+            .map(|i| i.value.to_ascii_lowercase())
+            .unwrap_or_default();
+        ident.is_empty()
+            || ident.starts_with("_rustsql_")
+            || ident.starts_with("sqlite_")
+            || ident == "_latest_snapshot"
+    };
+
+    let Ok(stmts) = Parser::parse_sql(&SQLiteDialect {}, sql) else {
         return false;
     };
-    let Some(w1) = words.next() else {
+    if stmts.len() != 1 {
+        return false;
+    }
+    match &stmts[0] {
+        Statement::CreateView(cv) if !cv.temporary && !cv.materialized => !is_reserved(&cv.name),
+        Statement::Drop {
+            object_type: ObjectType::View,
+            names,
+            ..
+        } => !names.is_empty() && names.iter().all(|n| !is_reserved(n)),
+        _ => false,
+    }
+}
+
+/// Strict AST check for read-only `EXPLAIN <SELECT>` (excluding `EXPLAIN ANALYZE` and DML).
+fn is_federated_read_only_explain(sql: &str) -> bool {
+    use datafusion::sql::sqlparser::ast::Statement;
+    use datafusion::sql::sqlparser::dialect::SQLiteDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+
+    let Ok(stmts) = Parser::parse_sql(&SQLiteDialect {}, sql) else {
         return false;
     };
-    if w0.eq_ignore_ascii_case("CREATE") {
-        if w1.eq_ignore_ascii_case("VIEW") {
-            return true;
-        }
-        if (w1.eq_ignore_ascii_case("TEMP") || w1.eq_ignore_ascii_case("TEMPORARY"))
-            && words.next().is_some_and(|w2| w2.eq_ignore_ascii_case("VIEW"))
+    matches!(
+        stmts.as_slice(),
+        [Statement::Explain {
+            analyze: false,
+            statement,
+            ..
+        }] if matches!(statement.as_ref(), Statement::Query(_))
+    )
+}
+
+/// Best-effort AST fallback for `PREPARE` on a federated DB when SQLite rejects a Doris-native
+/// function (e.g., `DATE_TRUNC`, `BITMAP_COUNT`).
+fn prepare_federated_fallback(sql: &str) -> Option<(u32, Vec<ColumnMeta>)> {
+    use datafusion::sql::sqlparser::ast::{Expr, SelectItem, SetExpr, Statement, Value, visit_expressions};
+    use datafusion::sql::sqlparser::dialect::{MySqlDialect, SQLiteDialect};
+    use datafusion::sql::sqlparser::parser::Parser;
+    use std::ops::ControlFlow;
+
+    let stmts = Parser::parse_sql(&SQLiteDialect {}, sql)
+        .or_else(|_| Parser::parse_sql(&MySqlDialect {}, sql))
+        .ok()?;
+    if stmts.len() != 1 {
+        return None;
+    }
+    let Statement::Query(q) = &stmts[0] else {
+        return None;
+    };
+
+    let mut qmark_count = 0u32;
+    let mut max_pos = 0u32;
+    let _ = visit_expressions(&stmts[0], |e| {
+        if let Expr::Value(v) = e
+            && let Value::Placeholder(ph) = &v.value
         {
-            return true;
+            if ph == "?" {
+                qmark_count = qmark_count.saturating_add(1);
+            } else if let Some(num) = ph
+                .strip_prefix('?')
+                .or_else(|| ph.strip_prefix('$'))
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                max_pos = max_pos.max(num);
+            } else {
+                qmark_count = qmark_count.saturating_add(1);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let param_count = max_pos.max(qmark_count);
+
+    let mut cols = Vec::new();
+    if let SetExpr::Select(sel) = q.body.as_ref() {
+        for (idx, item) in sel.projection.iter().enumerate() {
+            let name = match item {
+                SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
+                SelectItem::ExprWithAliases { aliases, .. } => aliases
+                    .first()
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(|| format!("col_{idx}")),
+                SelectItem::UnnamedExpr(Expr::Identifier(id)) => id.value.clone(),
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts
+                    .last()
+                    .map(|i| i.value.clone())
+                    .unwrap_or_else(|| format!("col_{idx}")),
+                SelectItem::UnnamedExpr(expr) => expr.to_string(),
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                    // Cannot infer wildcard column list without SQLite; bail out to preserve error.
+                    return None;
+                }
+            };
+            cols.push(ColumnMeta::new(name, "TEXT"));
         }
     }
-    if w0.eq_ignore_ascii_case("DROP") && w1.eq_ignore_ascii_case("VIEW") {
-        return true;
-    }
-    false
+    Some((param_count, cols))
 }
 
 pub fn sanitize_db_name(name: &str) -> Result<String> {

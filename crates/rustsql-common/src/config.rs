@@ -199,6 +199,18 @@ impl Config {
     }
 }
 
+/// Validate that an `env:` secret reference names a non-empty environment variable.
+fn validate_secret_ref(raw: &str, field: &str) -> Result<()> {
+    if let Some(var_name) = raw.strip_prefix("env:")
+        && var_name.trim().is_empty()
+    {
+        return Err(RustSqlError::Config(format!(
+            "{field} has invalid 'env:' secret reference with empty variable name"
+        )));
+    }
+    Ok(())
+}
+
 /// Resolve a secret string from config; values prefixed with `env:` read the named environment variable.
 pub fn resolve_secret_value(raw: &str) -> Result<String> {
     if let Some(var_name) = raw.strip_prefix("env:") {
@@ -264,10 +276,23 @@ impl CosExportConfig {
         if !self.enabled {
             return Ok(());
         }
-        if self.endpoint.trim().is_empty() {
+        let ep = self.endpoint.trim();
+        if ep.is_empty() {
             return Err(RustSqlError::Config(
                 "upstreams[].cos_export.endpoint is required when enabled = true".to_string(),
             ));
+        }
+        let lower_ep = ep.to_ascii_lowercase();
+        let after_scheme = lower_ep
+            .strip_prefix("https://")
+            .or_else(|| lower_ep.strip_prefix("http://"));
+        if after_scheme
+            .map(|rest| rest.split('/').next().unwrap_or("").trim().is_empty())
+            .unwrap_or(true)
+        {
+            return Err(RustSqlError::Config(format!(
+                "upstreams[].cos_export.endpoint '{ep}' must be a valid http:// or https:// URL"
+            )));
         }
         if self.region.trim().is_empty() {
             return Err(RustSqlError::Config(
@@ -285,6 +310,8 @@ impl CosExportConfig {
                     .to_string(),
             ));
         }
+        validate_secret_ref(&self.access_key, "upstreams[].cos_export.access_key")?;
+        validate_secret_ref(&self.secret_key, "upstreams[].cos_export.secret_key")?;
         Ok(())
     }
 }
@@ -394,6 +421,7 @@ impl UpstreamConfig {
                 self.name
             )));
         }
+        validate_secret_ref(&self.password, &format!("upstream '{}'.password", self.name))?;
         self.cos_export.validate()?;
         Ok(())
     }

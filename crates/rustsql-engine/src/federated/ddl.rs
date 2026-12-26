@@ -319,8 +319,11 @@ pub enum FederatedAdminCommand {
     ShowStatus,
     /// `SHOW RUSTSQL FEDERATED TABLES`
     ShowTables,
-    /// `SHOW RUSTSQL FEDERATED PARTITIONS <local_table>`
-    ShowPartitions { local_table: String },
+    /// `SHOW RUSTSQL FEDERATED PARTITIONS [<db>.]<local_table>`
+    ShowPartitions {
+        db_name: Option<String>,
+        local_table: String,
+    },
     /// `REFRESH DORIS SCHEMA [<db>] [<local_table>]`
     RefreshSchema {
         db_name: Option<String>,
@@ -331,11 +334,12 @@ pub enum FederatedAdminCommand {
         db_name: Option<String>,
         local_table: Option<String>,
     },
-    /// `WARMUP TABLE [<db>.]<local_table> [PARTITION (p1, p2)]`
+    /// `WARMUP TABLE [<db>.]<local_table> [PARTITION (p1, p2) | LATEST <N> DAYS]`
     WarmupTable {
         db_name: Option<String>,
         local_table: String,
         partitions: Vec<String>,
+        latest_days: Option<u32>,
     },
     /// `EVICT CACHE [<db>] [<local_table> [PARTITION (p1, p2)]]`
     EvictCache {
@@ -388,8 +392,9 @@ impl FederatedAdminCommand {
             Self::RefreshSchema { db_name, .. }
             | Self::RefreshVersion { db_name, .. }
             | Self::WarmupTable { db_name, .. }
-            | Self::EvictCache { db_name, .. } => db_name.as_deref(),
-            Self::ShowStatus | Self::ShowTables | Self::ShowPartitions { .. } => None,
+            | Self::EvictCache { db_name, .. }
+            | Self::ShowPartitions { db_name, .. } => db_name.as_deref(),
+            Self::ShowStatus | Self::ShowTables => None,
         }
     }
 }
@@ -468,10 +473,7 @@ pub fn parse_federated_admin_sql(sql: &str) -> Result<Option<FederatedAdminComma
     if !is_federated_sql(sql) {
         return Ok(None);
     }
-    let clean = strip_leading_comments(sql)
-        .trim()
-        .trim_end_matches(';')
-        .trim();
+    let clean = strip_leading_comments(sql).trim();
     let mut p = Cursor::new(clean);
     let kw0 = p.read_word()?.to_ascii_uppercase();
     match kw0.as_str() {
@@ -543,6 +545,12 @@ fn parse_alter_fed_db(p: &mut Cursor<'_>) -> Result<FederatedAdminCommand> {
                 ));
             }
             p.expect_eof()?;
+            if kv.keys().any(|k| k.eq_ignore_ascii_case("upstream")) {
+                return Err(RustSqlError::Protocol(
+                    "ALTER DATABASE ... SET cannot change 'upstream' on an existing DORIS_CACHE database; update [[upstreams]] in rustsql.toml or recreate the database"
+                        .to_string(),
+                ));
+            }
             // Validate keys/values eagerly
             let mut probe = FederatedDbOptions {
                 upstream: "_probe".to_string(),
@@ -564,7 +572,7 @@ fn parse_alter_fed_db(p: &mut Cursor<'_>) -> Result<FederatedAdminCommand> {
                 false
             };
             let local_table = p.read_ident()?;
-            validate_ident(&local_table, "local table name")?;
+            validate_local_table_ident(&local_table, "local table name")?;
             p.expect_keyword("FROM")?;
             let (src_db, src_table) = p.read_qualified_pair()?;
             validate_ident(&src_db, "source database name")?;
@@ -587,7 +595,7 @@ fn parse_alter_fed_db(p: &mut Cursor<'_>) -> Result<FederatedAdminCommand> {
         "ALTER" => {
             p.expect_keyword("TABLE")?;
             let local_table = p.read_ident()?;
-            validate_ident(&local_table, "local table name")?;
+            validate_local_table_ident(&local_table, "local table name")?;
             p.expect_keyword("SET")?;
             let kv = p.read_kv_paren_list()?;
             if kv.is_empty() {
@@ -616,7 +624,7 @@ fn parse_alter_fed_db(p: &mut Cursor<'_>) -> Result<FederatedAdminCommand> {
                 false
             };
             let local_table = p.read_ident()?;
-            validate_ident(&local_table, "local table name")?;
+            validate_local_table_ident(&local_table, "local table name")?;
             p.expect_eof()?;
             Ok(FederatedAdminCommand::DropFederatedTable {
                 db_name: db_lower,
@@ -644,10 +652,14 @@ fn parse_show_fed(p: &mut Cursor<'_>) -> Result<FederatedAdminCommand> {
             Ok(FederatedAdminCommand::ShowTables)
         }
         "PARTITIONS" => {
-            let local_table = p.read_ident()?;
+            let (db_name, local_table) = p.read_opt_qualified_table()?;
+            if let Some(ref d) = db_name {
+                validate_ident(d, "database name")?;
+            }
             validate_ident(&local_table, "table name")?;
             p.expect_eof()?;
             Ok(FederatedAdminCommand::ShowPartitions {
+                db_name: db_name.map(|s| s.to_ascii_lowercase()),
                 local_table: local_table.to_ascii_lowercase(),
             })
         }
@@ -691,16 +703,26 @@ fn parse_warmup(p: &mut Cursor<'_>) -> Result<FederatedAdminCommand> {
     if let Some(ref d) = db_name {
         validate_ident(d, "database name")?;
     }
-    let partitions = if p.try_keyword("PARTITION") || p.try_keyword("PARTITIONS") {
-        p.read_ident_paren_list()?
-    } else {
-        Vec::new()
-    };
+    let mut partitions = Vec::new();
+    let mut latest_days = None;
+    if p.try_keyword("PARTITION") || p.try_keyword("PARTITIONS") {
+        partitions = p.read_ident_paren_list()?;
+    } else if p.try_keyword("LATEST") {
+        let raw_n = p.read_value()?;
+        let days = parse_u64_opt("LATEST DAYS", &raw_n, 1, 3650)? as u32;
+        if !(p.try_keyword("DAYS") || p.try_keyword("DAY")) {
+            return Err(RustSqlError::Protocol(
+                "expected keyword 'DAYS' after WARMUP TABLE ... LATEST <N>".to_string(),
+            ));
+        }
+        latest_days = Some(days);
+    }
     p.expect_eof()?;
     Ok(FederatedAdminCommand::WarmupTable {
         db_name: db_name.map(|s| s.to_ascii_lowercase()),
         local_table: local_table.to_ascii_lowercase(),
         partitions,
+        latest_days,
     })
 }
 
@@ -714,32 +736,47 @@ fn parse_evict(p: &mut Cursor<'_>) -> Result<FederatedAdminCommand> {
             partitions: Vec::new(),
         });
     }
-    let first = p.read_ident()?;
-    p.skip_ws();
-    let (db_name, local_table) = if p.peek_char() == Some('.') {
-        p.consume_char('.')?;
-        let tbl = p.read_ident()?;
-        validate_ident(&first, "database name")?;
+    let (db_name, local_table) = if p.try_keyword("TABLE") {
+        let (db_opt, tbl) = p.read_opt_qualified_table()?;
+        if let Some(ref d) = db_opt {
+            validate_ident(d, "database name")?;
+        }
         validate_ident(&tbl, "table name")?;
         (
-            Some(first.to_ascii_lowercase()),
+            db_opt.map(|s| s.to_ascii_lowercase()),
             Some(tbl.to_ascii_lowercase()),
         )
-    } else if !p.is_eof() && !p.peek_keyword("PARTITION") && !p.peek_keyword("PARTITIONS") {
-        let second = p.read_ident()?;
-        validate_ident(&first, "database name")?;
-        validate_ident(&second, "table name")?;
-        (
-            Some(first.to_ascii_lowercase()),
-            Some(second.to_ascii_lowercase()),
-        )
     } else {
-        validate_ident(&first, "database or table name")?;
-        // Single ident without PARTITION => db_name; with PARTITION => local_table on current db
-        if p.peek_keyword("PARTITION") || p.peek_keyword("PARTITIONS") {
-            (None, Some(first.to_ascii_lowercase()))
+        let first = p.read_ident()?;
+        p.skip_ws();
+        if p.peek_char() == Some('.') {
+            p.consume_char('.')?;
+            let tbl = p.read_ident()?;
+            validate_ident(&first, "database name")?;
+            validate_ident(&tbl, "table name")?;
+            (
+                Some(first.to_ascii_lowercase()),
+                Some(tbl.to_ascii_lowercase()),
+            )
+        } else if !p.is_eof()
+            && !p.peek_keyword("PARTITION")
+            && !p.peek_keyword("PARTITIONS")
+            && p.peek_char() != Some(';')
+        {
+            let second = p.read_ident()?;
+            validate_ident(&first, "database name")?;
+            validate_ident(&second, "table name")?;
+            (
+                Some(first.to_ascii_lowercase()),
+                Some(second.to_ascii_lowercase()),
+            )
         } else {
-            (Some(first.to_ascii_lowercase()), None)
+            validate_ident(&first, "database or table name")?;
+            if p.peek_keyword("PARTITION") || p.peek_keyword("PARTITIONS") {
+                (None, Some(first.to_ascii_lowercase()))
+            } else {
+                (Some(first.to_ascii_lowercase()), None)
+            }
         }
     };
     let partitions = if p.try_keyword("PARTITION") || p.try_keyword("PARTITIONS") {
@@ -757,8 +794,19 @@ fn parse_evict(p: &mut Cursor<'_>) -> Result<FederatedAdminCommand> {
 
 fn parse_opt_db_and_table(p: &mut Cursor<'_>) -> Result<(Option<String>, Option<String>)> {
     p.skip_ws();
-    if p.is_eof() {
+    if p.is_eof() || p.peek_char() == Some(';') {
         return Ok((None, None));
+    }
+    if p.try_keyword("TABLE") {
+        let (db_opt, tbl) = p.read_opt_qualified_table()?;
+        if let Some(ref d) = db_opt {
+            validate_ident(d, "database name")?;
+        }
+        validate_ident(&tbl, "table name")?;
+        return Ok((
+            db_opt.map(|s| s.to_ascii_lowercase()),
+            Some(tbl.to_ascii_lowercase()),
+        ));
     }
     let first = p.read_ident()?;
     validate_ident(&first, "database name")?;
@@ -772,7 +820,7 @@ fn parse_opt_db_and_table(p: &mut Cursor<'_>) -> Result<(Option<String>, Option<
             Some(tbl.to_ascii_lowercase()),
         ));
     }
-    if !p.is_eof() {
+    if !p.is_eof() && p.peek_char() != Some(';') {
         let tbl = p.read_ident()?;
         validate_ident(&tbl, "table name")?;
         return Ok((
@@ -820,6 +868,20 @@ fn parse_bool_opt(k: &str, v: &str) -> Result<bool> {
     }
 }
 
+pub(crate) fn validate_local_table_ident(s: &str, label: &str) -> Result<()> {
+    validate_ident(s, label)?;
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("_rustsql_")
+        || lower.starts_with("sqlite_")
+        || lower == "_latest_snapshot"
+    {
+        return Err(RustSqlError::Protocol(format!(
+            "reserved {label} '{s}' is not allowed for federated tables"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_ident(s: &str, label: &str) -> Result<()> {
     if s.is_empty()
         || s.len() > 128
@@ -849,12 +911,31 @@ impl<'a> Cursor<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while let Some(ch) = self.rem().chars().next() {
-            if ch.is_whitespace() {
+        loop {
+            let rem = self.rem();
+            if let Some(ch) = rem.chars().next()
+                && ch.is_whitespace()
+            {
                 self.pos += ch.len_utf8();
-            } else {
+                continue;
+            }
+            if rem.starts_with("--") {
+                if let Some(nl) = rem.find('\n') {
+                    self.pos += nl + 1;
+                } else {
+                    self.pos = self.s.len();
+                }
+                continue;
+            }
+            if let Some(after) = rem.strip_prefix("/*") {
+                if let Some(end) = after.find("*/") {
+                    self.pos += 2 + end + 2;
+                    continue;
+                }
+                // Unterminated block comment: stop so caller reports syntax error
                 break;
             }
+            break;
         }
     }
 
@@ -864,6 +945,11 @@ impl<'a> Cursor<'a> {
     }
 
     fn expect_eof(&mut self) -> Result<()> {
+        self.skip_ws();
+        while self.rem().starts_with(';') {
+            self.pos += 1;
+            self.skip_ws();
+        }
         if !self.is_eof() {
             return Err(RustSqlError::Protocol(format!(
                 "unexpected trailing tokens: '{}'",
@@ -1265,6 +1351,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             FederatedAdminCommand::ShowPartitions {
+                db_name: None,
                 local_table: "dwd_orders".to_string()
             }
         );
@@ -1294,6 +1381,7 @@ mod tests {
                 db_name: Some("dw".to_string()),
                 local_table: "dwd_orders".to_string(),
                 partitions: vec!["p202612".to_string(), "p202611".to_string()],
+                latest_days: None,
             }
         );
         assert_eq!(
@@ -1329,5 +1417,93 @@ mod tests {
         assert!(parse_federated_admin_sql("WARMUP TABLE dw.t PARTITION ()").is_err());
         assert!(FederatedCacheMode::parse("invalid").is_err());
         assert!(FederatedRefreshPolicy::parse("invalid").is_err());
+        // Reserved internal table names & immutable upstream option must be rejected
+        assert!(
+            parse_federated_admin_sql(
+                "ALTER DATABASE dw ADD TABLE _rustsql_fed_config FROM x.y"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_federated_admin_sql(
+                "ALTER DATABASE dw ADD TABLE sqlite_master FROM x.y"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_federated_admin_sql(
+                "ALTER DATABASE dw ADD TABLE _latest_snapshot FROM x.y"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_federated_admin_sql(
+                "ALTER DATABASE dw SET (upstream = 'other_doris')"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_comments_in_ddl_latest_days_warmup_and_optional_table_keyword() {
+        // Design doc §3.2 verbatim style with `--` line comments and `/* */` block comments
+        let ddl = "CREATE DATABASE dw_doris TYPE DORIS_CACHE WITH (
+            upstream = 'doris_prod_ro', -- read-only upstream
+            /* cache budgets */
+            l1_max_memory_mb = 512,
+            l2_max_disk_gb = 20
+        ); -- trailing comment";
+        let cmd = parse_federated_admin_sql(ddl).unwrap().unwrap();
+        match cmd {
+            FederatedAdminCommand::CreateFederatedDatabase {
+                db_name, options, ..
+            } => {
+                assert_eq!(db_name, "dw_doris");
+                assert_eq!(options.upstream, "doris_prod_ro");
+                assert_eq!(options.l1_max_memory_mb, 512);
+                assert_eq!(options.l2_max_disk_gb, 20);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        assert_eq!(
+            parse_federated_admin_sql("WARMUP TABLE dw.orders LATEST 7 DAYS")
+                .unwrap()
+                .unwrap(),
+            FederatedAdminCommand::WarmupTable {
+                db_name: Some("dw".into()),
+                local_table: "orders".into(),
+                partitions: vec![],
+                latest_days: Some(7),
+            }
+        );
+        assert_eq!(
+            parse_federated_admin_sql("SHOW RUSTSQL FEDERATED PARTITIONS dw.orders")
+                .unwrap()
+                .unwrap(),
+            FederatedAdminCommand::ShowPartitions {
+                db_name: Some("dw".into()),
+                local_table: "orders".into(),
+            }
+        );
+        assert_eq!(
+            parse_federated_admin_sql("EVICT CACHE TABLE orders")
+                .unwrap()
+                .unwrap(),
+            FederatedAdminCommand::EvictCache {
+                db_name: None,
+                local_table: Some("orders".into()),
+                partitions: vec![],
+            }
+        );
+        assert_eq!(
+            parse_federated_admin_sql("REFRESH DORIS SCHEMA TABLE dw.orders")
+                .unwrap()
+                .unwrap(),
+            FederatedAdminCommand::RefreshSchema {
+                db_name: Some("dw".into()),
+                local_table: Some("orders".into()),
+            }
+        );
     }
 }

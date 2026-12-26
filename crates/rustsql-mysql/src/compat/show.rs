@@ -406,9 +406,65 @@ fn show_create_database(
     let db = mgr.get_db(&db_name)?;
     let ddl = if let Some(ref fed) = db.federated {
         let opts = fed.options();
+        let def = rustsql_engine::federated::FederatedDbOptions::default();
+        let mut parts = vec![format!("upstream = '{}'", opts.upstream.replace('\'', "''"))];
+        if opts.version_poll_secs != def.version_poll_secs {
+            parts.push(format!("version_poll_secs = {}", opts.version_poll_secs));
+        }
+        if opts.schema_sync_secs != def.schema_sync_secs {
+            parts.push(format!("schema_sync_secs = {}", opts.schema_sync_secs));
+        }
+        if opts.max_upstream_concurrency != def.max_upstream_concurrency {
+            parts.push(format!(
+                "max_upstream_concurrency = {}",
+                opts.max_upstream_concurrency
+            ));
+        }
+        if opts.upstream_query_timeout_secs != def.upstream_query_timeout_secs {
+            parts.push(format!(
+                "upstream_query_timeout_secs = {}",
+                opts.upstream_query_timeout_secs
+            ));
+        }
+        if opts.l1_max_memory_mb != def.l1_max_memory_mb {
+            parts.push(format!("l1_max_memory_mb = {}", opts.l1_max_memory_mb));
+        }
+        if opts.l1_max_disk_gb != def.l1_max_disk_gb {
+            parts.push(format!("l1_max_disk_gb = {}", opts.l1_max_disk_gb));
+        }
+        if opts.l1_max_result_mb != def.l1_max_result_mb {
+            parts.push(format!("l1_max_result_mb = {}", opts.l1_max_result_mb));
+        }
+        if opts.l2_max_disk_gb != def.l2_max_disk_gb {
+            parts.push(format!("l2_max_disk_gb = {}", opts.l2_max_disk_gb));
+        }
+        if opts.partial_hit_max_rows != def.partial_hit_max_rows {
+            parts.push(format!(
+                "partial_hit_max_rows = {}",
+                opts.partial_hit_max_rows
+            ));
+        }
+        if opts.partial_hit_max_partitions != def.partial_hit_max_partitions {
+            parts.push(format!(
+                "partial_hit_max_partitions = {}",
+                opts.partial_hit_max_partitions
+            ));
+        }
+        if opts.refresh_cooldown_secs != def.refresh_cooldown_secs {
+            parts.push(format!(
+                "refresh_cooldown_secs = {}",
+                opts.refresh_cooldown_secs
+            ));
+        }
+        if opts.max_concurrent_loads != def.max_concurrent_loads {
+            parts.push(format!(
+                "max_concurrent_loads = {}",
+                opts.max_concurrent_loads
+            ));
+        }
         format!(
-            "CREATE DATABASE `{db_name}` TYPE DORIS_CACHE WITH (upstream = '{}')",
-            opts.upstream.replace('\'', "''")
+            "CREATE DATABASE `{db_name}` TYPE DORIS_CACHE WITH ({})",
+            parts.join(", ")
         )
     } else {
         format!(

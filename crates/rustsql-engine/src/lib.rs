@@ -16,7 +16,7 @@ pub mod writer;
 
 pub use backend::{QueryBackend, StandaloneBackend};
 pub use columnar::ColumnarStore;
-pub use manager::{Database, DatabaseManager};
+pub use manager::{Database, DatabaseManager, is_federated_view_ddl};
 pub use olap::OlapEngine;
 pub use reader_pool::ReaderPool;
 pub use security::{SecurityManager, SessionAuthContext};

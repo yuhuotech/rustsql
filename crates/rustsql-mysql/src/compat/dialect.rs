@@ -874,12 +874,27 @@ fn rewrite_mysql_tokens(sql: &str) -> String {
             out.push_str(&sql[start..i]);
             continue;
         }
-        // Null-safe equality `<=>` -> ` IS `
+        // Null-safe equality `<=>`:
+        // - `<=> NULL` -> `IS NULL` (index-friendly & universally supported)
+        // - `<=> <expr>` -> `IS NOT DISTINCT FROM <expr>` (supported natively by SQLite 3.39+,
+        //   DataFusion OLAP, and sqlparser -> Doris `<=>`, unlike SQLite-only `a IS 'x'`)
         if b == b'<' && i + 2 < n && bytes[i + 1] == b'=' && bytes[i + 2] == b'>' {
             if !out.ends_with(|c: char| c.is_ascii_whitespace()) {
                 out.push(' ');
             }
-            out.push_str("IS");
+            let mut j = i + 3;
+            while j < n && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let followed_by_null = j + 4 <= n
+                && sql[j..j + 4].eq_ignore_ascii_case("NULL")
+                && (j + 4 == n
+                    || !(bytes[j + 4].is_ascii_alphanumeric() || bytes[j + 4] == b'_'));
+            if followed_by_null {
+                out.push_str("IS");
+            } else {
+                out.push_str("IS NOT DISTINCT FROM");
+            }
             i += 3;
             if i < n && !bytes[i].is_ascii_whitespace() {
                 out.push(' ');
@@ -2086,8 +2101,8 @@ mod tests {
             "SELECT * FROM dual_table"
         );
         assert_eq!(
-            rewrite_mysql_dialect_sql("SELECT a RLIKE '^abc', a <=> NULL, CURRENT_TIMESTAMP(), CURRENT_DATE(), CURRENT_TIME()"),
-            "SELECT a REGEXP '^abc', a IS NULL, NOW(), CURDATE(), CURTIME()"
+            rewrite_mysql_dialect_sql("SELECT a RLIKE '^abc', a <=> NULL, a <=> 'x', CURRENT_TIMESTAMP(), CURRENT_DATE(), CURRENT_TIME()"),
+            "SELECT a REGEXP '^abc', a IS NULL, a IS NOT DISTINCT FROM 'x', NOW(), CURDATE(), CURTIME()"
         );
         assert_eq!(
             rewrite_mysql_dialect_sql("SELECT * FROM t WHERE id = 1 FOR UPDATE SKIP LOCKED"),

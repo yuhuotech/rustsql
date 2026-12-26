@@ -1019,6 +1019,11 @@ impl MysqlSession {
                         }
                         self.backend.sync_read(self.session_id, "").await?;
                         let db = self.backend.local_manager().get_db(&target_db)?;
+                        if db.federated.is_some() {
+                            return Err(RustSqlError::Permission(format!(
+                                "database '{target_db}' is a read-only DORIS_CACHE federated database; ALTER TABLE is prohibited (use ALTER DATABASE {target_db} ALTER TABLE ... SET (...))"
+                            )));
+                        }
                         let exists = match db
                             .readers
                             .query(

@@ -621,7 +621,11 @@ fn populate_database_metadata(
     )
     .map_err(map_sqlite_err)?;
 
-    let privs: &[&str] = if can_write {
+    let managed_db = mgr.get_db(db_name).ok();
+    let fed_opt = managed_db.as_ref().and_then(|d| d.federated.clone());
+
+    let effective_can_write = can_write && fed_opt.is_none();
+    let privs: &[&str] = if effective_can_write {
         &["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX"]
     } else {
         &["SELECT"]
@@ -644,7 +648,6 @@ fn populate_database_metadata(
     let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
     let _ = rustsql_engine::fts_zh::register_fts5_zh_tokenizer(&conn);
 
-    let managed_db = mgr.get_db(db_name).ok();
     let table_rows_map: std::collections::HashMap<String, u64> = managed_db
         .as_ref()
         .map(|d| {
@@ -655,7 +658,6 @@ fn populate_database_metadata(
                 .collect()
         })
         .unwrap_or_default();
-    let fed_opt = managed_db.as_ref().and_then(|d| d.federated.clone());
 
     let tables = introspect_user_tables(&conn)?;
     for tbl in tables {
@@ -680,6 +682,49 @@ fn populate_database_metadata(
             rusqlite::params![db_name, tbl.name, engine_name, row_cnt, data_len],
         )
         .map_err(map_sqlite_err)?;
+
+        if let Some(ref fed) = fed_opt
+            && let Some(entry) = fed.catalog_snapshot().get(&tbl.name)
+        {
+            let part_method = entry.partition_key.as_ref().map(|_| "RANGE");
+            for (idx, (part_name, p)) in entry.partitions.iter().enumerate() {
+                let desc = p
+                    .range_hi
+                    .as_deref()
+                    .or(p.range_lo.as_deref())
+                    .unwrap_or("MAXVALUE");
+                let avg_row = p
+                    .data_size_bytes
+                    .checked_div(p.row_count)
+                    .unwrap_or(0) as i64;
+                let comment = format!(
+                    "doris_version={};range=[{}, {})",
+                    p.visible_version,
+                    p.range_lo.as_deref().unwrap_or("MINVALUE"),
+                    p.range_hi.as_deref().unwrap_or("MAXVALUE")
+                );
+                mem.execute(
+                    "INSERT INTO PARTITIONS VALUES (
+                        'def', ?, ?, ?, NULL, ?, NULL, ?, NULL, ?, NULL, ?,
+                        ?, ?, ?, 0, 0, 0, NULL, NULL, NULL, NULL, ?, 'default', NULL
+                    )",
+                    rusqlite::params![
+                        db_name,
+                        tbl.name,
+                        part_name,
+                        (idx + 1) as i64,
+                        part_method,
+                        entry.partition_key,
+                        desc,
+                        p.row_count as i64,
+                        avg_row,
+                        p.data_size_bytes as i64,
+                        comment,
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+        }
 
         let mut has_pk = false;
         let mut visible_pos = 0i64;

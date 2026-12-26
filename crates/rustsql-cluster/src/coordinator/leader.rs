@@ -231,7 +231,9 @@ impl ClusterCoordinator {
         }
 
         if rustsql_engine::federated::is_federated_sql(sql) {
-            return self.exec_federated_ddl_on_leader(sql).await;
+            return self
+                .exec_federated_ddl_on_leader(sql, auth_user, effective_user)
+                .await;
         }
 
         if let Some(db_cmd) = parse_db_admin_sql(sql) {
@@ -341,8 +343,22 @@ impl ClusterCoordinator {
         self.propose_autocommit_sql(db_name, sql, params).await
     }
 
-    async fn exec_federated_ddl_on_leader(&self, sql: &str) -> ForwardExecReply {
+    async fn exec_federated_ddl_on_leader(
+        &self,
+        sql: &str,
+        auth_user: &str,
+        effective_user: &str,
+    ) -> ForwardExecReply {
         use rustsql_engine::federated::{FederatedAdminCommand, parse_federated_admin_sql};
+        if !self.is_local_leader() {
+            return ForwardExecReply {
+                result: Err(RustSqlError::Cluster("not leader".to_string())),
+                committed_log_index: 0,
+                in_tx: false,
+                forward_to_leader: self.current_leader_info(),
+                retryable_not_leader: true,
+            };
+        }
         let parsed = match parse_federated_admin_sql(sql) {
             Ok(Some(cmd)) => cmd,
             Ok(None) => {
@@ -400,10 +416,17 @@ impl ClusterCoordinator {
                     name: db_name,
                     if_not_exists,
                     options_json,
+                    auth_user: auth_user.to_string(),
+                    effective_user: effective_user.to_string(),
                 }
             }
             FederatedAdminCommand::AlterFederatedDatabase { db_name, kv } => {
-                ClusterCommand::AlterFederatedDatabase { db: db_name, kv }
+                ClusterCommand::AlterFederatedDatabase {
+                    db: db_name,
+                    kv,
+                    auth_user: auth_user.to_string(),
+                    effective_user: effective_user.to_string(),
+                }
             }
             FederatedAdminCommand::AddFederatedTable {
                 db_name,
@@ -425,6 +448,33 @@ impl ClusterCoordinator {
                         };
                     }
                 };
+                if if_not_exists
+                    && self
+                        .raft
+                        .ensure_linearizable(ReadPolicy::ReadIndex)
+                        .await
+                        .is_ok()
+                    && fed.catalog_snapshot().get(&local_table).is_some()
+                {
+                    return ForwardExecReply {
+                        result: Ok(QueryResult::Exec {
+                            rows_affected: 0,
+                            last_insert_rowid: 0,
+                            engine: EngineKind::Sqlite,
+                            elapsed_us: 0,
+                        }),
+                        committed_log_index: self
+                            .raft
+                            .metrics()
+                            .borrow_watched()
+                            .last_applied
+                            .map(|id| id.index)
+                            .unwrap_or(0),
+                        in_tx: false,
+                        forward_to_leader: None,
+                        retryable_not_leader: false,
+                    };
+                }
                 // Fetch upstream Doris schema & partitions ONCE on Leader so Raft replay is
                 // 100% deterministic across Data Followers and Voter witness nodes!
                 let entry = match fed
@@ -460,6 +510,8 @@ impl ClusterCoordinator {
                     db: db_name,
                     if_not_exists,
                     entry_json,
+                    auth_user: auth_user.to_string(),
+                    effective_user: effective_user.to_string(),
                 }
             }
             FederatedAdminCommand::AlterFederatedTable {
@@ -470,6 +522,8 @@ impl ClusterCoordinator {
                 db: db_name,
                 local_table,
                 kv,
+                auth_user: auth_user.to_string(),
+                effective_user: effective_user.to_string(),
             },
             FederatedAdminCommand::DropFederatedTable {
                 db_name,
@@ -479,6 +533,8 @@ impl ClusterCoordinator {
                 db: db_name,
                 local_table,
                 if_exists,
+                auth_user: auth_user.to_string(),
+                effective_user: effective_user.to_string(),
             },
             other => {
                 return ForwardExecReply {
@@ -521,33 +577,17 @@ impl ClusterCoordinator {
         // appending anything to the Raft log.
         if let Ok(db) = self.mgr.get_db(db_name)
             && db.federated.is_some()
+            && !rustsql_engine::is_federated_view_ddl(sql)
         {
-            let clean = rustsql_engine::sqlite_util::strip_leading_comments(sql).trim();
-            let is_view = !has_multiple_statements(clean) && {
-                let mut w = clean
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .filter(|s| !s.is_empty());
-                matches!(
-                    (
-                        w.next().map(|s| s.to_ascii_uppercase()).as_deref(),
-                        w.next().map(|s| s.to_ascii_uppercase()).as_deref()
-                    ),
-                    (Some("CREATE"), Some("VIEW"))
-                        | (Some("DROP"), Some("VIEW"))
-                        | (Some("CREATE"), Some("TEMP" | "TEMPORARY"))
-                )
+            return ForwardExecReply {
+                result: Err(RustSqlError::Permission(format!(
+                    "database '{db_name}' is a read-only DORIS_CACHE federated database; writes and local table DDL are prohibited"
+                ))),
+                committed_log_index: 0,
+                in_tx: false,
+                forward_to_leader: None,
+                retryable_not_leader: false,
             };
-            if !is_view {
-                return ForwardExecReply {
-                    result: Err(RustSqlError::Permission(format!(
-                        "database '{db_name}' is a read-only DORIS_CACHE federated database; writes and local table DDL are prohibited"
-                    ))),
-                    committed_log_index: 0,
-                    in_tx: false,
-                    forward_to_leader: None,
-                    retryable_not_leader: false,
-                };
-            }
         }
         let gate = self.db_gate(db_name);
         let _shared = gate.read().await;
@@ -752,7 +792,10 @@ impl ClusterCoordinator {
 
             for part in split_sql_statements(sql) {
                 if let Some(cur_tx) = tx_opt.take() {
-                    if parse_cluster_admin_sql(part).is_some() || parse_db_admin_sql(part).is_some()
+                    if parse_cluster_admin_sql(part).is_some()
+                        || parse_db_admin_sql(part).is_some()
+                        || is_security_mutation_sql(part)
+                        || rustsql_engine::federated::is_federated_sql(part)
                     {
                         let still = self.reinsert_or_abort_preview_tx(session, &db, cur_tx).await;
                         return ForwardExecReply {

@@ -40,6 +40,7 @@ struct OlapRewriteVisitor<'a> {
     df_params: Vec<ScalarValue>,
     df_text_param_idx: HashMap<String, usize>,
     df_blob_param_idx: HashMap<Vec<u8>, usize>,
+    federated_mode: bool,
 }
 
 impl<'a> OlapRewriteVisitor<'a> {
@@ -76,6 +77,7 @@ impl<'a> OlapRewriteVisitor<'a> {
             df_params: Vec::new(),
             df_text_param_idx: HashMap::new(),
             df_blob_param_idx: HashMap::new(),
+            federated_mode: false,
         }
     }
 
@@ -592,6 +594,11 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                     _ => false,
                 };
                 if !pattern_ascii_ok {
+                    if self.federated_mode {
+                        // In DORIS_CACHE federated mode, DataFusion native UTF-8 `LIKE` matches
+                        // Doris UTF-8 semantics so Chinese/non-ASCII `LIKE` stays on local L2 Parquet!
+                        return ControlFlow::Continue(());
+                    }
                     return self.reject("non-ASCII or dynamic LIKE pattern routed to SQLite");
                 }
                 let call = Expr::Function(Function {
@@ -1131,6 +1138,7 @@ pub fn rewrite_sql_for_federated_olap(
     }
     let expected_col_names = capture_top_level_col_names_from_map(&query, table_columns);
     let mut visitor = OlapRewriteVisitor::new(params);
+    visitor.federated_mode = true;
     let _ = query.visit(&mut visitor);
     if visitor.unsupported_reason.is_some() {
         return None;

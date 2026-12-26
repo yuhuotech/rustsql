@@ -1,3 +1,4 @@
+use crate::sqlite_util::strip_leading_comments;
 use parking_lot::Mutex;
 use rustsql_common::{ColumnMeta, QueryParams, Result, RustSqlError, SqlValue};
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::watch;
+
+const SINGLEFLIGHT_CANCELLED_MSG: &str =
+    "single-flight upstream request cancelled before completion";
+const ENTRY_META_OVERHEAD_BYTES: usize = 256;
 
 /// Cached query payload serialized + Zstd compressed in L1.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +40,12 @@ pub struct L1CacheStats {
 #[derive(Debug, Clone)]
 enum L1Storage {
     Memory(Arc<Vec<u8>>),
+    /// Transitional state while spilling `data` to `path` outside `inner` lock:
+    /// concurrent `get()` still reads `data` from RAM with zero `ENOENT` races.
+    Spilling {
+        data: Arc<Vec<u8>>,
+        path: PathBuf,
+    },
     Disk(PathBuf),
 }
 
@@ -43,6 +54,7 @@ struct L1Entry {
     key: String,
     tables: Vec<String>,
     compressed_bytes: usize,
+    mem_accounted_bytes: usize,
     access_tick: u64,
     storage: L1Storage,
 }
@@ -91,9 +103,11 @@ impl L1Inner {
         match entry.storage {
             L1Storage::Memory(_) => {
                 self.mem_lru.remove(&(entry.access_tick, entry.key.clone()));
-                self.mem_used_bytes = self.mem_used_bytes.saturating_sub(entry.compressed_bytes);
+                self.mem_used_bytes = self
+                    .mem_used_bytes
+                    .saturating_sub(entry.mem_accounted_bytes);
             }
-            L1Storage::Disk(path) => {
+            L1Storage::Spilling { path, .. } | L1Storage::Disk(path) => {
                 self.disk_lru
                     .remove(&(entry.access_tick, entry.key.clone()));
                 self.disk_used_bytes = self.disk_used_bytes.saturating_sub(entry.compressed_bytes);
@@ -125,38 +139,72 @@ impl Drop for InflightGuard<'_> {
         self.inflight.lock().remove(&self.key);
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Some(Err(RustSqlError::Internal(
-                "single-flight upstream request cancelled before completion".to_string(),
+                SINGLEFLIGHT_CANCELLED_MSG.to_string(),
             ))));
         }
     }
 }
 
-/// Deterministic SHA-256 cache key binding governed SQL, canonical parameters,
-/// and exact `(table, schema_epoch, [(partition, visible_version)])` metadata.
+fn update_len_prefixed(h: &mut Sha256, bytes: &[u8]) {
+    h.update((bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
+/// Deterministic length-prefixed SHA-256 cache key binding normalized governed SQL
+/// (stripped of leading hint comments), canonical parameters, and exact
+/// `(table, schema_epoch, [(partition, visible_version)])` metadata.
 pub fn compute_l1_cache_key(
     governed_sql: &str,
     params: &QueryParams,
     table_versions: &[(String, u64, Vec<(String, i64)>)],
 ) -> String {
     let mut h = Sha256::new();
-    h.update(b"rustsql_fed_l1_v1\0");
-    h.update(governed_sql.as_bytes());
-    h.update(b"\0params:");
-    if let Ok(p_json) = serde_json::to_vec(params) {
-        h.update(&p_json);
+    h.update(b"rustsql_fed_l1_v2\0");
+    let norm_sql = strip_leading_comments(governed_sql).trim();
+    update_len_prefixed(&mut h, norm_sql.as_bytes());
+
+    // Canonicalize QueryParams: empty Positional/Named match None; Named sorted by key.
+    match params {
+        QueryParams::None => {
+            h.update([0u8]);
+        }
+        QueryParams::Positional(vals) if vals.is_empty() => {
+            h.update([0u8]);
+        }
+        QueryParams::Named(pairs) if pairs.is_empty() => {
+            h.update([0u8]);
+        }
+        QueryParams::Positional(vals) => {
+            h.update([1u8]);
+            let p_json = serde_json::to_vec(vals).unwrap_or_default();
+            update_len_prefixed(&mut h, &p_json);
+        }
+        QueryParams::Named(pairs) => {
+            h.update([2u8]);
+            let mut sorted_pairs = pairs.clone();
+            sorted_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let p_json = serde_json::to_vec(&sorted_pairs).unwrap_or_default();
+            update_len_prefixed(&mut h, &p_json);
+        }
     }
-    let mut sorted = table_versions.to_vec();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    for (tbl, epoch, mut parts) in sorted {
-        parts.sort_by(|a, b| a.0.cmp(&b.0));
-        h.update(b"\0tbl:");
-        h.update(tbl.to_ascii_lowercase().as_bytes());
-        h.update(b":e");
+
+    let mut normalized_tables: Vec<(String, u64, Vec<(String, i64)>)> = table_versions
+        .iter()
+        .map(|(tbl, epoch, parts)| {
+            let mut p = parts.clone();
+            p.sort_by(|a, b| a.0.cmp(&b.0));
+            p.dedup();
+            (tbl.to_ascii_lowercase(), *epoch, p)
+        })
+        .collect();
+    normalized_tables.sort_by(|a, b| a.0.cmp(&b.0));
+    h.update((normalized_tables.len() as u64).to_le_bytes());
+    for (tbl_lower, epoch, parts) in normalized_tables {
+        update_len_prefixed(&mut h, tbl_lower.as_bytes());
         h.update(epoch.to_le_bytes());
+        h.update((parts.len() as u64).to_le_bytes());
         for (pname, ver) in parts {
-            h.update(b"|");
-            h.update(pname.as_bytes());
-            h.update(b"=");
+            update_len_prefixed(&mut h, pname.as_bytes());
             h.update(ver.to_le_bytes());
         }
     }
@@ -170,11 +218,15 @@ pub fn compute_l1_cache_key(
 }
 
 /// Version-bound L1 query result cache with Zstd compression, memory LRU + disk spill,
-/// table-level reverse invalidation, and Single-Flight stampede protection.
+/// table-level reverse invalidation, generation-fenced writes, and Single-Flight protection.
 pub struct L1ResultCache {
     spill_dir: PathBuf,
+    noop: bool,
     inner: Mutex<L1Inner>,
     inflight: Mutex<HashMap<String, watch::Receiver<Option<InflightOutcome>>>>,
+    next_file_gen: AtomicU64,
+    evict_gen: AtomicU64,
+    table_gens: Mutex<HashMap<String, u64>>,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -182,6 +234,23 @@ pub struct L1ResultCache {
 }
 
 impl L1ResultCache {
+    /// No-op in-memory instance for OpenRaft voter nodes (creates zero directories/files on disk).
+    pub fn new_noop(spill_dir: PathBuf) -> Self {
+        Self {
+            spill_dir,
+            noop: true,
+            inner: Mutex::new(L1Inner::new(0, 0, 0)),
+            inflight: Mutex::new(HashMap::new()),
+            next_file_gen: AtomicU64::new(1),
+            evict_gen: AtomicU64::new(0),
+            table_gens: Mutex::new(HashMap::new()),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            singleflight_coalesced: AtomicU64::new(0),
+        }
+    }
+
     pub fn open(
         spill_dir: PathBuf,
         max_memory_mb: u64,
@@ -189,20 +258,24 @@ impl L1ResultCache {
         max_result_mb: u64,
     ) -> Result<Self> {
         std::fs::create_dir_all(&spill_dir)?;
-        // Clean any leftover spilled L1 files from a previous process run; L1 is version-bound
-        // volatile result cache and rebuilt cleanly on demand.
+        // Clean any leftover spilled L1 `.zst` and `.tmp` files from a previous process run;
+        // L1 is a version-bound volatile result cache rebuilt cleanly on demand.
         if let Ok(rd) = std::fs::read_dir(&spill_dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("zst") {
+                if matches!(p.extension().and_then(|e| e.to_str()), Some("zst" | "tmp")) {
                     let _ = std::fs::remove_file(p);
                 }
             }
         }
         Ok(Self {
             spill_dir,
+            noop: false,
             inner: Mutex::new(L1Inner::new(max_memory_mb, max_disk_gb, max_result_mb)),
             inflight: Mutex::new(HashMap::new()),
+            next_file_gen: AtomicU64::new(1),
+            evict_gen: AtomicU64::new(0),
+            table_gens: Mutex::new(HashMap::new()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -210,8 +283,15 @@ impl L1ResultCache {
         })
     }
 
+    pub fn record_miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn update_limits(&self, max_memory_mb: u64, max_disk_gb: u64, max_result_mb: u64) {
-        let mut spill_writes: Vec<(PathBuf, Arc<Vec<u8>>)> = Vec::new();
+        if self.noop {
+            return;
+        }
+        let mut spill_writes: Vec<(String, PathBuf, Arc<Vec<u8>>)> = Vec::new();
         let mut files_to_delete: Vec<PathBuf> = Vec::new();
         let mut evict_count = 0u64;
         {
@@ -226,7 +306,7 @@ impl L1ResultCache {
                 &mut evict_count,
             );
         }
-        Self::apply_disk_ops(spill_writes, files_to_delete);
+        self.finish_disk_ops(spill_writes, files_to_delete);
         if evict_count > 0 {
             self.evictions.fetch_add(evict_count, Ordering::Relaxed);
         }
@@ -234,6 +314,9 @@ impl L1ResultCache {
 
     /// Look up a cached entry by exact version-bound key.
     pub fn get(&self, key: &str) -> Option<L1CachedPayload> {
+        if self.noop {
+            return None;
+        }
         enum Lookup {
             Miss,
             Memory(Arc<Vec<u8>>),
@@ -252,6 +335,13 @@ impl L1ResultCache {
                         let k = entry.key.clone();
                         inner.mem_lru.remove(&(old_tick, k.clone()));
                         inner.mem_lru.insert((tick, k));
+                        Lookup::Memory(cloned)
+                    }
+                    L1Storage::Spilling { data, .. } => {
+                        let cloned = Arc::clone(data);
+                        let k = entry.key.clone();
+                        inner.disk_lru.remove(&(old_tick, k.clone()));
+                        inner.disk_lru.insert((tick, k));
                         Lookup::Memory(cloned)
                     }
                     L1Storage::Disk(path) => {
@@ -277,7 +367,7 @@ impl L1ResultCache {
                 None => {
                     let mut del = Vec::new();
                     self.inner.lock().remove_entry(key, &mut del);
-                    Self::apply_disk_ops(Vec::new(), del);
+                    Self::delete_files(del);
                     return None;
                 }
             },
@@ -286,7 +376,7 @@ impl L1ResultCache {
                 Err(_) => {
                     let mut del = Vec::new();
                     self.inner.lock().remove_entry(key, &mut del);
-                    Self::apply_disk_ops(Vec::new(), del);
+                    Self::delete_files(del);
                     return None;
                 }
             },
@@ -300,7 +390,7 @@ impl L1ResultCache {
             None => {
                 let mut del = Vec::new();
                 self.inner.lock().remove_entry(key, &mut del);
-                Self::apply_disk_ops(Vec::new(), del);
+                Self::delete_files(del);
                 None
             }
         }
@@ -308,6 +398,9 @@ impl L1ResultCache {
 
     /// Insert a payload into L1. Returns `true` if cached, `false` if skipped due to size limits.
     pub fn put(&self, key: &str, tables: &[String], payload: &L1CachedPayload) -> bool {
+        if self.noop {
+            return false;
+        }
         let max_result_bytes = self.inner.lock().max_result_bytes;
         if max_result_bytes == 0 {
             return false;
@@ -332,7 +425,7 @@ impl L1ResultCache {
             s
         };
 
-        let mut spill_writes: Vec<(PathBuf, Arc<Vec<u8>>)> = Vec::new();
+        let mut spill_writes: Vec<(String, PathBuf, Arc<Vec<u8>>)> = Vec::new();
         let mut files_to_delete: Vec<PathBuf> = Vec::new();
         let mut evict_count = 0u64;
         let stored_ok;
@@ -345,11 +438,12 @@ impl L1ResultCache {
             let _ = inner.remove_entry(key, &mut files_to_delete);
 
             let comp_len = compressed.len();
+            let mem_accounted = comp_len.saturating_add(ENTRY_META_OVERHEAD_BYTES);
             let tick = inner.next_tick();
             let comp_arc = Arc::new(compressed);
 
-            if inner.max_memory_bytes >= comp_len {
-                inner.mem_used_bytes = inner.mem_used_bytes.saturating_add(comp_len);
+            if inner.max_memory_bytes >= mem_accounted {
+                inner.mem_used_bytes = inner.mem_used_bytes.saturating_add(mem_accounted);
                 inner.mem_lru.insert((tick, key.to_string()));
                 for tbl in &norm_tables {
                     inner
@@ -364,14 +458,15 @@ impl L1ResultCache {
                         key: key.to_string(),
                         tables: norm_tables,
                         compressed_bytes: comp_len,
+                        mem_accounted_bytes: mem_accounted,
                         access_tick: tick,
                         storage: L1Storage::Memory(comp_arc),
                     },
                 );
                 stored_ok = true;
             } else if inner.max_disk_bytes >= comp_len {
-                let path = self.spill_path(key);
-                spill_writes.push((path.clone(), comp_arc));
+                let path = self.unique_spill_path(key);
+                spill_writes.push((key.to_string(), path.clone(), Arc::clone(&comp_arc)));
                 inner.disk_used_bytes = inner.disk_used_bytes.saturating_add(comp_len);
                 inner.disk_lru.insert((tick, key.to_string()));
                 for tbl in &norm_tables {
@@ -387,8 +482,12 @@ impl L1ResultCache {
                         key: key.to_string(),
                         tables: norm_tables,
                         compressed_bytes: comp_len,
+                        mem_accounted_bytes: mem_accounted,
                         access_tick: tick,
-                        storage: L1Storage::Disk(path),
+                        storage: L1Storage::Spilling {
+                            data: comp_arc,
+                            path,
+                        },
                     },
                 );
                 stored_ok = true;
@@ -406,11 +505,35 @@ impl L1ResultCache {
             }
         }
 
-        Self::apply_disk_ops(spill_writes, files_to_delete);
+        self.finish_disk_ops(spill_writes, files_to_delete);
         if evict_count > 0 {
             self.evictions.fetch_add(evict_count, Ordering::Relaxed);
         }
         stored_ok
+    }
+
+    fn snapshot_invalidation_gens(&self, tables: &[String]) -> (u64, Vec<(String, u64)>) {
+        let evict_gen = self.evict_gen.load(Ordering::SeqCst);
+        let guard = self.table_gens.lock();
+        let tgens = tables
+            .iter()
+            .map(|t| {
+                let lower = t.to_ascii_lowercase();
+                let g = guard.get(&lower).copied().unwrap_or(0);
+                (lower, g)
+            })
+            .collect();
+        (evict_gen, tgens)
+    }
+
+    fn invalidation_gens_unchanged(&self, evict_gen: u64, tgens: &[(String, u64)]) -> bool {
+        if self.evict_gen.load(Ordering::SeqCst) != evict_gen {
+            return false;
+        }
+        let guard = self.table_gens.lock();
+        tgens
+            .iter()
+            .all(|(tbl, expected)| guard.get(tbl).copied().unwrap_or(0) == *expected)
     }
 
     /// Execute `loader` with L1 caching and Single-Flight stampede protection.
@@ -429,77 +552,108 @@ impl L1ResultCache {
             return Ok((hit.columns, hit.rows, true));
         }
 
-        // Single-flight registration: either become the leader or wait on leader's watch channel.
-        let role = {
-            let mut map = self.inflight.lock();
-            if let Some(rx) = map.get(key) {
-                Err(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel::<Option<InflightOutcome>>(None);
-                map.insert(key.to_string(), rx);
-                Ok(tx)
-            }
-        };
+        let mut loader_opt = Some(loader);
+        for attempt in 0..3u8 {
+            // Single-flight registration: either become the leader or wait on leader's watch channel.
+            let role = {
+                let mut map = self.inflight.lock();
+                if let Some(rx) = map.get(key) {
+                    Err(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel::<Option<InflightOutcome>>(None);
+                    map.insert(key.to_string(), rx);
+                    Ok(tx)
+                }
+            };
 
-        match role {
-            Err(mut rx) => {
-                self.singleflight_coalesced.fetch_add(1, Ordering::Relaxed);
-                loop {
-                    if let Some(res) = rx.borrow().clone() {
-                        return match res {
-                            Ok(payload) => {
-                                Ok((payload.columns.clone(), payload.rows.clone(), true))
+            match role {
+                Err(mut rx) => {
+                    self.singleflight_coalesced.fetch_add(1, Ordering::Relaxed);
+                    let wait_res = loop {
+                        if let Some(res) = rx.borrow().clone() {
+                            break res;
+                        }
+                        if rx.changed().await.is_err() {
+                            break Err(RustSqlError::Internal(
+                                SINGLEFLIGHT_CANCELLED_MSG.to_string(),
+                            ));
+                        }
+                    };
+                    match wait_res {
+                        Ok(payload) => {
+                            return Ok((payload.columns.clone(), payload.rows.clone(), true));
+                        }
+                        Err(RustSqlError::Internal(ref msg))
+                            if msg == SINGLEFLIGHT_CANCELLED_MSG && attempt < 2 =>
+                        {
+                            // Leader was cancelled (e.g. client timeout); loop to re-check L1 or elect new leader.
+                            if let Some(hit) = self.get(key) {
+                                return Ok((hit.columns, hit.rows, true));
                             }
-                            Err(err) => Err(err),
-                        };
-                    }
-                    if rx.changed().await.is_err() {
-                        return Err(RustSqlError::Internal(
-                            "single-flight leader channel closed unexpectedly".to_string(),
-                        ));
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
-            }
-            Ok(tx) => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                let mut guard = InflightGuard {
-                    inflight: &self.inflight,
-                    key: key.to_string(),
-                    tx: Some(tx),
-                };
+                Ok(tx) => {
+                    let mut guard = InflightGuard {
+                        inflight: &self.inflight,
+                        key: key.to_string(),
+                        tx: Some(tx),
+                    };
 
-                // Re-check L1 once after becoming leader to close tiny race window.
-                if let Some(hit) = self.get(key) {
-                    let arc = Arc::new(hit);
-                    if let Some(sender) = guard.tx.take() {
-                        let _ = sender.send(Some(Ok(Arc::clone(&arc))));
+                    // Re-check L1 once after becoming leader to close tiny race window.
+                    if let Some(hit) = self.get(key) {
+                        let arc = Arc::new(hit);
+                        if let Some(sender) = guard.tx.take() {
+                            let _ = sender.send(Some(Ok(Arc::clone(&arc))));
+                        }
+                        return Ok((arc.columns.clone(), arc.rows.clone(), true));
                     }
-                    return Ok((arc.columns.clone(), arc.rows.clone(), true));
-                }
 
-                match loader().await {
-                    Ok((columns, rows)) => {
-                        let payload = Arc::new(L1CachedPayload { columns, rows });
-                        self.put(key, tables, &payload);
-                        if let Some(sender) = guard.tx.take() {
-                            let _ = sender.send(Some(Ok(Arc::clone(&payload))));
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    let (evict_gen, tgens) = self.snapshot_invalidation_gens(tables);
+                    let loader_fn = loader_opt.take().ok_or_else(|| {
+                        RustSqlError::Internal("single-flight loader already consumed".to_string())
+                    })?;
+
+                    match loader_fn().await {
+                        Ok((columns, rows)) => {
+                            let payload = Arc::new(L1CachedPayload { columns, rows });
+                            // Fence against concurrent EVICT / DROP / VersionWatcher invalidation
+                            // so in-flight loads never resurrect invalidated results.
+                            if self.invalidation_gens_unchanged(evict_gen, &tgens) {
+                                self.put(key, tables, &payload);
+                            }
+                            if let Some(sender) = guard.tx.take() {
+                                let _ = sender.send(Some(Ok(Arc::clone(&payload))));
+                            }
+                            return Ok((payload.columns.clone(), payload.rows.clone(), false));
                         }
-                        Ok((payload.columns.clone(), payload.rows.clone(), false))
-                    }
-                    Err(err) => {
-                        if let Some(sender) = guard.tx.take() {
-                            let _ = sender.send(Some(Err(err.clone())));
+                        Err(err) => {
+                            if let Some(sender) = guard.tx.take() {
+                                let _ = sender.send(Some(Err(err.clone())));
+                            }
+                            return Err(err);
                         }
-                        Err(err)
                     }
                 }
             }
         }
+
+        Err(RustSqlError::Internal(
+            SINGLEFLIGHT_CANCELLED_MSG.to_string(),
+        ))
     }
 
     /// Remove every L1 cache entry referencing `table` (case-insensitive).
     pub fn invalidate_table(&self, table: &str) -> usize {
         let lower = table.to_ascii_lowercase();
+        {
+            let mut tgens = self.table_gens.lock();
+            let g = tgens.entry(lower.clone()).or_insert(0);
+            *g = g.saturating_add(1);
+        }
         let mut files_to_delete = Vec::new();
         let removed = {
             let mut inner = self.inner.lock();
@@ -516,19 +670,23 @@ impl L1ResultCache {
             }
             count
         };
-        Self::apply_disk_ops(Vec::new(), files_to_delete);
+        Self::delete_files(files_to_delete);
         removed
     }
 
     /// Clear all L1 memory and disk entries.
     pub fn evict_all(&self) -> usize {
+        self.evict_gen.fetch_add(1, Ordering::SeqCst);
         let mut files_to_delete = Vec::new();
         let count = {
             let mut inner = self.inner.lock();
             let n = inner.entries.len();
             for (_, entry) in inner.entries.drain() {
-                if let L1Storage::Disk(p) = entry.storage {
-                    files_to_delete.push(p);
+                match entry.storage {
+                    L1Storage::Disk(p) | L1Storage::Spilling { path: p, .. } => {
+                        files_to_delete.push(p);
+                    }
+                    L1Storage::Memory(_) => {}
                 }
             }
             inner.mem_lru.clear();
@@ -538,7 +696,7 @@ impl L1ResultCache {
             inner.disk_used_bytes = 0;
             n
         };
-        Self::apply_disk_ops(Vec::new(), files_to_delete);
+        Self::delete_files(files_to_delete);
         count
     }
 
@@ -559,14 +717,15 @@ impl L1ResultCache {
         }
     }
 
-    fn spill_path(&self, key: &str) -> PathBuf {
-        self.spill_dir.join(format!("{key}.zst"))
+    fn unique_spill_path(&self, key: &str) -> PathBuf {
+        let file_gen = self.next_file_gen.fetch_add(1, Ordering::Relaxed);
+        self.spill_dir.join(format!("{key}.{file_gen}.zst"))
     }
 
     fn enforce_budgets_locked(
         &self,
         inner: &mut L1Inner,
-        spill_writes: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+        spill_writes: &mut Vec<(String, PathBuf, Arc<Vec<u8>>)>,
         files_to_delete: &mut Vec<PathBuf>,
         evict_count: &mut u64,
     ) {
@@ -574,23 +733,26 @@ impl L1ResultCache {
             let Some((_, victim_key)) = inner.mem_lru.pop_first() else {
                 break;
             };
-            let bytes = match inner.entries.get(&victim_key) {
-                Some(v) => v.compressed_bytes,
+            let (comp_bytes, mem_bytes) = match inner.entries.get(&victim_key) {
+                Some(v) => (v.compressed_bytes, v.mem_accounted_bytes),
                 None => continue,
             };
 
-            if inner.max_disk_bytes >= bytes {
-                inner.mem_used_bytes = inner.mem_used_bytes.saturating_sub(bytes);
+            if inner.max_disk_bytes >= comp_bytes {
+                inner.mem_used_bytes = inner.mem_used_bytes.saturating_sub(mem_bytes);
                 if let Some(victim) = inner.entries.get_mut(&victim_key)
                     && let L1Storage::Memory(data) =
                         std::mem::replace(&mut victim.storage, L1Storage::Disk(PathBuf::new()))
                 {
-                    let path = self.spill_path(&victim_key);
-                    victim.storage = L1Storage::Disk(path.clone());
+                    let path = self.unique_spill_path(&victim_key);
+                    victim.storage = L1Storage::Spilling {
+                        data: Arc::clone(&data),
+                        path: path.clone(),
+                    };
                     let tick = victim.access_tick;
-                    inner.disk_used_bytes = inner.disk_used_bytes.saturating_add(bytes);
-                    inner.disk_lru.insert((tick, victim_key));
-                    spill_writes.push((path, data));
+                    inner.disk_used_bytes = inner.disk_used_bytes.saturating_add(comp_bytes);
+                    inner.disk_lru.insert((tick, victim_key.clone()));
+                    spill_writes.push((victim_key, path, data));
                 }
             } else {
                 // Disk spill disabled or too small -> drop completely (remove_entry subtracts mem_used_bytes once).
@@ -609,18 +771,55 @@ impl L1ResultCache {
         }
     }
 
-    fn apply_disk_ops(spill_writes: Vec<(PathBuf, Arc<Vec<u8>>)>, files_to_delete: Vec<PathBuf>) {
-        for (path, data) in spill_writes {
+    fn delete_files(files_to_delete: Vec<PathBuf>) {
+        for path in files_to_delete {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn finish_disk_ops(
+        &self,
+        spill_writes: Vec<(String, PathBuf, Arc<Vec<u8>>)>,
+        files_to_delete: Vec<PathBuf>,
+    ) {
+        // Delete superseded files first (unique filenames already prevent aliasing).
+        Self::delete_files(files_to_delete);
+
+        for (key, path, data) in spill_writes {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let tmp = temp_sibling_path(&path);
-            if std::fs::write(&tmp, data.as_slice()).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+            let write_ok = std::fs::write(&tmp, data.as_slice())
+                .and_then(|_| std::fs::rename(&tmp, &path))
+                .is_ok();
+            if !write_ok {
+                let _ = std::fs::remove_file(&tmp);
             }
-        }
-        for path in files_to_delete {
-            let _ = std::fs::remove_file(path);
+
+            let mut orphan_to_delete = false;
+            {
+                let mut inner = self.inner.lock();
+                let matches_spilling = inner.entries.get(&key).is_some_and(|e| {
+                    matches!(&e.storage, L1Storage::Spilling { path: p, .. } if p == &path)
+                });
+                if matches_spilling {
+                    if write_ok {
+                        if let Some(entry) = inner.entries.get_mut(&key) {
+                            entry.storage = L1Storage::Disk(path.clone());
+                        }
+                    } else {
+                        let mut dummy = Vec::new();
+                        inner.remove_entry(&key, &mut dummy);
+                    }
+                } else if write_ok {
+                    // Entry was invalidated/replaced while spilling: unlink the orphan file immediately.
+                    orphan_to_delete = true;
+                }
+            }
+            if orphan_to_delete {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 }
@@ -853,8 +1052,25 @@ mod tests {
         assert_eq!(got.rows.len(), 4000);
 
         // Corrupt a spilled file -> `get()` removes it cleanly and returns None
-        std::fs::write(dir.path().join("noisy_1.zst"), b"not-valid-zstd").unwrap();
+        let spilled_noisy_1 = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.starts_with("noisy_1.") && s.ends_with(".zst"))
+            })
+            .expect("noisy_1 spill file should exist");
+        std::fs::write(&spilled_noisy_1, b"not-valid-zstd").unwrap();
         assert!(cache.get("noisy_1").is_none());
+
+        // Overwriting an existing disk-spilled key must NOT self-delete the new file
+        cache.update_limits(0, 1, 10);
+        let p_disk = sample_payload(10, 8);
+        assert!(cache.put("overwrite_disk", &["t".into()], &p_disk));
+        assert!(cache.put("overwrite_disk", &["t".into()], &p_disk));
+        assert_eq!(cache.get("overwrite_disk").unwrap().rows.len(), 10);
 
         // Tightening both memory & disk to 0 MB evicts remaining entries and increments eviction counter
         cache.update_limits(0, 0, 10);
@@ -862,5 +1078,40 @@ mod tests {
         assert_eq!(st2.entries_memory, 0);
         assert_eq!(st2.entries_disk, 0);
         assert!(st2.evictions > 0);
+    }
+
+    #[tokio::test]
+    async fn single_flight_invalidation_fence_prevents_stale_resurrection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(L1ResultCache::open(dir.path().to_path_buf(), 16, 1, 8).unwrap());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&cache);
+        let e1 = Arc::clone(&entered);
+        let r1 = Arc::clone(&release);
+        let loader = tokio::spawn(async move {
+            c1.get_or_load("k_fence", &["orders".into()], move || async move {
+                e1.notify_one();
+                r1.notified().await;
+                let p = sample_payload(2, 4);
+                Ok((p.columns, p.rows))
+            })
+            .await
+        });
+
+        entered.notified().await;
+        // Evict / invalidate table while upstream query is still in flight
+        cache.invalidate_table("orders");
+        release.notify_one();
+
+        let (_cols, rows, hit) = loader.await.unwrap().unwrap();
+        assert!(!hit);
+        assert_eq!(rows.len(), 2);
+        // Stale in-flight result MUST NOT have been written into L1 after invalidation!
+        assert!(
+            cache.get("k_fence").is_none(),
+            "invalidated in-flight query must not resurrect stale L1 entry"
+        );
     }
 }

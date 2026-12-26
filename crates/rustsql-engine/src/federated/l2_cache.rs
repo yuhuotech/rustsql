@@ -7,8 +7,10 @@ use roaring::RoaringTreemap;
 use rustsql_common::{Result, RustSqlError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LATEST_SNAPSHOT_PARTITION_NAME: &str = "_latest_snapshot";
@@ -44,6 +46,12 @@ impl L2PartitionState {
 struct PersistedL2Entry {
     table_lower: String,
     partition_name: String,
+    #[serde(default)]
+    upstream: String,
+    #[serde(default)]
+    src_db: String,
+    #[serde(default)]
+    src_table: String,
     state: L2PartitionState,
     schema_epoch: u64,
     visible_version: i64,
@@ -66,6 +74,9 @@ struct PersistedL2Manifest {
 struct LiveL2Entry {
     table_lower: String,
     partition_name: String,
+    upstream: String,
+    src_db: String,
+    src_table: String,
     state: L2PartitionState,
     schema_epoch: u64,
     visible_version: i64,
@@ -74,8 +85,8 @@ struct LiveL2Entry {
     row_count: u64,
     disk_bytes: u64,
     cached_at_ms: i64,
-    last_accessed_ms: i64,
-    access_count: u64,
+    last_accessed_ms: AtomicI64,
+    access_count: AtomicU64,
     stale_since_ms: Option<i64>,
 }
 
@@ -115,8 +126,12 @@ pub struct L2CacheStats {
 pub struct L2PartitionCache {
     base_dir: PathBuf,
     manifest_path: PathBuf,
+    noop: bool,
     budget: Arc<SegmentCacheBudget>,
     entries: RwLock<BTreeMap<(String, String), LiveL2Entry>>,
+    /// Monotonic load generation counter so reloading the same `(epoch, version)` after eviction
+    /// uses a distinct directory and never collides with an active reader's `SegmentFileGuard`.
+    next_load_gen: AtomicU64,
     /// Active background loads keyed by `(table_lower, partition_name)` for Single-Flight dedup.
     loading: Mutex<HashSet<(String, String)>>,
     /// Notified whenever any partition finishes loading so explicit `WARMUP` can wait cleanly.
@@ -132,6 +147,25 @@ pub struct L2PartitionCache {
 }
 
 impl L2PartitionCache {
+    /// No-op in-memory instance for OpenRaft voter nodes (creates zero directories/files on disk).
+    pub fn new_noop(base_dir: PathBuf, budget: Arc<SegmentCacheBudget>) -> Self {
+        let manifest_path = base_dir.join("manifest.json");
+        Self {
+            base_dir,
+            manifest_path,
+            noop: true,
+            budget,
+            entries: RwLock::new(BTreeMap::new()),
+            next_load_gen: AtomicU64::new(1),
+            loading: Mutex::new(HashSet::new()),
+            load_done_notify: tokio::sync::Notify::new(),
+            last_load_ms: Mutex::new(HashMap::new()),
+            hit_log: Mutex::new(HashMap::new()),
+            pending_dir_cleanup: Mutex::new(Vec::new()),
+            manifest_lock: Mutex::new(()),
+        }
+    }
+
     pub fn open(base_dir: PathBuf, budget: Arc<SegmentCacheBudget>) -> Result<Self> {
         std::fs::create_dir_all(&base_dir)?;
         let manifest_path = base_dir.join("manifest.json");
@@ -146,12 +180,14 @@ impl L2PartitionCache {
                 let dir = base_dir.join(&item.rel_dir);
                 let mut segs = Vec::with_capacity(item.segments.len());
                 let mut all_present = true;
+                let mut actual_disk_bytes = 0u64;
                 for meta in &item.segments {
                     let seg_path = dir.join(&meta.file_name);
-                    if !seg_path.exists() {
+                    let Ok(fs_meta) = std::fs::metadata(&seg_path) else {
                         all_present = false;
                         break;
-                    }
+                    };
+                    actual_disk_bytes = actual_disk_bytes.saturating_add(fs_meta.len());
                     segs.push(Arc::new(SegmentEntry::new(
                         meta.clone(),
                         seg_path,
@@ -169,16 +205,23 @@ impl L2PartitionCache {
                         LiveL2Entry {
                             table_lower: item.table_lower,
                             partition_name: item.partition_name,
+                            upstream: item.upstream,
+                            src_db: item.src_db,
+                            src_table: item.src_table,
                             state: item.state,
                             schema_epoch: item.schema_epoch,
                             visible_version: item.visible_version,
                             rel_dir: item.rel_dir,
                             segments: segs,
                             row_count: item.row_count,
-                            disk_bytes: item.disk_bytes,
+                            disk_bytes: if actual_disk_bytes > 0 {
+                                actual_disk_bytes
+                            } else {
+                                item.disk_bytes
+                            },
                             cached_at_ms: item.cached_at_ms,
-                            last_accessed_ms: item.last_accessed_ms,
-                            access_count: item.access_count,
+                            last_accessed_ms: AtomicI64::new(item.last_accessed_ms),
+                            access_count: AtomicU64::new(item.access_count),
                             stale_since_ms: item.stale_since_ms,
                         },
                     );
@@ -189,11 +232,14 @@ impl L2PartitionCache {
         // Remove orphan leftover temp or superseded version directories from previous crashes.
         cleanup_orphan_version_dirs(&base_dir, &active_rel_dirs);
 
+        let seed_gen = ((now_ms().max(1) as u64) << 16).max(1);
         Ok(Self {
             base_dir,
             manifest_path,
+            noop: false,
             budget,
             entries: RwLock::new(entries),
+            next_load_gen: AtomicU64::new(seed_gen),
             loading: Mutex::new(HashSet::new()),
             load_done_notify: tokio::sync::Notify::new(),
             last_load_ms: Mutex::new(HashMap::new()),
@@ -211,7 +257,9 @@ impl L2PartitionCache {
         &self.budget
     }
 
-    /// Staging directory for loading one `(table, partition, epoch, version)` into Parquet segments.
+    /// Unique version directory for loading one `(table, partition, epoch, version)` into Parquet.
+    /// Includes a monotonic load generation so evict+reload of the same `(epoch, version)` while
+    /// an active reader holds an older `SegmentFileGuard` never collides on file paths.
     pub fn build_version_dir(
         &self,
         table_lower: &str,
@@ -221,12 +269,14 @@ impl L2PartitionCache {
     ) -> (String, PathBuf) {
         let safe_tbl = sanitize_path_component(table_lower);
         let safe_part = sanitize_path_component(partition_name);
-        let rel = format!("{safe_tbl}/{safe_part}/e{schema_epoch}_v{visible_version}");
+        let load_gen = self.next_load_gen.fetch_add(1, Ordering::Relaxed);
+        let rel = format!("{safe_tbl}/{safe_part}/e{schema_epoch}_v{visible_version}_g{load_gen}");
         let full = self.base_dir.join(&rel);
         (rel, full)
     }
 
     /// Return fresh cached `SegmentEntry`s if `(table, partition)` matches exact `(epoch, version)`.
+    /// Uses a shared read lock + atomics so concurrent OLAP queries never contend on a write lock.
     pub fn get_fresh_segments(
         &self,
         table: &str,
@@ -235,16 +285,16 @@ impl L2PartitionCache {
         expected_version: i64,
     ) -> Option<Vec<Arc<SegmentEntry>>> {
         let key = (table.to_ascii_lowercase(), partition.to_string());
-        let mut guard = self.entries.write();
-        let entry = guard.get_mut(&key)?;
+        let guard = self.entries.read();
+        let entry = guard.get(&key)?;
         if entry.state != L2PartitionState::Fresh
             || entry.schema_epoch != expected_epoch
             || entry.visible_version != expected_version
         {
             return None;
         }
-        entry.last_accessed_ms = now_ms();
-        entry.access_count = entry.access_count.saturating_add(1);
+        entry.last_accessed_ms.store(now_ms(), Ordering::Relaxed);
+        entry.access_count.fetch_add(1, Ordering::Relaxed);
         Some(entry.segments.clone())
     }
 
@@ -374,9 +424,12 @@ impl L2PartitionCache {
     }
 
     /// Wait until an in-flight background load for `(table, partition)` completes.
+    /// Uses `tokio::pin!` + `.enable()` before re-checking `is_loading` to prevent lost wakeups.
     pub async fn wait_until_not_loading(&self, table: &str, partition: &str) {
         while self.is_loading(table, partition) {
             let notified = self.load_done_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !self.is_loading(table, partition) {
                 break;
             }
@@ -394,6 +447,37 @@ impl L2PartitionCache {
         rel_dir: String,
         loaded: ParquetLoadResult,
     ) -> Result<()> {
+        self.promote_loaded_partition_with_source(
+            table,
+            partition_name,
+            "",
+            "",
+            "",
+            schema_epoch,
+            visible_version,
+            rel_dir,
+            loaded,
+        )
+    }
+
+    /// Atomically promote newly written Parquet segments with full upstream source identity
+    /// (`upstream`, `src_db`, `src_table`) so snapshot/recreate mismatches are caught on reload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_loaded_partition_with_source(
+        &self,
+        table: &str,
+        partition_name: &str,
+        upstream: &str,
+        src_db: &str,
+        src_table: &str,
+        schema_epoch: u64,
+        visible_version: i64,
+        rel_dir: String,
+        loaded: ParquetLoadResult,
+    ) -> Result<()> {
+        if self.noop {
+            return Ok(());
+        }
         let table_lower = table.to_ascii_lowercase();
         let ts = now_ms();
         let segs: Vec<Arc<SegmentEntry>> = loaded
@@ -411,25 +495,32 @@ impl L2PartitionCache {
             })
             .collect();
 
-        let new_entry = LiveL2Entry {
-            table_lower: table_lower.clone(),
-            partition_name: partition_name.to_string(),
-            state: L2PartitionState::Fresh,
-            schema_epoch,
-            visible_version,
-            rel_dir,
-            segments: segs,
-            row_count: loaded.row_count,
-            disk_bytes: loaded.disk_bytes,
-            cached_at_ms: ts,
-            last_accessed_ms: ts,
-            access_count: 1,
-            stale_since_ms: None,
-        };
-
         let old = {
             let mut guard = self.entries.write();
-            guard.insert((table_lower, partition_name.to_string()), new_entry)
+            let key = (table_lower.clone(), partition_name.to_string());
+            let prev_access_count = guard
+                .get(&key)
+                .map(|e| e.access_count.load(Ordering::Relaxed))
+                .unwrap_or(0);
+            let new_entry = LiveL2Entry {
+                table_lower,
+                partition_name: partition_name.to_string(),
+                upstream: upstream.to_string(),
+                src_db: src_db.to_string(),
+                src_table: src_table.to_string(),
+                state: L2PartitionState::Fresh,
+                schema_epoch,
+                visible_version,
+                rel_dir,
+                segments: segs,
+                row_count: loaded.row_count,
+                disk_bytes: loaded.disk_bytes,
+                cached_at_ms: ts,
+                last_accessed_ms: AtomicI64::new(ts),
+                access_count: AtomicU64::new(prev_access_count.max(1)),
+                stale_since_ms: None,
+            };
+            guard.insert(key, new_entry)
         };
         if let Some(prev) = old {
             self.retire_entry(prev);
@@ -439,19 +530,31 @@ impl L2PartitionCache {
 
     /// Reconcile cached partitions against updated upstream catalog versions/epochs.
     ///
-    /// - Breaking `schema_epoch` bump -> immediately evict affected table's L2 segments.
+    /// - Upstream/source-table mismatch or breaking `schema_epoch` bump -> evict immediately.
     /// - `visible_version` bump -> transition `Fresh` -> `Stale` (never served again).
     /// - Dropped partition -> evict immediately.
-    /// Returns `(table_lower, partition_name)` pairs that transitioned stale and were
-    /// pinned or previously accessed (candidates for background proactive refresh).
+    ///
+    /// Returns `(table_lower, partition_name)` pairs eligible for proactive `hot_async` refresh
+    /// (pinned tables, `l2_full`, `l2_latest_snapshot`, or partitions inside `hot_partitions`).
     pub fn reconcile_with_catalog(
         &self,
         catalog: &FederatedCatalogSnapshot,
     ) -> Result<Vec<(String, String)>> {
+        if self.noop {
+            return Ok(Vec::new());
+        }
         let ts = now_ms();
         let mut stale_refresh_candidates = Vec::new();
         let mut to_retire = Vec::new();
         let mut changed = false;
+        let mut dropped_tables: HashSet<String> = HashSet::new();
+
+        // Precompute hot partition sets per table so warm/cold historical partitions stay lazy.
+        let hot_sets: HashMap<String, HashSet<String>> = catalog
+            .tables
+            .iter()
+            .map(|(k, t)| (k.clone(), t.hot_partition_names().into_iter().collect()))
+            .collect();
 
         {
             let mut guard = self.entries.write();
@@ -461,6 +564,7 @@ impl L2PartitionCache {
                 let Some(tbl) = catalog.get(tbl_lower) else {
                     if let Some(removed) = guard.remove(&key) {
                         to_retire.push(removed);
+                        dropped_tables.insert(tbl_lower.clone());
                         changed = true;
                     }
                     continue;
@@ -471,7 +575,15 @@ impl L2PartitionCache {
                     continue;
                 };
 
-                if entry.schema_epoch != tbl.schema_epoch {
+                let source_mismatch = (!entry.upstream.is_empty()
+                    && !entry
+                        .upstream
+                        .eq_ignore_ascii_case(&catalog.db_options.upstream))
+                    || (!entry.src_db.is_empty() && !entry.src_db.eq_ignore_ascii_case(&tbl.src_db))
+                    || (!entry.src_table.is_empty()
+                        && !entry.src_table.eq_ignore_ascii_case(&tbl.src_table));
+
+                if source_mismatch || entry.schema_epoch != tbl.schema_epoch {
                     if let Some(removed) = guard.remove(&key) {
                         to_retire.push(removed);
                         changed = true;
@@ -491,10 +603,17 @@ impl L2PartitionCache {
                             entry.state = L2PartitionState::Stale;
                             entry.stale_since_ms = Some(ts);
                             changed = true;
-                            if tbl.options.pinned || entry.access_count > 0 {
-                                stale_refresh_candidates
-                                    .push((tbl_lower.clone(), part_name.clone()));
-                            }
+                        }
+                        let is_hot = tbl.options.pinned
+                            || matches!(
+                                tbl.options.cache_mode,
+                                FederatedCacheMode::L2Full | FederatedCacheMode::L2LatestSnapshot
+                            )
+                            || hot_sets
+                                .get(tbl_lower)
+                                .is_some_and(|s| s.contains(part_name.as_str()));
+                        if is_hot {
+                            stale_refresh_candidates.push((tbl_lower.clone(), part_name.clone()));
                         }
                     }
                     Some(_) => {}
@@ -502,11 +621,19 @@ impl L2PartitionCache {
             }
         }
 
+        if !dropped_tables.is_empty() {
+            let mut hits = self.hit_log.lock();
+            hits.retain(|(t, _), _| !dropped_tables.contains(t));
+            let mut cools = self.last_load_ms.lock();
+            cools.retain(|(t, _), _| !dropped_tables.contains(t));
+        }
+
         for r in to_retire {
             self.retire_entry(r);
         }
         if changed {
             self.persist_manifest()?;
+            self.try_cleanup_pending_dirs();
         }
         Ok(stale_refresh_candidates)
     }
@@ -537,6 +664,24 @@ impl L2PartitionCache {
             }
         }
         let count = to_retire.len();
+        {
+            let mut hits = self.hit_log.lock();
+            hits.retain(|(t, p), _| {
+                !(t == &lower
+                    && match &part_set {
+                        None => true,
+                        Some(set) => set.contains(p.as_str()),
+                    })
+            });
+            let mut cools = self.last_load_ms.lock();
+            cools.retain(|(t, p), _| {
+                !(t == &lower
+                    && match &part_set {
+                        None => true,
+                        Some(set) => set.contains(p.as_str()),
+                    })
+            });
+        }
         for r in to_retire {
             self.retire_entry(r);
         }
@@ -551,10 +696,10 @@ impl L2PartitionCache {
     pub fn evict_all(&self) -> Result<usize> {
         let to_retire: Vec<LiveL2Entry> = {
             let mut guard = self.entries.write();
-            let drained: Vec<_> = guard.values().map(|_| ()).collect();
-            let _ = drained;
             std::mem::take(&mut *guard).into_values().collect()
         };
+        self.hit_log.lock().clear();
+        self.last_load_ms.lock().clear();
         let count = to_retire.len();
         for r in to_retire {
             self.retire_entry(r);
@@ -564,6 +709,14 @@ impl L2PartitionCache {
             self.try_cleanup_pending_dirs();
         }
         Ok(count)
+    }
+
+    /// Flush current manifest (including updated atomic access timestamps/counts) to disk.
+    pub fn flush_manifest(&self) -> Result<()> {
+        if self.noop {
+            return Ok(());
+        }
+        self.persist_manifest()
     }
 
     /// Run TTL expiration, stale-segment reclamation (>24h), and disk-watermark LRU eviction
@@ -612,7 +765,8 @@ impl L2PartitionCache {
                     }
                 } else if !is_pinned && ttl_days > 0 {
                     let ttl_ms = (ttl_days as i64).saturating_mul(86_400_000);
-                    if ts_ms.saturating_sub(entry.last_accessed_ms) >= ttl_ms {
+                    let last_acc = entry.last_accessed_ms.load(Ordering::Relaxed);
+                    if ts_ms.saturating_sub(last_acc) >= ttl_ms {
                         expire_keys.push(k.clone());
                     }
                 }
@@ -623,15 +777,17 @@ impl L2PartitionCache {
                 }
             }
 
-            // 2. Enforce disk high/low watermark (85% -> 70%) via `access_count / age_hours` score.
-            if max_disk_bytes > 0 {
+            // 2. Enforce disk high/low watermark (85% -> 70%) via `access_count / age_hours` score,
+            // breaking ties by `last_accessed_ms` ascending (true LRU).
+            // `max_disk_bytes == 0` disables L2 disk retention for non-pinned entries.
+            {
                 let mut total_bytes: u64 = guard.values().map(|e| e.disk_bytes).sum();
                 let high = ((max_disk_bytes as u128) * DISK_HIGH_WATERMARK_PCT / 100) as u64;
                 let low = ((max_disk_bytes as u128) * DISK_LOW_WATERMARK_PCT / 100) as u64;
 
                 if total_bytes > high {
                     // Evict Stale first, then lowest heat score among non-pinned Fresh entries.
-                    let mut candidates: Vec<((String, String), bool, f64)> = guard
+                    let mut candidates: Vec<((String, String), bool, f64, i64)> = guard
                         .iter()
                         .filter_map(|(k, e)| {
                             let is_pinned =
@@ -639,22 +795,24 @@ impl L2PartitionCache {
                             if is_pinned && e.state == L2PartitionState::Fresh {
                                 return None;
                             }
+                            let last_acc = e.last_accessed_ms.load(Ordering::Relaxed);
+                            let acc_cnt = e.access_count.load(Ordering::Relaxed);
                             let age_hours =
-                                ((ts_ms.saturating_sub(e.last_accessed_ms)).max(0) as f64
-                                    / 3_600_000.0)
+                                ((ts_ms.saturating_sub(last_acc)).max(0) as f64 / 3_600_000.0)
                                     .max(1.0);
-                            let heat = (e.access_count.max(1) as f64) / age_hours;
-                            Some((k.clone(), e.state == L2PartitionState::Stale, heat))
+                            let heat = (acc_cnt.max(1) as f64) / age_hours;
+                            Some((k.clone(), e.state == L2PartitionState::Stale, heat, last_acc))
                         })
                         .collect();
 
                     candidates.sort_by(|a, b| {
-                        // Stale before Fresh, then ascending heat score.
+                        // Stale before Fresh, then ascending heat score, then oldest last_accessed_ms.
                         b.1.cmp(&a.1)
                             .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                            .then_with(|| a.3.cmp(&b.3))
                     });
 
-                    for (k, _, _) in candidates {
+                    for (k, _, _, _) in candidates {
                         if total_bytes <= low {
                             break;
                         }
@@ -698,8 +856,8 @@ impl L2PartitionCache {
                 disk_bytes: e.disk_bytes,
                 segment_count: e.segments.len(),
                 cached_at_ms: e.cached_at_ms,
-                last_accessed_ms: e.last_accessed_ms,
-                access_count: e.access_count,
+                last_accessed_ms: e.last_accessed_ms.load(Ordering::Relaxed),
+                access_count: e.access_count.load(Ordering::Relaxed),
             })
             .collect()
     }
@@ -730,7 +888,9 @@ impl L2PartitionCache {
         }
         drop(entry);
         // Attempt immediate removal if no active DataFusion readers hold a segment guard.
-        if std::fs::remove_dir(&dir).is_err() {
+        if std::fs::remove_dir(&dir).is_ok() {
+            self.prune_empty_parents(&dir);
+        } else {
             self.pending_dir_cleanup.lock().push(dir);
         }
     }
@@ -739,13 +899,34 @@ impl L2PartitionCache {
         let mut pending = self.pending_dir_cleanup.lock();
         pending.retain(|dir| {
             if !dir.exists() {
+                self.prune_empty_parents(dir);
                 return false;
             }
-            std::fs::remove_dir(dir).is_err()
+            if std::fs::remove_dir(dir).is_ok() {
+                self.prune_empty_parents(dir);
+                false
+            } else {
+                true
+            }
         });
     }
 
+    fn prune_empty_parents(&self, version_dir: &Path) {
+        // Remove empty `<base>/<tbl>/<part>` and `<base>/<tbl>` directories without touching `base_dir`.
+        if let Some(part_dir) = version_dir.parent()
+            && part_dir != self.base_dir
+            && std::fs::remove_dir(part_dir).is_ok()
+            && let Some(tbl_dir) = part_dir.parent()
+            && tbl_dir != self.base_dir
+        {
+            let _ = std::fs::remove_dir(tbl_dir);
+        }
+    }
+
     fn persist_manifest(&self) -> Result<()> {
+        if self.noop {
+            return Ok(());
+        }
         let _lock = self.manifest_lock.lock();
         let payload = {
             let guard = self.entries.read();
@@ -754,6 +935,9 @@ impl L2PartitionCache {
                 .map(|e| PersistedL2Entry {
                     table_lower: e.table_lower.clone(),
                     partition_name: e.partition_name.clone(),
+                    upstream: e.upstream.clone(),
+                    src_db: e.src_db.clone(),
+                    src_table: e.src_table.clone(),
                     state: e.state,
                     schema_epoch: e.schema_epoch,
                     visible_version: e.visible_version,
@@ -762,8 +946,8 @@ impl L2PartitionCache {
                     row_count: e.row_count,
                     disk_bytes: e.disk_bytes,
                     cached_at_ms: e.cached_at_ms,
-                    last_accessed_ms: e.last_accessed_ms,
-                    access_count: e.access_count,
+                    last_accessed_ms: e.last_accessed_ms.load(Ordering::Relaxed),
+                    access_count: e.access_count.load(Ordering::Relaxed),
                     stale_since_ms: e.stale_since_ms,
                 })
                 .collect();
@@ -772,7 +956,11 @@ impl L2PartitionCache {
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| RustSqlError::Internal(format!("L2 manifest serialize error: {e}")))?;
         let tmp = self.manifest_path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes)?;
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, &self.manifest_path)?;
         Ok(())
     }
@@ -787,6 +975,9 @@ pub fn expected_l2_version_for_partition(
     partition_name: &str,
 ) -> Option<i64> {
     if partition_name == LATEST_SNAPSHOT_PARTITION_NAME {
+        if tbl.options.cache_mode != FederatedCacheMode::L2LatestSnapshot {
+            return None;
+        }
         let snap_val = tbl.latest_snapshot_val.as_deref()?;
         return Some(compute_latest_snapshot_version(tbl, snap_val));
     }
@@ -812,15 +1003,26 @@ pub fn compute_latest_snapshot_version(tbl: &FederatedTableEntry, snap_val: &str
 
 fn sanitize_path_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    let mut altered = false;
     for ch in s.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
             out.push(ch);
         } else {
             out.push('_');
+            altered = true;
         }
     }
     if out.is_empty() || out == "." || out == ".." {
-        "_part".to_string()
+        altered = true;
+        out = "_part".to_string();
+    }
+    if altered {
+        let mut h: u32 = 0x811c9dc5;
+        for &b in s.as_bytes() {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x01000193);
+        }
+        format!("{out}_{h:08x}")
     } else {
         out
     }
@@ -924,6 +1126,7 @@ mod tests {
                     nullable: false,
                     is_key: true,
                     comment: String::new(),
+                    column_default: None,
                 },
                 DorisColumnMeta {
                     name: "dt".into(),
@@ -932,6 +1135,7 @@ mod tests {
                     nullable: false,
                     is_key: false,
                     comment: String::new(),
+                    column_default: None,
                 },
             ],
             partition_key: Some("dt".into()),
@@ -1166,5 +1370,59 @@ mod tests {
             .unwrap();
         assert_eq!(cache.evict_all().unwrap(), 1);
         assert_eq!(cache.list_partitions(None).len(), 0);
+    }
+
+    #[test]
+    fn active_reader_guard_does_not_delete_same_version_reload_and_zero_budget_gc_evicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = SegmentCacheBudget::new(64);
+        let cache = L2PartitionCache::open(dir.path().to_path_buf(), budget).unwrap();
+        let tbl = sample_table(FederatedCacheMode::L2Partition, false);
+
+        // 1. Load v10, acquire active reader guard (holding SegmentFileGuard on old gen1 dir)
+        let (r1, f1) = cache.build_version_dir("orders", "p202612", 1, 10);
+        cache
+            .promote_loaded_partition("orders", "p202612", 1, 10, r1, make_parquet(&f1, &tbl.columns, 5))
+            .unwrap();
+        let old_guard = cache.get_fresh_segments("orders", "p202612", 1, 10).unwrap();
+
+        // 2. Evict while reader is still active, then reload SAME (epoch=1, ver=10) -> unique gen2 dir
+        cache.evict_table("orders", Some(&["p202612".into()])).unwrap();
+        let (r2, f2) = cache.build_version_dir("orders", "p202612", 1, 10);
+        assert_ne!(f1, f2, "reload of same version must use a distinct generation directory");
+        cache
+            .promote_loaded_partition("orders", "p202612", 1, 10, r2, make_parquet(&f2, &tbl.columns, 5))
+            .unwrap();
+
+        // 3. Dropping old reader unlinks ONLY old parquet segments inside f1; reloaded dir f2 stays intact!
+        drop(old_guard);
+        let old_parquets: Vec<_> = std::fs::read_dir(&f1)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("parquet"))
+            .collect();
+        assert!(
+            old_parquets.is_empty(),
+            "old evicted parquet segments should be unlinked on last reader drop"
+        );
+        assert!(f2.exists(), "newly reloaded version dir must survive old guard drop");
+        let fresh = cache.get_fresh_segments("orders", "p202612", 1, 10).unwrap();
+        assert_eq!(fresh.len(), 1);
+        drop(fresh);
+
+        // 4. Setting max_disk_bytes = 0 evicts non-pinned entries cleanly AND cleans pending dirs
+        let mut map = HashMap::new();
+        map.insert("orders".into(), Arc::new(tbl));
+        let snap = FederatedCatalogSnapshot {
+            db_options: Default::default(),
+            tables: map,
+        };
+        let evicted = cache
+            .run_gc_at(&snap, 0, 7, STALE_RETENTION_MS, now_ms())
+            .unwrap();
+        assert_eq!(evicted, 1);
+        assert!(!f1.exists(), "pending empty old dir f1 should be removed by GC");
+        assert!(cache.list_partitions(None).is_empty());
     }
 }

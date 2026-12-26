@@ -1271,6 +1271,35 @@ impl SecurityManager {
                             format!("table or view '{}.{}' does not exist", p.db_name, p.table_name)
                         },
                     });
+                } else if let Some(cols) = cols_opt
+                    && !cols.is_empty()
+                {
+                    let mut missing_cols: BTreeSet<String> = BTreeSet::new();
+                    for expr_sql in std::iter::once(p.filter_expr.as_str())
+                        .chain(p.check_expr.as_deref())
+                    {
+                        for col_ref in extract_policy_column_refs(expr_sql, &p.table_name) {
+                            if !cols.iter().any(|c| c.eq_ignore_ascii_case(&col_ref)) {
+                                missing_cols.insert(col_ref);
+                            }
+                        }
+                    }
+                    if !missing_cols.is_empty() {
+                        let missing_list: Vec<String> = missing_cols.into_iter().collect();
+                        let joined = missing_list.join(", ");
+                        out.push(OrphanPolicyEntry {
+                            object_kind: "ROW_POLICY",
+                            db_name: p.db_name.clone(),
+                            object_name: p.table_name.clone(),
+                            column_name: joined.clone(),
+                            rule_name: p.policy_name.clone(),
+                            grantee: p.grantee.clone(),
+                            reason: format!(
+                                "column(s) [{}] referenced by row policy '{}' do not exist on '{}.{}'",
+                                joined, p.policy_name, p.db_name, p.table_name
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -1375,4 +1404,135 @@ pub fn validate_sec_ident(kind: &str, raw: &str) -> Result<String> {
         )));
     }
     Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Extract column identifiers directly referencing `table_name` from a row-policy boolean expression
+/// (ignoring subquery scopes and SQLite virtual rowid columns) so orphan policy audits detect
+/// upstream Doris / local DDL column renames or drops.
+fn extract_policy_column_refs(expr_sql: &str, table_name: &str) -> Vec<String> {
+    use datafusion::sql::sqlparser::ast::{
+        Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SetExpr, Statement,
+    };
+    use datafusion::sql::sqlparser::dialect::SQLiteDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+
+    let probe = format!("SELECT 1 WHERE ({expr_sql})");
+    let Ok(stmts) = Parser::parse_sql(&SQLiteDialect {}, &probe) else {
+        return Vec::new();
+    };
+    let Some(Statement::Query(q)) = stmts.into_iter().next() else {
+        return Vec::new();
+    };
+    let SetExpr::Select(sel) = q.body.as_ref() else {
+        return Vec::new();
+    };
+    let Some(ref selection) = sel.selection else {
+        return Vec::new();
+    };
+
+    fn walk_expr(expr: &Expr, table_name: &str, out: &mut Vec<String>) {
+        match expr {
+            Expr::Identifier(id) => {
+                // Single-quoted identifiers in SQLite dialect can parse as Identifier with quote_style '\''
+                if id.quote_style == Some('\'') {
+                    return;
+                }
+                let lower = id.value.to_ascii_lowercase();
+                if matches!(lower.as_str(), "rowid" | "_rowid_" | "oid") {
+                    return;
+                }
+                out.push(lower);
+            }
+            Expr::CompoundIdentifier(parts) => {
+                if parts.len() == 2 && parts[0].value.eq_ignore_ascii_case(table_name) {
+                    let lower = parts[1].value.to_ascii_lowercase();
+                    if !matches!(lower.as_str(), "rowid" | "_rowid_" | "oid") {
+                        out.push(lower);
+                    }
+                }
+            }
+            Expr::BinaryOp { left, right, .. } => {
+                walk_expr(left, table_name, out);
+                walk_expr(right, table_name, out);
+            }
+            Expr::UnaryOp { expr: inner, .. }
+            | Expr::Nested(inner)
+            | Expr::IsNull(inner)
+            | Expr::IsNotNull(inner)
+            | Expr::IsTrue(inner)
+            | Expr::IsFalse(inner)
+            | Expr::Cast { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. } => walk_expr(inner, table_name, out),
+            Expr::Between {
+                expr: inner,
+                low,
+                high,
+                ..
+            } => {
+                walk_expr(inner, table_name, out);
+                walk_expr(low, table_name, out);
+                walk_expr(high, table_name, out);
+            }
+            Expr::InList {
+                expr: inner, list, ..
+            } => {
+                walk_expr(inner, table_name, out);
+                for item in list {
+                    walk_expr(item, table_name, out);
+                }
+            }
+            Expr::Like {
+                expr: inner,
+                pattern,
+                ..
+            }
+            | Expr::ILike {
+                expr: inner,
+                pattern,
+                ..
+            } => {
+                walk_expr(inner, table_name, out);
+                walk_expr(pattern, table_name, out);
+            }
+            Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    walk_expr(op, table_name, out);
+                }
+                for cw in conditions {
+                    walk_expr(&cw.condition, table_name, out);
+                    walk_expr(&cw.result, table_name, out);
+                }
+                if let Some(el) = else_result {
+                    walk_expr(el, table_name, out);
+                }
+            }
+            Expr::Function(f) => {
+                if let FunctionArguments::List(ref list) = f.args {
+                    for arg in &list.args {
+                        let inner_arg = match arg {
+                            FunctionArg::Named { arg, .. }
+                            | FunctionArg::Unnamed(arg)
+                            | FunctionArg::ExprNamed { arg, .. } => arg,
+                        };
+                        if let FunctionArgExpr::Expr(e) = inner_arg {
+                            walk_expr(e, table_name, out);
+                        }
+                    }
+                }
+            }
+            // Do not descend into subqueries: inner table scopes may define different columns.
+            Expr::Subquery(_) | Expr::Exists { .. } => {}
+            Expr::InSubquery { expr: inner, .. } => walk_expr(inner, table_name, out),
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    walk_expr(selection, table_name, &mut out);
+    out
 }

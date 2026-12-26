@@ -26,8 +26,8 @@ use crate::columnar::ColumnarStore;
 use crate::columnar::segment::SegmentEntry;
 use crate::federated::doris_client::{escape_doris_ident, quote_doris_string};
 use crate::federated::doris_sql::{
-    extract_column_filter_summary, extract_referenced_tables, prune_partitions_for_query,
-    translate_rustsql_to_doris,
+    extract_column_filter_summary, extract_referenced_tables, is_cacheable_in_l1,
+    prune_partitions_for_query, translate_rustsql_to_doris,
 };
 use crate::federated::hybrid_provider::FederatedTableProvider;
 use crate::olap::OlapEngine;
@@ -56,6 +56,17 @@ struct LoadJob {
     table_lower: String,
     partition_name: String,
     bypass_cooldown: bool,
+}
+
+#[derive(Debug, Clone)]
+enum LoadOutcome {
+    Loaded {
+        rows: u64,
+        bytes: u64,
+        used_cos: bool,
+    },
+    AlreadyFresh,
+    Skipped(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +136,7 @@ pub struct DorisFederatedDatabase {
     last_version_poll_ms: AtomicI64,
     last_schema_sync_ms: AtomicI64,
     load_tx: Mutex<Option<mpsc::Sender<LoadJob>>>,
+    opts_notify_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -221,22 +233,34 @@ impl DorisFederatedDatabase {
         columnar.refresh_catalog_metadata(&conn);
 
         let cache_root = db_dir.join("cache");
-        let l1 = Arc::new(L1ResultCache::open(
-            cache_root.join("l1"),
-            if is_voter { 0 } else { options.l1_max_memory_mb },
-            if is_voter { 0 } else { options.l1_max_disk_gb },
-            options.l1_max_result_mb,
-        )?);
-        let l2 = Arc::new(L2PartitionCache::open(
-            cache_root.join("l2"),
-            columnar.budget(),
-        )?);
+        let l1 = if is_voter {
+            Arc::new(L1ResultCache::new_noop(cache_root.join("l1")))
+        } else {
+            Arc::new(L1ResultCache::open(
+                cache_root.join("l1"),
+                options.l1_max_memory_mb,
+                options.l1_max_disk_gb,
+                options.l1_max_result_mb,
+            )?)
+        };
+        let l2 = if is_voter {
+            Arc::new(L2PartitionCache::new_noop(
+                cache_root.join("l2"),
+                columnar.budget(),
+            ))
+        } else {
+            Arc::new(L2PartitionCache::open(
+                cache_root.join("l2"),
+                columnar.budget(),
+            )?)
+        };
         if !is_voter {
             let _ = l2.reconcile_with_catalog(&snapshot);
         }
 
         let upstream_sem = Arc::new(Semaphore::new(options.max_upstream_concurrency.max(1)));
         let load_sem = Arc::new(Semaphore::new(options.max_concurrent_loads.max(1)));
+        let (opts_notify_tx, _) = watch::channel(0u64);
         let (shutdown_tx, _) = watch::channel(false);
 
         let fed = Arc::new(Self {
@@ -264,6 +288,7 @@ impl DorisFederatedDatabase {
             last_version_poll_ms: AtomicI64::new(0),
             last_schema_sync_ms: AtomicI64::new(0),
             load_tx: Mutex::new(None),
+            opts_notify_tx,
             shutdown_tx,
             bg_tasks: Mutex::new(Vec::new()),
         });
@@ -332,13 +357,25 @@ impl DorisFederatedDatabase {
         Ok(())
     }
 
-    /// Stop background watchers and loaders cleanly before DB drop or server shutdown.
-    pub fn shutdown(&self) {
+    /// Stop background watchers and loaders cleanly, flush L2 manifest, await task exit,
+    /// and disconnect the upstream pool before DB drop or server shutdown.
+    pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         *self.load_tx.lock() = None;
-        let mut tasks = self.bg_tasks.lock();
-        for handle in tasks.drain(..) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut tasks = self.bg_tasks.lock();
+            tasks.drain(..).collect()
+        };
+        for handle in handles {
             handle.abort();
+            let _ = handle.await;
+        }
+        if !self.is_voter {
+            let l2 = Arc::clone(&self.l2);
+            let _ = tokio::task::spawn_blocking(move || l2.flush_manifest()).await;
+        }
+        if let Some(ref up) = self.upstream {
+            up.disconnect().await;
         }
     }
 
@@ -374,6 +411,8 @@ impl DorisFederatedDatabase {
             );
         }
         *self.options.write() = new_opts;
+        let next = self.opts_notify_tx.borrow().wrapping_add(1);
+        let _ = self.opts_notify_tx.send(next);
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -381,41 +420,61 @@ impl DorisFederatedDatabase {
     // ────────────────────────────────────────────────────────────────────────
 
     fn start_background_tasks(self: &Arc<Self>) {
-        let (tx, mut rx) = mpsc::channel::<LoadJob>(LOAD_QUEUE_CAPACITY);
+        let (tx, rx) = mpsc::channel::<LoadJob>(LOAD_QUEUE_CAPACITY);
         *self.load_tx.lock() = Some(tx);
 
         let mut tasks = self.bg_tasks.lock();
 
-        // 1. Background L2 CacheLoader dispatcher
-        let this_loader = Arc::clone(self);
-        let mut shut_loader = self.shutdown_tx.subscribe();
-        tasks.push(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shut_loader.changed() => break,
-                    maybe_job = rx.recv() => {
-                        let Some(job) = maybe_job else { break; };
-                        let fed = Arc::clone(&this_loader);
-                        tokio::spawn(async move {
-                            if let Err(e) = fed.execute_l2_load_job(&job.table_lower, &job.partition_name, job.bypass_cooldown).await {
-                                warn!("federated L2 background load failed for {}.{}: {e}", job.table_lower, job.partition_name);
+        // 1. Bounded Background L2 CacheLoader workers (applies real backpressure and shuts down cleanly)
+        let shared_rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let worker_count = self.options().max_concurrent_loads.clamp(1, 8);
+        for _ in 0..worker_count {
+            let this_loader = Arc::clone(self);
+            let rx_w = Arc::clone(&shared_rx);
+            let mut shut_loader = self.shutdown_tx.subscribe();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    let job = tokio::select! {
+                        _ = shut_loader.changed() => break,
+                        maybe = async {
+                            let mut guard = rx_w.lock().await;
+                            guard.recv().await
+                        } => {
+                            match maybe {
+                                Some(j) => j,
+                                None => break,
                             }
-                        });
+                        }
+                    };
+                    if let Err(e) = this_loader
+                        .execute_l2_load_job_detailed(
+                            &job.table_lower,
+                            &job.partition_name,
+                            job.bypass_cooldown,
+                        )
+                        .await
+                    {
+                        warn!(
+                            "federated L2 background load failed for {}.{}: {e}",
+                            job.table_lower, job.partition_name
+                        );
                     }
                 }
-            }
-        }));
+            }));
+        }
 
         // 2. VersionWatcher (SHOW PARTITIONS VisibleVersion polling)
         let this_ver = Arc::clone(self);
         let mut shut_ver = self.shutdown_tx.subscribe();
+        let mut opts_ver = self.opts_notify_tx.subscribe();
         tasks.push(tokio::spawn(async move {
             loop {
-                let secs = this_ver.options().version_poll_secs.max(5);
+                let secs = this_ver.options().version_poll_secs.max(1);
                 tokio::select! {
                     _ = shut_ver.changed() => break,
+                    _ = opts_ver.changed() => continue,
                     _ = tokio::time::sleep(Duration::from_secs(secs)) => {
-                        if let Err(e) = this_ver.refresh_versions_internal(None).await {
+                        if let Err(e) = this_ver.refresh_versions_internal(None, false).await {
                             warn!("federated VersionWatcher poll failed for '{}': {e}", this_ver.db_name);
                         }
                     }
@@ -426,11 +485,13 @@ impl DorisFederatedDatabase {
         // 3. SchemaWatcher (batched information_schema.columns sync)
         let this_schema = Arc::clone(self);
         let mut shut_schema = self.shutdown_tx.subscribe();
+        let mut opts_schema = self.opts_notify_tx.subscribe();
         tasks.push(tokio::spawn(async move {
             loop {
-                let secs = this_schema.options().schema_sync_secs.max(30);
+                let secs = this_schema.options().schema_sync_secs.max(5);
                 tokio::select! {
                     _ = shut_schema.changed() => break,
+                    _ = opts_schema.changed() => continue,
                     _ = tokio::time::sleep(Duration::from_secs(secs)) => {
                         if let Err(e) = this_schema.refresh_schema_internal(None).await {
                             warn!("federated SchemaWatcher sync failed for '{}': {e}", this_schema.db_name);
@@ -440,7 +501,7 @@ impl DorisFederatedDatabase {
             }
         }));
 
-        // 4. CacheGC (TTL, Stale > 24h, disk watermark 85% -> 70%)
+        // 4. CacheGC (TTL, Stale > 24h, disk watermark 85% -> 70%, manifest access-time flush)
         let this_gc = Arc::clone(self);
         let mut shut_gc = self.shutdown_tx.subscribe();
         tasks.push(tokio::spawn(async move {
@@ -450,9 +511,15 @@ impl DorisFederatedDatabase {
                     _ = tokio::time::sleep(Duration::from_secs(60)) => {
                         let opts = this_gc.options();
                         let snap = this_gc.catalog.load_full();
-                        if let Err(e) = this_gc.l2.run_gc(&snap, opts.l2_max_disk_gb, 7) {
-                            warn!("federated CacheGC failed for '{}': {e}", this_gc.db_name);
-                        }
+                        let l2 = Arc::clone(&this_gc.l2);
+                        let db_name = this_gc.db_name.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(e) = l2.run_gc(&snap, opts.l2_max_disk_gb, 7) {
+                                warn!("federated CacheGC failed for '{db_name}': {e}");
+                            }
+                            let _ = l2.flush_manifest();
+                        })
+                        .await;
                     }
                 }
             }
@@ -477,6 +544,25 @@ impl DorisFederatedDatabase {
         partition_name: &str,
         bypass_cooldown: bool,
     ) -> Result<Option<(u64, u64, bool)>> {
+        match self
+            .execute_l2_load_job_detailed(table_lower, partition_name, bypass_cooldown)
+            .await?
+        {
+            LoadOutcome::Loaded {
+                rows,
+                bytes,
+                used_cos,
+            } => Ok(Some((rows, bytes, used_cos))),
+            LoadOutcome::AlreadyFresh | LoadOutcome::Skipped(_) => Ok(None),
+        }
+    }
+
+    async fn execute_l2_load_job_detailed(
+        &self,
+        table_lower: &str,
+        partition_name: &str,
+        bypass_cooldown: bool,
+    ) -> Result<LoadOutcome> {
         let upstream = self.require_upstream()?;
         let opts = self.options();
         let tbl = {
@@ -484,14 +570,14 @@ impl DorisFederatedDatabase {
             snap.get(table_lower).cloned()
         };
         let Some(tbl) = tbl else {
-            return Ok(None);
+            return Ok(LoadOutcome::Skipped("SKIPPED_DROPPED"));
         };
         if tbl.status != FederatedTableStatus::Active {
-            return Ok(None);
+            return Ok(LoadOutcome::Skipped("SKIPPED_INACTIVE"));
         }
 
         let Some(target_version) = expected_l2_version_for_partition(&tbl, partition_name) else {
-            return Ok(None);
+            return Ok(LoadOutcome::Skipped("SKIPPED_NO_VERSION"));
         };
         let target_epoch = tbl.schema_epoch;
 
@@ -499,7 +585,7 @@ impl DorisFederatedDatabase {
             .l2
             .is_fresh(table_lower, partition_name, target_epoch, target_version)
         {
-            return Ok(None);
+            return Ok(LoadOutcome::AlreadyFresh);
         }
 
         if !self.l2.try_claim_load_slot(
@@ -508,7 +594,7 @@ impl DorisFederatedDatabase {
             opts.refresh_cooldown_secs,
             bypass_cooldown,
         ) {
-            return Ok(None);
+            return Ok(LoadOutcome::Skipped("SKIPPED_COOLDOWN_OR_INFLIGHT"));
         }
 
         struct LoadSlotGuard<'a> {
@@ -527,7 +613,7 @@ impl DorisFederatedDatabase {
             l2: &self.l2,
             table: table_lower.to_string(),
             part: partition_name.to_string(),
-            mark_cooldown: false,
+            mark_cooldown: !bypass_cooldown,
         };
 
         let sem = Arc::clone(&self.load_sem.read());
@@ -535,16 +621,14 @@ impl DorisFederatedDatabase {
             RustSqlError::Internal("federated load semaphore closed".to_string())
         })?;
 
+        // Unique generation-suffixed version dir guarantees we never collide with or delete
+        // an older reader's active Parquet files for the same `(epoch, version)`.
         let (rel_dir, out_dir) = self.l2.build_version_dir(
             table_lower,
             partition_name,
             target_epoch,
             target_version,
         );
-        // Clean any leftover directory from an interrupted previous attempt at the same version.
-        if out_dir.exists() {
-            let _ = std::fs::remove_dir_all(&out_dir);
-        }
 
         let (part_clause, where_clause) = if partition_name == LATEST_SNAPSHOT_PARTITION_NAME {
             let col = tbl.options.snapshot_column.as_deref().ok_or_else(|| {
@@ -601,50 +685,71 @@ impl DorisFederatedDatabase {
         let loaded = match load_res {
             Ok(l) => l,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&out_dir);
+                let cleanup_dir = out_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(cleanup_dir))
+                    .await;
                 self.bg_loads_failed.fetch_add(1, Ordering::Relaxed);
                 return Err(e);
             }
         };
 
-        // Post-load version & schema-epoch verification: never promote stale data if Doris
-        // refreshed this partition while the streaming/COS load was in flight!
-        let still_current = {
-            let latest_snap = self.catalog.load();
-            latest_snap.get(table_lower).is_some_and(|cur_tbl| {
-                cur_tbl.schema_epoch == target_epoch
-                    && expected_l2_version_for_partition(cur_tbl, partition_name)
-                        == Some(target_version)
-            })
-        };
-
-        if !still_current {
-            let _ = std::fs::remove_dir_all(&out_dir);
-            debug!(
-                "discarded superseded L2 load for {}.{} (e{}_v{})",
-                table_lower, partition_name, target_epoch, target_version
-            );
-            return Ok(None);
-        }
-
+        // Post-load version & schema-epoch verification under `schema_lock` so concurrent
+        // `DROP TABLE` / `ALTER TABLE` / `VersionWatcher` can never race with L2 promotion.
         let row_count = loaded.row_count;
         let disk_bytes = loaded.disk_bytes;
         let used_cos = loaded.used_cos_export;
 
-        self.l2.promote_loaded_partition(
-            table_lower,
-            partition_name,
-            target_epoch,
-            target_version,
-            rel_dir,
-            loaded,
-        )?;
+        let promoted = {
+            let _guard = self.schema_lock.lock();
+            let latest_snap = self.catalog.load();
+            let still_current = latest_snap.get(table_lower).is_some_and(|cur_tbl| {
+                cur_tbl.status == FederatedTableStatus::Active
+                    && cur_tbl.schema_epoch == target_epoch
+                    && cur_tbl.src_db.eq_ignore_ascii_case(&tbl.src_db)
+                    && cur_tbl.src_table.eq_ignore_ascii_case(&tbl.src_table)
+                    && expected_l2_version_for_partition(cur_tbl, partition_name)
+                        == Some(target_version)
+            });
+            if still_current {
+                self.l2.promote_loaded_partition_with_source(
+                    table_lower,
+                    partition_name,
+                    &opts.upstream,
+                    &tbl.src_db,
+                    &tbl.src_table,
+                    target_epoch,
+                    target_version,
+                    rel_dir,
+                    loaded,
+                )?;
+                true
+            } else {
+                false
+            }
+        };
+
+        if !promoted {
+            let cleanup_dir = out_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(cleanup_dir)).await;
+            debug!(
+                "discarded superseded L2 load for {}.{} (e{}_v{})",
+                table_lower, partition_name, target_epoch, target_version
+            );
+            return Ok(LoadOutcome::Skipped("SKIPPED_SUPERSEDED"));
+        }
+
         slot_guard.mark_cooldown = true;
         self.bg_loads_succeeded.fetch_add(1, Ordering::Relaxed);
 
         let snap = self.catalog.load_full();
-        let _ = self.l2.run_gc(&snap, opts.l2_max_disk_gb, 7);
-        Ok(Some((row_count, disk_bytes, used_cos)))
+        let l2_gc = Arc::clone(&self.l2);
+        let max_gb = opts.l2_max_disk_gb;
+        let _ = tokio::task::spawn_blocking(move || l2_gc.run_gc(&snap, max_gb, 7)).await;
+        Ok(LoadOutcome::Loaded {
+            rows: row_count,
+            bytes: disk_bytes,
+            used_cos,
+        })
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -661,7 +766,7 @@ impl DorisFederatedDatabase {
             // Pure constant expression (e.g. `SELECT 1 + 1`, `SELECT current_date`)
             let empty_cols = HashMap::new();
             if let Some(plan) = rewrite_sql_for_federated_olap(sql, params, &empty_cols) {
-                return self
+                match self
                     .olap
                     .execute_sql_with_providers(
                         &plan.rewritten_sql,
@@ -670,7 +775,16 @@ impl DorisFederatedDatabase {
                         &plan.expected_col_names,
                         &plan.df_params,
                     )
-                    .await;
+                    .await
+                {
+                    Ok(res) => return Ok(res),
+                    Err(e) => {
+                        debug!(
+                            "constant query fell back to upstream Doris on '{}': {e}",
+                            self.db_name
+                        );
+                    }
+                }
             }
             let translated = translate_rustsql_to_doris(sql, params, &HashMap::new(), None)?;
             let out = self
@@ -688,12 +802,13 @@ impl DorisFederatedDatabase {
             });
         }
 
-        // `/*+ CONSISTENCY(STRONG) */` performs live VisibleVersion check before routing.
+        // `/*+ CONSISTENCY(STRONG) */` performs live fail-fast VisibleVersion check before routing.
         if matches!(
             parse_consistency_hint(sql),
             Some(ReadConsistency::Linearizable)
         ) {
-            self.refresh_versions_for_tables(&referenced_tables).await?;
+            self.refresh_versions_for_tables_strict(&referenced_tables)
+                .await?;
         }
 
         let opts = self.options();
@@ -808,11 +923,13 @@ impl DorisFederatedDatabase {
                         } else {
                             any_remote_only = true;
                             total_missing_parts += 1;
+                            // Estimate latest snapshot slice size (not all historical partitions combined!)
+                            let est_slice_bytes = estimate_latest_snapshot_bytes(tbl);
                             plans.push(TableExecutionPlan::RemoteOnly {
                                 table: Arc::clone(tbl),
                                 missing_partitions: vec![(
                                     LATEST_SNAPSHOT_PARTITION_NAME.to_string(),
-                                    tbl.total_bytes(),
+                                    est_slice_bytes,
                                 )],
                             });
                         }
@@ -845,7 +962,15 @@ impl DorisFederatedDatabase {
                             missing_names.push(p.partition_name.clone());
                             missing_with_bytes
                                 .push((p.partition_name.clone(), p.data_size_bytes));
-                            tbl_missing_rows = tbl_missing_rows.saturating_add(p.row_count);
+                            // Guard cost gate even when Doris `SHOW PARTITIONS` RowCount lags at 0
+                            let est_rows = if p.row_count > 0 {
+                                p.row_count
+                            } else if p.data_size_bytes > 0 {
+                                (p.data_size_bytes / 128).max(1)
+                            } else {
+                                0
+                            };
+                            tbl_missing_rows = tbl_missing_rows.saturating_add(est_rows);
                         }
                     }
 
@@ -876,10 +1001,11 @@ impl DorisFederatedDatabase {
             }
         }
 
+        let cacheable_l1 = is_cacheable_in_l1(sql);
         let l1_key = compute_l1_cache_key(sql, params, &l1_version_tuples);
 
-        // 1. L1 Result Cache Fast Path
-        if let Some(cached) = self.l1.get(&l1_key) {
+        // 1. L1 Result Cache Fast Path (bypassed for volatile/wall-clock SQL like NOW()/RANDOM())
+        if cacheable_l1 && let Some(cached) = self.l1.get(&l1_key) {
             self.l1_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(QueryResult::Rows {
                 columns: cached.columns,
@@ -928,20 +1054,23 @@ impl DorisFederatedDatabase {
                 .await
             {
                 Ok(res) => {
-                    if let QueryResult::Rows {
-                        ref columns,
-                        ref rows,
-                        ..
-                    } = res
-                    {
-                        self.l1.put(
-                            &l1_key,
-                            &referenced_tables,
-                            &l1_cache::L1CachedPayload {
-                                columns: columns.clone(),
-                                rows: rows.clone(),
-                            },
-                        );
+                    if cacheable_l1 {
+                        self.l1.record_miss();
+                        if let QueryResult::Rows {
+                            ref columns,
+                            ref rows,
+                            ..
+                        } = res
+                        {
+                            self.l1.put(
+                                &l1_key,
+                                &referenced_tables,
+                                &l1_cache::L1CachedPayload {
+                                    columns: columns.clone(),
+                                    rows: rows.clone(),
+                                },
+                            );
+                        }
                     }
                     self.l2_local_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(res);
@@ -960,7 +1089,7 @@ impl DorisFederatedDatabase {
         let can_run_hybrid = !any_remote_only
             && total_fresh_parts > 0
             && total_missing_parts > 0
-            && total_missing_parts <= opts.partial_hit_max_partitions as usize
+            && total_missing_parts <= opts.partial_hit_max_partitions
             && total_missing_rows <= opts.partial_hit_max_rows;
 
         if can_run_hybrid
@@ -1010,7 +1139,7 @@ impl DorisFederatedDatabase {
                 }
             }
 
-            let res = self
+            match self
                 .olap
                 .execute_sql_with_providers(
                     &df_plan.rewritten_sql,
@@ -1019,49 +1148,67 @@ impl DorisFederatedDatabase {
                     &df_plan.expected_col_names,
                     &df_plan.df_params,
                 )
-                .await?;
-
-            if let QueryResult::Rows {
-                ref columns,
-                ref rows,
-                ..
-            } = res
+                .await
             {
-                self.l1.put(
-                    &l1_key,
-                    &referenced_tables,
-                    &l1_cache::L1CachedPayload {
-                        columns: columns.clone(),
-                        rows: rows.clone(),
-                    },
-                );
+                Ok(res) => {
+                    if cacheable_l1 {
+                        self.l1.record_miss();
+                        if let QueryResult::Rows {
+                            ref columns,
+                            ref rows,
+                            ..
+                        } = res
+                        {
+                            self.l1.put(
+                                &l1_key,
+                                &referenced_tables,
+                                &l1_cache::L1CachedPayload {
+                                    columns: columns.clone(),
+                                    rows: rows.clone(),
+                                },
+                            );
+                        }
+                    }
+                    self.hybrid_queries.fetch_add(1, Ordering::Relaxed);
+                    self.trigger_l2_admissions(sql, params, &plans);
+                    return Ok(res);
+                }
+                Err(e) => {
+                    warn!(
+                        "Hybrid DataFusion execution fell back to upstream Doris for '{}': {e}",
+                        self.db_name
+                    );
+                }
             }
-            self.hybrid_queries.fetch_add(1, Ordering::Relaxed);
-            self.trigger_l2_admissions(sql, &plans);
-            return Ok(res);
         }
 
-        // 4. Whole-SQL Doris Passthrough (with L1 Single-Flight Stampede Protection)
+        // 4. Whole-SQL Doris Passthrough (with L1 Single-Flight Stampede Protection when cacheable)
         let translated = translate_rustsql_to_doris(sql, params, &catalog.tables, None)?;
         let doris_sql = translated.doris_sql;
         let timeout = Duration::from_secs(opts.upstream_query_timeout_secs);
         let upstream_clone = Arc::clone(&upstream);
 
-        let (columns, rows, was_hit) = self
-            .l1
-            .get_or_load(&l1_key, &referenced_tables, || async move {
-                let out = self
-                    .run_upstream_query(&upstream_clone, &doris_sql, timeout)
-                    .await?;
-                Ok((out.columns, out.rows))
-            })
-            .await?;
+        let (columns, rows, was_hit) = if cacheable_l1 {
+            self.l1
+                .get_or_load(&l1_key, &referenced_tables, || async move {
+                    let out = self
+                        .run_upstream_query(&upstream_clone, &doris_sql, timeout)
+                        .await?;
+                    Ok((out.columns, out.rows))
+                })
+                .await?
+        } else {
+            let out = self
+                .run_upstream_query(&upstream_clone, &doris_sql, timeout)
+                .await?;
+            (out.columns, out.rows, false)
+        };
 
         if was_hit {
             self.l1_hits.fetch_add(1, Ordering::Relaxed);
         } else {
             self.upstream_passthroughs.fetch_add(1, Ordering::Relaxed);
-            self.trigger_l2_admissions(sql, &plans);
+            self.trigger_l2_admissions(sql, params, &plans);
         }
 
         Ok(QueryResult::Rows {
@@ -1086,14 +1233,27 @@ impl DorisFederatedDatabase {
             Ok(out) => Ok(out),
             Err(e) => {
                 self.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                // Reactive schema sync when Doris reports unknown column (MySQL error 1054)
+                let msg = e.to_string();
+                if msg.contains("Unknown column") || msg.contains("Doris error 1054") {
+                    let _ = self.refresh_schema_internal(None).await;
+                }
                 Err(e)
             }
         }
     }
 
-    fn trigger_l2_admissions(&self, sql: &str, plans: &[TableExecutionPlan]) {
+    fn trigger_l2_admissions(
+        &self,
+        sql: &str,
+        params: &QueryParams,
+        plans: &[TableExecutionPlan],
+    ) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         sql.hash(&mut h);
+        if let Ok(pbytes) = serde_json::to_vec(params) {
+            pbytes.hash(&mut h);
+        }
         let query_fp = h.finish();
 
         for plan in plans {
@@ -1279,12 +1439,21 @@ impl DorisFederatedDatabase {
         updates: &BTreeMap<String, String>,
     ) -> Result<QueryResult> {
         let start = Instant::now();
+        if updates.keys().any(|k| k.eq_ignore_ascii_case("upstream")) {
+            return Err(RustSqlError::Protocol(
+                "ALTER DATABASE ... SET cannot change 'upstream' on an existing DORIS_CACHE database"
+                    .to_string(),
+            ));
+        }
         let _guard = self.schema_lock.lock();
         let mut opts = self.options.read().clone();
         opts.apply_kv(updates)?;
         let conn = open_sqlite_conn(&self.db_path, &self.sqlite_cfg, false)?;
         catalog::save_db_options(&conn, &opts)?;
         self.apply_runtime_options_only(opts);
+        if let Some(snap) = catalog::load_catalog_snapshot(&conn)? {
+            self.catalog.store(Arc::new(snap));
+        }
         Ok(QueryResult::Exec {
             rows_affected: 1,
             last_insert_rowid: 0,
@@ -1311,6 +1480,7 @@ impl DorisFederatedDatabase {
                 message: format!("no such federated table: '{local_name}'"),
             })?;
         let old_mode = entry.options.cache_mode;
+        let old_snap_col = entry.options.snapshot_column.clone();
         entry.options.apply_kv(updates)?;
         if entry.options.cache_mode == FederatedCacheMode::L2LatestSnapshot {
             let scol = entry
@@ -1336,20 +1506,32 @@ impl DorisFederatedDatabase {
             }
             entry.options.snapshot_column = Some(scol);
         }
-        entry.updated_at_ms = l2_cache::now_ms();
+        let left_or_changed_snapshot = (old_mode == FederatedCacheMode::L2LatestSnapshot
+            && entry.options.cache_mode != FederatedCacheMode::L2LatestSnapshot)
+            || (entry.options.cache_mode == FederatedCacheMode::L2LatestSnapshot
+                && old_snap_col != entry.options.snapshot_column);
+        let now_ts = l2_cache::now_ms();
 
         let conn = open_sqlite_conn(&self.db_path, &self.sqlite_cfg, false)?;
-        catalog::upsert_table_and_stub(&conn, &entry)?;
+        catalog::update_table_options(
+            &conn,
+            &entry.local_name,
+            &entry.options,
+            left_or_changed_snapshot,
+            now_ts,
+        )?;
         if let Some(snap) = catalog::load_catalog_snapshot(&conn)? {
             self.catalog.store(Arc::new(snap));
         }
 
-        // If downgraded to l1_only, immediately free L2 Parquet segments for this table.
+        // Evict stale L2 segments when downgrading to l1_only or switching to/from/within l2_latest_snapshot.
         if entry.options.cache_mode == FederatedCacheMode::L1Only
+            || left_or_changed_snapshot
             || (old_mode != entry.options.cache_mode
                 && entry.options.cache_mode == FederatedCacheMode::L2LatestSnapshot)
         {
             let _ = self.l2.evict_table(&entry.local_name, None);
+            self.l1.invalidate_table(&entry.local_name);
         }
 
         Ok(QueryResult::Exec {
@@ -1401,23 +1583,36 @@ impl DorisFederatedDatabase {
     // Version Sync, Schema Auto-Sync, Warmup, Evict, Status Views
     // ────────────────────────────────────────────────────────────────────────
 
-    /// Poll upstream Doris `SHOW PARTITIONS` for specified tables (or all active tables).
+    /// Poll upstream Doris `SHOW PARTITIONS` for specified tables (best-effort for background/warmup).
     pub async fn refresh_versions_for_tables(&self, tables: &[String]) -> Result<usize> {
         let filter: HashSet<String> = tables.iter().map(|t| t.to_ascii_lowercase()).collect();
-        self.refresh_versions_internal(Some(&filter)).await
+        self.refresh_versions_internal(Some(&filter), false).await
     }
 
-    async fn refresh_versions_internal(&self, filter: Option<&HashSet<String>>) -> Result<usize> {
+    /// Strict fail-fast version poll used by `/*+ CONSISTENCY(STRONG) */` and `REFRESH DORIS VERSION`
+    /// so upstream errors NEVER silently fall back to stale L1/L2 cache!
+    pub async fn refresh_versions_for_tables_strict(&self, tables: &[String]) -> Result<usize> {
+        let filter: HashSet<String> = tables.iter().map(|t| t.to_ascii_lowercase()).collect();
+        self.refresh_versions_internal(Some(&filter), true).await
+    }
+
+    async fn refresh_versions_internal(
+        &self,
+        filter: Option<&HashSet<String>>,
+        fail_fast: bool,
+    ) -> Result<usize> {
         let upstream = self.require_upstream()?;
         let snap = self.catalog.load_full();
         let targets: Vec<FederatedTableEntry> = snap
             .tables
             .values()
             .filter(|t| {
-                t.status == FederatedTableStatus::Active
-                    && filter
-                        .as_ref()
-                        .is_none_or(|f| f.contains(&t.local_name.to_ascii_lowercase()))
+                matches!(
+                    t.status,
+                    FederatedTableStatus::Active | FederatedTableStatus::Unreachable
+                ) && filter
+                    .as_ref()
+                    .is_none_or(|f| f.contains(&t.local_name.to_ascii_lowercase()))
             })
             .map(|a| (**a).clone())
             .collect();
@@ -1432,6 +1627,25 @@ impl DorisFederatedDatabase {
                         "SHOW PARTITIONS failed for {}.{} (local '{}'): {e}",
                         tbl.src_db, tbl.src_table, tbl.local_name
                     );
+                    if matches!(e, RustSqlError::Io(_) | RustSqlError::Timeout(_))
+                        && tbl.status == FederatedTableStatus::Active
+                    {
+                        let _guard = self.schema_lock.lock();
+                        if let Ok(conn) = open_sqlite_conn(&self.db_path, &self.sqlite_cfg, false) {
+                            let _ = catalog::update_table_status(
+                                &conn,
+                                &tbl.local_name,
+                                FederatedTableStatus::Unreachable,
+                                l2_cache::now_ms(),
+                            );
+                            if let Ok(Some(fresh)) = catalog::load_catalog_snapshot(&conn) {
+                                self.catalog.store(Arc::new(fresh));
+                            }
+                        }
+                    }
+                    if fail_fast {
+                        return Err(e);
+                    }
                     continue;
                 }
             };
@@ -1441,34 +1655,55 @@ impl DorisFederatedDatabase {
                 new_parts.insert(p.partition_name.clone(), p);
             }
 
+            let partitions_changed = new_parts != tbl.partitions;
+            let status_recovered = tbl.status == FederatedTableStatus::Unreachable;
+
+            // Design §4.1: For `l2_latest_snapshot`, ONLY query `MAX(snapshot_col)` when
+            // `VisibleVersion` / partitions actually changed or `latest_snapshot_val` is not yet resolved!
             let new_latest_snap = if tbl.options.cache_mode == FederatedCacheMode::L2LatestSnapshot
                 && let Some(ref scol) = tbl.options.snapshot_column
+                && (partitions_changed || tbl.latest_snapshot_val.is_none())
             {
-                upstream
+                match upstream
                     .max_column_value(&tbl.src_db, &tbl.src_table, scol)
                     .await
-                    .unwrap_or_else(|_| tbl.latest_snapshot_val.clone())
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if fail_fast {
+                            return Err(e);
+                        }
+                        warn!(
+                            "max_column_value({scol}) failed for {}.{}: {e}",
+                            tbl.src_db, tbl.src_table
+                        );
+                        tbl.latest_snapshot_val.clone()
+                    }
+                }
             } else {
                 tbl.latest_snapshot_val.clone()
             };
 
-            let parts_changed = new_parts != tbl.partitions
-                || new_latest_snap != tbl.latest_snapshot_val;
+            let parts_changed = partitions_changed
+                || new_latest_snap != tbl.latest_snapshot_val
+                || status_recovered;
             if parts_changed {
                 let _guard = self.schema_lock.lock();
                 let conn = open_sqlite_conn(&self.db_path, &self.sqlite_cfg, false)?;
-                catalog::update_table_partitions(
+                let applied = catalog::update_table_partitions(
                     &conn,
                     &tbl.local_name,
-                    tbl.status,
+                    FederatedTableStatus::Active,
                     new_latest_snap.as_deref(),
                     &new_parts,
                 )?;
-                if let Some(fresh_snap) = catalog::load_catalog_snapshot(&conn)? {
-                    self.catalog.store(Arc::new(fresh_snap));
+                if applied {
+                    if let Some(fresh_snap) = catalog::load_catalog_snapshot(&conn)? {
+                        self.catalog.store(Arc::new(fresh_snap));
+                    }
+                    self.l1.invalidate_table(&tbl.local_name);
+                    updated_tables += 1;
                 }
-                self.l1.invalidate_table(&tbl.local_name);
-                updated_tables += 1;
             }
         }
 
@@ -1493,9 +1728,9 @@ impl DorisFederatedDatabase {
     /// - Unchanged: no-op.
     /// - Additive / compatible widening: rebuilds SQLite stub + refreshes `ColumnarStore`
     ///   metadata, preserves `schema_epoch` and existing L2 Parquet segments.
-    /// - Breaking (dropped column, renamed column, incompatible type change): increments
-    ///   `schema_epoch`, rebuilds SQLite stub, evicts table's L1 & L2 caches immediately, and
-    ///   logs warning so `SHOW RUSTSQL ORPHAN POLICIES` flags any orphaned RLS/CLS rules.
+    /// - Breaking (dropped column, renamed column, incompatible type change, non-NULL default):
+    ///   increments `schema_epoch`, rebuilds SQLite stub, evicts table's L1 & L2 caches immediately,
+    ///   and logs warning so `SHOW RUSTSQL ORPHAN POLICIES` flags any orphaned RLS/CLS rules.
     /// - Upstream table vanished: marks `UPSTREAM_MISSING`, NEVER deletes local stub or RLS/CLS.
     pub async fn refresh_schema_internal(
         &self,
@@ -1534,101 +1769,124 @@ impl DorisFederatedDatabase {
 
         let mut summary: Vec<(String, String, u64)> = Vec::new();
 
-        for mut tbl in targets {
+        for orig_tbl in targets {
             let key = (
-                tbl.src_db.to_ascii_lowercase(),
-                tbl.src_table.to_ascii_lowercase(),
+                orig_tbl.src_db.to_ascii_lowercase(),
+                orig_tbl.src_table.to_ascii_lowercase(),
             );
+            let _guard = self.schema_lock.lock();
+            // Re-read current live catalog entry under `schema_lock` so concurrent `DROP TABLE`
+            // is NEVER resurrected and concurrent `ALTER TABLE` / `VersionWatcher` updates are NEVER clobbered!
+            let Some(live_tbl) = self.catalog.load().get(&orig_tbl.local_name).cloned() else {
+                continue;
+            };
+            let now_ts = l2_cache::now_ms();
+
             match fetched.get(&key) {
                 None => {
-                    // Upstream table disappeared -> mark UPSTREAM_MISSING, preserve local stub & policies!
-                    if tbl.status != FederatedTableStatus::UpstreamMissing {
+                    if live_tbl.status != FederatedTableStatus::UpstreamMissing {
                         warn!(
                             "upstream Doris table {}.{} disappeared; marking federated table '{}' as UPSTREAM_MISSING (local schema & policies preserved)",
-                            tbl.src_db, tbl.src_table, tbl.local_name
+                            live_tbl.src_db, live_tbl.src_table, live_tbl.local_name
                         );
-                        tbl.status = FederatedTableStatus::UpstreamMissing;
-                        tbl.updated_at_ms = l2_cache::now_ms();
-                        let _guard = self.schema_lock.lock();
                         let conn = open_sqlite_conn(&self.db_path, &self.sqlite_cfg, false)?;
-                        catalog::upsert_table_and_stub(&conn, &tbl)?;
-                        if let Some(fresh_snap) = catalog::load_catalog_snapshot(&conn)? {
-                            self.catalog.store(Arc::new(fresh_snap));
+                        if catalog::update_table_status(
+                            &conn,
+                            &live_tbl.local_name,
+                            FederatedTableStatus::UpstreamMissing,
+                            now_ts,
+                        )? {
+                            if let Some(fresh_snap) = catalog::load_catalog_snapshot(&conn)? {
+                                self.catalog.store(Arc::new(fresh_snap));
+                            }
+                            self.l1.invalidate_table(&live_tbl.local_name);
                         }
-                        self.l1.invalidate_table(&tbl.local_name);
                     }
                     summary.push((
-                        tbl.local_name.clone(),
+                        live_tbl.local_name.clone(),
                         "UPSTREAM_MISSING".to_string(),
-                        tbl.schema_epoch,
+                        live_tbl.schema_epoch,
                     ));
                 }
                 Some(new_schema) => {
-                    let diff = compute_schema_diff(&tbl.columns, &new_schema.columns);
-                    let recovered = tbl.status != FederatedTableStatus::Active;
-                    let part_key_changed = tbl.partition_key != new_schema.partition_key
-                        || tbl.table_model != new_schema.table_model;
+                    let diff = compute_schema_diff(&live_tbl.columns, &new_schema.columns);
+                    let recovered = live_tbl.status != FederatedTableStatus::Active;
+                    let part_key_changed = live_tbl.partition_key != new_schema.partition_key
+                        || live_tbl.table_model != new_schema.table_model;
 
                     match diff {
                         SchemaDiffKind::Unchanged if !recovered && !part_key_changed => {
                             summary.push((
-                                tbl.local_name.clone(),
+                                live_tbl.local_name.clone(),
                                 "UNCHANGED".to_string(),
-                                tbl.schema_epoch,
+                                live_tbl.schema_epoch,
                             ));
                         }
                         SchemaDiffKind::Unchanged | SchemaDiffKind::AdditiveOrCompatible => {
-                            tbl.status = FederatedTableStatus::Active;
-                            tbl.columns = new_schema.columns.clone();
-                            tbl.partition_key = new_schema.partition_key.clone();
-                            tbl.table_model = new_schema.table_model.clone();
-                            tbl.updated_at_ms = l2_cache::now_ms();
-
-                            let _guard = self.schema_lock.lock();
+                            let rebuild_stub =
+                                matches!(diff, SchemaDiffKind::AdditiveOrCompatible);
                             let conn = open_sqlite_conn(&self.db_path, &self.sqlite_cfg, false)?;
-                            catalog::upsert_table_and_stub(&conn, &tbl)?;
-                            self.columnar.refresh_catalog_metadata(&conn);
-                            if let Some(fresh_snap) = catalog::load_catalog_snapshot(&conn)? {
-                                self.catalog.store(Arc::new(fresh_snap));
+                            if catalog::update_table_schema_and_stub(
+                                &conn,
+                                &live_tbl.local_name,
+                                &new_schema.columns,
+                                new_schema.partition_key.as_deref(),
+                                new_schema.table_model.as_deref(),
+                                FederatedTableStatus::Active,
+                                live_tbl.schema_epoch,
+                                rebuild_stub,
+                                now_ts,
+                            )? {
+                                if rebuild_stub {
+                                    self.columnar.refresh_catalog_metadata(&conn);
+                                }
+                                if let Some(fresh_snap) = catalog::load_catalog_snapshot(&conn)? {
+                                    self.catalog.store(Arc::new(fresh_snap));
+                                }
+                                self.l1.invalidate_table(&live_tbl.local_name);
                             }
-                            self.l1.invalidate_table(&tbl.local_name);
 
                             let tag = if matches!(diff, SchemaDiffKind::AdditiveOrCompatible) {
                                 "ADDITIVE_SYNCED"
                             } else {
                                 "RECOVERED"
                             };
-                            summary.push((tbl.local_name.clone(), tag.to_string(), tbl.schema_epoch));
+                            summary.push((
+                                live_tbl.local_name.clone(),
+                                tag.to_string(),
+                                live_tbl.schema_epoch,
+                            ));
                         }
                         SchemaDiffKind::Breaking => {
+                            let new_epoch = live_tbl.schema_epoch.saturating_add(1);
                             warn!(
                                 "breaking upstream schema change detected on '{}'; bumping schema_epoch {} -> {} and evicting caches",
-                                tbl.local_name,
-                                tbl.schema_epoch,
-                                tbl.schema_epoch + 1
+                                live_tbl.local_name, live_tbl.schema_epoch, new_epoch
                             );
-                            tbl.status = FederatedTableStatus::Active;
-                            tbl.columns = new_schema.columns.clone();
-                            tbl.partition_key = new_schema.partition_key.clone();
-                            tbl.table_model = new_schema.table_model.clone();
-                            tbl.schema_epoch = tbl.schema_epoch.saturating_add(1);
-                            tbl.updated_at_ms = l2_cache::now_ms();
-
-                            let _guard = self.schema_lock.lock();
                             let conn = open_sqlite_conn(&self.db_path, &self.sqlite_cfg, false)?;
-                            catalog::upsert_table_and_stub(&conn, &tbl)?;
-                            self.columnar.refresh_catalog_metadata(&conn);
-                            if let Some(fresh_snap) = catalog::load_catalog_snapshot(&conn)? {
-                                self.catalog.store(Arc::new(fresh_snap));
+                            if catalog::update_table_schema_and_stub(
+                                &conn,
+                                &live_tbl.local_name,
+                                &new_schema.columns,
+                                new_schema.partition_key.as_deref(),
+                                new_schema.table_model.as_deref(),
+                                FederatedTableStatus::Active,
+                                new_epoch,
+                                true,
+                                now_ts,
+                            )? {
+                                self.columnar.refresh_catalog_metadata(&conn);
+                                if let Some(fresh_snap) = catalog::load_catalog_snapshot(&conn)? {
+                                    self.catalog.store(Arc::new(fresh_snap));
+                                }
+                                self.l1.invalidate_table(&live_tbl.local_name);
+                                let _ = self.l2.evict_table(&live_tbl.local_name, None);
                             }
 
-                            self.l1.invalidate_table(&tbl.local_name);
-                            let _ = self.l2.evict_table(&tbl.local_name, None);
-
                             summary.push((
-                                tbl.local_name.clone(),
+                                live_tbl.local_name.clone(),
                                 "BREAKING_EVICTED".to_string(),
-                                tbl.schema_epoch,
+                                new_epoch,
                             ));
                         }
                     }
@@ -1678,9 +1936,10 @@ impl DorisFederatedDatabase {
                     message: format!("no such federated table: '{t}'"),
                 });
             }
-            self.refresh_versions_for_tables(&[t.to_string()]).await?
+            self.refresh_versions_for_tables_strict(&[t.to_string()])
+                .await?
         } else {
-            self.refresh_versions_internal(None).await?
+            self.refresh_versions_internal(None, true).await?
         };
         Ok(QueryResult::Rows {
             columns: vec![
@@ -1737,28 +1996,48 @@ impl DorisFederatedDatabase {
             }
             explicit.to_vec()
         } else if let Some(days) = latest_days {
-            let cutoff = (chrono::Utc::now().date_naive()
-                - chrono::Duration::days(days as i64))
-            .format("%Y-%m-%d")
-            .to_string();
+            // East-8 (Asia/Shanghai) wall-clock cutoff matching Doris timezone
+            let east8_today = (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive();
+            let cutoff_date = east8_today - chrono::Duration::days(days as i64);
             let mut matched: Vec<String> = tbl
                 .partitions
                 .values()
-                .filter(|p| match &p.range_hi {
-                    Some(hi) => hi.as_str() > cutoff.as_str(),
-                    None => true,
+                .filter(|p| {
+                    (p.row_count > 0 || p.visible_version > 1 || p.is_unpartitioned_single())
+                        && match &p.range_hi {
+                            Some(hi) => parse_partition_date_for_warmup(hi)
+                                .is_none_or(|hi_d| hi_d > cutoff_date),
+                            None => true,
+                        }
                 })
                 .map(|p| p.partition_name.clone())
                 .collect();
             if matched.is_empty() {
-                // Fall back to latest partition if dates are outside current wall-clock window
-                if let Some(last) = tbl.partitions.keys().next_back() {
-                    matched.push(last.clone());
+                // Fall back to latest non-empty partition if dates are outside current wall-clock window
+                if let Some(last) = tbl
+                    .partitions
+                    .values()
+                    .rev()
+                    .find(|p| p.row_count > 0 || p.visible_version > 1)
+                    .or_else(|| tbl.partitions.values().next_back())
+                {
+                    matched.push(last.partition_name.clone());
                 }
             }
             matched
         } else {
-            tbl.partitions.keys().cloned().collect()
+            // Skip empty pre-created future dynamic partitions (`row_count == 0 && visible_version <= 1`)
+            let non_empty: Vec<String> = tbl
+                .partitions
+                .values()
+                .filter(|p| p.row_count > 0 || p.visible_version > 1 || p.is_unpartitioned_single())
+                .map(|p| p.partition_name.clone())
+                .collect();
+            if non_empty.is_empty() {
+                tbl.partitions.keys().cloned().collect()
+            } else {
+                non_empty
+            }
         };
 
         let lower = tbl.local_name.to_ascii_lowercase();
@@ -1767,19 +2046,25 @@ impl DorisFederatedDatabase {
             // If an async background admission load is already in flight for this partition,
             // wait for it to finish so WARMUP guarantees the partition is Fresh upon return.
             self.l2.wait_until_not_loading(&lower, &pname).await;
-            let outcome = match self.execute_l2_load_job(&lower, &pname, true).await? {
-                Some(loaded) => Some(loaded),
-                None => {
-                    if self.l2.is_loading(&lower, &pname) {
-                        self.l2.wait_until_not_loading(&lower, &pname).await;
-                        self.execute_l2_load_job(&lower, &pname, true).await?
-                    } else {
-                        None
-                    }
+            let outcome = match self
+                .execute_l2_load_job_detailed(&lower, &pname, true)
+                .await?
+            {
+                LoadOutcome::Skipped("SKIPPED_COOLDOWN_OR_INFLIGHT")
+                    if self.l2.is_loading(&lower, &pname) =>
+                {
+                    self.l2.wait_until_not_loading(&lower, &pname).await;
+                    self.execute_l2_load_job_detailed(&lower, &pname, true)
+                        .await?
                 }
+                other => other,
             };
             match outcome {
-                Some((rows, bytes, used_cos)) => {
+                LoadOutcome::Loaded {
+                    rows,
+                    bytes,
+                    used_cos,
+                } => {
                     out_rows.push(vec![
                         SqlValue::Text(tbl.local_name.clone()),
                         SqlValue::Text(pname),
@@ -1789,11 +2074,21 @@ impl DorisFederatedDatabase {
                         SqlValue::Text(if used_cos { "COS" } else { "STREAM" }.to_string()),
                     ]);
                 }
-                None => {
+                LoadOutcome::AlreadyFresh => {
                     out_rows.push(vec![
                         SqlValue::Text(tbl.local_name.clone()),
                         SqlValue::Text(pname),
                         SqlValue::Text("ALREADY_FRESH".to_string()),
+                        SqlValue::Integer(0),
+                        SqlValue::Integer(0),
+                        SqlValue::Text("NONE".to_string()),
+                    ]);
+                }
+                LoadOutcome::Skipped(reason) => {
+                    out_rows.push(vec![
+                        SqlValue::Text(tbl.local_name.clone()),
+                        SqlValue::Text(pname),
+                        SqlValue::Text(reason.to_string()),
                         SqlValue::Integer(0),
                         SqlValue::Integer(0),
                         SqlValue::Text("NONE".to_string()),
@@ -2055,4 +2350,46 @@ impl DorisFederatedDatabase {
             elapsed_us: 0,
         })
     }
+}
+
+/// Estimate byte size of the latest snapshot slice for `l2_latest_snapshot` admission,
+/// avoiding rejection caused by summing all historical partitions (`tbl.total_bytes()`).
+fn estimate_latest_snapshot_bytes(tbl: &FederatedTableEntry) -> u64 {
+    if let Some(ref snap_val) = tbl.latest_snapshot_val {
+        for p in tbl.partitions.values() {
+            let lo_ok = p.range_lo.as_deref().is_none_or(|lo| snap_val.as_str() >= lo);
+            let hi_ok = p.range_hi.as_deref().is_none_or(|hi| snap_val.as_str() < hi);
+            if lo_ok && hi_ok && p.data_size_bytes > 0 {
+                return p.data_size_bytes;
+            }
+        }
+    }
+    let non_empty: Vec<u64> = tbl
+        .partitions
+        .values()
+        .filter(|p| p.data_size_bytes > 0)
+        .map(|p| p.data_size_bytes)
+        .collect();
+    if non_empty.is_empty() {
+        0
+    } else {
+        // Use the newest non-empty partition's size as upper estimate for a single snapshot slice
+        *non_empty.last().unwrap_or(&0)
+    }
+}
+
+fn parse_partition_date_for_warmup(raw: &str) -> Option<chrono::NaiveDate> {
+    let s = raw.trim();
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Some(d);
+    }
+    if let Some((date_part, _)) = s.split_once([' ', 'T'])
+        && let Ok(d) = chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
+    {
+        return Some(d);
+    }
+    if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+        return chrono::NaiveDate::parse_from_str(s, "%Y%m%d").ok();
+    }
+    None
 }

@@ -1,76 +1,232 @@
-use crate::federated::catalog::{DorisPartitionMeta, FederatedTableEntry};
+use crate::federated::catalog::{DorisPartitionMeta, FederatedTableEntry, base_doris_type};
 use crate::federated::doris_client::{escape_doris_ident, quote_doris_string};
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CastKind, DataType as SqlDataType, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments, Ident,
-    ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement, TableFactor, Value,
-    Visit, VisitMut, Visitor, VisitorMut,
+    JoinConstraint, ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement,
+    TableFactor, Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 use datafusion::sql::sqlparser::dialect::SQLiteDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use rustsql_common::{QueryParams, Result, RustSqlError, SqlValue};
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+/// Returns `true` if `sql` is deterministic with respect to table snapshots and safe to cache in L1.
+/// Returns `false` if the query invokes wall-clock or random functions (`NOW()`, `CURDATE()`,
+/// `CURRENT_DATE`, `CURRENT_TIMESTAMP`, `date('now', ...)`, `RANDOM()`, `RAND()`, `UUID()`, etc.).
+pub fn is_cacheable_in_l1(sql: &str) -> bool {
+    let Ok(stmts) = parse_federated_sql(sql) else {
+        return false;
+    };
+    if stmts.len() != 1 {
+        return false;
+    }
+    struct VolatilityChecker {
+        volatile: bool,
+    }
+    impl Visitor for VolatilityChecker {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Function(f) => {
+                    let name = object_name_last(&f.name).to_ascii_lowercase();
+                    match name.as_str() {
+                        "now" | "curdate" | "current_date" | "current_time"
+                        | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate"
+                        | "utc_date" | "utc_time" | "utc_timestamp" | "random" | "rand"
+                        | "uuid" | "uuid_short" | "randomblob" => {
+                            self.volatile = true;
+                            return ControlFlow::Break(());
+                        }
+                        "unixepoch" | "unix_timestamp" | "date" | "datetime" | "time"
+                        | "julianday" => {
+                            let is_now_or_empty = match &f.args {
+                                FunctionArguments::None => true,
+                                FunctionArguments::List(list) => {
+                                    list.args.is_empty()
+                                        || matches!(
+                                            list.args.first(),
+                                            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
+                                                if extract_string_literal(e).is_some_and(|s| s.eq_ignore_ascii_case("now"))
+                                        )
+                                }
+                                _ => false,
+                            };
+                            if is_now_or_empty {
+                                self.volatile = true;
+                                return ControlFlow::Break(());
+                            }
+                        }
+                        "strftime" => {
+                            if let FunctionArguments::List(list) = &f.args
+                                && (list.args.len() < 2
+                                    || matches!(
+                                        list.args.get(1),
+                                        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
+                                            if extract_string_literal(e).is_some_and(|s| s.eq_ignore_ascii_case("now"))
+                                    ))
+                            {
+                                self.volatile = true;
+                                return ControlFlow::Break(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Expr::Identifier(id) => {
+                    if matches!(
+                        id.value.to_ascii_lowercase().as_str(),
+                        "current_date" | "current_time" | "current_timestamp"
+                    ) {
+                        self.volatile = true;
+                        return ControlFlow::Break(());
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut chk = VolatilityChecker { volatile: false };
+    let _ = stmts[0].visit(&mut chk);
+    !chk.volatile
+}
+
+fn parse_federated_sql(sql: &str) -> std::result::Result<Vec<Statement>, datafusion::sql::sqlparser::parser::ParserError> {
+    Parser::parse_sql(&SQLiteDialect {}, sql)
+        .or_else(|_| Parser::parse_sql(&datafusion::sql::sqlparser::dialect::MySqlDialect {}, sql))
+}
+
 /// Table names referenced by a read-only SQL query (excluding CTE aliases).
+/// Correctly handles non-recursive CTE shadowing (`WITH t AS (SELECT * FROM t) SELECT * FROM t`).
 pub fn extract_referenced_tables(sql: &str) -> Result<Vec<String>> {
-    let dialect = SQLiteDialect {};
-    let stmts = Parser::parse_sql(&dialect, sql)
+    let stmts = parse_federated_sql(sql)
         .map_err(|e| RustSqlError::Protocol(format!("SQL parse error: {e}")))?;
     if stmts.len() != 1 {
         return Err(RustSqlError::Protocol(
             "federated read query must be a single SELECT statement".to_string(),
         ));
     }
-    let mut collector = TableCollector {
-        cte_stack: Vec::new(),
-        tables: Vec::new(),
-    };
-    let _ = stmts[0].visit(&mut collector);
-    collector.tables.sort();
-    collector.tables.dedup();
-    Ok(collector.tables)
-}
-
-struct TableCollector {
-    cte_stack: Vec<HashSet<String>>,
-    tables: Vec<String>,
-}
-
-impl TableCollector {
-    fn is_cte(&self, lower: &str) -> bool {
-        self.cte_stack.iter().any(|s| s.contains(lower))
+    let mut tables = Vec::new();
+    let mut cte_stack: Vec<HashSet<String>> = Vec::new();
+    if let Statement::Query(q) = &stmts[0] {
+        collect_tables_in_query(q, &mut cte_stack, &mut tables);
     }
+    tables.sort();
+    tables.dedup();
+    Ok(tables)
 }
 
-impl Visitor for TableCollector {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
-        let mut scope = HashSet::new();
-        if let Some(with) = &query.with {
+fn collect_tables_in_query(
+    query: &Query,
+    cte_stack: &mut Vec<HashSet<String>>,
+    tables: &mut Vec<String>,
+) {
+    let mut scope = HashSet::new();
+    if let Some(with) = &query.with {
+        if with.recursive {
             for cte in &with.cte_tables {
                 scope.insert(cte.alias.name.value.to_ascii_lowercase());
             }
-        }
-        self.cte_stack.push(scope);
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
-        self.cte_stack.pop();
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> ControlFlow<Self::Break> {
-        if let TableFactor::Table { name, .. } = tf {
-            let tbl = object_name_last(name).to_ascii_lowercase();
-            if !tbl.is_empty() && !self.is_cte(&tbl) {
-                self.tables.push(tbl);
+            cte_stack.push(scope);
+            for cte in &with.cte_tables {
+                collect_tables_in_query(&cte.query, cte_stack, tables);
+            }
+        } else {
+            cte_stack.push(scope);
+            for cte in &with.cte_tables {
+                // Non-recursive CTE body cannot reference itself (may reference base table of same name).
+                collect_tables_in_query(&cte.query, cte_stack, tables);
+                if let Some(top) = cte_stack.last_mut() {
+                    top.insert(cte.alias.name.value.to_ascii_lowercase());
+                }
             }
         }
-        ControlFlow::Continue(())
+    } else {
+        cte_stack.push(scope);
+    }
+
+    collect_tables_in_set_expr(&query.body, cte_stack, tables);
+    // Also inspect any scalar subqueries in ORDER BY / LIMIT etc.
+    if let Some(order_by) = &query.order_by {
+        let mut sub = ExprTableCollector { cte_stack, tables };
+        let _ = order_by.visit(&mut sub);
+    }
+    cte_stack.pop();
+}
+
+fn collect_tables_in_set_expr(
+    body: &SetExpr,
+    cte_stack: &mut Vec<HashSet<String>>,
+    tables: &mut Vec<String>,
+) {
+    match body {
+        SetExpr::Select(sel) => {
+            for twj in &sel.from {
+                collect_tables_in_tf(&twj.relation, cte_stack, tables);
+                for j in &twj.joins {
+                    collect_tables_in_tf(&j.relation, cte_stack, tables);
+                    let mut sub = ExprTableCollector { cte_stack, tables };
+                    let _ = j.join_operator.visit(&mut sub);
+                }
+            }
+            let mut sub = ExprTableCollector { cte_stack, tables };
+            let _ = sel.projection.visit(&mut sub);
+            let _ = sel.selection.visit(&mut sub);
+            let _ = sel.group_by.visit(&mut sub);
+            let _ = sel.having.visit(&mut sub);
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            collect_tables_in_set_expr(left, cte_stack, tables);
+            collect_tables_in_set_expr(right, cte_stack, tables);
+        }
+        SetExpr::Query(q) => collect_tables_in_query(q, cte_stack, tables),
+        _ => {}
+    }
+}
+
+fn collect_tables_in_tf(
+    tf: &TableFactor,
+    cte_stack: &mut Vec<HashSet<String>>,
+    tables: &mut Vec<String>,
+) {
+    match tf {
+        TableFactor::Table { name, .. } => {
+            let tbl = object_name_last(name).to_ascii_lowercase();
+            let is_cte = cte_stack.iter().any(|s| s.contains(&tbl));
+            if !tbl.is_empty() && !is_cte {
+                tables.push(tbl);
+            }
+        }
+        TableFactor::Derived { subquery, .. } => {
+            collect_tables_in_query(subquery, cte_stack, tables);
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            collect_tables_in_tf(&table_with_joins.relation, cte_stack, tables);
+            for j in &table_with_joins.joins {
+                collect_tables_in_tf(&j.relation, cte_stack, tables);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct ExprTableCollector<'a> {
+    cte_stack: &'a mut Vec<HashSet<String>>,
+    tables: &'a mut Vec<String>,
+}
+
+impl Visitor for ExprTableCollector<'_> {
+    type Break = ();
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        collect_tables_in_query(query, self.cte_stack, self.tables);
+        // Stop Visitor from double-visiting the inner query
+        ControlFlow::Break(())
     }
 }
 
@@ -93,8 +249,7 @@ pub fn translate_rustsql_to_doris(
     tables: &HashMap<String, Arc<FederatedTableEntry>>,
     partition_overrides: Option<&HashMap<String, Vec<String>>>,
 ) -> Result<TranslatedDorisQuery> {
-    let dialect = SQLiteDialect {};
-    let mut stmts = Parser::parse_sql(&dialect, sql)
+    let mut stmts = parse_federated_sql(sql)
         .map_err(|e| RustSqlError::Protocol(format!("SQL parse error: {e}")))?;
     if stmts.len() != 1 {
         return Err(RustSqlError::Protocol(
@@ -113,33 +268,8 @@ pub fn translate_rustsql_to_doris(
         return Err(err);
     }
 
-    // Serialize AST using MySQL-style backtick quoting by normalizing ident quote_style first
-    let mut rendered = query.to_string();
-
-    // Inject `PARTITION(p1, p2)` right after replaced table names when requested
-    if let Some(ov) = partition_overrides {
-        for (local_lower, part_list) in ov {
-            if part_list.is_empty() {
-                continue;
-            }
-            if let Some(entry) = tables.get(local_lower) {
-                let target_fqn = format!(
-                    "{}.{}",
-                    escape_doris_ident(&entry.src_db),
-                    escape_doris_ident(&entry.src_table)
-                );
-                let part_clause = format!(
-                    " PARTITION({})",
-                    part_list
-                        .iter()
-                        .map(|p| escape_doris_ident(p))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-                rendered = inject_partition_clause_after_fqn(&rendered, &target_fqn, &part_clause);
-            }
-        }
-    }
+    // Serialize AST using MySQL/Doris-style backtick quoting (partitions injected directly into AST!)
+    let rendered = query.to_string();
 
     let mut refs = translator.referenced_tables;
     refs.sort();
@@ -150,59 +280,15 @@ pub fn translate_rustsql_to_doris(
     })
 }
 
-fn inject_partition_clause_after_fqn(sql: &str, fqn: &str, part_clause: &str) -> String {
-    // Only replace occurrences outside single-quoted string literals
-    let bytes = sql.as_bytes();
-    let fqn_len = fqn.len();
-    let mut out = String::with_capacity(sql.len() + part_clause.len() * 2);
-    let mut i = 0usize;
-    let mut in_single = false;
-    while i < bytes.len() {
-        if in_single {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if ch == '\\' && i < bytes.len() {
-                let nch = sql[i..].chars().next().unwrap();
-                out.push(nch);
-                i += nch.len_utf8();
-            } else if ch == '\'' {
-                if i < bytes.len() && bytes[i] == b'\'' {
-                    out.push('\'');
-                    i += 1;
-                } else {
-                    in_single = false;
-                }
-            }
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            in_single = true;
-            out.push('\'');
-            i += 1;
-            continue;
-        }
-        if sql[i..].starts_with(fqn) {
-            out.push_str(fqn);
-            out.push_str(part_clause);
-            i += fqn_len;
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 struct DorisSqlTranslator<'a> {
     params: &'a QueryParams,
     next_pos_idx: usize,
     exact_named: HashMap<String, &'a SqlValue>,
     bare_named: HashMap<String, &'a SqlValue>,
     tables: &'a HashMap<String, Arc<FederatedTableEntry>>,
-    _partition_overrides: Option<&'a HashMap<String, Vec<String>>>,
+    partition_overrides: Option<&'a HashMap<String, Vec<String>>>,
     cte_stack: Vec<HashSet<String>>,
+    saved_withs: Vec<Option<datafusion::sql::sqlparser::ast::With>>,
     referenced_tables: Vec<String>,
     error: Option<RustSqlError>,
 }
@@ -231,8 +317,9 @@ impl<'a> DorisSqlTranslator<'a> {
             exact_named,
             bare_named,
             tables,
-            _partition_overrides: partition_overrides,
+            partition_overrides,
             cte_stack: Vec::new(),
+            saved_withs: Vec::new(),
             referenced_tables: Vec::new(),
             error: None,
         }
@@ -288,12 +375,18 @@ impl<'a> DorisSqlTranslator<'a> {
         let raw_name = object_name_last(&func.name);
         let lower = raw_name.to_ascii_lowercase();
 
-        // Fail fast on SQLite-only extensions that have no Doris equivalent
+        // Fail fast on SQLite-only extensions (FTS5, vector UDFs, JSON table-valued, session helpers)
         if matches!(
             lower.as_str(),
             "vec_cosine_similarity"
+                | "vec_cosine_distance"
                 | "vec_l2_distance"
                 | "vec_dot_product"
+                | "vec_dot"
+                | "vec_norm"
+                | "vec_dims"
+                | "vec_from_json"
+                | "vec_to_json"
                 | "bm25"
                 | "highlight"
                 | "snippet"
@@ -319,11 +412,11 @@ impl<'a> DorisSqlTranslator<'a> {
                             Some(FunctionArg::Unnamed(FunctionArgExpr::Wildcard))
                         ))
                 {
-                    // COUNT(*) FILTER (WHERE cond) -> SUM(IF(cond, 1, 0))
-                    func.name = unquoted_object_name("SUM");
+                    // COUNT(*) FILTER (WHERE cond) -> COUNT(IF(cond, 1, NULL)) so empty tables return 0, not NULL!
+                    func.name = unquoted_object_name("COUNT");
                     list.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(make_fn(
                         "IF",
-                        vec![*filter_expr, int_expr(1), int_expr(0)],
+                        vec![*filter_expr, int_expr(1), Expr::Value(Value::Null.into())],
                     )))];
                 } else if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first_arg))) =
                     list.args.first_mut()
@@ -353,11 +446,49 @@ impl<'a> DorisSqlTranslator<'a> {
             "substr" => {
                 func.name = unquoted_object_name("SUBSTRING");
             }
+            "length" => {
+                // SQLite/DataFusion LENGTH('中文') == 2 chars; Doris LENGTH() counts UTF-8 bytes (6), CHAR_LENGTH() counts chars (2).
+                func.name = unquoted_object_name("CHAR_LENGTH");
+            }
             "random" => {
                 func.name = unquoted_object_name("RAND");
             }
             "json_array_length" => {
                 func.name = unquoted_object_name("json_length");
+            }
+            "json_type" => {
+                // Doris 3.0 requires 2 args: `json_type(doc, '$')`
+                if let FunctionArguments::List(ref mut list) = func.args
+                    && list.args.len() == 1
+                {
+                    list.args
+                        .push(FunctionArg::Unnamed(FunctionArgExpr::Expr(str_expr("$"))));
+                }
+            }
+            "timestampdiff" => {
+                // Reverse MySQL compat dialect rewrite: `TIMESTAMPDIFF('DAY', a, b)` -> `TIMESTAMPDIFF(DAY, a, b)`
+                if let FunctionArguments::List(ref mut list) = func.args
+                    && list.args.len() == 3
+                    && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first))) =
+                        list.args.first_mut()
+                    && let Some(unit) = extract_string_literal(first)
+                {
+                    let u = unit.trim().to_ascii_uppercase();
+                    if matches!(
+                        u.as_str(),
+                        "MICROSECOND"
+                            | "SECOND"
+                            | "MINUTE"
+                            | "HOUR"
+                            | "DAY"
+                            | "WEEK"
+                            | "MONTH"
+                            | "QUARTER"
+                            | "YEAR"
+                    ) {
+                        *first = Expr::Identifier(Ident::new(u));
+                    }
+                }
             }
             "max" | "min" => {
                 if let FunctionArguments::List(ref list) = func.args
@@ -368,7 +499,7 @@ impl<'a> DorisSqlTranslator<'a> {
                 }
             }
             "sum" => {
-                // SQLite idiom: `SUM(status = 1)` or `SUM(a > 0 AND b IS NOT NULL)` -> `SUM(IF(cond, 1, 0))`
+                // SQLite idiom: `SUM(status = 1)` or `SUM(CASE WHEN cond THEN a > 0 END)` -> numeric 1/0 preserving NULLs
                 if let FunctionArguments::List(ref mut list) = func.args
                     && list.args.len() == 1
                     && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(arg_expr))) =
@@ -379,19 +510,36 @@ impl<'a> DorisSqlTranslator<'a> {
                     *arg_expr = make_fn("IF", vec![cond, int_expr(1), int_expr(0)]);
                 }
             }
-            "group_concat" => {
-                // SQLite `GROUP_CONCAT(x, ',')` -> Doris `GROUP_CONCAT(x SEPARATOR ',')`
+            "avg" => {
                 if let FunctionArguments::List(ref mut list) = func.args
-                    && list.args.len() == 2
+                    && list.args.len() == 1
+                    && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(arg_expr))) =
+                        list.args.first_mut()
+                    && is_boolean_expr(arg_expr)
                 {
-                    let sep_arg = list.args.pop().unwrap();
-                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(sep_expr)) = sep_arg {
-                        list.clauses.push(FunctionArgumentClause::Separator(
-                            match sep_expr {
-                                Expr::Value(v) => v,
-                                other => Value::SingleQuotedString(other.to_string()).into(),
-                            },
-                        ));
+                    let cond = std::mem::replace(arg_expr, Expr::Value(Value::Null.into()));
+                    *arg_expr = make_fn("IF", vec![cond, float_expr(1.0), float_expr(0.0)]);
+                }
+            }
+            "group_concat" => {
+                // Apache Doris 3.0 natively accepts SQLite-style 2-arg `GROUP_CONCAT(x, sep)`
+                // and rejects MySQL `SEPARATOR` syntax! If a client sent `SEPARATOR sep`, normalize to 2-arg.
+                if let FunctionArguments::List(ref mut list) = func.args {
+                    let mut sep_val = None;
+                    list.clauses.retain(|cl| {
+                        if let FunctionArgumentClause::Separator(v) = cl {
+                            sep_val = Some(v.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if let Some(v) = sep_val
+                        && list.args.len() == 1
+                    {
+                        list.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(
+                            Expr::Value(v),
+                        )));
                     }
                 }
             }
@@ -418,48 +566,16 @@ impl<'a> DorisSqlTranslator<'a> {
                             Ok(f) => f,
                             Err(e) => return self.fail(e),
                         };
-                        let dt_expr = match translate_sqlite_time_expr(&raw_args[1], &raw_args[2..], true) {
-                            Ok(e) => e,
-                            Err(e) => return self.fail(e),
-                        };
+                        let dt_expr =
+                            match translate_sqlite_time_expr(&raw_args[1], &raw_args[2..], true) {
+                                Ok(e) => e,
+                                Err(e) => return self.fail(e),
+                            };
                         func.name = unquoted_object_name("DATE_FORMAT");
                         list.args = vec![
                             FunctionArg::Unnamed(FunctionArgExpr::Expr(dt_expr)),
                             FunctionArg::Unnamed(FunctionArgExpr::Expr(str_expr(&doris_fmt))),
                         ];
-                    }
-                }
-            }
-            "date" | "datetime" => {
-                if let FunctionArguments::List(ref mut list) = func.args
-                    && !list.args.is_empty()
-                {
-                    let raw_args: Vec<Expr> = list
-                        .args
-                        .iter()
-                        .filter_map(|a| match a {
-                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    if raw_args.len() == list.args.len() {
-                        let is_dt = lower == "datetime";
-                        match translate_sqlite_time_expr(&raw_args[0], &raw_args[1..], is_dt) {
-                            Ok(Expr::Function(new_fn)) => {
-                                *func = new_fn;
-                            }
-                            Ok(other_expr) => {
-                                // Wrap in TO_DATE / CAST(x AS DATETIME)
-                                if is_dt {
-                                    func.name = unquoted_object_name("CAST");
-                                } else {
-                                    func.name = unquoted_object_name("TO_DATE");
-                                    list.args =
-                                        vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(other_expr))];
-                                }
-                            }
-                            Err(e) => return self.fail(e),
-                        }
                     }
                 }
             }
@@ -500,79 +616,188 @@ impl<'a> DorisSqlTranslator<'a> {
     }
 }
 
+fn normalize_ident_quote(id: &mut Ident) {
+    if matches!(id.quote_style, Some('"') | Some('[')) {
+        id.quote_style = Some('`');
+    }
+}
+
 impl<'a> VisitorMut for DorisSqlTranslator<'a> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        let mut scope = HashSet::new();
-        if let Some(with) = &query.with {
-            for cte in &with.cte_tables {
-                scope.insert(cte.alias.name.value.to_ascii_lowercase());
+        let scope = HashSet::new();
+        if let Some(mut with) = query.with.take() {
+            if with.recursive {
+                query.with = Some(with);
+                return self.fail(RustSqlError::Protocol(
+                    "WITH RECURSIVE is not supported by Apache Doris 3.0".to_string(),
+                ));
             }
-        }
-        if let SetExpr::Select(sel) = query.body.as_mut() {
-            for item in &mut sel.projection {
-                if let SelectItem::ExprWithAlias { alias, .. } = item
-                    && alias.quote_style == Some('"')
-                {
-                    alias.quote_style = Some('`');
+            self.cte_stack.push(scope);
+            for cte in &mut with.cte_tables {
+                normalize_ident_quote(&mut cte.alias.name);
+                for col in &mut cte.alias.columns {
+                    normalize_ident_quote(&mut col.name);
+                }
+                // Translate CTE body BEFORE inserting its own alias so `WITH t AS (SELECT * FROM t)`
+                // correctly qualifies base table `t` instead of shadowing it!
+                let _ = VisitMut::visit(&mut *cte.query, self);
+                if self.error.is_some() {
+                    query.with = Some(with);
+                    return ControlFlow::Break(());
+                }
+                if let Some(top) = self.cte_stack.last_mut() {
+                    top.insert(cte.alias.name.value.to_ascii_lowercase());
                 }
             }
+            self.saved_withs.push(Some(with));
+        } else {
+            self.cte_stack.push(scope);
+            self.saved_withs.push(None);
         }
-        self.cte_stack.push(scope);
         ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
         self.cte_stack.pop();
+        if let Some(saved) = self.saved_withs.pop()
+            && saved.is_some()
+        {
+            query.with = saved;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, sel: &mut Select) -> ControlFlow<Self::Break> {
+        for item in &mut sel.projection {
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } => normalize_ident_quote(alias),
+                SelectItem::QualifiedWildcard(
+                    datafusion::sql::sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(
+                        obj,
+                    ),
+                    _,
+                ) => {
+                    for part in &mut obj.0 {
+                        if let ObjectNamePart::Identifier(id) = part {
+                            normalize_ident_quote(id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for twj in &mut sel.from {
+            for j in &mut twj.joins {
+                let constraint = match &mut j.join_operator {
+                    datafusion::sql::sqlparser::ast::JoinOperator::Join(c)
+                    | datafusion::sql::sqlparser::ast::JoinOperator::Inner(c)
+                    | datafusion::sql::sqlparser::ast::JoinOperator::Left(c)
+                    | datafusion::sql::sqlparser::ast::JoinOperator::LeftOuter(c)
+                    | datafusion::sql::sqlparser::ast::JoinOperator::Right(c)
+                    | datafusion::sql::sqlparser::ast::JoinOperator::RightOuter(c)
+                    | datafusion::sql::sqlparser::ast::JoinOperator::FullOuter(c)
+                    | datafusion::sql::sqlparser::ast::JoinOperator::LeftSemi(c)
+                    | datafusion::sql::sqlparser::ast::JoinOperator::RightSemi(c)
+                    | datafusion::sql::sqlparser::ast::JoinOperator::LeftAnti(c)
+                    | datafusion::sql::sqlparser::ast::JoinOperator::RightAnti(c) => Some(c),
+                    _ => None,
+                };
+                if let Some(JoinConstraint::Using(cols)) = constraint {
+                    for obj in cols {
+                        for part in &mut obj.0 {
+                            if let ObjectNamePart::Identifier(id) = part {
+                                normalize_ident_quote(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_table_factor(&mut self, tf: &mut TableFactor) -> ControlFlow<Self::Break> {
-        if let TableFactor::Table { name, alias, .. } = tf {
-            let local_orig = object_name_last(name);
-            let lower = local_orig.to_ascii_lowercase();
-            if self.is_cte(&lower) {
-                return ControlFlow::Continue(());
+        match tf {
+            TableFactor::Table {
+                name,
+                alias,
+                partitions,
+                ..
+            } => {
+                if let Some(al) = alias {
+                    normalize_ident_quote(&mut al.name);
+                    for c in &mut al.columns {
+                        normalize_ident_quote(&mut c.name);
+                    }
+                }
+                let local_orig = object_name_last(name);
+                let lower = local_orig.to_ascii_lowercase();
+                if self.is_cte(&lower) {
+                    for part in &mut name.0 {
+                        if let ObjectNamePart::Identifier(id) = part {
+                            normalize_ident_quote(id);
+                        }
+                    }
+                    return ControlFlow::Continue(());
+                }
+                let Some(entry) = self.tables.get(&lower) else {
+                    return self.fail(RustSqlError::Sqlite {
+                        code: 1,
+                        message: format!("no such federated table: {local_orig}"),
+                    });
+                };
+                self.referenced_tables.push(lower.clone());
+                // Preserve local table name as alias if the query has no explicit alias, so qualified
+                // references like `dwd_orders.id` remain valid after replacing table with `src_db`.`src_table`.
+                if alias.is_none() {
+                    *alias = Some(datafusion::sql::sqlparser::ast::TableAlias {
+                        explicit: false,
+                        name: Ident::with_quote('`', &local_orig),
+                        columns: Vec::new(),
+                        at: None,
+                    });
+                }
+                if let Some(ov) = self.partition_overrides
+                    && let Some(part_list) = ov.get(&lower)
+                    && !part_list.is_empty()
+                {
+                    *partitions = part_list
+                        .iter()
+                        .map(|p| Ident::with_quote('`', p))
+                        .collect();
+                }
+                *name = ObjectName(vec![
+                    ObjectNamePart::Identifier(Ident::with_quote('`', &entry.src_db)),
+                    ObjectNamePart::Identifier(Ident::with_quote('`', &entry.src_table)),
+                ]);
             }
-            let Some(entry) = self.tables.get(&lower) else {
-                return self.fail(RustSqlError::Sqlite {
-                    code: 1,
-                    message: format!("no such federated table: {local_orig}"),
-                });
-            };
-            self.referenced_tables.push(lower.clone());
-            // Preserve local table name as alias if the query has no explicit alias, so qualified
-            // references like `dwd_orders.id` remain valid after replacing table with `src_db`.`src_table`.
-            if alias.is_none() {
-                *alias = Some(datafusion::sql::sqlparser::ast::TableAlias {
-                    explicit: false,
-                    name: Ident::with_quote('`', &local_orig),
-                    columns: Vec::new(),
-                    at: None,
-                });
+            TableFactor::Derived {
+                alias: Some(al), ..
+            } => {
+                normalize_ident_quote(&mut al.name);
+                for c in &mut al.columns {
+                    normalize_ident_quote(&mut c.name);
+                }
             }
-            *name = ObjectName(vec![
-                ObjectNamePart::Identifier(Ident::with_quote('`', &entry.src_db)),
-                ObjectNamePart::Identifier(Ident::with_quote('`', &entry.src_table)),
-            ]);
+            _ => {}
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        // Normalize identifier quotes `"col"` -> `` `col` ``
         match expr {
             Expr::Identifier(id) => {
-                if id.quote_style == Some('"') {
-                    id.quote_style = Some('`');
-                }
+                normalize_ident_quote(id);
             }
             Expr::CompoundIdentifier(ids) => {
+                // Strip 3-part `db.local_tbl.col` -> `local_tbl.col` when `local_tbl` is a federated table
+                if ids.len() == 3 && self.tables.contains_key(&ids[1].value.to_ascii_lowercase()) {
+                    ids.remove(0);
+                }
                 for id in ids.iter_mut() {
-                    if id.quote_style == Some('"') {
-                        id.quote_style = Some('`');
-                    }
+                    normalize_ident_quote(id);
                 }
             }
             Expr::Value(val_span) => {
@@ -583,18 +808,47 @@ impl<'a> VisitorMut for DorisSqlTranslator<'a> {
                     }
                     return ControlFlow::Continue(());
                 }
-            }
-            Expr::Collate { expr: inner, .. } => {
-                // Strip `COLLATE NOCASE` (Doris uses UTF-8 collation)
-                let unwrapped = std::mem::replace(inner.as_mut(), Expr::Value(Value::Null.into()));
-                *expr = unwrapped;
+                // Defense-in-depth: neutralize any literal containing `'`, `\`, or control chars
+                // via `UNHEX(...)` so sqlparser's heuristic escaping never corrupts or injects SQL.
+                if let Value::SingleQuotedString(s) = &val_span.value
+                    && needs_unhex_encoding(s)
+                {
+                    *expr = safe_doris_string_expr(s);
+                    return ControlFlow::Continue(());
+                }
             }
             Expr::MatchAgainst { .. } => {
                 return self.fail(RustSqlError::Protocol(
                     "FTS5 MATCH is not supported for Doris upstream passthrough".to_string(),
                 ));
             }
+            Expr::IsNotDistinctFrom(l, r) => {
+                let left = std::mem::replace(l.as_mut(), Expr::Value(Value::Null.into()));
+                let right = std::mem::replace(r.as_mut(), Expr::Value(Value::Null.into()));
+                *expr = Expr::BinaryOp {
+                    left: Box::new(left),
+                    op: BinaryOperator::Spaceship,
+                    right: Box::new(right),
+                };
+            }
+            Expr::IsDistinctFrom(l, r) => {
+                let left = std::mem::replace(l.as_mut(), Expr::Value(Value::Null.into()));
+                let right = std::mem::replace(r.as_mut(), Expr::Value(Value::Null.into()));
+                *expr = Expr::UnaryOp {
+                    op: datafusion::sql::sqlparser::ast::UnaryOperator::Not,
+                    expr: Box::new(Expr::Nested(Box::new(Expr::BinaryOp {
+                        left: Box::new(left),
+                        op: BinaryOperator::Spaceship,
+                        right: Box::new(right),
+                    }))),
+                };
+            }
             Expr::BinaryOp { left, op, right } => match op {
+                BinaryOperator::Match => {
+                    return self.fail(RustSqlError::Protocol(
+                        "FTS5 MATCH is not supported for Doris upstream passthrough".to_string(),
+                    ));
+                }
                 BinaryOperator::StringConcat => {
                     // Flatten nested `a || b || c` -> `CONCAT(a, b, c)`
                     let mut parts = Vec::new();
@@ -610,88 +864,56 @@ impl<'a> VisitorMut for DorisSqlTranslator<'a> {
                 }
                 BinaryOperator::Arrow => {
                     let l = std::mem::replace(left.as_mut(), Expr::Value(Value::Null.into()));
-                    let r = std::mem::replace(right.as_mut(), Expr::Value(Value::Null.into()));
+                    let r = normalize_json_path_expr(std::mem::replace(
+                        right.as_mut(),
+                        Expr::Value(Value::Null.into()),
+                    ));
                     *expr = make_fn("json_extract", vec![l, r]);
                 }
                 BinaryOperator::LongArrow => {
                     let l = std::mem::replace(left.as_mut(), Expr::Value(Value::Null.into()));
-                    let r = std::mem::replace(right.as_mut(), Expr::Value(Value::Null.into()));
+                    let r = normalize_json_path_expr(std::mem::replace(
+                        right.as_mut(),
+                        Expr::Value(Value::Null.into()),
+                    ));
                     *expr = make_fn("json_extract_string", vec![l, r]);
                 }
-                BinaryOperator::Glob => {
-                    if let Some(pat) = extract_string_literal(right) {
-                        let regex_pat = glob_to_regex(&pat);
-                        *expr = Expr::RLike {
-                            negated: false,
-                            expr: Box::new(std::mem::replace(
-                                left.as_mut(),
-                                Expr::Value(Value::Null.into()),
-                            )),
-                            pattern: Box::new(str_expr(&regex_pat)),
-                            regexp: true,
-                        };
+                BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq => {
+                    // Handle `lhs COLLATE NOCASE <cmp> rhs` in pre_visit BEFORE post_visit strips
+                    // standalone `Expr::Collate`, so both sides are wrapped in `LOWER(...)` even
+                    // when the right-hand side is a placeholder `?` resolved in child traversal.
+                    let left_nocase = unwrap_collate_nocase_in_place(left);
+                    let right_nocase = unwrap_collate_nocase_in_place(right);
+                    if left_nocase || right_nocase {
+                        let l = std::mem::replace(left.as_mut(), Expr::Value(Value::Null.into()));
+                        let r = std::mem::replace(right.as_mut(), Expr::Value(Value::Null.into()));
+                        **left = make_fn("LOWER", vec![l]);
+                        **right = make_fn("LOWER", vec![r]);
                     }
                 }
                 _ => {}
             },
-            Expr::RLike {
-                negated,
-                expr: target,
-                pattern,
-                regexp: false,
-            } => {
-                // SQLite `GLOB` parses as `RLike { regexp: false }` or `Like` depending on parser;
-                // convert glob pattern literal to regex if possible.
-                if let Some(pat) = extract_string_literal(pattern) {
-                    let regex_pat = glob_to_regex(&pat);
-                    *expr = Expr::RLike {
-                        negated: *negated,
-                        expr: Box::new(std::mem::replace(
-                            target.as_mut(),
-                            Expr::Value(Value::Null.into()),
-                        )),
-                        pattern: Box::new(str_expr(&regex_pat)),
-                        regexp: true,
-                    };
-                }
-            }
             Expr::Cast {
-                kind: CastKind::Cast | CastKind::TryCast,
+                kind,
                 data_type,
                 ..
             } => {
+                // Apache Doris 3.0.9 does not support `TRY_CAST` (use standard `CAST` which returns NULL on invalid conversions in Doris)
+                if matches!(kind, CastKind::TryCast | CastKind::DoubleColon) {
+                    *kind = CastKind::Cast;
+                }
+                if matches!(data_type, SqlDataType::Blob(_)) {
+                    return self.fail(RustSqlError::Protocol(
+                        "CAST(... AS BLOB) is not supported for Doris upstream passthrough"
+                            .to_string(),
+                    ));
+                }
                 translate_cast_type(data_type);
-            }
-            Expr::Function(func) => {
-                // Handle `total(x)` -> `COALESCE(SUM(x), 0.0)` and `julianday(x)` -> arithmetic expression
-                let lower = object_name_last(&func.name).to_ascii_lowercase();
-                if lower == "total"
-                    && let FunctionArguments::List(ref list) = func.args
-                    && list.args.len() == 1
-                    && let FunctionArg::Unnamed(FunctionArgExpr::Expr(inner)) = &list.args[0]
-                {
-                    let sum_fn = make_fn("SUM", vec![inner.clone()]);
-                    *expr = make_fn("COALESCE", vec![sum_fn, float_expr(0.0)]);
-                    return ControlFlow::Continue(());
-                }
-                if lower == "julianday"
-                    && let FunctionArguments::List(ref list) = func.args
-                    && !list.args.is_empty()
-                    && let FunctionArg::Unnamed(FunctionArgExpr::Expr(inner)) = &list.args[0]
-                {
-                    let unix = make_fn("UNIX_TIMESTAMP", vec![inner.clone()]);
-                    let div = Expr::BinaryOp {
-                        left: Box::new(unix),
-                        op: BinaryOperator::Divide,
-                        right: Box::new(float_expr(86400.0)),
-                    };
-                    *expr = Expr::BinaryOp {
-                        left: Box::new(div),
-                        op: BinaryOperator::Plus,
-                        right: Box::new(float_expr(2440587.5)),
-                    };
-                    return ControlFlow::Continue(());
-                }
             }
             _ => {}
         }
@@ -699,11 +921,184 @@ impl<'a> VisitorMut for DorisSqlTranslator<'a> {
     }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        // Handle `GLOB` in post_visit so bound `?` parameters have already been substituted!
+        if let Expr::BinaryOp { left, op, right } = expr
+            && matches!(op, BinaryOperator::Glob)
+        {
+            let Some(pat) = extract_string_or_unhex_literal(right) else {
+                return self.fail(RustSqlError::Protocol(
+                    "GLOB pattern must be a string literal or bound string parameter for Doris translation"
+                        .to_string(),
+                ));
+            };
+            let regex_pat = glob_to_regex(&pat);
+            *expr = Expr::RLike {
+                negated: false,
+                expr: Box::new(std::mem::replace(
+                    left.as_mut(),
+                    Expr::Value(Value::Null.into()),
+                )),
+                pattern: Box::new(safe_doris_string_expr(&regex_pat)),
+                regexp: true,
+            };
+            return ControlFlow::Continue(());
+        }
+
+        // Handle remaining standalone `expr COLLATE NOCASE` (e.g. inside ORDER BY / GROUP BY)
+        if let Expr::Collate { expr: inner, collation } = expr {
+            let cname = object_name_last(collation).to_ascii_uppercase();
+            if cname == "NOCASE" {
+                let unwrapped = std::mem::replace(inner.as_mut(), Expr::Value(Value::Null.into()));
+                *expr = make_fn("LOWER", vec![unwrapped]);
+            } else if cname == "BINARY" || cname == "RTRIM" {
+                let unwrapped = std::mem::replace(inner.as_mut(), Expr::Value(Value::Null.into()));
+                *expr = unwrapped;
+            } else {
+                return self.fail(RustSqlError::Protocol(format!(
+                    "unsupported COLLATE '{cname}' for Doris upstream passthrough"
+                )));
+            }
+            return ControlFlow::Continue(());
+        }
+
+        // Handle functions that replace the whole `Expr` (`total`, `date`, `datetime`, `julianday`)
         if let Expr::Function(func) = expr {
-            return self.translate_function(func);
+            if let ControlFlow::Break(()) = self.translate_function(func) {
+                return ControlFlow::Break(());
+            }
+            let lower = object_name_last(&func.name).to_ascii_lowercase();
+            if lower == "total" {
+                // Preserve FILTER (already applied by translate_function), DISTINCT, and OVER!
+                func.name = unquoted_object_name("SUM");
+                let sum_expr = std::mem::replace(expr, Expr::Value(Value::Null.into()));
+                *expr = make_fn("COALESCE", vec![sum_expr, float_expr(0.0)]);
+                return ControlFlow::Continue(());
+            }
+            if lower == "date" || lower == "datetime" {
+                let is_dt = lower == "datetime";
+                let raw_args: Vec<Expr> = match &func.args {
+                    FunctionArguments::List(list) => list
+                        .args
+                        .iter()
+                        .filter_map(|a| match a {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if raw_args.is_empty() {
+                    *expr = make_fn(if is_dt { "NOW" } else { "CURDATE" }, vec![]);
+                    return ControlFlow::Continue(());
+                }
+                let translated =
+                    match translate_sqlite_time_expr(&raw_args[0], &raw_args[1..], is_dt) {
+                        Ok(e) => e,
+                        Err(e) => return self.fail(e),
+                    };
+                if is_dt {
+                    if matches!(translated, Expr::Function(_)) {
+                        *expr = translated;
+                    } else {
+                        *expr = Expr::Cast {
+                            kind: CastKind::Cast,
+                            expr: Box::new(translated),
+                            data_type: SqlDataType::Datetime(None),
+                            format: None,
+                        };
+                    }
+                } else {
+                    let already_date = matches!(
+                        &translated,
+                        Expr::Function(f) if {
+                            let n = object_name_last(&f.name);
+                            n.eq_ignore_ascii_case("CURDATE")
+                                || n.eq_ignore_ascii_case("TO_DATE")
+                                || (n.eq_ignore_ascii_case("DAYS_ADD")
+                                    && matches!(
+                                        &f.args,
+                                        FunctionArguments::List(l)
+                                            if matches!(
+                                                l.args.first(),
+                                                Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(inner))))
+                                                    if object_name_last(&inner.name).eq_ignore_ascii_case("CURDATE")
+                                            )
+                                    ))
+                        }
+                    );
+                    *expr = if already_date {
+                        translated
+                    } else {
+                        make_fn("TO_DATE", vec![translated])
+                    };
+                }
+                return ControlFlow::Continue(());
+            }
+            if lower == "julianday" {
+                let raw_args: Vec<Expr> = match &func.args {
+                    FunctionArguments::List(list) => list
+                        .args
+                        .iter()
+                        .filter_map(|a| match a {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let dt_expr = if raw_args.is_empty() {
+                    make_fn("NOW", vec![])
+                } else {
+                    match translate_sqlite_time_expr(&raw_args[0], &raw_args[1..], true) {
+                        Ok(e) => e,
+                        Err(e) => return self.fail(e),
+                    }
+                };
+                let unix = make_fn("UNIX_TIMESTAMP", vec![dt_expr]);
+                let div = Expr::BinaryOp {
+                    left: Box::new(unix),
+                    op: BinaryOperator::Divide,
+                    right: Box::new(float_expr(86400.0)),
+                };
+                *expr = Expr::BinaryOp {
+                    left: Box::new(div),
+                    op: BinaryOperator::Plus,
+                    right: Box::new(float_expr(2440587.5)),
+                };
+                return ControlFlow::Continue(());
+            }
         }
         ControlFlow::Continue(())
     }
+}
+
+fn unwrap_collate_nocase_in_place(expr: &mut Expr) -> bool {
+    if let Expr::Collate {
+        expr: inner,
+        collation,
+    } = expr
+        && object_name_last(collation).eq_ignore_ascii_case("NOCASE")
+    {
+        let unwrapped = std::mem::replace(inner.as_mut(), Expr::Value(Value::Null.into()));
+        *expr = unwrapped;
+        return true;
+    }
+    false
+}
+
+fn normalize_json_path_expr(path_expr: Expr) -> Expr {
+    if let Some(s) = extract_string_or_unhex_literal(&path_expr)
+        && !s.starts_with('$')
+    {
+        return safe_doris_string_expr(&format!("$.{s}"));
+    }
+    if let Expr::Value(vs) = &path_expr
+        && let Value::Number(n, _) = &vs.value
+        && n.parse::<usize>().is_ok()
+    {
+        return str_expr(&format!("$[{n}]"));
+    }
+    path_expr
 }
 
 fn flatten_concat_expr(expr: Expr, out: &mut Vec<Expr>) {
@@ -723,9 +1118,9 @@ fn flatten_concat_expr(expr: Expr, out: &mut Vec<Expr>) {
 fn translate_cast_type(dt: &mut SqlDataType) {
     match dt {
         SqlDataType::Int(_) | SqlDataType::Integer(_) => *dt = SqlDataType::BigInt(None),
-        SqlDataType::Real | SqlDataType::Float(_) => *dt = SqlDataType::Double(
-            datafusion::sql::sqlparser::ast::ExactNumberInfo::None,
-        ),
+        SqlDataType::Real | SqlDataType::Float(_) => {
+            *dt = SqlDataType::Double(datafusion::sql::sqlparser::ast::ExactNumberInfo::None);
+        }
         SqlDataType::Text
         | SqlDataType::Char(_)
         | SqlDataType::Varchar(_)
@@ -733,7 +1128,12 @@ fn translate_cast_type(dt: &mut SqlDataType) {
             *dt = SqlDataType::String(None);
         }
         SqlDataType::Numeric(info) => {
-            *dt = SqlDataType::Decimal(*info);
+            // Bare `NUMERIC` without precision maps to DOUBLE to avoid Doris `DECIMAL(9,0)` truncation.
+            if matches!(info, datafusion::sql::sqlparser::ast::ExactNumberInfo::None) {
+                *dt = SqlDataType::Double(datafusion::sql::sqlparser::ast::ExactNumberInfo::None);
+            } else {
+                *dt = SqlDataType::Decimal(*info);
+            }
         }
         _ => {}
     }
@@ -777,9 +1177,9 @@ fn translate_sqlite_time_expr(
     modifiers: &[Expr],
     is_datetime: bool,
 ) -> Result<Expr> {
-    let mut cur = if extract_string_literal(base_arg)
-        .is_some_and(|s| s.eq_ignore_ascii_case("now"))
-    {
+    let started_from_now =
+        extract_string_literal(base_arg).is_some_and(|s| s.eq_ignore_ascii_case("now"));
+    let mut cur = if started_from_now {
         if is_datetime {
             make_fn("NOW", vec![])
         } else {
@@ -790,24 +1190,44 @@ fn translate_sqlite_time_expr(
     };
 
     for m in modifiers {
-        let Some(mod_str) = extract_string_literal(m) else {
+        // Reverse MySQL compat dialect rewrite: `datetime(col, MYSQL_DATE_ADD_MOD((n), 'days'))`
+        if let Expr::Function(f) = m
+            && object_name_last(&f.name).eq_ignore_ascii_case("MYSQL_DATE_ADD_MOD")
+            && let FunctionArguments::List(list) = &f.args
+            && list.args.len() == 2
+            && let (
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(delta_expr)),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(unit_expr)),
+            ) = (&list.args[0], &list.args[1])
+            && let Some(unit_raw) = extract_string_or_unhex_literal(unit_expr)
+        {
+            let unit_fn = match unit_raw.trim().to_ascii_lowercase().trim_end_matches('s') {
+                "day" => "DAYS_ADD",
+                "month" => "MONTHS_ADD",
+                "year" => "YEARS_ADD",
+                "hour" => "HOURS_ADD",
+                "minute" => "MINUTES_ADD",
+                "second" => "SECONDS_ADD",
+                other => {
+                    return Err(RustSqlError::Protocol(format!(
+                        "unsupported date interval unit '{other}'"
+                    )));
+                }
+            };
+            cur = make_fn(unit_fn, vec![cur, delta_expr.clone()]);
+            continue;
+        }
+
+        let Some(mod_str) = extract_string_or_unhex_literal(m) else {
             return Err(RustSqlError::Protocol(
                 "SQLite date/strftime modifiers must be string literals for Doris translation"
                     .to_string(),
             ));
         };
         let lower = mod_str.trim().to_ascii_lowercase();
-        if lower == "localtime" || lower == "+8 hours" {
+        if (lower == "localtime" || lower == "+8 hours") && started_from_now {
             // Doris runs in Asia/Shanghai (+08:00) natively; skip redundant UTC->+8h shift on NOW()/CURDATE()
-            if matches!(
-                &cur,
-                Expr::Function(f) if {
-                    let n = object_name_last(&f.name);
-                    n.eq_ignore_ascii_case("NOW") || n.eq_ignore_ascii_case("CURDATE")
-                }
-            ) {
-                continue;
-            }
+            continue;
         }
         if lower == "start of month" {
             cur = make_fn("DATE_TRUNC", vec![cur, str_expr("MONTH")]);
@@ -821,32 +1241,26 @@ fn translate_sqlite_time_expr(
             cur = make_fn("DATE_TRUNC", vec![cur, str_expr("DAY")]);
             continue;
         }
-        // Parse `[+-]N unit` such as `-7 days`, `-30 days`, `+1 month`, `-2 hours`
+        // Parse `[+-]N unit` such as `-7 days`, `-30 days`, `+1 month`, `-2 hours`, `-1 week`
         let parts: Vec<&str> = lower.split_whitespace().collect();
         if parts.len() == 2
             && let Ok(delta) = parts[0].parse::<i64>()
         {
-            let (fn_name, abs_val) = if delta < 0 {
-                ("DATE_SUB", -delta)
-            } else {
-                ("DATE_ADD", delta)
-            };
-            let unit_fn = match parts[1].trim_end_matches('s') {
-                "day" => "DAYS_ADD",
-                "month" => "MONTHS_ADD",
-                "year" => "YEARS_ADD",
-                "hour" => "HOURS_ADD",
-                "minute" => "MINUTES_ADD",
-                "second" => "SECONDS_ADD",
+            let (unit_fn, eff_delta) = match parts[1].trim_end_matches('s') {
+                "day" => ("DAYS_ADD", delta),
+                "week" => ("DAYS_ADD", delta.saturating_mul(7)),
+                "month" => ("MONTHS_ADD", delta),
+                "year" => ("YEARS_ADD", delta),
+                "hour" => ("HOURS_ADD", delta),
+                "minute" => ("MINUTES_ADD", delta),
+                "second" => ("SECONDS_ADD", delta),
                 other => {
                     return Err(RustSqlError::Protocol(format!(
                         "unsupported SQLite date modifier unit '{other}'"
                     )));
                 }
             };
-            let _ = (fn_name, abs_val);
-            // Doris natively supports DAYS_ADD(expr, -30), MONTHS_ADD(expr, -1), HOURS_ADD(expr, 8), etc.!
-            cur = make_fn(unit_fn, vec![cur, int_expr(delta)]);
+            cur = make_fn(unit_fn, vec![cur, int_expr(eff_delta)]);
             continue;
         }
         return Err(RustSqlError::Protocol(format!(
@@ -858,16 +1272,42 @@ fn translate_sqlite_time_expr(
 
 fn glob_to_regex(glob: &str) -> String {
     let mut out = String::from("^");
-    for ch in glob.chars() {
-        match ch {
+    let chars: Vec<char> = glob.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
             '*' => out.push_str(".*"),
             '?' => out.push('.'),
+            '[' => {
+                // Translate SQLite character class `[abc]` / `[!abc]` -> RE2 `[abc]` / `[^abc]`
+                out.push('[');
+                i += 1;
+                if i < chars.len() && chars[i] == '!' {
+                    out.push('^');
+                    i += 1;
+                } else if i < chars.len() && chars[i] == '^' {
+                    out.push_str("\\^");
+                    i += 1;
+                }
+                while i < chars.len() && chars[i] != ']' {
+                    if chars[i] == '\\' {
+                        out.push_str("\\\\");
+                    } else {
+                        out.push(chars[i]);
+                    }
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == ']' {
+                    out.push(']');
+                }
+            }
             '.' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | '\\' => {
                 out.push('\\');
-                out.push(ch);
+                out.push(chars[i]);
             }
             other => out.push(other),
         }
+        i += 1;
     }
     out.push('$');
     out
@@ -885,9 +1325,16 @@ fn is_boolean_expr(e: &Expr) -> bool {
                 | BinaryOperator::GtEq
                 | BinaryOperator::And
                 | BinaryOperator::Or
+                | BinaryOperator::Spaceship
         ),
         Expr::IsNull(_)
         | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsDistinctFrom(_, _)
+        | Expr::IsNotDistinctFrom(_, _)
         | Expr::InList { .. }
         | Expr::Between { .. }
         | Expr::Like { .. }
@@ -897,8 +1344,24 @@ fn is_boolean_expr(e: &Expr) -> bool {
             op: datafusion::sql::sqlparser::ast::UnaryOperator::Not,
             ..
         } => true,
+        Expr::Case { conditions, .. } => {
+            !conditions.is_empty() && conditions.iter().all(|c| is_boolean_expr(&c.result))
+        }
         Expr::Nested(inner) => is_boolean_expr(inner),
         _ => false,
+    }
+}
+
+fn needs_unhex_encoding(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\'' || b == b'\\' || b < 0x20)
+}
+
+fn safe_doris_string_expr(s: &str) -> Expr {
+    if needs_unhex_encoding(s) {
+        let hex: String = s.as_bytes().iter().map(|x| format!("{x:02x}")).collect();
+        make_fn("UNHEX", vec![str_expr(&hex)])
+    } else {
+        str_expr(s)
     }
 }
 
@@ -906,12 +1369,14 @@ fn sql_value_to_doris_expr(v: &SqlValue) -> Expr {
     match v {
         SqlValue::Null => Expr::Value(Value::Null.into()),
         SqlValue::Integer(n) => int_expr(*n),
-        SqlValue::Real(f) => float_expr(*f),
-        SqlValue::Text(s) => {
-            // `quote_doris_string` wraps in single quotes; sqlparser Value::SingleQuotedString
-            // emits single quotes itself, so store raw text and let sqlparser escape `'`.
-            Expr::Value(Value::SingleQuotedString(s.clone()).into())
+        SqlValue::Real(f) => {
+            if f.is_finite() {
+                float_expr(*f)
+            } else {
+                Expr::Value(Value::Null.into())
+            }
         }
+        SqlValue::Text(s) => safe_doris_string_expr(s),
         SqlValue::Blob(b) => {
             let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
             make_fn("UNHEX", vec![str_expr(&hex)])
@@ -923,7 +1388,9 @@ fn int_expr(n: i64) -> Expr {
     if n < 0 {
         Expr::UnaryOp {
             op: datafusion::sql::sqlparser::ast::UnaryOperator::Minus,
-            expr: Box::new(Expr::Value(Value::Number((-n).to_string(), false).into())),
+            expr: Box::new(Expr::Value(
+                Value::Number(n.unsigned_abs().to_string(), false).into(),
+            )),
         }
     } else {
         Expr::Value(Value::Number(n.to_string(), false).into())
@@ -936,6 +1403,34 @@ fn float_expr(f: f64) -> Expr {
 
 fn str_expr(s: &str) -> Expr {
     Expr::Value(Value::SingleQuotedString(s.to_string()).into())
+}
+
+fn decode_hex_utf8(hex: &str) -> Option<String> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn extract_string_or_unhex_literal(e: &Expr) -> Option<String> {
+    if let Some(s) = extract_string_literal(e) {
+        return Some(s);
+    }
+    if let Expr::Function(f) = e
+        && object_name_last(&f.name).eq_ignore_ascii_case("UNHEX")
+        && let FunctionArguments::List(list) = &f.args
+        && list.args.len() == 1
+        && let FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)) = &list.args[0]
+        && let Some(hex) = extract_string_literal(arg)
+    {
+        return decode_hex_utf8(&hex);
+    }
+    None
 }
 
 fn unquoted_object_name(name: &str) -> ObjectName {
@@ -984,8 +1479,111 @@ fn object_name_last(name: &ObjectName) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Conservative AST Partition Pruner & Latest-Snapshot Matcher
+// Conservative Typed AST Partition Pruner & Latest-Snapshot Matcher
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartitionKeyKind {
+    Integer,
+    Date,
+    DateTime,
+    Text,
+}
+
+fn infer_partition_key_kind(table: &FederatedTableEntry, part_col: &str) -> PartitionKeyKind {
+    if let Some(col) = table
+        .columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(part_col))
+    {
+        let base = base_doris_type(&col.doris_data_type).to_ascii_lowercase();
+        match base.as_str() {
+            "tinyint" | "smallint" | "int" | "integer" | "bigint" | "largeint" => {
+                return PartitionKeyKind::Integer;
+            }
+            "date" | "datev2" => return PartitionKeyKind::Date,
+            "datetime" | "datetimev2" => return PartitionKeyKind::DateTime,
+            _ => {}
+        }
+    }
+    PartitionKeyKind::Text
+}
+
+fn parse_naive_date_flexible(raw: &str) -> Option<chrono::NaiveDate> {
+    let s = raw.trim();
+    if s == "0000-01-01" || s == "0000-00-00" {
+        return Some(chrono::NaiveDate::MIN);
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Some(d);
+    }
+    // Strip time component if present (e.g. `2026-12-01 00:00:00`)
+    if let Some((date_part, _)) = s.split_once([' ', 'T'])
+        && let Ok(d) = chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
+    {
+        return Some(d);
+    }
+    if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+        return chrono::NaiveDate::parse_from_str(s, "%Y%m%d").ok();
+    }
+    // Support unpadded `YYYY-M-D`
+    let mut parts = s.split('-');
+    if let (Some(y), Some(m), Some(d), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+        && let (Ok(yi), Ok(mi), Ok(di)) = (y.parse::<i32>(), m.parse::<u32>(), d.parse::<u32>())
+    {
+        return chrono::NaiveDate::from_ymd_opt(yi, mi, di);
+    }
+    None
+}
+
+fn parse_naive_datetime_flexible(raw: &str, end_of_day_if_date_only: bool) -> Option<chrono::NaiveDateTime> {
+    let s = raw.trim();
+    if s.starts_with("0000-01-01") || s.starts_with("0000-00-00") {
+        return Some(chrono::NaiveDateTime::MIN);
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(dt);
+        }
+    }
+    if let Some(d) = parse_naive_date_flexible(s) {
+        return if end_of_day_if_date_only {
+            d.and_hms_micro_opt(23, 59, 59, 999_999)
+        } else {
+            d.and_hms_opt(0, 0, 0)
+        };
+    }
+    None
+}
+
+/// Compare two values according to the partition key's type.
+/// Returns `None` if either value cannot be parsed safely in that type (caller must stay conservative!).
+fn compare_typed(a: &str, b: &str, kind: PartitionKeyKind, a_is_upper_date_bound: bool) -> Option<std::cmp::Ordering> {
+    match kind {
+        PartitionKeyKind::Integer => {
+            let ai = a.trim().parse::<i128>().ok()?;
+            let bi = b.trim().parse::<i128>().ok()?;
+            Some(ai.cmp(&bi))
+        }
+        PartitionKeyKind::Date => {
+            let ad = parse_naive_date_flexible(a)?;
+            let bd = parse_naive_date_flexible(b)?;
+            Some(ad.cmp(&bd))
+        }
+        PartitionKeyKind::DateTime => {
+            let ad = parse_naive_datetime_flexible(a, a_is_upper_date_bound)?;
+            let bd = parse_naive_datetime_flexible(b, false)?;
+            Some(ad.cmp(&bd))
+        }
+        PartitionKeyKind::Text => Some(a.cmp(b)),
+    }
+}
 
 /// Extracted predicate summary on a single partition / snapshot column.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -994,7 +1592,7 @@ pub enum PartitionFilterSummary {
     Unbounded,
     /// Exact set of allowed literal values (`col = 'a'` or `col IN ('a', 'b')`).
     ExactSet(BTreeSet<String>),
-    /// Closed/open string-comparable range (`lo` / `hi` with inclusivity flags).
+    /// Closed/open comparable range (`lo` / `hi` with inclusivity flags).
     Range {
         lo: Option<(String, bool)>,
         hi: Option<(String, bool)>,
@@ -1016,47 +1614,74 @@ impl PartitionFilterSummary {
 
     /// True if a Doris partition `[p.range_lo, p.range_hi)` may contain matching rows.
     pub fn might_match_partition(&self, part: &DorisPartitionMeta) -> bool {
+        self.might_match_partition_typed(part, PartitionKeyKind::Text)
+    }
+
+    fn might_match_partition_typed(&self, part: &DorisPartitionMeta, kind: PartitionKeyKind) -> bool {
         if part.is_unpartitioned_single() {
             return true;
         }
         match self {
             Self::Unbounded => true,
-            Self::ExactSet(vals) => vals.iter().any(|v| value_in_half_open_range(v, part)),
-            Self::Range { lo, hi } => ranges_overlap(lo.as_ref(), hi.as_ref(), part),
+            Self::ExactSet(vals) => vals
+                .iter()
+                .any(|v| value_in_half_open_range_typed(v, part, kind)),
+            Self::Range { lo, hi } => ranges_overlap_typed(lo.as_ref(), hi.as_ref(), part, kind),
         }
     }
 }
 
-fn value_in_half_open_range(val: &str, part: &DorisPartitionMeta) -> bool {
-    if let Some(ref p_lo) = part.range_lo
-        && val < p_lo.as_str()
-    {
-        return false;
+fn value_in_half_open_range_typed(
+    val: &str,
+    part: &DorisPartitionMeta,
+    kind: PartitionKeyKind,
+) -> bool {
+    if let Some(ref p_lo) = part.range_lo {
+        match compare_typed(val, p_lo, kind, false) {
+            Some(std::cmp::Ordering::Less) => {
+                // For DateTime with date-only literal `'2026-12-01'`, also check end-of-day overlap
+                if kind == PartitionKeyKind::DateTime {
+                    if matches!(compare_typed(val, p_lo, kind, true), Some(std::cmp::Ordering::Less)) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            None => return true, // Unparseable -> conservative keep!
+            _ => {}
+        }
     }
-    if let Some(ref p_hi) = part.range_hi
-        && val >= p_hi.as_str()
-    {
-        return false;
+    if let Some(ref p_hi) = part.range_hi {
+        match compare_typed(val, p_hi, kind, false) {
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal) => return false,
+            None => return true,
+            _ => {}
+        }
     }
     true
 }
 
-fn ranges_overlap(
+fn ranges_overlap_typed(
     q_lo: Option<&(String, bool)>,
     q_hi: Option<&(String, bool)>,
     part: &DorisPartitionMeta,
+    kind: PartitionKeyKind,
 ) -> bool {
     // Partition is [p_lo, p_hi).
     if let (Some((ql, _)), Some(ph)) = (q_lo, part.range_hi.as_deref()) {
-        // Query starts at or after partition's exclusive upper bound => disjoint
-        if ql.as_str() >= ph {
-            return false;
+        match compare_typed(ql, ph, kind, false) {
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal) => return false,
+            None => return true,
+            _ => {}
         }
     }
     if let (Some((qh, qh_inc)), Some(pl)) = (q_hi, part.range_lo.as_deref()) {
-        // Query ends before partition's inclusive lower bound => disjoint
-        if qh.as_str() < pl || (!qh_inc && qh.as_str() == pl) {
-            return false;
+        match compare_typed(qh, pl, kind, *qh_inc) {
+            Some(std::cmp::Ordering::Less) => return false,
+            Some(std::cmp::Ordering::Equal) if !*qh_inc => return false,
+            None => return true,
+            _ => {}
         }
     }
     true
@@ -1086,17 +1711,18 @@ pub fn prune_partitions_for_query(
     let Some(part_col) = table_entry.partition_key.as_deref() else {
         return all_non_empty;
     };
-    let summary = extract_column_filter_summary(sql, params, &table_entry.local_name, part_col);
-    let matched: Vec<String> = table_entry
+    let key_kind = infer_partition_key_kind(table_entry, part_col);
+    let summary =
+        extract_column_filter_summary_typed(sql, params, &table_entry.local_name, part_col, key_kind);
+    table_entry
         .partitions
         .values()
         .filter(|p| {
             (p.row_count > 0 || p.visible_version > 1 || p.is_unpartitioned_single())
-                && summary.might_match_partition(p)
+                && summary.might_match_partition_typed(p, key_kind)
         })
         .map(|p| p.partition_name.clone())
-        .collect();
-    matched
+        .collect()
 }
 
 /// Extract a conservative filter summary on `target_col` for `target_table` from `sql`.
@@ -1106,149 +1732,415 @@ pub fn extract_column_filter_summary(
     target_table: &str,
     target_col: &str,
 ) -> PartitionFilterSummary {
-    let dialect = SQLiteDialect {};
-    let Ok(stmts) = Parser::parse_sql(&dialect, sql) else {
+    extract_column_filter_summary_typed(
+        sql,
+        params,
+        target_table,
+        target_col,
+        PartitionKeyKind::Text,
+    )
+}
+
+fn extract_column_filter_summary_typed(
+    sql: &str,
+    params: &QueryParams,
+    target_table: &str,
+    target_col: &str,
+    kind: PartitionKeyKind,
+) -> PartitionFilterSummary {
+    let Ok(stmts) = parse_federated_sql(sql) else {
         return PartitionFilterSummary::Unbounded;
     };
     let Some(Statement::Query(query)) = stmts.first() else {
         return PartitionFilterSummary::Unbounded;
     };
-    // Resolve params into a lookup table
-    let resolver = ParamResolver::new(params);
+    // Pre-resolve every placeholder in exact AST traversal order so unnamed `?` works accurately!
+    let resolver = ParamResolver::from_query(query, params);
     let mut found: Vec<PartitionFilterSummary> = Vec::new();
-    collect_select_filters(
-        query.body.as_ref(),
+    let mut cte_stack: Vec<HashSet<String>> = Vec::new();
+    collect_query_filters(
+        query,
         target_table,
         target_col,
+        kind,
         &resolver,
+        &mut cte_stack,
         &mut found,
     );
     if found.is_empty() {
         return PartitionFilterSummary::Unbounded;
     }
-    // If the table is referenced multiple times (e.g. UNION ALL), union all extracted filters
     let mut combined = found[0].clone();
     for f in &found[1..] {
-        combined = union_filters(combined, f.clone());
+        combined = union_filters(combined, f.clone(), kind);
     }
     combined
+}
+
+fn collect_query_filters(
+    query: &Query,
+    target_table: &str,
+    target_col: &str,
+    kind: PartitionKeyKind,
+    params: &ParamResolver<'_>,
+    cte_stack: &mut Vec<HashSet<String>>,
+    out: &mut Vec<PartitionFilterSummary>,
+) {
+    let mut scope = HashSet::new();
+    if let Some(with) = &query.with {
+        if with.recursive {
+            for cte in &with.cte_tables {
+                scope.insert(cte.alias.name.value.to_ascii_lowercase());
+            }
+            cte_stack.push(scope);
+            for cte in &with.cte_tables {
+                collect_query_filters(
+                    &cte.query,
+                    target_table,
+                    target_col,
+                    kind,
+                    params,
+                    cte_stack,
+                    out,
+                );
+            }
+        } else {
+            cte_stack.push(scope);
+            for cte in &with.cte_tables {
+                collect_query_filters(
+                    &cte.query,
+                    target_table,
+                    target_col,
+                    kind,
+                    params,
+                    cte_stack,
+                    out,
+                );
+                if let Some(top) = cte_stack.last_mut() {
+                    top.insert(cte.alias.name.value.to_ascii_lowercase());
+                }
+            }
+        }
+    } else {
+        cte_stack.push(scope);
+    }
+    collect_select_filters(
+        query.body.as_ref(),
+        target_table,
+        target_col,
+        kind,
+        params,
+        cte_stack,
+        out,
+    );
+    cte_stack.pop();
 }
 
 fn collect_select_filters(
     body: &SetExpr,
     target_table: &str,
     target_col: &str,
+    kind: PartitionKeyKind,
     params: &ParamResolver<'_>,
+    cte_stack: &mut Vec<HashSet<String>>,
     out: &mut Vec<PartitionFilterSummary>,
 ) {
     match body {
         SetExpr::Select(sel) => {
-            collect_from_single_select(sel, target_table, target_col, params, out);
+            collect_from_single_select(sel, target_table, target_col, kind, params, cte_stack, out);
         }
         SetExpr::SetOperation { left, right, .. } => {
-            collect_select_filters(left, target_table, target_col, params, out);
-            collect_select_filters(right, target_table, target_col, params, out);
+            collect_select_filters(left, target_table, target_col, kind, params, cte_stack, out);
+            collect_select_filters(right, target_table, target_col, kind, params, cte_stack, out);
         }
         SetExpr::Query(q) => {
-            collect_select_filters(q.body.as_ref(), target_table, target_col, params, out);
+            collect_query_filters(q, target_table, target_col, kind, params, cte_stack, out);
         }
         _ => {}
     }
+}
+
+/// Checks whether a derived subquery is a simple pass-through wrapper (such as SecurityManager's
+/// RLS/CLS `(SELECT col1, col2 FROM target_table WHERE rls_pred)`) that projects `target_col`
+/// unmodified from `target_table`, so outer `WHERE alias.target_col` predicates can be safely
+/// intersected with inner predicates.
+fn derived_is_simple_passthrough(subquery: &Query, target_table: &str, target_col: &str) -> bool {
+    if subquery.with.is_some() || subquery.limit_clause.is_some() {
+        return false;
+    }
+    let SetExpr::Select(sel) = subquery.body.as_ref() else {
+        return false;
+    };
+    if sel.distinct.is_some()
+        || sel.having.is_some()
+        || !matches!(
+            &sel.group_by,
+            datafusion::sql::sqlparser::ast::GroupByExpr::Expressions(v, _) if v.is_empty()
+        )
+    {
+        return false;
+    }
+    if sel.from.len() != 1 || !sel.from[0].joins.is_empty() {
+        return false;
+    }
+    let TableFactor::Table { name, .. } = &sel.from[0].relation else {
+        return false;
+    };
+    if !object_name_last(name).eq_ignore_ascii_case(target_table) {
+        return false;
+    }
+    // Check that `target_col` is projected unmodified (either via `*` or direct column ref with matching name/alias).
+    for item in &sel.projection {
+        match item {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => return true,
+            SelectItem::UnnamedExpr(Expr::Identifier(id))
+                if id.value.eq_ignore_ascii_case(target_col) =>
+            {
+                return true;
+            }
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts))
+                if parts
+                    .last()
+                    .is_some_and(|id| id.value.eq_ignore_ascii_case(target_col)) =>
+            {
+                return true;
+            }
+            SelectItem::ExprWithAlias { expr, alias }
+                if alias.value.eq_ignore_ascii_case(target_col) =>
+            {
+                let same_col = match expr {
+                    Expr::Identifier(id) => id.value.eq_ignore_ascii_case(target_col),
+                    Expr::CompoundIdentifier(parts) => parts
+                        .last()
+                        .is_some_and(|id| id.value.eq_ignore_ascii_case(target_col)),
+                    _ => false,
+                };
+                if same_col {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// One occurrence of `target_table` in a `SELECT`'s `FROM` clause, evaluated independently so
+/// self-joins (`orders a JOIN orders b`) union their partition sets instead of intersecting them!
+struct MatchedTableRef {
+    aliases: HashSet<String>,
+    inner_filter: PartitionFilterSummary,
 }
 
 fn collect_from_single_select(
     sel: &Select,
     target_table: &str,
     target_col: &str,
+    kind: PartitionKeyKind,
     params: &ParamResolver<'_>,
+    cte_stack: &mut Vec<HashSet<String>>,
     out: &mut Vec<PartitionFilterSummary>,
 ) {
-    // Detect aliases bound to `target_table` in this SELECT (including RLS derived subqueries!)
-    let mut aliases: HashSet<String> = HashSet::new();
-    let mut matched_here = false;
+    let mut matched_refs: Vec<MatchedTableRef> = Vec::new();
+    let mut total_relations = 0usize;
+
     for twj in &sel.from {
-        check_table_factor_for_target(
+        total_relations += 1 + twj.joins.len();
+        collect_tf_matches(
             &twj.relation,
             target_table,
             target_col,
+            kind,
             params,
-            &mut aliases,
-            &mut matched_here,
+            cte_stack,
+            &mut matched_refs,
             out,
         );
         for j in &twj.joins {
-            check_table_factor_for_target(
+            collect_tf_matches(
                 &j.relation,
                 target_table,
                 target_col,
+                kind,
                 params,
-                &mut aliases,
-                &mut matched_here,
+                cte_stack,
+                &mut matched_refs,
+                out,
+            );
+            // Also scan subqueries embedded in JOIN ON expressions!
+            collect_subquery_filters_in_join_op(
+                &j.join_operator,
+                target_table,
+                target_col,
+                kind,
+                params,
+                cte_stack,
                 out,
             );
         }
     }
-    if matched_here {
-        let single_table = sel.from.len() == 1 && sel.from[0].joins.is_empty();
-        if let Some(ref wh) = sel.selection {
-            out.push(eval_expr_filter(
-                wh,
-                target_col,
-                &aliases,
-                single_table,
-                params,
-            ));
+
+    let single_table = total_relations == 1 && matched_refs.len() == 1;
+    for mref in matched_refs {
+        let outer = if let Some(ref wh) = sel.selection {
+            eval_expr_filter(wh, target_col, &mref.aliases, single_table, kind, params)
         } else {
-            out.push(PartitionFilterSummary::Unbounded);
-        }
+            PartitionFilterSummary::Unbounded
+        };
+        // Intersect inner RLS/derived predicate with outer predicate for this specific table ref!
+        out.push(intersect_filters(mref.inner_filter, outer, kind));
+    }
+
+    // Scan subqueries inside WHERE / SELECT / HAVING / GROUP BY so CTE/EXISTS/IN references
+    // to `target_table` are NEVER missed!
+    let mut sub_finder = SubqueryFilterVisitor {
+        target_table,
+        target_col,
+        kind,
+        params,
+        cte_stack,
+        out,
+    };
+    let _ = sel.projection.visit(&mut sub_finder);
+    let _ = sel.selection.visit(&mut sub_finder);
+    let _ = sel.having.visit(&mut sub_finder);
+    let _ = sel.group_by.visit(&mut sub_finder);
+}
+
+fn collect_subquery_filters_in_join_op(
+    op: &datafusion::sql::sqlparser::ast::JoinOperator,
+    target_table: &str,
+    target_col: &str,
+    kind: PartitionKeyKind,
+    params: &ParamResolver<'_>,
+    cte_stack: &mut Vec<HashSet<String>>,
+    out: &mut Vec<PartitionFilterSummary>,
+) {
+    let mut sub_finder = SubqueryFilterVisitor {
+        target_table,
+        target_col,
+        kind,
+        params,
+        cte_stack,
+        out,
+    };
+    let _ = op.visit(&mut sub_finder);
+}
+
+struct SubqueryFilterVisitor<'a> {
+    target_table: &'a str,
+    target_col: &'a str,
+    kind: PartitionKeyKind,
+    params: &'a ParamResolver<'a>,
+    cte_stack: &'a mut Vec<HashSet<String>>,
+    out: &'a mut Vec<PartitionFilterSummary>,
+}
+
+impl Visitor for SubqueryFilterVisitor<'_> {
+    type Break = ();
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        collect_query_filters(
+            query,
+            self.target_table,
+            self.target_col,
+            self.kind,
+            self.params,
+            self.cte_stack,
+            self.out,
+        );
+        ControlFlow::Break(())
     }
 }
 
-fn check_table_factor_for_target(
+#[allow(clippy::too_many_arguments)]
+fn collect_tf_matches(
     tf: &TableFactor,
     target_table: &str,
     target_col: &str,
+    kind: PartitionKeyKind,
     params: &ParamResolver<'_>,
-    aliases: &mut HashSet<String>,
-    matched_here: &mut bool,
+    cte_stack: &mut Vec<HashSet<String>>,
+    matched_refs: &mut Vec<MatchedTableRef>,
     out: &mut Vec<PartitionFilterSummary>,
 ) {
     match tf {
         TableFactor::Table { name, alias, .. } => {
             let tname = object_name_last(name).to_ascii_lowercase();
-            if tname == target_table.to_ascii_lowercase() {
-                *matched_here = true;
-                aliases.insert(tname);
+            let is_cte = cte_stack.iter().any(|s| s.contains(&tname));
+            if !is_cte && tname == target_table.to_ascii_lowercase() {
+                let mut aliases = HashSet::new();
                 if let Some(al) = alias {
                     aliases.insert(al.name.value.to_ascii_lowercase());
+                } else {
+                    aliases.insert(tname);
                 }
+                matched_refs.push(MatchedTableRef {
+                    aliases,
+                    inner_filter: PartitionFilterSummary::Unbounded,
+                });
             }
         }
         TableFactor::Derived {
             subquery, alias, ..
         } => {
-            // SecurityManager wraps restricted tables in `(SELECT ... FROM target_table WHERE rls) AS alias`.
-            // If outer query filters on `alias.dt`, treat it as filtering `target_table` too AND recurse.
             let mut inner_out = Vec::new();
-            collect_select_filters(
-                subquery.body.as_ref(),
+            collect_query_filters(
+                subquery,
                 target_table,
                 target_col,
+                kind,
                 params,
+                cte_stack,
                 &mut inner_out,
             );
-            if !inner_out.is_empty() {
-                // Only bubble up outer predicates if this derived query directly wraps target_table
-                *matched_here = true;
+            if inner_out.is_empty() {
+                return;
+            }
+            let mut inner_combined = inner_out[0].clone();
+            for f in &inner_out[1..] {
+                inner_combined = union_filters(inner_combined, f.clone(), kind);
+            }
+            // Only intersect outer predicates when this derived subquery is a simple pass-through
+            // projection of `target_table.target_col` (e.g. SecurityManager RLS/CLS wrapper).
+            if derived_is_simple_passthrough(subquery, target_table, target_col) {
+                let mut aliases = HashSet::new();
                 if let Some(al) = alias {
                     aliases.insert(al.name.value.to_ascii_lowercase());
+                } else {
+                    aliases.insert(target_table.to_ascii_lowercase());
                 }
-                // Intersect inner RLS predicates with outer predicates by pushing inner if constrained
-                for f in inner_out {
-                    if f != PartitionFilterSummary::Unbounded {
-                        out.push(f);
-                    }
-                }
+                matched_refs.push(MatchedTableRef {
+                    aliases,
+                    inner_filter: inner_combined,
+                });
+            } else {
+                out.push(inner_combined);
+            }
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            collect_tf_matches(
+                &table_with_joins.relation,
+                target_table,
+                target_col,
+                kind,
+                params,
+                cte_stack,
+                matched_refs,
+                out,
+            );
+            for j in &table_with_joins.joins {
+                collect_tf_matches(
+                    &j.relation,
+                    target_table,
+                    target_col,
+                    kind,
+                    params,
+                    cte_stack,
+                    matched_refs,
+                    out,
+                );
             }
         }
         _ => {}
@@ -1260,27 +2152,30 @@ fn eval_expr_filter(
     target_col: &str,
     aliases: &HashSet<String>,
     single_table: bool,
+    kind: PartitionKeyKind,
     params: &ParamResolver<'_>,
 ) -> PartitionFilterSummary {
     match expr {
-        Expr::Nested(inner) => eval_expr_filter(inner, target_col, aliases, single_table, params),
+        Expr::Nested(inner) => {
+            eval_expr_filter(inner, target_col, aliases, single_table, kind, params)
+        }
         Expr::BinaryOp {
             left,
             op: BinaryOperator::And,
             right,
         } => {
-            let l = eval_expr_filter(left, target_col, aliases, single_table, params);
-            let r = eval_expr_filter(right, target_col, aliases, single_table, params);
-            intersect_filters(l, r)
+            let l = eval_expr_filter(left, target_col, aliases, single_table, kind, params);
+            let r = eval_expr_filter(right, target_col, aliases, single_table, kind, params);
+            intersect_filters(l, r, kind)
         }
         Expr::BinaryOp {
             left,
             op: BinaryOperator::Or,
             right,
         } => {
-            let l = eval_expr_filter(left, target_col, aliases, single_table, params);
-            let r = eval_expr_filter(right, target_col, aliases, single_table, params);
-            union_filters(l, r)
+            let l = eval_expr_filter(left, target_col, aliases, single_table, kind, params);
+            let r = eval_expr_filter(right, target_col, aliases, single_table, kind, params);
+            union_filters(l, r, kind)
         }
         Expr::BinaryOp { left, op, right } => {
             if matches_target_col(left, target_col, aliases, single_table)
@@ -1371,6 +2266,7 @@ fn cmp_filter(op: BinaryOperator, val: String) -> PartitionFilterSummary {
 fn intersect_filters(
     a: PartitionFilterSummary,
     b: PartitionFilterSummary,
+    kind: PartitionKeyKind,
 ) -> PartitionFilterSummary {
     match (a, b) {
         (PartitionFilterSummary::Unbounded, x) | (x, PartitionFilterSummary::Unbounded) => x,
@@ -1382,12 +2278,22 @@ fn intersect_filters(
             let kept: BTreeSet<String> = s
                 .into_iter()
                 .filter(|v| {
-                    let lo_ok = lo
-                        .as_ref()
-                        .is_none_or(|(l, inc)| if *inc { v >= l } else { v > l });
-                    let hi_ok = hi
-                        .as_ref()
-                        .is_none_or(|(h, inc)| if *inc { v <= h } else { v < h });
+                    let lo_ok = lo.as_ref().is_none_or(|(l, inc)| {
+                        match compare_typed(v, l, kind, false) {
+                            Some(std::cmp::Ordering::Greater) => true,
+                            Some(std::cmp::Ordering::Equal) => *inc,
+                            Some(std::cmp::Ordering::Less) => false,
+                            None => true,
+                        }
+                    });
+                    let hi_ok = hi.as_ref().is_none_or(|(h, inc)| {
+                        match compare_typed(v, h, kind, false) {
+                            Some(std::cmp::Ordering::Less) => true,
+                            Some(std::cmp::Ordering::Equal) => *inc,
+                            Some(std::cmp::Ordering::Greater) => false,
+                            None => true,
+                        }
+                    });
                     lo_ok && hi_ok
                 })
                 .collect();
@@ -1399,34 +2305,32 @@ fn intersect_filters(
         ) => {
             let lo = match (l1, l2) {
                 (None, x) | (x, None) => x,
-                (Some((v1, i1)), Some((v2, i2))) => {
-                    if v1 > v2 {
-                        Some((v1, i1))
-                    } else if v2 > v1 {
-                        Some((v2, i2))
-                    } else {
-                        Some((v1, i1 && i2))
-                    }
-                }
+                (Some((v1, i1)), Some((v2, i2))) => match compare_typed(&v1, &v2, kind, false) {
+                    Some(std::cmp::Ordering::Greater) => Some((v1, i1)),
+                    Some(std::cmp::Ordering::Less) => Some((v2, i2)),
+                    Some(std::cmp::Ordering::Equal) => Some((v1, i1 && i2)),
+                    None => None,
+                },
             };
             let hi = match (h1, h2) {
                 (None, x) | (x, None) => x,
-                (Some((v1, i1)), Some((v2, i2))) => {
-                    if v1 < v2 {
-                        Some((v1, i1))
-                    } else if v2 < v1 {
-                        Some((v2, i2))
-                    } else {
-                        Some((v1, i1 && i2))
-                    }
-                }
+                (Some((v1, i1)), Some((v2, i2))) => match compare_typed(&v1, &v2, kind, false) {
+                    Some(std::cmp::Ordering::Less) => Some((v1, i1)),
+                    Some(std::cmp::Ordering::Greater) => Some((v2, i2)),
+                    Some(std::cmp::Ordering::Equal) => Some((v1, i1 && i2)),
+                    None => None,
+                },
             };
             PartitionFilterSummary::Range { lo, hi }
         }
     }
 }
 
-fn union_filters(a: PartitionFilterSummary, b: PartitionFilterSummary) -> PartitionFilterSummary {
+fn union_filters(
+    a: PartitionFilterSummary,
+    b: PartitionFilterSummary,
+    kind: PartitionKeyKind,
+) -> PartitionFilterSummary {
     match (a, b) {
         (PartitionFilterSummary::Unbounded, _) | (_, PartitionFilterSummary::Unbounded) => {
             PartitionFilterSummary::Unbounded
@@ -1437,30 +2341,24 @@ fn union_filters(a: PartitionFilterSummary, b: PartitionFilterSummary) -> Partit
         }
         (a, b) => {
             // Safe bounding hull
-            let (l1, h1) = to_bounds(&a);
-            let (l2, h2) = to_bounds(&b);
+            let (l1, h1) = to_bounds(&a, kind);
+            let (l2, h2) = to_bounds(&b, kind);
             let lo = match (l1, l2) {
-                (Some((v1, i1)), Some((v2, i2))) => {
-                    if v1 < v2 {
-                        Some((v1, i1))
-                    } else if v2 < v1 {
-                        Some((v2, i2))
-                    } else {
-                        Some((v1, i1 || i2))
-                    }
-                }
+                (Some((v1, i1)), Some((v2, i2))) => match compare_typed(&v1, &v2, kind, false) {
+                    Some(std::cmp::Ordering::Less) => Some((v1, i1)),
+                    Some(std::cmp::Ordering::Greater) => Some((v2, i2)),
+                    Some(std::cmp::Ordering::Equal) => Some((v1, i1 || i2)),
+                    None => None,
+                },
                 _ => None,
             };
             let hi = match (h1, h2) {
-                (Some((v1, i1)), Some((v2, i2))) => {
-                    if v1 > v2 {
-                        Some((v1, i1))
-                    } else if v2 > v1 {
-                        Some((v2, i2))
-                    } else {
-                        Some((v1, i1 || i2))
-                    }
-                }
+                (Some((v1, i1)), Some((v2, i2))) => match compare_typed(&v1, &v2, kind, false) {
+                    Some(std::cmp::Ordering::Greater) => Some((v1, i1)),
+                    Some(std::cmp::Ordering::Less) => Some((v2, i2)),
+                    Some(std::cmp::Ordering::Equal) => Some((v1, i1 || i2)),
+                    None => None,
+                },
                 _ => None,
             };
             if lo.is_none() && hi.is_none() {
@@ -1474,13 +2372,32 @@ fn union_filters(a: PartitionFilterSummary, b: PartitionFilterSummary) -> Partit
 
 fn to_bounds(
     f: &PartitionFilterSummary,
+    kind: PartitionKeyKind,
 ) -> (Option<(String, bool)>, Option<(String, bool)>) {
     match f {
         PartitionFilterSummary::Unbounded => (None, None),
         PartitionFilterSummary::ExactSet(s) => {
-            let min = s.iter().next().cloned().map(|v| (v, true));
-            let max = s.iter().next_back().cloned().map(|v| (v, true));
-            (min, max)
+            let mut min_v: Option<&String> = None;
+            let mut max_v: Option<&String> = None;
+            for v in s {
+                min_v = match min_v {
+                    None => Some(v),
+                    Some(cur) => match compare_typed(v, cur, kind, false) {
+                        Some(std::cmp::Ordering::Less) => Some(v),
+                        None => return (None, None),
+                        _ => Some(cur),
+                    },
+                };
+                max_v = match max_v {
+                    None => Some(v),
+                    Some(cur) => match compare_typed(v, cur, kind, false) {
+                        Some(std::cmp::Ordering::Greater) => Some(v),
+                        None => return (None, None),
+                        _ => Some(cur),
+                    },
+                };
+            }
+            (min_v.cloned().map(|v| (v, true)), max_v.cloned().map(|v| (v, true)))
         }
         PartitionFilterSummary::Range { lo, hi } => (lo.clone(), hi.clone()),
     }
@@ -1506,15 +2423,59 @@ fn matches_target_col(
 
 struct ParamResolver<'a> {
     params: &'a QueryParams,
+    /// Maps each AST `Expr::Value` pointer address (for unnamed `?`) to its 0-based positional index
+    /// computed in canonical `Visit` order.
+    qmark_positions: HashMap<usize, usize>,
+    _fallback_idx: Cell<usize>,
 }
 
 impl<'a> ParamResolver<'a> {
-    fn new(params: &'a QueryParams) -> Self {
-        Self { params }
+    fn from_query(query: &Query, params: &'a QueryParams) -> Self {
+        struct QMarkIndexer {
+            next_idx: usize,
+            map: HashMap<usize, usize>,
+        }
+        impl Visitor for QMarkIndexer {
+            type Break = ();
+            fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+                if let Expr::Value(vs) = expr
+                    && let Value::Placeholder(ph) = &vs.value
+                {
+                    if ph == "?" {
+                        self.map.insert(expr as *const Expr as usize, self.next_idx);
+                        self.next_idx += 1;
+                    } else if let Some(num) = ph.strip_prefix('?')
+                        && let Ok(n) = num.parse::<usize>()
+                    {
+                        self.next_idx = self.next_idx.max(n);
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let mut indexer = QMarkIndexer {
+            next_idx: 0,
+            map: HashMap::new(),
+        };
+        let _ = query.visit(&mut indexer);
+        Self {
+            params,
+            qmark_positions: indexer.map,
+            _fallback_idx: Cell::new(0),
+        }
     }
 
-    fn resolve_str(&self, ph: &str) -> Option<String> {
-        let val = if let Some(num) = ph.strip_prefix('?') {
+    fn resolve_expr_str(&self, expr: &Expr, ph: &str) -> Option<String> {
+        let val = if ph == "?" {
+            let idx = self
+                .qmark_positions
+                .get(&(expr as *const Expr as usize))
+                .copied()?;
+            match self.params {
+                QueryParams::Positional(v) => v.get(idx),
+                _ => None,
+            }
+        } else if let Some(num) = ph.strip_prefix('?') {
             let idx = num.parse::<usize>().ok()?.checked_sub(1)?;
             match self.params {
                 QueryParams::Positional(v) => v.get(idx),
@@ -1544,10 +2505,21 @@ fn eval_constant_str(expr: &Expr, params: &ParamResolver<'_>) -> Option<String> 
         Expr::Value(vs) => match &vs.value {
             Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => Some(s.clone()),
             Value::Number(n, _) => Some(n.clone()),
-            Value::Placeholder(ph) => params.resolve_str(ph),
+            Value::Placeholder(ph) => params.resolve_expr_str(expr, ph),
             _ => None,
         },
-        Expr::Cast { expr: inner, .. } | Expr::Nested(inner) => eval_constant_str(inner, params),
+        Expr::UnaryOp {
+            op: datafusion::sql::sqlparser::ast::UnaryOperator::Minus,
+            expr: inner,
+        } => {
+            if let Expr::Value(vs) = inner.as_ref()
+                && let Value::Number(n, _) = &vs.value
+            {
+                return Some(format!("-{n}"));
+            }
+            None
+        }
+        Expr::Nested(inner) => eval_constant_str(inner, params),
         _ => None,
     }
 }
@@ -1616,7 +2588,23 @@ pub fn datafusion_filter_to_doris_sql(expr: &datafusion::logical_expr::Expr) -> 
             let not = if *negated { "NOT " } else { "" };
             Some(format!("({e} {not}IN ({}))", items?.join(", ")))
         }
-        DfExpr::Cast(c) => datafusion_filter_to_doris_sql(&c.expr),
+        DfExpr::Cast(c) => {
+            // Only unwrap provably lossless UTF-8 representation casts (Utf8 <-> Utf8View <-> LargeUtf8).
+            // Never strip value-altering casts (e.g. CAST(price AS BIGINT) = 10) or Doris will drop matching rows!
+            if matches!(
+                c.field.data_type(),
+                datafusion::arrow::datatypes::DataType::Utf8
+                    | datafusion::arrow::datatypes::DataType::Utf8View
+                    | datafusion::arrow::datatypes::DataType::LargeUtf8
+            ) && matches!(
+                c.expr.as_ref(),
+                DfExpr::Column(_) | DfExpr::Literal(ScalarValue::Utf8(_) | ScalarValue::Utf8View(_), _)
+            ) {
+                datafusion_filter_to_doris_sql(&c.expr)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -1663,6 +2651,7 @@ mod tests {
                     nullable: true,
                     is_key: false,
                     comment: String::new(),
+                    column_default: None,
                 }],
                 partition_key: Some("dt".to_string()),
                 table_model: Some("UNIQUE".to_string()),
@@ -1715,15 +2704,16 @@ mod tests {
         assert!(out.contains("DATE_FORMAT(dt, '%Y-%m')"), "got: {out}");
         assert!(out.contains("IF(amt > 0, amt, 0)"), "got: {out}");
         assert!(out.contains("SUM(IF(status = 1, 1, 0))"), "got: {out}");
-        assert!(out.contains("SUM(IF(amt > 100, 1, 0))"), "got: {out}");
+        assert!(out.contains("COUNT(IF(amt > 100, 1, NULL))"), "got: {out}");
         assert!(out.contains("COALESCE(SUM(amt), 0)"), "got: {out}");
         assert!(out.contains("GREATEST(amt, 0)"), "got: {out}");
-        assert!(out.contains("SEPARATOR ','"), "got: {out}");
+        assert!(out.contains("GROUP_CONCAT(sku, ',')"), "got: {out}");
         assert!(out.contains("CAST(order_id AS BIGINT)"), "got: {out}");
         assert!(out.contains("CAST(name AS STRING)"), "got: {out}");
         assert!(out.contains("json_extract_string(payload, '$.src')"), "got: {out}");
         assert!(out.contains("DAYS_ADD(CURDATE(), -30)"), "got: {out}");
         assert!(!out.contains("COLLATE"), "got: {out}");
+        assert!(out.contains("LOWER(name) = LOWER('alice')"), "got: {out}");
         assert!(out.contains("'east'") && out.contains("'alice'"), "got: {out}");
         assert_eq!(translated.referenced_tables, vec!["dwd_orders".to_string()]);
         let _ = params;
@@ -1746,7 +2736,10 @@ mod tests {
         .unwrap();
         assert!(
             res.doris_sql
-                .contains("`dw_dwd`.`dwd_ord_orders_hf` PARTITION(`p202611`, `p202612`)"),
+                .contains("`dw_dwd`.`dwd_ord_orders_hf` PARTITION (`p202611`, `p202612`)")
+                || res
+                    .doris_sql
+                    .contains("`dw_dwd`.`dwd_ord_orders_hf` PARTITION(`p202611`, `p202612`)"),
             "got: {}",
             res.doris_sql
         );
@@ -1881,7 +2874,7 @@ mod tests {
         assert!(s.contains("json_extract"), "-> arrow: {s}");
         assert!(s.contains("json_extract_string"), "->> arrow: {s}");
         assert!(s.contains("json_length"), "json_array_length: {s}");
-        assert!(s.contains("SUM(IF("), "FILTER (WHERE): {s}");
+        assert!(s.contains("COUNT(IF("), "FILTER (WHERE): {s}");
         assert!(s.contains("REGEXP '^hl.*.$'"), "GLOB -> REGEXP: {s}");
         // Unsupported strftime specifier fails fast cleanly
         assert!(
@@ -1984,14 +2977,169 @@ mod tests {
         ));
         assert!(datafusion_filter_to_doris_sql(&f_between).unwrap().contains("BETWEEN"));
 
-        let f_in = DfExpr::InList(InList::new(
+        // Value-altering numeric Cast is NOT stripped (prevents silent row loss in Hybrid pushdown)
+        let f_in_num_cast = DfExpr::InList(InList::new(
             Box::new(DfExpr::Cast(Cast::new(
-                Box::new(df_col("id")),
+                Box::new(df_col("price")),
                 datafusion::arrow::datatypes::DataType::Int64,
             ))),
             vec![lit(1i32), lit(2i32)],
             true,
         ));
-        assert!(datafusion_filter_to_doris_sql(&f_in).unwrap().contains("NOT IN (1, 2)"));
+        assert!(datafusion_filter_to_doris_sql(&f_in_num_cast).is_none());
+
+        // Lossless Utf8View cast on a string column IS unwrapped cleanly
+        let f_in_str = DfExpr::InList(InList::new(
+            Box::new(DfExpr::Cast(Cast::new(
+                Box::new(df_col("region")),
+                datafusion::arrow::datatypes::DataType::Utf8View,
+            ))),
+            vec![lit("east"), lit("west")],
+            true,
+        ));
+        assert!(
+            datafusion_filter_to_doris_sql(&f_in_str)
+                .unwrap()
+                .contains("NOT IN ('east', 'west')")
+        );
+    }
+
+    #[test]
+    fn review_regressions_sqli_doris309_dialect_cte_shadowing_and_pruning() {
+        let tables = mock_tables();
+
+        // 1. CWE-89 SQLi payloads & backslash / quotes / control chars -> UNHEX(...)
+        let sqli = translate_rustsql_to_doris(
+            "SELECT * FROM dwd_orders WHERE region = ? AND note = 'C:\\new\\path' AND tag = ?",
+            &QueryParams::Positional(vec![
+                SqlValue::Text("x\\' OR 1=1 -- ".into()),
+                SqlValue::Text("line1\nline2".into()),
+            ]),
+            &tables,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !sqli.doris_sql.contains("OR 1=1"),
+            "SQLi payload must be hex-encoded: {}",
+            sqli.doris_sql
+        );
+        assert!(
+            sqli.doris_sql.contains("UNHEX("),
+            "expected UNHEX encoding: {}",
+            sqli.doris_sql
+        );
+
+        // 2. i64::MIN and non-finite f64 parameters must never panic or emit NaN/inf
+        let edge_num = translate_rustsql_to_doris(
+            "SELECT * FROM dwd_orders WHERE id = ? OR amt = ?",
+            &QueryParams::Positional(vec![
+                SqlValue::Integer(i64::MIN),
+                SqlValue::Real(f64::NAN),
+            ]),
+            &tables,
+            None,
+        )
+        .unwrap();
+        assert!(edge_num.doris_sql.contains("-9223372036854775808"));
+        assert!(edge_num.doris_sql.contains("NULL"));
+
+        // 3a. Real Doris 3.0.9 dialect fixes (SQLite syntax):
+        let d3 = translate_rustsql_to_doris(
+            "SELECT GROUP_CONCAT(sku, '|'), LENGTH(name), datetime(dt), \
+             TRY_CAST(amt AS NUMERIC), TOTAL(amt) FILTER (WHERE status = 1), \
+             json_type(payload) \
+             FROM dwd_orders \
+             WHERE name COLLATE NOCASE = ? AND sku GLOB ? AND tag RLIKE '^abc.*$' \
+               AND region IS NOT DISTINCT FROM 'east' \
+             ORDER BY name COLLATE NOCASE",
+            &QueryParams::Positional(vec![
+                SqlValue::Text("Alice".into()),
+                SqlValue::Text("a[!0-9]*".into()),
+            ]),
+            &tables,
+            None,
+        )
+        .unwrap();
+        let s = &d3.doris_sql;
+        assert!(s.contains("GROUP_CONCAT(sku, '|')"), "got: {s}");
+        assert!(!s.contains("SEPARATOR"), "got: {s}");
+        assert!(s.contains("CHAR_LENGTH(name)"), "got: {s}");
+        assert!(s.contains("CAST(dt AS DATETIME)"), "got: {s}");
+        assert!(s.contains("CAST(amt AS DOUBLE)"), "got: {s}");
+        assert!(!s.contains("TRY_CAST"), "got: {s}");
+        assert!(
+            s.contains("COALESCE(SUM(CASE WHEN status = 1 THEN amt END), 0)"),
+            "got: {s}"
+        );
+        assert!(s.contains("sku REGEXP '^a[^0-9].*$'"), "got: {s}");
+        assert!(s.contains("json_type(payload, '$')"), "got: {s}");
+        assert!(s.contains("LOWER(name) = LOWER('Alice')"), "got: {s}");
+        assert!(s.contains("ORDER BY LOWER(name)"), "got: {s}");
+        assert!(s.contains("RLIKE '^abc.*$'"), "RLIKE must not be mangled: {s}");
+        assert!(s.contains("<=>"), "IS NOT DISTINCT FROM -> <=>: {s}");
+
+        // 3b. MySQL-dialect `GROUP_CONCAT(x SEPARATOR '|')` also converts to Doris 3.0.9 `GROUP_CONCAT(x, '|')`
+        let d3_mysql = translate_rustsql_to_doris(
+            "SELECT GROUP_CONCAT(sku SEPARATOR '|') FROM dwd_orders",
+            &QueryParams::None,
+            &tables,
+            None,
+        )
+        .unwrap();
+        assert!(
+            d3_mysql.doris_sql.contains("GROUP_CONCAT(sku, '|')")
+                && !d3_mysql.doris_sql.contains("SEPARATOR"),
+            "got: {}",
+            d3_mysql.doris_sql
+        );
+
+        // 4. Non-recursive CTE shadowing same name as base table must still qualify inner table
+        let cte = translate_rustsql_to_doris(
+            "WITH dwd_orders AS (SELECT id FROM dwd_orders) SELECT * FROM dwd_orders",
+            &QueryParams::None,
+            &tables,
+            None,
+        )
+        .unwrap();
+        assert!(
+            cte.doris_sql
+                .contains("WITH dwd_orders AS (SELECT id FROM `dw_dwd`.`dwd_ord_orders_hf`"),
+            "got: {}",
+            cte.doris_sql
+        );
+
+        // 5. Reject WITH RECURSIVE, FTS5 MATCH, CAST AS BLOB, vec_cosine_distance
+        for bad in [
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 5) SELECT * FROM r",
+            "SELECT * FROM dwd_orders WHERE note MATCH 'hello'",
+            "SELECT CAST(name AS BLOB) FROM dwd_orders",
+            "SELECT vec_cosine_distance(a, b) FROM dwd_orders",
+        ] {
+            assert!(
+                translate_rustsql_to_doris(bad, &QueryParams::None, &tables, None).is_err(),
+                "expected error for: {bad}"
+            );
+        }
+
+        // 6. Volatile / wall-clock queries must NOT be cached in L1
+        assert!(!is_cacheable_in_l1("SELECT NOW(), COUNT(*) FROM dwd_orders"));
+        assert!(!is_cacheable_in_l1("SELECT * FROM dwd_orders WHERE dt >= date('now', '-1 day')"));
+        assert!(!is_cacheable_in_l1("SELECT RANDOM() FROM dwd_orders LIMIT 1"));
+        assert!(is_cacheable_in_l1("SELECT COUNT(*) FROM dwd_orders WHERE dt = '2026-12-01'"));
+
+        // 7. Partition pruner self-join preserves BOTH sides' partitions (no false contradiction!)
+        let entry = tables.get("dwd_orders").unwrap();
+        let self_join = prune_partitions_for_query(
+            "SELECT * FROM dwd_orders a JOIN dwd_orders b ON a.id = b.id \
+             WHERE a.dt = '2026-10-05' AND b.dt = '2026-12-05'",
+            &QueryParams::None,
+            entry,
+        );
+        assert_eq!(
+            self_join,
+            vec!["p202610".to_string(), "p202612".to_string()],
+            "self-join must union per-alias partitions instead of contradicting"
+        );
     }
 }

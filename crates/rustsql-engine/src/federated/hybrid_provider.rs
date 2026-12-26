@@ -5,6 +5,7 @@ use crate::federated::doris_client::{
     DorisUpstream, build_arrow_batch_from_sql_rows, escape_doris_ident,
 };
 use crate::federated::doris_sql::datafusion_filter_to_doris_sql;
+use crate::federated::l2_cache::LATEST_SNAPSHOT_PARTITION_NAME;
 use crate::olap::provider::RustSqlTableProvider;
 use async_trait::async_trait;
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
@@ -285,7 +286,7 @@ impl DorisRemotePartitionExec {
         }
     }
 
-    fn build_remote_sql(&self) -> String {
+    fn build_remote_sql(&self) -> DfResult<String> {
         let select_list = if self.projected_doris_cols.is_empty() {
             "1".to_string()
         } else {
@@ -305,11 +306,16 @@ impl DorisRemotePartitionExec {
         let real_parts: Vec<String> = self
             .partitions
             .iter()
-            .filter(|p| !p.starts_with('_'))
+            .filter(|p| p.as_str() != LATEST_SNAPSHOT_PARTITION_NAME)
             .map(|p| escape_doris_ident(p))
             .collect();
         if !real_parts.is_empty() {
             sql.push_str(&format!(" PARTITION({})", real_parts.join(", ")));
+        } else if !self.partitions.is_empty() && self.pushed_filters.is_empty() {
+            return Err(DataFusionError::Internal(
+                "DorisRemotePartitionExec refused full-table scan without valid PARTITION(...) or WHERE clause"
+                    .to_string(),
+            ));
         }
         if !self.pushed_filters.is_empty() {
             sql.push_str(" WHERE ");
@@ -318,7 +324,7 @@ impl DorisRemotePartitionExec {
         if let Some(lim) = self.limit {
             sql.push_str(&format!(" LIMIT {lim}"));
         }
-        sql
+        Ok(sql)
     }
 }
 
@@ -357,25 +363,44 @@ impl ExecutionPlan for DorisRemotePartitionExec {
 
     fn replace_children(
         self: Arc<Self>,
-        _children: Vec<Arc<dyn ExecutionPlan>>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
         _options: ReplaceChildrenOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(format!(
+                "DorisRemotePartitionExec expects 0 children, got {}",
+                children.len()
+            )));
+        }
         Ok(self)
     }
 
     #[allow(deprecated)]
     fn with_new_children(
         self: Arc<Self>,
-        _children: Vec<Arc<dyn ExecutionPlan>>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(format!(
+                "DorisRemotePartitionExec expects 0 children, got {}",
+                children.len()
+            )));
+        }
         Ok(self)
     }
 
     fn statistics_from_inputs(
         &self,
         _input_stats: &[Arc<Statistics>],
-        _args: &StatisticsArgs,
+        args: &StatisticsArgs,
     ) -> DfResult<Arc<Statistics>> {
+        if let Some(p) = args.partition()
+            && p >= 1
+        {
+            return Err(DataFusionError::Internal(format!(
+                "DorisRemotePartitionExec only has 1 partition, requested statistics for {p}"
+            )));
+        }
         Ok(Arc::clone(&self.stats))
     }
 
@@ -390,7 +415,7 @@ impl ExecutionPlan for DorisRemotePartitionExec {
             )));
         }
 
-        let sql = self.build_remote_sql();
+        let sql = self.build_remote_sql()?;
         let cols = self.projected_doris_cols.clone();
         let projected_schema = Arc::clone(&self.projected_schema);
         let upstream = Arc::clone(&self.upstream);

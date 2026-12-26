@@ -26,6 +26,9 @@ use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
 const STREAM_BATCH_ROWS: usize = 32_768;
+const STREAM_BATCH_MAX_BYTES: usize = 16 * 1024 * 1024;
+const STREAM_LOAD_TIMEOUT_SECS: u64 = 600;
+const COS_HTTP_TIMEOUT_SECS: u64 = 120;
 
 /// Raw query output returned by upstream Doris.
 #[derive(Debug, Clone)]
@@ -83,6 +86,9 @@ pub trait DorisUpstream: Send + Sync {
         compression: &str,
         prefer_cos_export: bool,
     ) -> Result<ParquetLoadResult>;
+
+    /// Gracefully close pooled upstream connections during DB shutdown.
+    async fn disconnect(&self) {}
 }
 
 /// Escape a Doris single-quoted string literal safely for `COM_QUERY` text protocol.
@@ -109,29 +115,28 @@ pub fn escape_doris_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
 }
 
-/// Parse Doris `DataSize` column values such as `"9.742 GB"`, `"512.000 MB"`, `"12.5 KB"`, `"0.000 "`.
+/// Parse Doris `DataSize` column values such as `"9.742 GB"`, `"512.000 MB"`, `"12.5KB"`, `"0.000 "`.
 pub fn parse_doris_data_size(raw: &str) -> u64 {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return 0;
     }
-    let mut parts = trimmed.split_whitespace();
-    let num: f64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let num_end = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(trimmed.len());
+    let num_str = &trimmed[..num_end];
+    let unit_str = trimmed[num_end..].trim();
+    let num: f64 = num_str.parse().unwrap_or(0.0);
     if !num.is_finite() || num <= 0.0 {
         return 0;
     }
-    let mult: f64 = match parts
-        .next()
-        .unwrap_or("B")
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "B" | "BYTES" => 1.0,
-        "KB" | "K" => 1024.0,
-        "MB" | "M" => 1024.0 * 1024.0,
-        "GB" | "G" => 1024.0 * 1024.0 * 1024.0,
-        "TB" | "T" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
-        "PB" | "P" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
+    let mult: f64 = match unit_str.to_ascii_uppercase().as_str() {
+        "" | "B" | "BYTES" => 1.0,
+        "KB" | "K" | "KIB" => 1024.0,
+        "MB" | "M" | "MIB" => 1024.0 * 1024.0,
+        "GB" | "G" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "TB" | "T" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "PB" | "P" | "PIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
         _ => 1.0,
     };
     (num * mult) as u64
@@ -140,6 +145,8 @@ pub fn parse_doris_data_size(raw: &str) -> u64 {
 /// Parse Doris `SHOW PARTITIONS` `Range` string such as:
 /// `[types: [DATEV2]; keys: [2026-12-01]; ..types: [DATEV2]; keys: [2027-01-01]; )`
 /// into `(range_lo, range_hi)` where `MINVALUE` / `MAXVALUE` map to `None`.
+/// Multi-column range keys (`keys: [2026-01-01, 10]`) conservatively return `(None, None)`
+/// so single-column pruning never drops valid rows.
 pub fn parse_doris_partition_range(raw: &str) -> (Option<String>, Option<String>) {
     let s = raw.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("NULL") {
@@ -148,30 +155,123 @@ pub fn parse_doris_partition_range(raw: &str) -> (Option<String>, Option<String>
     let Some((left_part, right_part)) = s.split_once("..") else {
         return (None, None);
     };
-    let extract_key = |seg: &str| -> Option<String> {
-        let idx = seg.find("keys:")?;
+    let extract_key = |seg: &str| -> std::result::Result<Option<String>, ()> {
+        let Some(idx) = seg.find("keys:") else {
+            return Ok(None);
+        };
         let after = &seg[idx + 5..];
-        let lb = after.find('[')?;
+        let Some(lb) = after.find('[') else {
+            return Ok(None);
+        };
         let rest = &after[lb + 1..];
-        let rb = rest.find(']')?;
-        let val = rest[..rb].trim().trim_matches('\'').trim_matches('"');
+        let Some(rb) = rest.find(']') else {
+            return Ok(None);
+        };
+        let inner = rest[..rb].trim();
+        // Multi-column range partition key tuple -> bail out conservatively
+        if inner.contains(',') {
+            return Err(());
+        }
+        let val = inner.trim_matches('\'').trim_matches('"');
         if val.is_empty()
             || val.eq_ignore_ascii_case("MINVALUE")
             || val.eq_ignore_ascii_case("MAXVALUE")
             || val.eq_ignore_ascii_case("NULL")
         {
-            None
+            Ok(None)
         } else {
-            Some(val.to_string())
+            Ok(Some(val.to_string()))
         }
     };
-    (extract_key(left_part), extract_key(right_part))
+    match (extract_key(left_part), extract_key(right_part)) {
+        (Ok(lo), Ok(hi)) => (lo, hi),
+        _ => (None, None),
+    }
+}
+
+/// Strip single-quoted and double-quoted string literals and SQL comments so DDL keyword scans
+/// never false-match inside `COMMENT '...'` or view bodies.
+fn strip_ddl_strings_and_comments(ddl: &str) -> String {
+    let bytes = ddl.as_bytes();
+    let mut out = String::with_capacity(ddl.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let q = b;
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            out.push(' ');
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push(' ');
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let ch = ddl[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Extract the balanced substring inside the first `(...)` starting at or after `s`.
+fn extract_balanced_parens(s: &str) -> Option<&str> {
+    let lp = s.find('(')?;
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    for (offset, &b) in bytes[lp..].iter().enumerate() {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&s[lp + 1..lp + offset]);
+            }
+        }
+    }
+    None
 }
 
 /// Parse partition key column name and table model (`UNIQUE`, `DUPLICATE`, `AGGREGATE`) from
-/// `SHOW CREATE TABLE` DDL text.
+/// `SHOW CREATE TABLE` DDL text. Supports standard `PARTITION BY RANGE(dt)` as well as
+/// Doris 3.0 `AUTO PARTITION BY RANGE (date_trunc(`dt`, 'month')) ()`. Conservatively returns
+/// `None` for views, `LIST` partitions, and multi-column `RANGE(a, b)` partitions.
 pub fn parse_doris_create_table_meta(ddl: &str) -> (Option<String>, Option<String>) {
-    let upper = ddl.to_ascii_uppercase();
+    let stripped = strip_ddl_strings_and_comments(ddl);
+    let upper = stripped.to_ascii_uppercase();
+    if upper.trim_start().starts_with("CREATE VIEW")
+        || upper.trim_start().starts_with("CREATE OR REPLACE VIEW")
+    {
+        return (None, None);
+    }
     let model = if upper.contains("UNIQUE KEY") {
         Some("UNIQUE".to_string())
     } else if upper.contains("DUPLICATE KEY") {
@@ -184,22 +284,35 @@ pub fn parse_doris_create_table_meta(ddl: &str) -> (Option<String>, Option<Strin
 
     let mut part_key = None;
     if let Some(pos) = upper.find("PARTITION BY") {
-        let rest = &ddl[pos + "PARTITION BY".len()..];
-        if let Some(lp) = rest.find('(') {
-            let after = &rest[lp + 1..];
-            if let Some(rp) = after.find(')') {
-                let inside = after[..rp].trim();
-                // Take the first partition key column (standard RANGE(dt) / LIST(col))
-                let first = inside
-                    .split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches('`')
-                    .trim_matches('"');
-                if !first.is_empty() {
-                    part_key = Some(first.to_string());
-                }
+        let rest = stripped[pos + "PARTITION BY".len()..].trim_start();
+        let rest_upper = rest.to_ascii_uppercase();
+        // Only single-column RANGE partitions support range-bound pruning
+        if rest_upper.starts_with("RANGE")
+            && let Some(inside) = extract_balanced_parens(&rest["RANGE".len()..])
+        {
+            let trimmed = inside.trim();
+            // Check for `date_trunc(`dt`, 'day')` auto-partition expression
+            let trimmed_upper = trimmed.to_ascii_uppercase();
+            let candidate = if trimmed_upper.starts_with("DATE_TRUNC") {
+                extract_balanced_parens(&trimmed["DATE_TRUNC".len()..]).and_then(|args| {
+                    // Doris `date_trunc(`dt`, 'month')` puts column first; strip literals (`strip_ddl_strings_and_comments` replaced `'month'` with space)
+                    args.split(',')
+                        .map(|a| a.trim().trim_matches('`').trim_matches('"'))
+                        .find(|a| !a.is_empty())
+                })
+            } else if !trimmed.contains(',') && !trimmed.contains('(') {
+                Some(trimmed.trim_matches('`').trim_matches('"'))
+            } else {
+                // Multi-column RANGE(a, b) or unsupported expression -> conservative None
+                None
+            };
+            if let Some(col) = candidate
+                && !col.is_empty()
+                && col
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                part_key = Some(col.to_string());
             }
         }
     }
@@ -234,10 +347,18 @@ pub fn build_arrow_batch_from_sql_rows(
                     match row.get(src_col) {
                         Some(SqlValue::Integer(v)) => b.append_value(*v),
                         Some(SqlValue::Real(f)) if f.is_finite() => b.append_value(*f as i64),
-                        Some(SqlValue::Text(s)) => match s.trim().parse::<i64>() {
-                            Ok(v) => b.append_value(v),
-                            Err(_) => b.append_null(),
-                        },
+                        Some(SqlValue::Text(s)) => {
+                            let tr = s.trim();
+                            if let Ok(v) = tr.parse::<i64>() {
+                                b.append_value(v);
+                            } else if tr.eq_ignore_ascii_case("true") {
+                                b.append_value(1);
+                            } else if tr.eq_ignore_ascii_case("false") {
+                                b.append_value(0);
+                            } else {
+                                b.append_null();
+                            }
+                        }
                         _ => b.append_null(),
                     }
                 }
@@ -247,11 +368,11 @@ pub fn build_arrow_batch_from_sql_rows(
                 let mut b = Float64Builder::with_capacity(num_rows);
                 for row in rows {
                     match row.get(src_col) {
-                        Some(SqlValue::Real(f)) => b.append_value(*f),
+                        Some(SqlValue::Real(f)) if f.is_finite() => b.append_value(*f),
                         Some(SqlValue::Integer(v)) => b.append_value(*v as f64),
                         Some(SqlValue::Text(s)) => match s.trim().parse::<f64>() {
-                            Ok(v) => b.append_value(v),
-                            Err(_) => b.append_null(),
+                            Ok(v) if v.is_finite() => b.append_value(v),
+                            _ => b.append_null(),
                         },
                         _ => b.append_null(),
                     }
@@ -361,8 +482,37 @@ pub struct MysqlDorisUpstream {
     port: u16,
     connect_timeout: Duration,
     default_query_timeout: Duration,
+    default_query_timeout_secs: u64,
     pool: Pool,
     cos_export: CosExportConfig,
+}
+
+fn map_mysql_err(context: &str, err: mysql_async::Error) -> RustSqlError {
+    match err {
+        mysql_async::Error::Server(se) => RustSqlError::Olap(format!(
+            "{context}: Doris error {} ({}): {}",
+            se.code, se.state, se.message
+        )),
+        other => RustSqlError::Io(format!("{context}: {other}")),
+    }
+}
+
+fn redact_secrets(msg: &str, secrets: &[&str]) -> String {
+    let mut out = msg.to_string();
+    for s in secrets {
+        if !s.is_empty() {
+            out = out.replace(s, "[REDACTED]");
+        }
+    }
+    out
+}
+
+fn disconnect_conn_bg(conn: mysql_async::Conn) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::spawn(async move {
+            let _ = conn.disconnect().await;
+        });
+    }
 }
 
 impl MysqlDorisUpstream {
@@ -375,8 +525,12 @@ impl MysqlDorisUpstream {
             .with_inactive_connection_ttl(Duration::from_secs(60))
             .with_reset_connection(false);
         let query_timeout_secs = (cfg.query_timeout_ms / 1000).max(1);
+        // Pin charset, East-8 timezone, NO_BACKSLASH_ESCAPES (defense-in-depth against SQLi
+        // & SQLite literal semantics), and default query_timeout on every new pooled connection.
         let init_sqls = vec![
             "SET NAMES utf8mb4".to_string(),
+            "SET time_zone = 'Asia/Shanghai'".to_string(),
+            "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'".to_string(),
             format!("SET query_timeout = {query_timeout_secs}"),
         ];
         let mut builder = OptsBuilder::default()
@@ -399,6 +553,7 @@ impl MysqlDorisUpstream {
             port: cfg.port,
             connect_timeout: Duration::from_millis(cfg.connect_timeout_ms),
             default_query_timeout: Duration::from_millis(cfg.query_timeout_ms),
+            default_query_timeout_secs: query_timeout_secs,
             pool,
             cos_export: cfg.cos_export.clone(),
         })
@@ -433,6 +588,11 @@ impl MysqlDorisUpstream {
     ) -> Result<ParquetLoadResult> {
         let ak = resolve_secret_value(&self.cos_export.access_key)?;
         let sk = resolve_secret_value(&self.cos_export.secret_key)?;
+        if ak.trim().is_empty() || sk.trim().is_empty() {
+            return Err(RustSqlError::Config(
+                "COS export access_key/secret_key resolved to empty string".to_string(),
+            ));
+        }
         let nonce = format!(
             "rs_{}_{}",
             chrono::Utc::now().timestamp_millis(),
@@ -448,6 +608,13 @@ impl MysqlDorisUpstream {
             "s3://{}/{obj_prefix}part_",
             self.cos_export.bucket.trim_matches('/')
         );
+
+        let ep_host = url::Url::parse(self.cos_export.endpoint.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        let use_path_style = ep_host.parse::<std::net::IpAddr>().is_ok()
+            || ep_host.eq_ignore_ascii_case("localhost");
 
         let col_list = columns
             .iter()
@@ -471,7 +638,7 @@ impl MysqlDorisUpstream {
                's3.region' = {}, \
                's3.access_key' = {}, \
                's3.secret_key' = {}, \
-               'use_path_style' = 'false' \
+               'use_path_style' = '{}' \
              )",
             escape_doris_ident(src_db),
             escape_doris_ident(src_table),
@@ -480,11 +647,15 @@ impl MysqlDorisUpstream {
             quote_doris_string(&self.cos_export.region),
             quote_doris_string(&ak),
             quote_doris_string(&sk),
+            if use_path_style { "true" } else { "false" },
         );
 
         let out = self
             .query_rows(&outfile_sql, Duration::from_secs(300))
-            .await?;
+            .await
+            .map_err(|e| {
+                RustSqlError::Olap(redact_secrets(&e.to_string(), &[&ak, &sk]))
+            })?;
 
         // Extract exported file URLs from Doris OUTFILE result (`FileNumber`, `TotalRows`, `FileSize`, `URL`)
         let url_col_idx = out
@@ -492,63 +663,102 @@ impl MysqlDorisUpstream {
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case("URL"))
             .unwrap_or_else(|| out.columns.len().saturating_sub(1));
-        let mut urls: Vec<String> = out
-            .rows
+        let file_num_idx = out
+            .columns
             .iter()
-            .filter_map(|r| r.get(url_col_idx).and_then(|v| v.as_str()).map(String::from))
-            .filter(|u| !u.is_empty())
-            .collect();
+            .position(|c| c.name.eq_ignore_ascii_case("FileNumber"));
+        let mut expected_files: u64 = 0;
+        let mut urls: Vec<String> = Vec::new();
+        for r in &out.rows {
+            if let Some(fidx) = file_num_idx
+                && let Some(n) = r.get(fidx).and_then(|v| v.as_i64())
+                && n > 0
+            {
+                expected_files = expected_files.saturating_add(n as u64);
+            }
+            if let Some(u) = r.get(url_col_idx).and_then(|v| v.as_str())
+                && !u.is_empty()
+            {
+                urls.push(u.to_string());
+            }
+        }
         urls.sort();
-
-        std::fs::create_dir_all(out_dir)?;
-        let storage_schema = build_storage_schema(columns);
-        let mut segments = Vec::new();
-        let mut next_seg_id = 1u64;
-        let mut next_rowid = 1i64;
-        let mut total_rows = 0u64;
-        let mut writer = StreamingSegmentWriter::try_new(
-            out_dir,
-            next_seg_id,
-            Arc::clone(&storage_schema),
-            compression,
-        )?;
-
-        for file_url in &urls {
-            let object_key = extract_s3_object_key(file_url, &self.cos_export.bucket);
-            let bytes = s3_sigv4_get_object(&self.cos_export, &ak, &sk, &object_key).await?;
-            let tmp_parquet = out_dir.join(format!(".cos_dl_{next_seg_id}.parquet"));
-            std::fs::write(&tmp_parquet, &bytes)?;
-            let read_res = ingest_external_parquet_into_writer(
-                &tmp_parquet,
-                &storage_schema,
-                &mut writer,
-                &mut next_rowid,
-                &mut total_rows,
-                &mut segments,
-                &mut next_seg_id,
-                out_dir,
-                compression,
-            );
-            let _ = std::fs::remove_file(&tmp_parquet);
-            // Best-effort delete temporary exported object on COS
-            let _ = s3_sigv4_delete_object(&self.cos_export, &ak, &sk, &object_key).await;
-            read_res?;
+        if expected_files > urls.len() as u64 {
+            // Clean up whatever URLs were returned and fall back to streaming so we never drop split files.
+            for u in &urls {
+                let key = extract_s3_object_key(u, &self.cos_export.bucket);
+                let _ = s3_sigv4_delete_object(&self.cos_export, &ak, &sk, &key).await;
+            }
+            return Err(RustSqlError::Olap(format!(
+                "Doris OUTFILE reported FileNumber={expected_files} but returned only {} URL(s); falling back to streaming",
+                urls.len()
+            )));
         }
 
-        if writer.row_count() > 0 || segments.is_empty() {
-            let (meta, path, _) = writer.finish()?;
-            segments.push((meta, path));
-        }
-        let disk_bytes: u64 = segments
+        let keys_to_cleanup: Vec<String> = urls
             .iter()
-            .map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-            .sum();
-        Ok(ParquetLoadResult {
-            segments,
-            row_count: total_rows,
-            disk_bytes,
-            used_cos_export: true,
-        })
+            .map(|u| extract_s3_object_key(u, &self.cos_export.bucket))
+            .collect();
+
+        let ingest_res: Result<ParquetLoadResult> = async {
+            std::fs::create_dir_all(out_dir)?;
+            let storage_schema = build_storage_schema(columns);
+            let mut segments = Vec::new();
+            let mut next_seg_id = 1u64;
+            let mut next_rowid = 1i64;
+            let mut total_rows = 0u64;
+            let mut writer = StreamingSegmentWriter::try_new(
+                out_dir,
+                next_seg_id,
+                Arc::clone(&storage_schema),
+                compression,
+            )?;
+
+            for object_key in &keys_to_cleanup {
+                let bytes = s3_sigv4_get_object(&self.cos_export, &ak, &sk, object_key).await?;
+                let tmp_parquet = out_dir.join(format!(".cos_dl_{next_seg_id}.parquet"));
+                std::fs::write(&tmp_parquet, &bytes)?;
+                drop(bytes);
+                let read_res = ingest_external_parquet_into_writer(
+                    &tmp_parquet,
+                    &storage_schema,
+                    &mut writer,
+                    &mut next_rowid,
+                    &mut total_rows,
+                    &mut segments,
+                    &mut next_seg_id,
+                    out_dir,
+                    compression,
+                );
+                let _ = std::fs::remove_file(&tmp_parquet);
+                read_res?;
+            }
+
+            if writer.row_count() > 0 || segments.is_empty() {
+                let (meta, path, _) = writer.finish()?;
+                segments.push((meta, path));
+            }
+            let disk_bytes: u64 = segments
+                .iter()
+                .map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .sum();
+            Ok(ParquetLoadResult {
+                segments,
+                row_count: total_rows,
+                disk_bytes,
+                used_cos_export: true,
+            })
+        }
+        .await;
+
+        // Always delete ALL temporary exported objects from COS, even if ingestion failed mid-loop.
+        for object_key in &keys_to_cleanup {
+            if let Err(e) = s3_sigv4_delete_object(&self.cos_export, &ak, &sk, object_key).await {
+                warn!("failed to clean up temporary COS object '{object_key}': {e}");
+            }
+        }
+
+        ingest_res.map_err(|e| RustSqlError::Olap(redact_secrets(&e.to_string(), &[&ak, &sk])))
     }
 }
 
@@ -558,13 +768,22 @@ impl DorisUpstream for MysqlDorisUpstream {
         format!("{} ({}:{})", self.name, self.host, self.port)
     }
 
+    async fn disconnect(&self) {
+        let _ = self.pool.clone().disconnect().await;
+    }
+
     async fn ping(&self) -> Result<()> {
         let mut conn = self.get_conn().await?;
-        let _: Option<i64> = tokio::time::timeout(self.connect_timeout, conn.query_first("SELECT 1"))
+        match tokio::time::timeout(self.connect_timeout, conn.query_first::<i64, _>("SELECT 1"))
             .await
-            .map_err(|_| RustSqlError::Timeout("Doris ping timed out".to_string()))?
-            .map_err(|e| RustSqlError::Io(format!("Doris ping failed: {e}")))?;
-        Ok(())
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(map_mysql_err("Doris ping failed", e)),
+            Err(_) => {
+                disconnect_conn_bg(conn);
+                Err(RustSqlError::Timeout("Doris ping timed out".to_string()))
+            }
+        }
     }
 
     async fn fetch_table_schemas(
@@ -596,19 +815,58 @@ impl DorisUpstream for MysqlDorisUpstream {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let col_sql = format!(
-                    "SELECT table_name, column_name, data_type, column_type, is_nullable, column_key, COALESCE(column_comment, '') \
+                    "SELECT table_name, column_name, data_type, column_type, is_nullable, column_key, COALESCE(column_comment, ''), column_default \
                      FROM information_schema.columns \
-                     WHERE table_schema = {} AND table_name IN ({in_list}) \
+                     WHERE table_catalog = 'internal' AND table_schema = {} AND table_name IN ({in_list}) \
                      ORDER BY table_name, ordinal_position",
                     quote_doris_string(&db)
                 );
-                let rows: Vec<Row> = tokio::time::timeout(
+                let rows: Vec<Row> = match tokio::time::timeout(
                     self.default_query_timeout,
                     conn.query(&col_sql),
                 )
                 .await
-                .map_err(|_| RustSqlError::Timeout("Doris schema fetch timed out".to_string()))?
-                .map_err(|e| RustSqlError::Io(format!("Doris schema fetch failed: {e}")))?;
+                {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        // Compatibility fallback for older Doris/mock MySQL without `table_catalog` or `column_default`
+                        let msg = e.to_string();
+                        if msg.contains("table_catalog") || msg.contains("column_default") {
+                            let compat_sql = format!(
+                                "SELECT table_name, column_name, data_type, column_type, is_nullable, column_key, COALESCE(column_comment, '') \
+                                 FROM information_schema.columns \
+                                 WHERE table_schema = {} AND table_name IN ({in_list}) \
+                                 ORDER BY table_name, ordinal_position",
+                                quote_doris_string(&db)
+                            );
+                            match tokio::time::timeout(
+                                self.default_query_timeout,
+                                conn.query(&compat_sql),
+                            )
+                            .await
+                            {
+                                Ok(Ok(r2)) => r2,
+                                Ok(Err(e2)) => {
+                                    return Err(map_mysql_err("Doris schema fetch failed", e2));
+                                }
+                                Err(_) => {
+                                    disconnect_conn_bg(conn);
+                                    return Err(RustSqlError::Timeout(
+                                        "Doris schema fetch timed out".to_string(),
+                                    ));
+                                }
+                            }
+                        } else {
+                            return Err(map_mysql_err("Doris schema fetch failed", e));
+                        }
+                    }
+                    Err(_) => {
+                        disconnect_conn_bg(conn);
+                        return Err(RustSqlError::Timeout(
+                            "Doris schema fetch timed out".to_string(),
+                        ));
+                    }
+                };
 
                 for row in rows {
                     let tname = mysql_row_str(&row, 0);
@@ -618,6 +876,21 @@ impl DorisUpstream for MysqlDorisUpstream {
                     let is_null = mysql_row_str(&row, 4).eq_ignore_ascii_case("YES");
                     let ckey = mysql_row_str(&row, 5);
                     let comment = mysql_row_str(&row, 6);
+                    let col_default = if row.len() > 7 {
+                        match row.as_ref(7) {
+                            None | Some(Value::NULL) => None,
+                            _ => {
+                                let s = mysql_row_str(&row, 7);
+                                if s.eq_ignore_ascii_case("NULL") {
+                                    None
+                                } else {
+                                    Some(s)
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let key = (db.to_ascii_lowercase(), tname.to_ascii_lowercase());
                     let entry = out.entry(key).or_insert_with(|| DorisTableSchema {
                         src_db: db.clone(),
@@ -633,12 +906,14 @@ impl DorisUpstream for MysqlDorisUpstream {
                         nullable: is_null,
                         is_key: !ckey.is_empty(),
                         comment,
+                        column_default: col_default,
                     });
                 }
             }
         }
 
-        // Fetch SHOW CREATE TABLE for partition key & table model
+        // Fetch SHOW CREATE TABLE for partition key & table model.
+        // Never reuse a connection that timed out (prevents wire desynchronization / cross-table DDL mixup).
         for schema in out.values_mut() {
             let ddl_sql = format!(
                 "SHOW CREATE TABLE {}.{}",
@@ -666,9 +941,15 @@ impl DorisUpstream for MysqlDorisUpstream {
                 }
                 Err(_) => {
                     debug!(
-                        "SHOW CREATE TABLE {}.{} timed out",
+                        "SHOW CREATE TABLE {}.{} timed out; replacing connection",
                         schema.src_db, schema.src_table
                     );
+                    let stale = conn;
+                    disconnect_conn_bg(stale);
+                    match self.get_conn().await {
+                        Ok(fresh) => conn = fresh,
+                        Err(_) => break,
+                    }
                 }
             }
         }
@@ -687,18 +968,23 @@ impl DorisUpstream for MysqlDorisUpstream {
             escape_doris_ident(src_db),
             escape_doris_ident(src_table)
         );
-        let rows: Vec<Row> = tokio::time::timeout(self.default_query_timeout, conn.query(&sql))
+        let rows: Vec<Row> = match tokio::time::timeout(self.default_query_timeout, conn.query(&sql))
             .await
-            .map_err(|_| {
-                RustSqlError::Timeout(format!(
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return Err(map_mysql_err(
+                    &format!("SHOW PARTITIONS FROM {src_db}.{src_table} failed"),
+                    e,
+                ));
+            }
+            Err(_) => {
+                disconnect_conn_bg(conn);
+                return Err(RustSqlError::Timeout(format!(
                     "SHOW PARTITIONS FROM {src_db}.{src_table} timed out"
-                ))
-            })?
-            .map_err(|e| {
-                RustSqlError::Io(format!(
-                    "SHOW PARTITIONS FROM {src_db}.{src_table} failed: {e}"
-                ))
-            })?;
+                )));
+            }
+        };
 
         let mut parts = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -706,17 +992,31 @@ impl DorisUpstream for MysqlDorisUpstream {
             if name.is_empty() {
                 continue;
             }
+            let state = mysql_row_by_name(row, "State");
+            if !state.is_empty() && !state.eq_ignore_ascii_case("NORMAL") {
+                continue;
+            }
             let version = mysql_row_by_name(row, "VisibleVersion")
                 .trim()
                 .parse::<i64>()
                 .unwrap_or(0);
             let version_time = mysql_row_by_name(row, "VisibleVersionTime");
+            let pkey_raw = mysql_row_by_name(row, "PartitionKey");
             let range_raw = mysql_row_by_name(row, "Range");
-            let (range_lo, range_hi) = parse_doris_partition_range(&range_raw);
-            let row_count = mysql_row_by_name(row, "RowCount")
-                .trim()
-                .parse::<u64>()
-                .unwrap_or(0);
+            let (range_lo, range_hi) = if pkey_raw.contains(',') {
+                (None, None)
+            } else {
+                parse_doris_partition_range(&range_raw)
+            };
+            let row_count_raw = mysql_row_by_name(row, "RowCount");
+            let row_count = if !row_count_raw.trim().is_empty() {
+                row_count_raw.trim().parse::<u64>().unwrap_or(0)
+            } else {
+                mysql_row_by_name(row, "Rows")
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            };
             let data_size_bytes = parse_doris_data_size(&mysql_row_by_name(row, "DataSize"));
             parts.push(DorisPartitionMeta {
                 partition_name: name,
@@ -760,12 +1060,16 @@ impl DorisUpstream for MysqlDorisUpstream {
     async fn query_rows(&self, sql: &str, timeout: Duration) -> Result<DorisQueryOutput> {
         let mut conn = self.get_conn().await?;
         let secs = timeout.as_secs().max(1);
-        let _ = conn.query_drop(format!("SET query_timeout = {secs}")).await;
+        let need_set_timeout = secs != self.default_query_timeout_secs;
 
-        let fut = async {
-            let mut stream = conn.query_iter(sql).await.map_err(|e| {
-                RustSqlError::Io(format!("Doris query failed: {e}"))
-            })?;
+        let res = tokio::time::timeout(timeout, async {
+            if need_set_timeout {
+                let _ = conn.query_drop(format!("SET query_timeout = {secs}")).await;
+            }
+            let mut stream = conn
+                .query_iter(sql)
+                .await
+                .map_err(|e| map_mysql_err("Doris query failed", e))?;
             let cols_meta: Vec<Column> = stream
                 .columns()
                 .as_ref()
@@ -782,7 +1086,7 @@ impl DorisUpstream for MysqlDorisUpstream {
             while let Some(row) = stream
                 .next()
                 .await
-                .map_err(|e| RustSqlError::Io(format!("Doris row stream error: {e}")))?
+                .map_err(|e| map_mysql_err("Doris row stream error", e))?
             {
                 let mut vals = Vec::with_capacity(cols_meta.len());
                 for idx in 0..cols_meta.len() {
@@ -790,15 +1094,30 @@ impl DorisUpstream for MysqlDorisUpstream {
                 }
                 rows.push(vals);
             }
+            drop(stream);
+            if need_set_timeout {
+                let _ = conn
+                    .query_drop(format!(
+                        "SET query_timeout = {}",
+                        self.default_query_timeout_secs
+                    ))
+                    .await;
+            }
             Ok::<DorisQueryOutput, RustSqlError>(DorisQueryOutput { columns, rows })
-        };
+        })
+        .await;
 
-        tokio::time::timeout(timeout, fut).await.map_err(|_| {
-            RustSqlError::Timeout(format!(
-                "Doris query timed out after {}s",
-                timeout.as_secs()
-            ))
-        })?
+        match res {
+            Ok(inner) => inner,
+            Err(_) => {
+                // Explicitly close the timed-out socket so it never returns desynchronized to the pool.
+                disconnect_conn_bg(conn);
+                Err(RustSqlError::Timeout(format!(
+                    "Doris query timed out after {}s",
+                    timeout.as_secs()
+                )))
+            }
+        }
     }
 
     async fn load_to_parquet_segments(
@@ -812,6 +1131,11 @@ impl DorisUpstream for MysqlDorisUpstream {
         compression: &str,
         prefer_cos_export: bool,
     ) -> Result<ParquetLoadResult> {
+        if columns.is_empty() {
+            return Err(RustSqlError::Olap(format!(
+                "cannot load {src_db}.{src_table} into L2 Parquet: table has 0 columns"
+            )));
+        }
         if prefer_cos_export && self.cos_export.enabled {
             match self
                 .try_cos_export_to_parquet(
@@ -834,7 +1158,7 @@ impl DorisUpstream for MysqlDorisUpstream {
             }
         }
 
-        // Streaming MySQL SELECT -> RustSQL ZSTD Parquet segments
+        // Streaming MySQL SELECT -> RustSQL ZSTD Parquet segments with bounded memory & timeout
         std::fs::create_dir_all(out_dir)?;
         let col_list = columns
             .iter()
@@ -856,84 +1180,183 @@ impl DorisUpstream for MysqlDorisUpstream {
         );
 
         let mut conn = self.get_conn().await?;
-        let _ = conn.query_drop("SET query_timeout = 600").await;
-        let mut stream = conn
-            .query_iter(&sql)
-            .await
-            .map_err(|e| RustSqlError::Io(format!("Doris L2 stream query failed: {e}")))?;
-        let cols_meta: Vec<Column> = stream
-            .columns()
-            .as_ref()
-            .map(|c| c.to_vec())
-            .unwrap_or_default();
+        let load_timeout = Duration::from_secs(STREAM_LOAD_TIMEOUT_SECS);
+        let default_secs = self.default_query_timeout_secs;
 
-        let storage_schema = build_storage_schema(columns);
-        let mut segments = Vec::new();
-        let mut next_seg_id = 1u64;
-        let mut next_rowid = 1i64;
-        let mut total_rows = 0u64;
-        let mut buf: Vec<Vec<SqlValue>> = Vec::with_capacity(STREAM_BATCH_ROWS);
-        let mut writer = StreamingSegmentWriter::try_new(
-            out_dir,
-            next_seg_id,
-            Arc::clone(&storage_schema),
-            compression,
-        )?;
+        let res = tokio::time::timeout(load_timeout, async {
+            let _ = conn
+                .query_drop(format!("SET query_timeout = {STREAM_LOAD_TIMEOUT_SECS}"))
+                .await;
+            let mut stream = conn
+                .query_iter(&sql)
+                .await
+                .map_err(|e| map_mysql_err("Doris L2 stream query failed", e))?;
+            let cols_meta: Vec<Column> = stream
+                .columns()
+                .as_ref()
+                .map(|c| c.to_vec())
+                .unwrap_or_default();
 
-        while let Some(row) = stream
-            .next()
-            .await
-            .map_err(|e| RustSqlError::Io(format!("Doris L2 stream read error: {e}")))?
-        {
-            let mut vals = Vec::with_capacity(columns.len());
-            for idx in 0..columns.len() {
-                vals.push(mysql_value_to_sql_value(row.as_ref(idx), cols_meta.get(idx)));
+            let storage_schema = build_storage_schema(columns);
+            let mut segments = Vec::new();
+            let mut next_seg_id = 1u64;
+            let mut next_rowid = 1i64;
+            let mut total_rows = 0u64;
+            let mut approx_buf_bytes = 0usize;
+            let mut buf: Vec<Vec<SqlValue>> = Vec::with_capacity(STREAM_BATCH_ROWS.min(4096));
+            let mut writer = StreamingSegmentWriter::try_new(
+                out_dir,
+                next_seg_id,
+                Arc::clone(&storage_schema),
+                compression,
+            )?;
+
+            while let Some(row) = stream
+                .next()
+                .await
+                .map_err(|e| map_mysql_err("Doris L2 stream read error", e))?
+            {
+                let mut vals = Vec::with_capacity(columns.len());
+                for idx in 0..columns.len() {
+                    let sv = mysql_value_to_sql_value(row.as_ref(idx), cols_meta.get(idx));
+                    approx_buf_bytes += match &sv {
+                        SqlValue::Text(s) => s.len() + 24,
+                        SqlValue::Blob(b) => b.len() + 24,
+                        _ => 16,
+                    };
+                    vals.push(sv);
+                }
+                buf.push(vals);
+                if buf.len() >= STREAM_BATCH_ROWS || approx_buf_bytes >= STREAM_BATCH_MAX_BYTES {
+                    let batch =
+                        build_arrow_batch_from_sql_rows(&storage_schema, &buf, Some(next_rowid))?;
+                    next_rowid += buf.len() as i64;
+                    total_rows += buf.len() as u64;
+                    buf.clear();
+                    approx_buf_bytes = 0;
+                    writer.write_batch(&batch)?;
+                    if writer.approx_bytes() >= TARGET_SEGMENT_UNCOMPRESSED_BYTES {
+                        let (meta, path, _) = writer.finish()?;
+                        segments.push((meta, path));
+                        next_seg_id += 1;
+                        writer = StreamingSegmentWriter::try_new(
+                            out_dir,
+                            next_seg_id,
+                            Arc::clone(&storage_schema),
+                            compression,
+                        )?;
+                    }
+                }
             }
-            buf.push(vals);
-            if buf.len() >= STREAM_BATCH_ROWS {
+            drop(stream);
+            let _ = conn
+                .query_drop(format!("SET query_timeout = {default_secs}"))
+                .await;
+
+            if !buf.is_empty() {
                 let batch =
                     build_arrow_batch_from_sql_rows(&storage_schema, &buf, Some(next_rowid))?;
-                next_rowid += buf.len() as i64;
                 total_rows += buf.len() as u64;
                 buf.clear();
                 writer.write_batch(&batch)?;
-                if writer.approx_bytes() >= TARGET_SEGMENT_UNCOMPRESSED_BYTES {
-                    let (meta, path, _) = writer.finish()?;
-                    segments.push((meta, path));
-                    next_seg_id += 1;
-                    writer = StreamingSegmentWriter::try_new(
-                        out_dir,
-                        next_seg_id,
-                        Arc::clone(&storage_schema),
-                        compression,
-                    )?;
+            }
+            if writer.row_count() > 0 || segments.is_empty() {
+                let (meta, path, _) = writer.finish()?;
+                segments.push((meta, path));
+            }
+            let disk_bytes: u64 = segments
+                .iter()
+                .map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .sum();
+            Ok::<ParquetLoadResult, RustSqlError>(ParquetLoadResult {
+                segments,
+                row_count: total_rows,
+                disk_bytes,
+                used_cos_export: false,
+            })
+        })
+        .await;
+
+        match res {
+            Ok(inner) => inner,
+            Err(_) => {
+                disconnect_conn_bg(conn);
+                Err(RustSqlError::Timeout(format!(
+                    "Doris L2 stream load for {src_db}.{src_table} timed out after {STREAM_LOAD_TIMEOUT_SECS}s"
+                )))
+            }
+        }
+    }
+}
+
+/// Format an Arrow cell value consistently with `mysql_value_to_sql_value`, ensuring COS-exported
+/// Parquet `Date32`/`Date64`/`Timestamp` columns render as `"YYYY-MM-DD"` / `"YYYY-MM-DD HH:MM:SS[.ffffff]"`
+/// instead of raw epoch integers.
+fn external_parquet_cell_to_sql(col: &ArrayRef, row: usize) -> SqlValue {
+    use datafusion::arrow::array::{
+        Date32Array, Date64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray, TimestampSecondArray,
+    };
+    use datafusion::arrow::datatypes::TimeUnit;
+
+    if col.is_null(row) {
+        return SqlValue::Null;
+    }
+    match col.data_type() {
+        DataType::Date32 => {
+            if let Some(arr) = col.as_any().downcast_ref::<Date32Array>() {
+                let days = arr.value(row);
+                let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+                if let Some(d) = epoch.checked_add_signed(chrono::Duration::days(days as i64)) {
+                    return SqlValue::Text(d.format("%Y-%m-%d").to_string());
                 }
             }
         }
-        drop(stream);
-
-        if !buf.is_empty() {
-            let batch =
-                build_arrow_batch_from_sql_rows(&storage_schema, &buf, Some(next_rowid))?;
-            total_rows += buf.len() as u64;
-            buf.clear();
-            writer.write_batch(&batch)?;
+        DataType::Date64 => {
+            if let Some(arr) = col.as_any().downcast_ref::<Date64Array>() {
+                let ms = arr.value(row);
+                if let Some(dt) = chrono::DateTime::from_timestamp_millis(ms) {
+                    return SqlValue::Text(dt.naive_utc().format("%Y-%m-%d").to_string());
+                }
+            }
         }
-        if writer.row_count() > 0 || segments.is_empty() {
-            let (meta, path, _) = writer.finish()?;
-            segments.push((meta, path));
+        DataType::Timestamp(unit, _) => {
+            let ndt = match unit {
+                TimeUnit::Second => col
+                    .as_any()
+                    .downcast_ref::<TimestampSecondArray>()
+                    .and_then(|a| chrono::DateTime::from_timestamp(a.value(row), 0))
+                    .map(|dt| dt.naive_utc()),
+                TimeUnit::Millisecond => col
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .and_then(|a| chrono::DateTime::from_timestamp_millis(a.value(row)))
+                    .map(|dt| dt.naive_utc()),
+                TimeUnit::Microsecond => col
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .and_then(|a| chrono::DateTime::from_timestamp_micros(a.value(row)))
+                    .map(|dt| dt.naive_utc()),
+                TimeUnit::Nanosecond => col
+                    .as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .map(|a| {
+                        chrono::DateTime::from_timestamp_nanos(a.value(row)).naive_utc()
+                    }),
+            };
+            if let Some(naive) = ndt {
+                let us = naive.and_utc().timestamp_subsec_micros();
+                let formatted = if us == 0 {
+                    naive.format("%Y-%m-%d %H:%M:%S").to_string()
+                } else {
+                    format!("{}.{:06}", naive.format("%Y-%m-%d %H:%M:%S"), us)
+                };
+                return SqlValue::Text(formatted);
+            }
         }
-        let disk_bytes: u64 = segments
-            .iter()
-            .map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-            .sum();
-        Ok(ParquetLoadResult {
-            segments,
-            row_count: total_rows,
-            disk_bytes,
-            used_cos_export: false,
-        })
+        _ => {}
     }
+    crate::olap::arrow_value_to_sql(col, row)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -967,7 +1390,7 @@ fn ingest_external_parquet_into_writer(
         for r in 0..n {
             let mut row = Vec::with_capacity(raw_batch.num_columns());
             for c in 0..raw_batch.num_columns() {
-                row.push(crate::olap::arrow_value_to_sql(raw_batch.column(c), r));
+                row.push(external_parquet_cell_to_sql(raw_batch.column(c), r));
             }
             rows.push(row);
         }
@@ -1077,6 +1500,49 @@ pub(crate) fn build_s3_sigv4_headers(
     )
 }
 
+fn uri_encode_s3_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(RustSqlError::Io("malformed chunked HTTP body from COS".to_string()));
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + crlf])
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_line, 16)
+            .map_err(|_| RustSqlError::Io(format!("invalid HTTP chunk size '{size_line}'")))?;
+        pos += crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > raw.len() {
+            return Err(RustSqlError::Io("truncated chunked HTTP body from COS".to_string()));
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
 async fn s3_sigv4_request(
     cfg: &CosExportConfig,
     ak: &str,
@@ -1091,7 +1557,8 @@ async fn s3_sigv4_request(
     let ep_host = parsed
         .host_str()
         .ok_or_else(|| RustSqlError::Config("cos_export.endpoint missing host".to_string()))?;
-    let port = parsed.port().unwrap_or(if use_tls { 443 } else { 80 });
+    let default_port = if use_tls { 443 } else { 80 };
+    let port = parsed.port().unwrap_or(default_port);
     let bucket = cfg.bucket.trim_matches('/');
     let is_ip_or_local = ep_host.parse::<std::net::IpAddr>().is_ok()
         || ep_host.eq_ignore_ascii_case("localhost");
@@ -1100,7 +1567,7 @@ async fn s3_sigv4_request(
         (
             ep_host.to_string(),
             format!("{ep_host}:{port}"),
-            format!("/{bucket}/{}", object_key.trim_start_matches('/')),
+            uri_encode_s3_path(&format!("/{bucket}/{}", object_key.trim_start_matches('/'))),
         )
     } else {
         let vhost = if ep_host.starts_with(&format!("{bucket}.")) {
@@ -1108,10 +1575,15 @@ async fn s3_sigv4_request(
         } else {
             format!("{bucket}.{ep_host}")
         };
+        let hdr = if port == default_port {
+            vhost.clone()
+        } else {
+            format!("{vhost}:{port}")
+        };
         (
-            vhost.clone(),
             vhost,
-            format!("/{}", object_key.trim_start_matches('/')),
+            hdr,
+            uri_encode_s3_path(&format!("/{}", object_key.trim_start_matches('/'))),
         )
     };
     let now = chrono::Utc::now();
@@ -1136,35 +1608,44 @@ async fn s3_sigv4_request(
     .map_err(|_| RustSqlError::Timeout(format!("COS connect timed out ({connect_host}:{port})")))?
     .map_err(|e| RustSqlError::Io(format!("COS connect failed ({connect_host}:{port}): {e}")))?;
 
-    let raw_resp = if use_tls {
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-        let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| RustSqlError::Config(format!("COS TLS config error: {e}")))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
-        let server_name = rustls::pki_types::ServerName::try_from(connect_host.clone())
-            .map_err(|e| RustSqlError::Io(format!("COS TLS server name error: {e}")))?;
-        let mut tls_stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| RustSqlError::Io(format!("COS TLS handshake error: {e}")))?;
-        tls_stream.write_all(req.as_bytes()).await?;
-        let mut buf = Vec::new();
-        tls_stream.read_to_end(&mut buf).await?;
-        buf
-    } else {
-        let mut s = tcp;
-        s.write_all(req.as_bytes()).await?;
-        let mut buf = Vec::new();
-        s.read_to_end(&mut buf).await?;
-        buf
-    };
+    let io_timeout = Duration::from_secs(COS_HTTP_TIMEOUT_SECS);
+    let raw_resp = tokio::time::timeout(io_timeout, async {
+        if use_tls {
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+            let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| RustSqlError::Config(format!("COS TLS config error: {e}")))?
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+            let server_name = rustls::pki_types::ServerName::try_from(connect_host.clone())
+                .map_err(|e| RustSqlError::Io(format!("COS TLS server name error: {e}")))?;
+            let mut tls_stream = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| RustSqlError::Io(format!("COS TLS handshake error: {e}")))?;
+            tls_stream.write_all(req.as_bytes()).await?;
+            let mut buf = Vec::new();
+            tls_stream.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, RustSqlError>(buf)
+        } else {
+            let mut s = tcp;
+            s.write_all(req.as_bytes()).await?;
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, RustSqlError>(buf)
+        }
+    })
+    .await
+    .map_err(|_| {
+        RustSqlError::Timeout(format!(
+            "COS {method} {canonical_uri} timed out after {COS_HTTP_TIMEOUT_SECS}s"
+        ))
+    })??;
 
     let header_end = raw_resp
         .windows(4)
@@ -1182,7 +1663,16 @@ async fn s3_sigv4_request(
             "COS {method} {canonical_uri} failed with HTTP {status_code}: {status_line}"
         )));
     }
-    Ok(raw_resp[header_end + 4..].to_vec())
+    let is_chunked = header_str.lines().any(|line| {
+        let low = line.to_ascii_lowercase();
+        low.starts_with("transfer-encoding:") && low.contains("chunked")
+    });
+    let raw_body = &raw_resp[header_end + 4..];
+    if is_chunked {
+        decode_http_chunked_body(raw_body)
+    } else {
+        Ok(raw_body.to_vec())
+    }
 }
 
 async fn s3_sigv4_get_object(
@@ -1214,6 +1704,24 @@ fn mysql_row_str(row: &Row, idx: usize) -> String {
         Some(Value::UInt(u)) => u.to_string(),
         Some(Value::Float(f)) => f.to_string(),
         Some(Value::Double(d)) => d.to_string(),
+        Some(Value::Date(y, m, d, hh, mm, ss, us)) => {
+            if *hh == 0 && *mm == 0 && *ss == 0 && *us == 0 {
+                format!("{y:04}-{m:02}-{d:02}")
+            } else if *us == 0 {
+                format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+            } else {
+                format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{us:06}")
+            }
+        }
+        Some(Value::Time(neg, days, hh, mm, ss, us)) => {
+            let total_h = (*days as u64) * 24 + (*hh as u64);
+            let sign = if *neg { "-" } else { "" };
+            if *us == 0 {
+                format!("{sign}{total_h:02}:{mm:02}:{ss:02}")
+            } else {
+                format!("{sign}{total_h:02}:{mm:02}:{ss:02}.{us:06}")
+            }
+        }
         _ => String::new(),
     }
 }
@@ -1233,7 +1741,8 @@ fn mysql_col_to_sqlite_decl(col: &Column) -> &'static str {
         | ColumnType::MYSQL_TYPE_INT24
         | ColumnType::MYSQL_TYPE_LONG
         | ColumnType::MYSQL_TYPE_LONGLONG
-        | ColumnType::MYSQL_TYPE_YEAR => "INTEGER",
+        | ColumnType::MYSQL_TYPE_YEAR
+        | ColumnType::MYSQL_TYPE_BIT => "INTEGER",
         ColumnType::MYSQL_TYPE_FLOAT
         | ColumnType::MYSQL_TYPE_DOUBLE
         | ColumnType::MYSQL_TYPE_DECIMAL
@@ -1242,6 +1751,8 @@ fn mysql_col_to_sqlite_decl(col: &Column) -> &'static str {
         | ColumnType::MYSQL_TYPE_TINY_BLOB
         | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
         | ColumnType::MYSQL_TYPE_LONG_BLOB
+        | ColumnType::MYSQL_TYPE_STRING
+        | ColumnType::MYSQL_TYPE_VAR_STRING
             if col.character_set() == 63 =>
         {
             "BLOB"
@@ -1297,10 +1808,23 @@ pub(crate) fn mysql_value_to_sql_value(val: Option<&Value>, col: Option<&Column>
                             return SqlValue::Real(f);
                         }
                     }
+                    ColumnType::MYSQL_TYPE_BIT => {
+                        if b.len() <= 8 {
+                            let mut acc = 0u64;
+                            for &byte in b {
+                                acc = (acc << 8) | (byte as u64);
+                            }
+                            if let Ok(i) = i64::try_from(acc) {
+                                return SqlValue::Integer(i);
+                            }
+                        }
+                    }
                     ColumnType::MYSQL_TYPE_BLOB
                     | ColumnType::MYSQL_TYPE_TINY_BLOB
                     | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
                     | ColumnType::MYSQL_TYPE_LONG_BLOB
+                    | ColumnType::MYSQL_TYPE_STRING
+                    | ColumnType::MYSQL_TYPE_VAR_STRING
                         if is_binary =>
                     {
                         return SqlValue::Blob(b.clone());
@@ -1454,6 +1978,7 @@ mod tests {
                 nullable: false,
                 is_key: true,
                 comment: String::new(),
+                column_default: None,
             },
             DorisColumnMeta {
                 name: "amt".to_string(),
@@ -1462,6 +1987,7 @@ mod tests {
                 nullable: true,
                 is_key: false,
                 comment: String::new(),
+                column_default: None,
             },
             DorisColumnMeta {
                 name: "dt".to_string(),
@@ -1470,6 +1996,7 @@ mod tests {
                 nullable: true,
                 is_key: false,
                 comment: String::new(),
+                column_default: None,
             },
         ];
         let rows = vec![
@@ -1500,6 +2027,7 @@ mod tests {
                 nullable: true,
                 is_key: false,
                 comment: String::new(),
+                column_default: None,
             },
             DorisColumnMeta {
                 name: "f".into(),
@@ -1508,6 +2036,7 @@ mod tests {
                 nullable: true,
                 is_key: false,
                 comment: String::new(),
+                column_default: None,
             },
             DorisColumnMeta {
                 name: "b".into(),
@@ -1516,6 +2045,7 @@ mod tests {
                 nullable: true,
                 is_key: false,
                 comment: String::new(),
+                column_default: None,
             },
             DorisColumnMeta {
                 name: "s".into(),
@@ -1524,6 +2054,7 @@ mod tests {
                 nullable: true,
                 is_key: false,
                 comment: String::new(),
+                column_default: None,
             },
         ];
         let rich_rows = vec![
@@ -1597,6 +2128,7 @@ mod tests {
                 nullable: false,
                 is_key: true,
                 comment: String::new(),
+                column_default: None,
             },
             DorisColumnMeta {
                 name: "name".into(),
@@ -1605,6 +2137,7 @@ mod tests {
                 nullable: true,
                 is_key: false,
                 comment: String::new(),
+                column_default: None,
             },
         ];
         let src_schema = Arc::new(Schema::new(vec![
@@ -1718,5 +2251,56 @@ mod tests {
                 .is_err()
         );
         let _ = srv.await;
+    }
+
+    #[test]
+    fn parses_auto_partition_rejects_views_list_and_multi_col_and_formats_parquet_dates() {
+        // AUTO PARTITION BY RANGE (date_trunc(dt, 'day'))
+        let auto_ddl = "CREATE TABLE `t_auto` (`dt` DATEV2, `v` INT) \
+                        DUPLICATE KEY(`dt`) \
+                        AUTO PARTITION BY RANGE (date_trunc(`dt`, 'day')) ()";
+        let (part_key, model) = parse_doris_create_table_meta(auto_ddl);
+        assert_eq!(part_key.as_deref(), Some("dt"));
+        assert_eq!(model.as_deref(), Some("DUPLICATE"));
+
+        // Reject VIEWs -> conservatively returns (None, None)
+        assert_eq!(
+            parse_doris_create_table_meta("CREATE VIEW `v_test` AS SELECT 1"),
+            (None, None)
+        );
+
+        // Multi-column range / LIST partitioning treated conservatively as None (no bad pruning)
+        let (list_key, _) = parse_doris_create_table_meta(
+            "CREATE TABLE `t_list` (`city` VARCHAR(20)) PARTITION BY LIST (`city`) ()",
+        );
+        assert!(list_key.is_none());
+
+        let (multi_key, _) = parse_doris_create_table_meta(
+            "CREATE TABLE `t_multi` (`dt` DATE, `k` INT) PARTITION BY RANGE (`dt`, `k`) ()",
+        );
+        assert!(multi_key.is_none());
+
+        // Data size parser handles no-space and binary IEC units
+        assert_eq!(parse_doris_data_size("100KB"), 100 * 1024);
+        assert_eq!(parse_doris_data_size("2MiB"), 2 * 1024 * 1024);
+        assert_eq!(parse_doris_data_size("512B"), 512);
+
+        // Parquet Date32 & TimestampMicrosecond format cleanly as ISO date/datetime strings
+        let d_arr: ArrayRef = Arc::new(datafusion::arrow::array::Date32Array::from(vec![Some(
+            20_089,
+        )])); // 2025-01-01
+        assert_eq!(
+            external_parquet_cell_to_sql(&d_arr, 0),
+            SqlValue::Text("2025-01-01".into())
+        );
+        let ts_arr: ArrayRef = Arc::new(
+            datafusion::arrow::array::TimestampMicrosecondArray::from(vec![Some(
+                1_735_689_600_123_456i64, // 2025-01-01 00:00:00.123456 UTC
+            )]),
+        );
+        assert_eq!(
+            external_parquet_cell_to_sql(&ts_arr, 0),
+            SqlValue::Text("2025-01-01 00:00:00.123456".into())
+        );
     }
 }

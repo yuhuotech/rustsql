@@ -324,6 +324,7 @@ fn col(name: &str, doris_ty: &str) -> DorisColumnMeta {
         nullable: true,
         is_key: name == "id",
         comment: String::new(),
+        column_default: None,
     }
 }
 
@@ -1640,6 +1641,253 @@ async fn federated_hybrid_empty_proj_join_show_commands_l1_only_l2_full_and_erro
     );
     assert_eq!(evict_all[0][0], SqlValue::Text("ALL".into()));
     assert!(fed.l2_cache().list_partitions(None).is_empty());
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn federated_review_regressions_chinese_like_l2_cls_failclosed_rls_orphan_and_ddl_guards() {
+    let dir = tempdir().unwrap();
+    let mgr = test_manager_with_users(dir.path());
+    let admin = SessionAuthContext::new("admin");
+    let analyst = SessionAuthContext::new("analyst");
+
+    let upstream = FakeDorisUpstream::new();
+    let mut partitions = BTreeMap::new();
+    partitions.insert(
+        "p202612".into(),
+        DorisPartitionMeta {
+            partition_name: "p202612".into(),
+            range_lo: Some("2026-12-01".into()),
+            range_hi: Some("2027-01-01".into()),
+            visible_version: 1,
+            visible_version_time: "2026-12-20 00:00:00".into(),
+            row_count: 3,
+            data_size_bytes: 2048,
+        },
+    );
+    // Empty future dynamic partition should be skipped by unqualified WARMUP
+    partitions.insert(
+        "p202701".into(),
+        DorisPartitionMeta {
+            partition_name: "p202701".into(),
+            range_lo: Some("2027-01-01".into()),
+            range_hi: Some("2027-02-01".into()),
+            visible_version: 1,
+            visible_version_time: "2026-12-20 00:00:00".into(),
+            row_count: 0,
+            data_size_bytes: 0,
+        },
+    );
+    let mut rows_by_partition = BTreeMap::new();
+    rows_by_partition.insert(
+        "p202612".into(),
+        vec![
+            vec![
+                SqlValue::Integer(1),
+                SqlValue::Text("2026-12-10".into()),
+                SqlValue::Text("上海市浦东新区".into()),
+                SqlValue::Text("13800138001".into()),
+                SqlValue::Text("EAST".into()),
+            ],
+            vec![
+                SqlValue::Integer(2),
+                SqlValue::Text("2026-12-12".into()),
+                SqlValue::Text("北京市海淀区".into()),
+                SqlValue::Text("13900139002".into()),
+                SqlValue::Text("NORTH".into()),
+            ],
+            vec![
+                SqlValue::Integer(3),
+                SqlValue::Text("2026-12-15".into()),
+                SqlValue::Text("江苏省南京市".into()),
+                SqlValue::Text("13700137003".into()),
+                SqlValue::Text("EAST".into()),
+            ],
+        ],
+    );
+    let mut cn_tbl = FakeTable {
+        schema: DorisTableSchema {
+            src_db: "dw_ads".into(),
+            src_table: "ads_cn_sales".into(),
+            columns: vec![
+                col("id", "bigint"),
+                col("dt", "date"),
+                col("city", "varchar"),
+                col("phone", "varchar"),
+                col("region", "varchar"),
+            ],
+            partition_key: Some("dt".into()),
+            table_model: Some("DUPLICATE".into()),
+        },
+        partitions,
+        rows_by_partition,
+    };
+    upstream.set_table(cn_tbl.clone());
+
+    let db_opts = FederatedDbOptions {
+        upstream: "mock_doris".into(),
+        ..Default::default()
+    };
+    mgr.create_federated_database_with_upstream("dw", false, db_opts, upstream.clone())
+        .await
+        .unwrap();
+    let fed = mgr.get_federated_db("dw").unwrap();
+
+    mgr.execute_for_user(
+        "dw",
+        1,
+        &admin,
+        "ALTER DATABASE dw ADD TABLE cn_sales FROM dw_ads.ads_cn_sales",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // 1. Unqualified WARMUP skips empty future dynamic partition p202701 and loads p202612
+    let warm = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            1,
+            &admin,
+            "WARMUP TABLE cn_sales",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(warm.len(), 1, "empty future partition should be skipped: {warm:?}");
+    assert_eq!(warm[0][0], SqlValue::Text("cn_sales".into()));
+    assert_eq!(warm[0][1], SqlValue::Text("p202612".into()));
+    assert_eq!(warm[0][2], SqlValue::Text("LOADED".into()));
+
+    // 2. Chinese `LIKE '%上海%'` executes 100% locally on L2 Parquet (0 upstream calls!)
+    let calls_before = upstream.query_count();
+    let cn_rows = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            1,
+            &admin,
+            "SELECT id, city FROM cn_sales WHERE dt >= '2026-12-01' AND dt < '2027-01-01' AND city LIKE '%上海%'",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(cn_rows.len(), 1);
+    assert_eq!(cn_rows[0][0], SqlValue::Integer(1));
+    assert_eq!(
+        upstream.query_count(),
+        calls_before,
+        "Chinese LIKE must hit 100% L2 DataFusion without falling back to Doris"
+    );
+    assert!(fed.metrics().l2_local_hits >= 1);
+
+    // 3. View/EXPLAIN/read-only bypass attacks are all blocked
+    for bad_ddl in [
+        "CREATE /* VIEW */ TABLE hack(id INT)",
+        "CREATE TEMP TABLE hack(id INT)",
+        "CREATE TEMP VIEW v_tmp AS SELECT * FROM cn_sales",
+        "CREATE VIEW _rustsql_fed_tables AS SELECT 1",
+        "EXPLAIN INSERT INTO cn_sales VALUES (9, '2026-12-20', 'x', 'y', 'z')",
+    ] {
+        assert!(
+            mgr.execute_for_user("dw", 1, &admin, bad_ddl, QueryParams::None, EngineHint::Auto)
+                .await
+                .is_err(),
+            "bypass DDL must be rejected: {bad_ddl}"
+        );
+    }
+
+    // 4. Single-identifier EVICT CACHE <table_name> works against current_db
+    let ev = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            1,
+            &admin,
+            "EVICT CACHE cn_sales",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(ev[0][0], SqlValue::Text("cn_sales".into()));
+    assert!(fed.l2_cache().list_partitions(Some("cn_sales")).is_empty());
+
+    // 5. CLS Fail-Closed + RLS orphan column detection when upstream drops governed columns
+    for ddl in [
+        "GRANT SELECT ON dw.cn_sales TO analyst",
+        "CREATE ROW POLICY p_east ON dw.cn_sales FOR USER analyst USING (region = 'EAST')",
+        "CREATE COLUMN POLICY mask_phone ON dw.cn_sales.phone FOR USER analyst MASK PHONE",
+    ] {
+        mgr.execute_for_user("dw", 1, &admin, ddl, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+    }
+    // Works cleanly before schema drift
+    let ok_rows = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            2,
+            &analyst,
+            "SELECT id, phone FROM cn_sales ORDER BY id",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(ok_rows.len(), 2);
+    assert_eq!(ok_rows[0][1], SqlValue::Text("138****8001".into()));
+
+    // Upstream drops both `phone` (CLS) and `region` (RLS)!
+    cn_tbl.schema.columns = vec![col("id", "bigint"), col("dt", "date"), col("city", "varchar")];
+    upstream.set_table(cn_tbl);
+    mgr.execute_for_user(
+        "dw",
+        1,
+        &admin,
+        "REFRESH DORIS SCHEMA cn_sales",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // CLS Fail-Closed: querying even surviving columns (`id, city`) fails closed while stale CLS policy exists
+    let fail_closed = mgr
+        .execute_for_user(
+            "dw",
+            2,
+            &analyst,
+            "SELECT id, city FROM cn_sales",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await;
+    assert!(
+        fail_closed.is_err(),
+        "stale CLS policy referencing dropped column must fail closed"
+    );
+
+    // Orphan policy audit detects BOTH the broken COLUMN_POLICY (`phone`) AND ROW_POLICY (`region`)!
+    let orphans = mgr.find_orphan_security_policies();
+    assert!(
+        orphans
+            .iter()
+            .any(|o| o.object_kind == "COLUMN_POLICY" && o.column_name == "phone"),
+        "expected orphan COLUMN_POLICY for phone: {orphans:?}"
+    );
+    assert!(
+        orphans
+            .iter()
+            .any(|o| o.object_kind == "ROW_POLICY" && o.column_name.contains("region")),
+        "expected orphan ROW_POLICY for dropped column region: {orphans:?}"
+    );
 
     mgr.shutdown().await;
 }

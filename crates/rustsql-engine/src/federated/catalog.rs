@@ -1,4 +1,6 @@
-use crate::federated::ddl::{FederatedDbOptions, FederatedTableOptions};
+use crate::federated::ddl::{
+    FederatedDbOptions, FederatedTableOptions, validate_local_table_ident,
+};
 use crate::sqlite_util::{map_sqlite_err, with_internal_meta_access};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -16,16 +18,18 @@ pub struct DorisColumnMeta {
     pub nullable: bool,
     pub is_key: bool,
     pub comment: String,
+    #[serde(default)]
+    pub column_default: Option<String>,
 }
 
 impl DorisColumnMeta {
     /// Map Doris data type to SQLite declared column type used for the zero-row schema stub
     /// and DataFusion Arrow schema alignment.
     pub fn sqlite_decl_type(&self) -> &'static str {
-        let base = base_doris_type(&self.doris_data_type);
-        match base {
+        let base = base_doris_type(&self.doris_data_type).to_ascii_lowercase();
+        match base.as_str() {
             "tinyint" | "smallint" | "int" | "integer" | "bigint" | "boolean" | "bool" => "INTEGER",
-            "float" | "double" | "decimal" | "decimalv3" => "REAL",
+            "float" | "double" | "decimal" | "decimalv2" | "decimalv3" => "REAL",
             "bitmap" | "hll" | "quantile_state" | "binary" | "varbinary" => "BLOB",
             _ => "TEXT",
         }
@@ -237,6 +241,10 @@ pub fn compute_schema_diff(old_cols: &[DorisColumnMeta], new_cols: &[DorisColumn
     if old_cols.is_empty() {
         return SchemaDiffKind::AdditiveOrCompatible;
     }
+    let old_names: std::collections::HashSet<String> = old_cols
+        .iter()
+        .map(|c| c.name.to_ascii_lowercase())
+        .collect();
     let new_map: HashMap<String, &DorisColumnMeta> = new_cols
         .iter()
         .map(|c| (c.name.to_ascii_lowercase(), c))
@@ -248,6 +256,15 @@ pub fn compute_schema_diff(old_cols: &[DorisColumnMeta], new_cols: &[DorisColumn
             return SchemaDiffKind::Breaking;
         };
         if !is_compatible_type_change(old, new_c) {
+            return SchemaDiffKind::Breaking;
+        }
+    }
+    // Adding a column with a non-NULL default cannot be served by NULL-padding old L2 Parquet
+    // segments without diverging from Doris's metadata-only default fill -> classify as Breaking.
+    for new_c in new_cols {
+        if !old_names.contains(&new_c.name.to_ascii_lowercase())
+            && new_c.column_default.is_some()
+        {
             return SchemaDiffKind::Breaking;
         }
     }
@@ -463,9 +480,17 @@ pub fn load_catalog_snapshot(conn: &Connection) -> Result<Option<FederatedCatalo
                     updated_at_ms,
                 ) = item.map_err(map_sqlite_err)?;
                 let options: FederatedTableOptions =
-                    serde_json::from_str(&opts_json).unwrap_or_default();
+                    serde_json::from_str(&opts_json).map_err(|e| {
+                        RustSqlError::Internal(format!(
+                            "corrupt federated table options_json for '{local_name}': {e}"
+                        ))
+                    })?;
                 let columns: Vec<DorisColumnMeta> =
-                    serde_json::from_str(&cols_json).unwrap_or_default();
+                    serde_json::from_str(&cols_json).map_err(|e| {
+                        RustSqlError::Internal(format!(
+                            "corrupt federated table columns_json for '{local_name}': {e}"
+                        ))
+                    })?;
                 let key = local_name.to_ascii_lowercase();
                 let partitions = parts_by_table.remove(&key).unwrap_or_default();
                 tables.insert(
@@ -494,14 +519,16 @@ pub fn load_catalog_snapshot(conn: &Connection) -> Result<Option<FederatedCatalo
 
 /// Upsert a federated table entry and synchronize its zero-row SQLite schema stub inside `main.db`.
 pub fn upsert_table_and_stub(conn: &Connection, entry: &FederatedTableEntry) -> Result<()> {
+    validate_local_table_ident(&entry.local_name, "local table name")?;
     let opts_json = serde_json::to_string(&entry.options)
         .map_err(|e| RustSqlError::Internal(format!("serialize table options: {e}")))?;
     let cols_json = serde_json::to_string(&entry.columns)
         .map_err(|e| RustSqlError::Internal(format!("serialize table columns: {e}")))?;
     let stub_ddl = build_zero_row_stub_ddl(&entry.local_name, &entry.columns);
+    let key = entry.local_name.to_ascii_lowercase();
 
-    with_internal_meta_access(|| {
-        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+    let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+    with_internal_meta_access(|| -> Result<()> {
         tx.execute(
             "INSERT INTO _rustsql_fed_tables (
                 local_name, src_db, src_table, options_json, columns_json,
@@ -520,7 +547,7 @@ pub fn upsert_table_and_stub(conn: &Connection, entry: &FederatedTableEntry) -> 
                 latest_snapshot_val = excluded.latest_snapshot_val,
                 updated_at_ms = excluded.updated_at_ms",
             params![
-                entry.local_name.to_ascii_lowercase(),
+                key,
                 entry.src_db,
                 entry.src_table,
                 opts_json,
@@ -538,7 +565,7 @@ pub fn upsert_table_and_stub(conn: &Connection, entry: &FederatedTableEntry) -> 
         // Replace partitions metadata atomically
         tx.execute(
             "DELETE FROM _rustsql_fed_partitions WHERE local_name = ?1",
-            params![entry.local_name.to_ascii_lowercase()],
+            params![key],
         )
         .map_err(map_sqlite_err)?;
         for pm in entry.partitions.values() {
@@ -548,7 +575,7 @@ pub fn upsert_table_and_stub(conn: &Connection, entry: &FederatedTableEntry) -> 
                     visible_version, visible_version_time, row_count, data_size_bytes
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
-                    entry.local_name.to_ascii_lowercase(),
+                    key,
                     pm.partition_name,
                     pm.range_lo,
                     pm.range_hi,
@@ -560,27 +587,140 @@ pub fn upsert_table_and_stub(conn: &Connection, entry: &FederatedTableEntry) -> 
             )
             .map_err(map_sqlite_err)?;
         }
-
-        // Sync zero-row SQLite stub table so DESCRIBE / SHOW TABLES / information_schema /
-        // PREPARE / SecurityManager DbSchemaProvider see exact columns automatically.
-        if let Some(ddl) = stub_ddl {
-            let escaped = entry.local_name.to_ascii_lowercase().replace('"', "\"\"");
-            tx.execute(&format!("DROP TABLE IF EXISTS \"{escaped}\""), [])
-                .map_err(map_sqlite_err)?;
-            tx.execute(&ddl, []).map_err(map_sqlite_err)?;
-        }
-
-        tx.commit().map_err(map_sqlite_err)?;
         Ok(())
+    })?;
+
+    // Sync zero-row SQLite stub table OUTSIDE `with_internal_meta_access` so SQLite's
+    // internal-table authorizer remains active as defense-in-depth.
+    if let Some(ddl) = stub_ddl {
+        let escaped = key.replace('"', "\"\"");
+        tx.execute(&format!("DROP TABLE IF EXISTS \"{escaped}\""), [])
+            .map_err(map_sqlite_err)?;
+        tx.execute(&ddl, []).map_err(map_sqlite_err)?;
+    }
+
+    tx.commit().map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+/// Update ONLY a table's options (and optionally clear `latest_snapshot_val`) without
+/// rebuilding the SQLite stub or touching `_rustsql_fed_partitions`.
+pub fn update_table_options(
+    conn: &Connection,
+    local_name: &str,
+    options: &FederatedTableOptions,
+    clear_latest_snapshot: bool,
+    updated_at_ms: i64,
+) -> Result<bool> {
+    let key = local_name.to_ascii_lowercase();
+    let opts_json = serde_json::to_string(options)
+        .map_err(|e| RustSqlError::Internal(format!("serialize table options: {e}")))?;
+    with_internal_meta_access(|| {
+        let affected = if clear_latest_snapshot {
+            conn.execute(
+                "UPDATE _rustsql_fed_tables
+                 SET options_json = ?1, latest_snapshot_val = NULL, updated_at_ms = ?2
+                 WHERE local_name = ?3",
+                params![opts_json, updated_at_ms, key],
+            )
+            .map_err(map_sqlite_err)?
+        } else {
+            conn.execute(
+                "UPDATE _rustsql_fed_tables
+                 SET options_json = ?1, updated_at_ms = ?2
+                 WHERE local_name = ?3",
+                params![opts_json, updated_at_ms, key],
+            )
+            .map_err(map_sqlite_err)?
+        };
+        Ok(affected > 0)
+    })
+}
+
+/// Update ONLY schema columns, partition key, table model, status, schema_epoch, and optionally
+/// rebuild the zero-row SQLite stub. Returns `Ok(false)` if the table was concurrently dropped
+/// (never resurrects dropped tables and never overwrites `options_json` or `_rustsql_fed_partitions`).
+#[allow(clippy::too_many_arguments)]
+pub fn update_table_schema_and_stub(
+    conn: &Connection,
+    local_name: &str,
+    columns: &[DorisColumnMeta],
+    partition_key: Option<&str>,
+    table_model: Option<&str>,
+    status: FederatedTableStatus,
+    schema_epoch: u64,
+    rebuild_stub: bool,
+    updated_at_ms: i64,
+) -> Result<bool> {
+    validate_local_table_ident(local_name, "local table name")?;
+    let key = local_name.to_ascii_lowercase();
+    let cols_json = serde_json::to_string(columns)
+        .map_err(|e| RustSqlError::Internal(format!("serialize table columns: {e}")))?;
+    let stub_ddl = if rebuild_stub {
+        build_zero_row_stub_ddl(&key, columns)
+    } else {
+        None
+    };
+
+    let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+    let affected = with_internal_meta_access(|| {
+        tx.execute(
+            "UPDATE _rustsql_fed_tables
+             SET columns_json = ?1, partition_key = ?2, table_model = ?3,
+                 status = ?4, schema_epoch = ?5, updated_at_ms = ?6
+             WHERE local_name = ?7",
+            params![
+                cols_json,
+                partition_key,
+                table_model,
+                status.as_str(),
+                schema_epoch as i64,
+                updated_at_ms,
+                key,
+            ],
+        )
+        .map_err(map_sqlite_err)
+    })?;
+    if affected == 0 {
+        return Ok(false);
+    }
+    if let Some(ddl) = stub_ddl {
+        let escaped = key.replace('"', "\"\"");
+        tx.execute(&format!("DROP TABLE IF EXISTS \"{escaped}\""), [])
+            .map_err(map_sqlite_err)?;
+        tx.execute(&ddl, []).map_err(map_sqlite_err)?;
+    }
+    tx.commit().map_err(map_sqlite_err)?;
+    Ok(true)
+}
+
+/// Update ONLY table `status` (e.g. `UPSTREAM_MISSING` / `UNREACHABLE` / `ACTIVE`) without
+/// touching columns, stub, options, or partitions. Returns `Ok(false)` if table was dropped.
+pub fn update_table_status(
+    conn: &Connection,
+    local_name: &str,
+    status: FederatedTableStatus,
+    updated_at_ms: i64,
+) -> Result<bool> {
+    let key = local_name.to_ascii_lowercase();
+    with_internal_meta_access(|| {
+        let affected = conn
+            .execute(
+                "UPDATE _rustsql_fed_tables SET status = ?1, updated_at_ms = ?2 WHERE local_name = ?3",
+                params![status.as_str(), updated_at_ms, key],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(affected > 0)
     })
 }
 
 /// Remove a federated table entry, its partition metadata, and its zero-row SQLite stub table.
 pub fn delete_table_and_stub(conn: &Connection, local_name: &str) -> Result<bool> {
+    validate_local_table_ident(local_name, "local table name")?;
     let key = local_name.to_ascii_lowercase();
-    with_internal_meta_access(|| {
-        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
-        let affected = tx
+    let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+    let affected = with_internal_meta_access(|| -> Result<usize> {
+        let aff = tx
             .execute(
                 "DELETE FROM _rustsql_fed_tables WHERE local_name = ?1",
                 params![key],
@@ -591,33 +731,39 @@ pub fn delete_table_and_stub(conn: &Connection, local_name: &str) -> Result<bool
             params![key],
         )
         .map_err(map_sqlite_err)?;
-        let escaped = key.replace('"', "\"\"");
-        tx.execute(&format!("DROP TABLE IF EXISTS \"{escaped}\""), [])
-            .map_err(map_sqlite_err)?;
-        tx.commit().map_err(map_sqlite_err)?;
-        Ok(affected > 0)
-    })
+        Ok(aff)
+    })?;
+    let escaped = key.replace('"', "\"\"");
+    tx.execute(&format!("DROP TABLE IF EXISTS \"{escaped}\""), [])
+        .map_err(map_sqlite_err)?;
+    tx.commit().map_err(map_sqlite_err)?;
+    Ok(affected > 0)
 }
 
 /// Update only partition metadata & latest_snapshot_val for a table (called by VersionWatcher).
+/// No-op returning `Ok(false)` if the table was concurrently dropped.
 pub fn update_table_partitions(
     conn: &Connection,
     local_name: &str,
     status: FederatedTableStatus,
     latest_snapshot_val: Option<&str>,
     partitions: &BTreeMap<String, DorisPartitionMeta>,
-) -> Result<()> {
+) -> Result<bool> {
     let key = local_name.to_ascii_lowercase();
     let now_ms = chrono::Utc::now().timestamp_millis();
     with_internal_meta_access(|| {
         let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
-        tx.execute(
-            "UPDATE _rustsql_fed_tables
-             SET status = ?1, latest_snapshot_val = ?2, updated_at_ms = ?3
-             WHERE local_name = ?4",
-            params![status.as_str(), latest_snapshot_val, now_ms, key],
-        )
-        .map_err(map_sqlite_err)?;
+        let affected = tx
+            .execute(
+                "UPDATE _rustsql_fed_tables
+                 SET status = ?1, latest_snapshot_val = ?2, updated_at_ms = ?3
+                 WHERE local_name = ?4 AND status != 'UPSTREAM_MISSING'",
+                params![status.as_str(), latest_snapshot_val, now_ms, key],
+            )
+            .map_err(map_sqlite_err)?;
+        if affected == 0 {
+            return Ok(false);
+        }
         tx.execute(
             "DELETE FROM _rustsql_fed_partitions WHERE local_name = ?1",
             params![key],
@@ -643,7 +789,7 @@ pub fn update_table_partitions(
             .map_err(map_sqlite_err)?;
         }
         tx.commit().map_err(map_sqlite_err)?;
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -677,6 +823,7 @@ mod tests {
             nullable: true,
             is_key: false,
             comment: String::new(),
+            column_default: None,
         }
     }
 

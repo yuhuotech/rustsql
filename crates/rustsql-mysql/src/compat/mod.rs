@@ -627,7 +627,25 @@ pub(crate) async fn intercept_mysql_compat_with_metrics(
         return Ok(CompatOutcome::Handled(ok_exec(start)));
     }
     if upper.starts_with("ALTER DATABASE ") || upper.starts_with("ALTER SCHEMA ") {
-        let target = clean.split_whitespace().nth(2).unwrap_or("");
+        // Only treat standard MySQL charset/collation/encryption/read-only metadata options as
+        // compatibility no-ops; misspelled federated DDL (e.g. `ALTER DATABASE dw ADD_TABLE ...`)
+        // must fail fast instead of returning a silent fake OK.
+        let mut parts = clean.split_whitespace();
+        let _ = parts.next(); // ALTER
+        let _ = parts.next(); // DATABASE/SCHEMA
+        let target = parts.next().unwrap_or("");
+        let rest_upper = parts.collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+        let is_mysql_charset_noop = rest_upper.starts_with("DEFAULT ")
+            || rest_upper.starts_with("CHARACTER ")
+            || rest_upper.starts_with("CHARSET")
+            || rest_upper.starts_with("COLLATE")
+            || rest_upper.starts_with("ENCRYPTION")
+            || rest_upper.starts_with("READ ");
+        if !is_mysql_charset_noop {
+            return Err(RustSqlError::Protocol(format!(
+                "unsupported ALTER DATABASE syntax near '{rest_upper}': expected SET (...), ADD TABLE, ALTER TABLE, DROP TABLE, or CHARACTER SET"
+            )));
+        }
         let db = unquote_ident(target);
         if !user.role.is_admin() || check_db_access_with_mgr(mgr, user, &db).is_err() {
             return Err(RustSqlError::Permission(format!(

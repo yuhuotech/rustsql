@@ -73,29 +73,49 @@ pub enum ClusterCommand {
         name: String,
         if_not_exists: bool,
         options_json: String,
+        #[serde(default)]
+        auth_user: String,
+        #[serde(default)]
+        effective_user: String,
     },
     /// Cluster-wide `ALTER DATABASE <db> SET (...)` for a federated database.
     AlterFederatedDatabase {
         db: String,
         kv: BTreeMap<String, String>,
+        #[serde(default)]
+        auth_user: String,
+        #[serde(default)]
+        effective_user: String,
     },
     /// Cluster-wide deterministic `ADD TABLE` applying Leader-fetched Doris schema & partitions.
     UpsertFederatedTable {
         db: String,
         if_not_exists: bool,
         entry_json: String,
+        #[serde(default)]
+        auth_user: String,
+        #[serde(default)]
+        effective_user: String,
     },
     /// Cluster-wide `ALTER DATABASE <db> ALTER TABLE <local> SET (...)`.
     AlterFederatedTable {
         db: String,
         local_table: String,
         kv: BTreeMap<String, String>,
+        #[serde(default)]
+        auth_user: String,
+        #[serde(default)]
+        effective_user: String,
     },
     /// Cluster-wide `ALTER DATABASE <db> DROP TABLE [IF EXISTS] <local>`.
     DropFederatedTable {
         db: String,
         local_table: String,
         if_exists: bool,
+        #[serde(default)]
+        auth_user: String,
+        #[serde(default)]
+        effective_user: String,
     },
     /// Barrier / no-op entry.
     Noop,

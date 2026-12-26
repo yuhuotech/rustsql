@@ -3375,6 +3375,26 @@ fn wrap_table_factor(
                         "cannot enforce column policies: schema unavailable for '{db_name}.{tbl_lower}'"
                     ))
                 })?;
+                // Fail-closed: if an upstream schema change dropped or renamed a column
+                // governed by a masking policy (`MASK_*`), refuse the query instead of silently
+                // ignoring the stale rule. (`DENY` on an already-absent column cannot leak data
+                // because the column does not exist in `cols`, and `SHOW RUSTSQL ORPHAN POLICIES`
+                // flags it for cleanup.)
+                let mut missing_policy_cols: Vec<&str> = col_actions
+                    .iter()
+                    .filter(|(policy_col, act)| {
+                        !matches!(act, ColumnPolicyAction::Allow | ColumnPolicyAction::Deny)
+                            && !cols.iter().any(|c| c.eq_ignore_ascii_case(policy_col))
+                    })
+                    .map(|(policy_col, _)| policy_col.as_str())
+                    .collect();
+                if !missing_policy_cols.is_empty() {
+                    missing_policy_cols.sort_unstable();
+                    return Err(RustSqlError::Permission(format!(
+                        "cannot enforce column policies on '{db_name}.{tbl_lower}': protected column(s) [{}] no longer exist in current schema (update or purge stale column policies)",
+                        missing_policy_cols.join(", ")
+                    )));
+                }
                 let mut items = Vec::with_capacity(cols.len());
                 for c in cols {
                     let cl = c.to_ascii_lowercase();

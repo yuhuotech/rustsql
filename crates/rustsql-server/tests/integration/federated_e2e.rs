@@ -1079,6 +1079,7 @@ async fn e2e_mysql_doris_upstream_cos_export_ping_and_max_value() {
             nullable: false,
             is_key: true,
             comment: String::new(),
+            column_default: None,
         },
         DorisColumnMeta {
             name: "dt".into(),
@@ -1087,6 +1088,7 @@ async fn e2e_mysql_doris_upstream_cos_export_ping_and_max_value() {
             nullable: false,
             is_key: false,
             comment: String::new(),
+            column_default: None,
         },
         DorisColumnMeta {
             name: "region".into(),
@@ -1095,6 +1097,7 @@ async fn e2e_mysql_doris_upstream_cos_export_ping_and_max_value() {
             nullable: true,
             is_key: false,
             comment: String::new(),
+            column_default: None,
         },
         DorisColumnMeta {
             name: "amount".into(),
@@ -1103,6 +1106,7 @@ async fn e2e_mysql_doris_upstream_cos_export_ping_and_max_value() {
             nullable: true,
             is_key: false,
             comment: String::new(),
+            column_default: None,
         },
     ];
     let sample_rows = vec![

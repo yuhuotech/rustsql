@@ -504,6 +504,8 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
                                 name,
                                 if_not_exists,
                                 options_json,
+                                auth_user,
+                                effective_user,
                             }) => {
                                 let start = Instant::now();
                                 let res = match serde_json::from_str::<
@@ -514,11 +516,33 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
                                         .mgr
                                         .create_federated_database(&name, if_not_exists, opts)
                                         .await
-                                        .map(|_| QueryResult::Exec {
-                                            rows_affected: 1,
-                                            last_insert_rowid: 0,
-                                            engine: EngineKind::Sqlite,
-                                            elapsed_us: start.elapsed().as_micros() as u64,
+                                        .map(|_| {
+                                            let au = if auth_user.is_empty() {
+                                                "raft"
+                                            } else {
+                                                &auth_user
+                                            };
+                                            let eu = if effective_user.is_empty() {
+                                                au
+                                            } else {
+                                                &effective_user
+                                            };
+                                            self.mgr.security().record_audit(
+                                                "FEDERATED_ADMIN",
+                                                "cluster",
+                                                au,
+                                                eu,
+                                                &name,
+                                                "federated",
+                                                "OK",
+                                                &format!("CREATE DATABASE {name} TYPE DORIS_CACHE"),
+                                            );
+                                            QueryResult::Exec {
+                                                rows_affected: 1,
+                                                last_insert_rowid: 0,
+                                                engine: EngineKind::Sqlite,
+                                                elapsed_us: start.elapsed().as_micros() as u64,
+                                            }
                                         }),
                                     Err(e) => Err(RustSqlError::Cluster(format!(
                                         "invalid replicated federated db options: {e}"
@@ -529,27 +553,79 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
                             EntryPayload::Normal(ClusterCommand::AlterFederatedDatabase {
                                 db,
                                 kv,
+                                auth_user,
+                                effective_user,
                             }) => {
                                 let res = self
                                     .mgr
                                     .get_federated_db(&db)
                                     .and_then(|fed| fed.apply_alter_db_options(&kv));
+                                if res.is_ok() {
+                                    let au = if auth_user.is_empty() {
+                                        "raft"
+                                    } else {
+                                        &auth_user
+                                    };
+                                    let eu = if effective_user.is_empty() {
+                                        au
+                                    } else {
+                                        &effective_user
+                                    };
+                                    self.mgr.security().record_audit(
+                                        "FEDERATED_ADMIN",
+                                        "cluster",
+                                        au,
+                                        eu,
+                                        &db,
+                                        "federated",
+                                        "OK",
+                                        &format!("ALTER DATABASE {db} SET (...)"),
+                                    );
+                                }
                                 Some(res)
                             }
                             EntryPayload::Normal(ClusterCommand::UpsertFederatedTable {
                                 db,
                                 if_not_exists,
                                 entry_json,
+                                auth_user,
+                                effective_user,
                             }) => {
                                 let res = match serde_json::from_str::<
                                     rustsql_engine::federated::FederatedTableEntry,
                                 >(&entry_json)
                                 {
-                                    Ok(entry) => self.mgr.apply_replicated_federated_add_table(
-                                        &db,
-                                        entry,
-                                        if_not_exists,
-                                    ),
+                                    Ok(entry) => {
+                                        let tbl = entry.local_name.clone();
+                                        let r = self.mgr.apply_replicated_federated_add_table(
+                                            &db,
+                                            entry,
+                                            if_not_exists,
+                                        );
+                                        if r.is_ok() {
+                                            let au = if auth_user.is_empty() {
+                                                "raft"
+                                            } else {
+                                                &auth_user
+                                            };
+                                            let eu = if effective_user.is_empty() {
+                                                au
+                                            } else {
+                                                &effective_user
+                                            };
+                                            self.mgr.security().record_audit(
+                                                "FEDERATED_ADMIN",
+                                                "cluster",
+                                                au,
+                                                eu,
+                                                &db,
+                                                &tbl,
+                                                "OK",
+                                                &format!("ALTER DATABASE {db} ADD TABLE {tbl}"),
+                                            );
+                                        }
+                                        r
+                                    }
                                     Err(e) => Err(RustSqlError::Cluster(format!(
                                         "invalid replicated federated table entry: {e}"
                                     ))),
@@ -560,21 +636,71 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
                                 db,
                                 local_table,
                                 kv,
+                                auth_user,
+                                effective_user,
                             }) => {
                                 let res = self.mgr.get_federated_db(&db).and_then(|fed| {
                                     fed.apply_alter_table_options(&local_table, &kv)
                                 });
+                                if res.is_ok() {
+                                    let au = if auth_user.is_empty() {
+                                        "raft"
+                                    } else {
+                                        &auth_user
+                                    };
+                                    let eu = if effective_user.is_empty() {
+                                        au
+                                    } else {
+                                        &effective_user
+                                    };
+                                    self.mgr.security().record_audit(
+                                        "FEDERATED_ADMIN",
+                                        "cluster",
+                                        au,
+                                        eu,
+                                        &db,
+                                        &local_table,
+                                        "OK",
+                                        &format!(
+                                            "ALTER DATABASE {db} ALTER TABLE {local_table} SET (...)"
+                                        ),
+                                    );
+                                }
                                 Some(res)
                             }
                             EntryPayload::Normal(ClusterCommand::DropFederatedTable {
                                 db,
                                 local_table,
                                 if_exists,
+                                auth_user,
+                                effective_user,
                             }) => {
                                 let res = self
                                     .mgr
                                     .get_federated_db(&db)
                                     .and_then(|fed| fed.apply_drop_table(&local_table, if_exists));
+                                if res.is_ok() {
+                                    let au = if auth_user.is_empty() {
+                                        "raft"
+                                    } else {
+                                        &auth_user
+                                    };
+                                    let eu = if effective_user.is_empty() {
+                                        au
+                                    } else {
+                                        &effective_user
+                                    };
+                                    self.mgr.security().record_audit(
+                                        "FEDERATED_ADMIN",
+                                        "cluster",
+                                        au,
+                                        eu,
+                                        &db,
+                                        &local_table,
+                                        "OK",
+                                        &format!("ALTER DATABASE {db} DROP TABLE {local_table}"),
+                                    );
+                                }
                                 Some(res)
                             }
                             EntryPayload::Normal(ClusterCommand::Noop) => Some(Ok(
