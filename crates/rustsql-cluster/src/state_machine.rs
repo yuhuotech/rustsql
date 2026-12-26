@@ -500,6 +500,83 @@ impl RaftStateMachine<TypeConfig> for RustSqlStateMachine {
                                 .map_err(io_err)?;
                                 Some(res)
                             }
+                            EntryPayload::Normal(ClusterCommand::CreateFederatedDatabase {
+                                name,
+                                if_not_exists,
+                                options_json,
+                            }) => {
+                                let start = Instant::now();
+                                let res = match serde_json::from_str::<
+                                    rustsql_engine::federated::FederatedDbOptions,
+                                >(&options_json)
+                                {
+                                    Ok(opts) => self
+                                        .mgr
+                                        .create_federated_database(&name, if_not_exists, opts)
+                                        .await
+                                        .map(|_| QueryResult::Exec {
+                                            rows_affected: 1,
+                                            last_insert_rowid: 0,
+                                            engine: EngineKind::Sqlite,
+                                            elapsed_us: start.elapsed().as_micros() as u64,
+                                        }),
+                                    Err(e) => Err(RustSqlError::Cluster(format!(
+                                        "invalid replicated federated db options: {e}"
+                                    ))),
+                                };
+                                Some(res)
+                            }
+                            EntryPayload::Normal(ClusterCommand::AlterFederatedDatabase {
+                                db,
+                                kv,
+                            }) => {
+                                let res = self
+                                    .mgr
+                                    .get_federated_db(&db)
+                                    .and_then(|fed| fed.apply_alter_db_options(&kv));
+                                Some(res)
+                            }
+                            EntryPayload::Normal(ClusterCommand::UpsertFederatedTable {
+                                db,
+                                if_not_exists,
+                                entry_json,
+                            }) => {
+                                let res = match serde_json::from_str::<
+                                    rustsql_engine::federated::FederatedTableEntry,
+                                >(&entry_json)
+                                {
+                                    Ok(entry) => self.mgr.apply_replicated_federated_add_table(
+                                        &db,
+                                        entry,
+                                        if_not_exists,
+                                    ),
+                                    Err(e) => Err(RustSqlError::Cluster(format!(
+                                        "invalid replicated federated table entry: {e}"
+                                    ))),
+                                };
+                                Some(res)
+                            }
+                            EntryPayload::Normal(ClusterCommand::AlterFederatedTable {
+                                db,
+                                local_table,
+                                kv,
+                            }) => {
+                                let res = self.mgr.get_federated_db(&db).and_then(|fed| {
+                                    fed.apply_alter_table_options(&local_table, &kv)
+                                });
+                                Some(res)
+                            }
+                            EntryPayload::Normal(ClusterCommand::DropFederatedTable {
+                                db,
+                                local_table,
+                                if_exists,
+                            }) => {
+                                let res = self
+                                    .mgr
+                                    .get_federated_db(&db)
+                                    .and_then(|fed| fed.apply_drop_table(&local_table, if_exists));
+                                Some(res)
+                            }
                             EntryPayload::Normal(ClusterCommand::Noop) => Some(Ok(
                                 QueryResult::Exec {
                                     rows_affected: 0,

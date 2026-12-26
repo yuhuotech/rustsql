@@ -644,8 +644,9 @@ fn populate_database_metadata(
     let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
     let _ = rustsql_engine::fts_zh::register_fts5_zh_tokenizer(&conn);
 
-    let table_rows_map: std::collections::HashMap<String, u64> = mgr
-        .get_db(db_name)
+    let managed_db = mgr.get_db(db_name).ok();
+    let table_rows_map: std::collections::HashMap<String, u64> = managed_db
+        .as_ref()
         .map(|d| {
             d.columnar
                 .table_stats()
@@ -654,22 +655,29 @@ fn populate_database_metadata(
                 .collect()
         })
         .unwrap_or_default();
+    let fed_opt = managed_db.as_ref().and_then(|d| d.federated.clone());
 
     let tables = introspect_user_tables(&conn)?;
     for tbl in tables {
         if has_sec && !snap.is_table_visible(username, db_name, &tbl.name) {
             continue;
         }
-        let row_cnt = table_rows_map
-            .get(&tbl.name.to_ascii_lowercase())
-            .copied()
-            .unwrap_or(0) as i64;
+        let (engine_name, row_cnt, data_len) = if let Some(ref fed) = fed_opt {
+            let (r, b) = fed.table_stats_for_mysql(&tbl.name).unwrap_or((0, 0));
+            ("DorisCache", r as i64, b as i64)
+        } else {
+            let c = table_rows_map
+                .get(&tbl.name.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0) as i64;
+            ("RustSQL", c, 0)
+        };
         mem.execute(
             "INSERT INTO TABLES VALUES (
-                'def', ?, ?, 'BASE TABLE', 'RustSQL', 10, 'Dynamic', ?,
-                0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, 'utf8mb4_general_ci', NULL, '', ''
+                'def', ?, ?, 'BASE TABLE', ?, 10, 'Dynamic', ?,
+                0, ?, 0, 0, 0, NULL, NULL, NULL, NULL, 'utf8mb4_general_ci', NULL, '', ''
             )",
-            rusqlite::params![db_name, tbl.name, row_cnt],
+            rusqlite::params![db_name, tbl.name, engine_name, row_cnt, data_len],
         )
         .map_err(map_sqlite_err)?;
 

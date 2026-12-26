@@ -39,6 +39,7 @@ pub enum SqlAccess {
     ReadOnly,
     Write,
     AdminDb { target: String },
+    AdminFederated { target_db: Option<String> },
     AdminCluster,
     AdminBulkLoad,
     AdminSecurity,
@@ -415,6 +416,24 @@ pub fn classify_sql_access(sql: &str) -> SqlAccess {
             | "RELEASE"
     ) {
         return SqlAccess::Write;
+    }
+    if crate::federated::is_federated_sql(clean) {
+        return match crate::federated::parse_federated_admin_sql(clean) {
+            Ok(Some(cmd)) if cmd.is_read_only() => SqlAccess::ReadOnly,
+            Ok(Some(cmd)) => SqlAccess::AdminFederated {
+                target_db: cmd.explicit_db_name().map(ToString::to_string),
+            },
+            Ok(None) | Err(_) => {
+                // Even syntactically invalid federated DDL/admin commands require admin privilege
+                // so unauthorized users cannot probe admin syntax.
+                let upper = clean.to_ascii_uppercase();
+                if upper.starts_with("SHOW RUSTSQL FEDERATED") {
+                    SqlAccess::ReadOnly
+                } else {
+                    SqlAccess::AdminFederated { target_db: None }
+                }
+            }
+        };
     }
     if let Some(cmd) = parse_db_admin_sql(trimmed) {
         let target = match cmd {

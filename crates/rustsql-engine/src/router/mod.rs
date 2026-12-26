@@ -5,6 +5,7 @@ pub use access::{
     ClusterAdminCommand, DbAdminCommand, SqlAccess, classify_sql_access, is_read_only_pragma,
     parse_cluster_admin_sql, parse_db_admin_sql,
 };
+pub use rewrite::{OlapRewritePlan, rewrite_sql_for_federated_olap};
 
 use crate::columnar::ColumnarStore;
 use crate::sqlite_util::{has_multiple_statements, strip_leading_comments};

@@ -171,6 +171,7 @@ impl ClusterCoordinator {
                 if parse_cluster_admin_sql(sql).is_some()
                     || parse_db_admin_sql(sql).is_some()
                     || is_security_mutation_sql(sql)
+                    || rustsql_engine::federated::is_federated_sql(sql)
                 {
                     return ForwardExecReply {
                         result: Err(admin_in_tx_err()),
@@ -227,6 +228,10 @@ impl ClusterCoordinator {
 
         if let Some(cluster_cmd) = parse_cluster_admin_sql(sql) {
             return self.exec_cluster_admin_on_leader(cluster_cmd).await;
+        }
+
+        if rustsql_engine::federated::is_federated_sql(sql) {
+            return self.exec_federated_ddl_on_leader(sql).await;
         }
 
         if let Some(db_cmd) = parse_db_admin_sql(sql) {
@@ -336,12 +341,214 @@ impl ClusterCoordinator {
         self.propose_autocommit_sql(db_name, sql, params).await
     }
 
+    async fn exec_federated_ddl_on_leader(&self, sql: &str) -> ForwardExecReply {
+        use rustsql_engine::federated::{FederatedAdminCommand, parse_federated_admin_sql};
+        let parsed = match parse_federated_admin_sql(sql) {
+            Ok(Some(cmd)) => cmd,
+            Ok(None) => {
+                return ForwardExecReply {
+                    result: Err(RustSqlError::Protocol(
+                        "unrecognized federated DDL statement".to_string(),
+                    )),
+                    committed_log_index: 0,
+                    in_tx: false,
+                    forward_to_leader: None,
+                    retryable_not_leader: false,
+                };
+            }
+            Err(e) => {
+                return ForwardExecReply {
+                    result: Err(e),
+                    committed_log_index: 0,
+                    in_tx: false,
+                    forward_to_leader: None,
+                    retryable_not_leader: false,
+                };
+            }
+        };
+
+        let cmd = match parsed {
+            FederatedAdminCommand::CreateFederatedDatabase {
+                db_name,
+                if_not_exists,
+                options,
+            } => {
+                if let Err(e) = options.validate() {
+                    return ForwardExecReply {
+                        result: Err(e),
+                        committed_log_index: 0,
+                        in_tx: false,
+                        forward_to_leader: None,
+                        retryable_not_leader: false,
+                    };
+                }
+                let options_json = match serde_json::to_string(&options) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return ForwardExecReply {
+                            result: Err(RustSqlError::Internal(format!(
+                                "failed to serialize federated options: {e}"
+                            ))),
+                            committed_log_index: 0,
+                            in_tx: false,
+                            forward_to_leader: None,
+                            retryable_not_leader: false,
+                        };
+                    }
+                };
+                ClusterCommand::CreateFederatedDatabase {
+                    name: db_name,
+                    if_not_exists,
+                    options_json,
+                }
+            }
+            FederatedAdminCommand::AlterFederatedDatabase { db_name, kv } => {
+                ClusterCommand::AlterFederatedDatabase { db: db_name, kv }
+            }
+            FederatedAdminCommand::AddFederatedTable {
+                db_name,
+                if_not_exists,
+                local_table,
+                src_db,
+                src_table,
+                options,
+            } => {
+                let fed = match self.mgr.get_federated_db(&db_name) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return ForwardExecReply {
+                            result: Err(e),
+                            committed_log_index: 0,
+                            in_tx: false,
+                            forward_to_leader: None,
+                            retryable_not_leader: false,
+                        };
+                    }
+                };
+                // Fetch upstream Doris schema & partitions ONCE on Leader so Raft replay is
+                // 100% deterministic across Data Followers and Voter witness nodes!
+                let entry = match fed
+                    .prepare_add_table_entry(local_table, src_db, src_table, options)
+                    .await
+                {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return ForwardExecReply {
+                            result: Err(e),
+                            committed_log_index: 0,
+                            in_tx: false,
+                            forward_to_leader: None,
+                            retryable_not_leader: false,
+                        };
+                    }
+                };
+                let entry_json = match serde_json::to_string(&entry) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return ForwardExecReply {
+                            result: Err(RustSqlError::Internal(format!(
+                                "failed to serialize federated table entry: {e}"
+                            ))),
+                            committed_log_index: 0,
+                            in_tx: false,
+                            forward_to_leader: None,
+                            retryable_not_leader: false,
+                        };
+                    }
+                };
+                ClusterCommand::UpsertFederatedTable {
+                    db: db_name,
+                    if_not_exists,
+                    entry_json,
+                }
+            }
+            FederatedAdminCommand::AlterFederatedTable {
+                db_name,
+                local_table,
+                kv,
+            } => ClusterCommand::AlterFederatedTable {
+                db: db_name,
+                local_table,
+                kv,
+            },
+            FederatedAdminCommand::DropFederatedTable {
+                db_name,
+                if_exists,
+                local_table,
+            } => ClusterCommand::DropFederatedTable {
+                db: db_name,
+                local_table,
+                if_exists,
+            },
+            other => {
+                return ForwardExecReply {
+                    result: Err(RustSqlError::Protocol(format!(
+                        "federated command {other:?} is node-local and not replicated via Raft"
+                    ))),
+                    committed_log_index: 0,
+                    in_tx: false,
+                    forward_to_leader: None,
+                    retryable_not_leader: false,
+                };
+            }
+        };
+
+        match self.propose_command(cmd).await {
+            Ok((res, idx)) => ForwardExecReply {
+                result: res,
+                committed_log_index: idx,
+                in_tx: false,
+                forward_to_leader: None,
+                retryable_not_leader: false,
+            },
+            Err((fwd, retryable, msg)) => ForwardExecReply {
+                result: Err(RustSqlError::Cluster(msg)),
+                committed_log_index: 0,
+                in_tx: false,
+                forward_to_leader: fwd,
+                retryable_not_leader: retryable,
+            },
+        }
+    }
+
     async fn propose_autocommit_sql(
         &self,
         db_name: &str,
         sql: &str,
         params: QueryParams,
     ) -> ForwardExecReply {
+        // Reject non-VIEW writes against read-only DORIS_CACHE federated databases BEFORE
+        // appending anything to the Raft log.
+        if let Ok(db) = self.mgr.get_db(db_name)
+            && db.federated.is_some()
+        {
+            let clean = rustsql_engine::sqlite_util::strip_leading_comments(sql).trim();
+            let is_view = !has_multiple_statements(clean) && {
+                let mut w = clean
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .filter(|s| !s.is_empty());
+                matches!(
+                    (
+                        w.next().map(|s| s.to_ascii_uppercase()).as_deref(),
+                        w.next().map(|s| s.to_ascii_uppercase()).as_deref()
+                    ),
+                    (Some("CREATE"), Some("VIEW"))
+                        | (Some("DROP"), Some("VIEW"))
+                        | (Some("CREATE"), Some("TEMP" | "TEMPORARY"))
+                )
+            };
+            if !is_view {
+                return ForwardExecReply {
+                    result: Err(RustSqlError::Permission(format!(
+                        "database '{db_name}' is a read-only DORIS_CACHE federated database; writes and local table DDL are prohibited"
+                    ))),
+                    committed_log_index: 0,
+                    in_tx: false,
+                    forward_to_leader: None,
+                    retryable_not_leader: false,
+                };
+            }
+        }
         let gate = self.db_gate(db_name);
         let _shared = gate.read().await;
         let cmd = ClusterCommand::exec_sql(
@@ -397,6 +604,17 @@ impl ClusterCoordinator {
                 };
             }
         };
+        if db.federated.is_some() {
+            return ForwardExecReply {
+                result: Err(RustSqlError::Permission(format!(
+                    "database '{db_name}' is a read-only DORIS_CACHE federated database; explicit transactions are prohibited"
+                ))),
+                committed_log_index: 0,
+                in_tx: false,
+                forward_to_leader: None,
+                retryable_not_leader: false,
+            };
+        }
 
         let gate = self.db_gate(db_name);
         let gate_guard = gate.write_owned().await;

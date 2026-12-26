@@ -7,6 +7,12 @@ license.workspace = true
 [dependencies]
 rustsql-common = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+webpki-roots = { workspace = true }
+mysql_async = { workspace = true }
+hmac = { workspace = true }
+url = { workspace = true }
 rusqlite = { workspace = true }
 datafusion = { workspace = true }
 roaring = { workspace = true }

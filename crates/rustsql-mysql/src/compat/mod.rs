@@ -62,6 +62,7 @@ pub(crate) async fn prepare_mysql_exec_plan(
     // verbatim without stripping `db.` qualifiers or applying MySQL DDL normalization.
     if rustsql_engine::security::admin::is_security_admin_sql(&sql_norm)
         || rustsql_engine::security::admin::is_self_password_change_sql(&sql_norm)
+        || rustsql_engine::federated::is_federated_sql(&sql_norm)
     {
         return Ok(MysqlExecPlan::Statements {
             target_db: current_db.to_string(),
@@ -498,6 +499,7 @@ pub(crate) async fn intercept_mysql_compat_with_metrics(
     if rustsql_engine::security::admin::is_security_admin_sql(clean)
         || rustsql_engine::security::admin::is_self_password_change_sql(clean)
         || rustsql_engine::security::admin::parse_session_auth_command(clean).is_some()
+        || rustsql_engine::federated::is_federated_sql(clean)
     {
         return Ok(CompatOutcome::PassThrough(raw_sql.to_string()));
     }

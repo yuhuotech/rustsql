@@ -1102,11 +1102,111 @@ fn capture_top_level_col_names(query: &Query, store: &ColumnarStore) -> Vec<Opti
         .collect()
 }
 
-pub(super) struct OlapRewritePlan {
+pub struct OlapRewritePlan {
     pub rewritten_sql: String,
     pub tables: Vec<String>,
     pub expected_col_names: Vec<Option<String>>,
     pub df_params: Vec<ScalarValue>,
+}
+
+/// Rewrite a SQLite-syntax SELECT query for DataFusion execution against custom federated
+/// `TableProvider`s (reusing `OlapRewriteVisitor` for SQLite UDFs, parameter binding,
+/// `NULLS FIRST/LAST`, and boolean `SUM(...)` casts). Returns `None` if the query uses a
+/// construct DataFusion cannot evaluate natively (signaling fallback to Doris passthrough).
+pub fn rewrite_sql_for_federated_olap(
+    sql: &str,
+    params: &QueryParams,
+    table_columns: &HashMap<String, Vec<String>>,
+) -> Option<OlapRewritePlan> {
+    let dialect = datafusion::sql::sqlparser::dialect::SQLiteDialect {};
+    let mut stmts = datafusion::sql::sqlparser::parser::Parser::parse_sql(&dialect, sql).ok()?;
+    if stmts.len() != 1 {
+        return None;
+    }
+    let datafusion::sql::sqlparser::ast::Statement::Query(mut query) = stmts.remove(0) else {
+        return None;
+    };
+    if !super::access::query_is_pure_read(&query) {
+        return None;
+    }
+    let expected_col_names = capture_top_level_col_names_from_map(&query, table_columns);
+    let mut visitor = OlapRewriteVisitor::new(params);
+    let _ = query.visit(&mut visitor);
+    if visitor.unsupported_reason.is_some() {
+        return None;
+    }
+    if let QueryParams::Positional(vals) = params
+        && visitor.next_pos_idx < vals.len()
+    {
+        return None;
+    }
+    Some(OlapRewritePlan {
+        rewritten_sql: query.to_string(),
+        tables: visitor.referenced_tables,
+        expected_col_names,
+        df_params: visitor.df_params,
+    })
+}
+
+fn capture_top_level_col_names_from_map(
+    query: &Query,
+    table_columns: &HashMap<String, Vec<String>>,
+) -> Vec<Option<String>> {
+    let SetExpr::Select(sel) = query.body.as_ref() else {
+        return Vec::new();
+    };
+    if sel.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+        )
+    }) {
+        return Vec::new();
+    }
+    let mut col_case_map: HashMap<String, String> = HashMap::new();
+    for twj in &sel.from {
+        if let TableFactor::Table { name, .. } = &twj.relation {
+            let tbl = object_name_last_ident(name).to_ascii_lowercase();
+            if let Some(cols) = table_columns.get(&tbl) {
+                for c in cols {
+                    col_case_map
+                        .entry(c.to_ascii_lowercase())
+                        .or_insert_with(|| c.clone());
+                }
+            }
+        }
+        for join in &twj.joins {
+            if let TableFactor::Table { name, .. } = &join.relation {
+                let tbl = object_name_last_ident(name).to_ascii_lowercase();
+                if let Some(cols) = table_columns.get(&tbl) {
+                    for c in cols {
+                        col_case_map
+                            .entry(c.to_ascii_lowercase())
+                            .or_insert_with(|| c.clone());
+                    }
+                }
+            }
+        }
+    }
+    sel.projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some(
+                col_case_map
+                    .get(&id.value.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| id.value.clone()),
+            ),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts.last().map(|id| {
+                col_case_map
+                    .get(&id.value.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| id.value.clone())
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(super) fn analyze_and_rewrite_for_olap(

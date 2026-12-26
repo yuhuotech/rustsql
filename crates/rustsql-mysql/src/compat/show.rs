@@ -403,10 +403,18 @@ fn show_create_database(
 ) -> Result<QueryResult> {
     let db_name = unquote_ident(&extract_show_create_target(sql));
     check_db_access_with_mgr(mgr, user, &db_name)?;
-    let _ = mgr.get_db(&db_name)?;
-    let ddl = format!(
-        "CREATE DATABASE `{db_name}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci */"
-    );
+    let db = mgr.get_db(&db_name)?;
+    let ddl = if let Some(ref fed) = db.federated {
+        let opts = fed.options();
+        format!(
+            "CREATE DATABASE `{db_name}` TYPE DORIS_CACHE WITH (upstream = '{}')",
+            opts.upstream.replace('\'', "''")
+        )
+    } else {
+        format!(
+            "CREATE DATABASE `{db_name}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci */"
+        )
+    };
     Ok(rows_result(
         vec![
             ColumnMeta::new("Database", "TEXT"),
@@ -656,18 +664,24 @@ async fn show_table_status(
             if has_sec && !snap.is_table_visible(&user.username, &target_db, tbl_name) {
                 continue;
             }
-            let cnt = row_counts
-                .get(&tbl_name.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(0);
+            let (engine_name, cnt, data_len) = if let Some(ref fed) = db.federated {
+                let (r, b) = fed.table_stats_for_mysql(tbl_name).unwrap_or((0, 0));
+                ("DorisCache", r as i64, b as i64)
+            } else {
+                let c = row_counts
+                    .get(&tbl_name.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(0);
+                ("RustSQL", c, 0)
+            };
             rows.push(vec![
                 SqlValue::Text(tbl_name.to_string()),
-                SqlValue::Text("RustSQL".into()),
+                SqlValue::Text(engine_name.into()),
                 SqlValue::Integer(10),
                 SqlValue::Text("Dynamic".into()),
                 SqlValue::Integer(cnt),
                 SqlValue::Integer(0),
-                SqlValue::Integer(0),
+                SqlValue::Integer(data_len),
                 SqlValue::Integer(0),
                 SqlValue::Integer(0),
                 SqlValue::Integer(0),

@@ -82,3 +82,26 @@ username = "root"
 password_hash = "plain:root"
 role = "admin"
 databases = ["*"]
+
+# Optional named read-only upstream data sources for `CREATE DATABASE <db> TYPE DORIS_CACHE`
+# Credentials stay inside `rustsql.toml` (or via `env:VAR_NAME`) and never appear in SQL or audit logs.
+# [[upstreams]]
+# name = "doris_prod_ro"
+# kind = "doris"
+# host = "10.0.0.10"
+# port = 9030
+# username = "doris_readonly"
+# password = "env:DORIS_RO_PASSWORD"
+# tls = false
+# connect_timeout_ms = 5000
+# query_timeout_ms = 30000
+# max_pool_size = 16
+#
+# [upstreams.cos_export]
+# enabled = false
+# endpoint = "https://cos.ap-shanghai.myqcloud.com"
+# region = "ap-shanghai"
+# bucket = "rustsql-doris-cache"
+# prefix = "doris-cache/"
+# access_key = "env:COS_ACCESS_KEY"
+# secret_key = "env:COS_SECRET_KEY"

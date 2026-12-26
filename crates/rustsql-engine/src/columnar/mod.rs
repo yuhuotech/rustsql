@@ -131,6 +131,11 @@ impl ColumnarStore {
         self.snapshot_barrier.read()
     }
 
+    /// Shared per-column hot Arrow RAM cache budget (reused by federated L2 Parquet segments).
+    pub fn budget(&self) -> Arc<SegmentCacheBudget> {
+        Arc::clone(&self.budget)
+    }
+
     fn initial_sync(&self, conn: &Connection) -> Result<()> {
         let schema_ver = get_schema_version(conn)?;
         let user_tables = introspect_user_tables(conn)?;

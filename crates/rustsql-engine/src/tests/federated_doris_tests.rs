@@ -1,0 +1,1645 @@
+use crate::DatabaseManager;
+use crate::federated::doris_client::write_rows_to_parquet_segments;
+use crate::federated::{
+    DorisColumnMeta, DorisPartitionMeta, DorisQueryOutput, DorisTableSchema, DorisUpstream,
+    FederatedDbOptions, ParquetLoadResult,
+};
+use crate::security::SessionAuthContext;
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use rusqlite::Connection;
+use rustsql_common::auth::hash_password;
+use rustsql_common::{
+    ColumnMeta, Config, EngineHint, QueryParams, QueryResult, Result, RustSqlError, SqlValue,
+    UserConfig, UserRole,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tempfile::tempdir;
+
+#[derive(Clone)]
+struct FakeTable {
+    schema: DorisTableSchema,
+    partitions: BTreeMap<String, DorisPartitionMeta>,
+    /// Rows per partition name.
+    rows_by_partition: BTreeMap<String, Vec<Vec<SqlValue>>>,
+}
+
+/// Realistic fake Doris upstream backed by in-memory SQLite execution:
+/// every translated Doris SQL query (`SELECT ... FROM `db`.`tbl` [PARTITION(...)] ...`)
+/// is genuinely executed against the exact partition rows so every assertion tests real
+/// computation rather than canned outputs.
+struct FakeDorisUpstream {
+    tables: Mutex<HashMap<(String, String), FakeTable>>,
+    query_log: Mutex<Vec<String>>,
+    load_log: Mutex<Vec<(String, Option<String>, Option<String>)>>,
+    query_count: AtomicUsize,
+    query_delay: Mutex<Option<Duration>>,
+}
+
+impl FakeDorisUpstream {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            tables: Mutex::new(HashMap::new()),
+            query_log: Mutex::new(Vec::new()),
+            load_log: Mutex::new(Vec::new()),
+            query_count: AtomicUsize::new(0),
+            query_delay: Mutex::new(None),
+        })
+    }
+
+    fn set_table(&self, table: FakeTable) {
+        let key = (
+            table.schema.src_db.to_ascii_lowercase(),
+            table.schema.src_table.to_ascii_lowercase(),
+        );
+        self.tables.lock().insert(key, table);
+    }
+
+    fn drop_table(&self, src_db: &str, src_table: &str) {
+        self.tables
+            .lock()
+            .remove(&(src_db.to_ascii_lowercase(), src_table.to_ascii_lowercase()));
+    }
+
+    fn query_count(&self) -> usize {
+        self.query_count.load(Ordering::SeqCst)
+    }
+
+    fn recorded_queries(&self) -> Vec<String> {
+        self.query_log.lock().clone()
+    }
+
+    fn set_delay(&self, d: Option<Duration>) {
+        *self.query_delay.lock() = d;
+    }
+
+    fn execute_in_memory(&self, doris_sql: &str) -> Result<DorisQueryOutput> {
+        let guard = self.tables.lock();
+        let conn = Connection::open_in_memory().map_err(|e| RustSqlError::Olap(e.to_string()))?;
+        crate::mysql_udfs::register_mysql_compat_functions(&conn)
+            .map_err(|e| RustSqlError::Olap(e.to_string()))?;
+
+        // Extract optional `PARTITION(p1, p2)` clause per table reference and normalize `db`.`tbl` -> `tbl`.
+        let mut rewritten = doris_sql.to_string();
+        for tbl in guard.values() {
+            let fq = format!("`{}`.`{}`", tbl.schema.src_db, tbl.schema.src_table);
+            let mut active_parts: Option<Vec<String>> = None;
+
+            if let Some(pos) = rewritten.find(&fq) {
+                let after = &rewritten[pos + fq.len()..];
+                let trimmed_after = after.trim_start();
+                if let Some(rest) = trimmed_after
+                    .strip_prefix("PARTITION(")
+                    .or_else(|| trimmed_after.strip_prefix("partition("))
+                    && let Some(rp) = rest.find(')')
+                {
+                    let inner = &rest[..rp];
+                    let plist: Vec<String> = inner
+                        .split(',')
+                        .map(|s| s.trim().trim_matches('`').to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    active_parts = Some(plist);
+                    // Remove the `PARTITION(...)` clause for SQLite execution
+                    let ws_len = after.len() - trimmed_after.len();
+                    let clause_len = ws_len + "PARTITION(".len() + rp + 1;
+                    let mut next = String::with_capacity(rewritten.len());
+                    next.push_str(&rewritten[..pos]);
+                    next.push('`');
+                    next.push_str(&tbl.schema.src_table);
+                    next.push('`');
+                    next.push_str(&rewritten[pos + fq.len() + clause_len..]);
+                    rewritten = next;
+                } else {
+                    rewritten = rewritten.replacen(&fq, &format!("`{}`", tbl.schema.src_table), 1);
+                }
+            }
+
+            // Create table & populate selected partitions in temp SQLite DB
+            let col_defs: Vec<String> = tbl
+                .schema
+                .columns
+                .iter()
+                .map(|c| format!("`{}` {}", c.name, c.sqlite_decl_type()))
+                .collect();
+            conn.execute(
+                &format!("CREATE TABLE `{}` ({})", tbl.schema.src_table, col_defs.join(", ")),
+                [],
+            )
+            .map_err(|e| RustSqlError::Olap(e.to_string()))?;
+
+            let placeholders = vec!["?"; tbl.schema.columns.len()].join(", ");
+            let ins_sql = format!(
+                "INSERT INTO `{}` VALUES ({placeholders})",
+                tbl.schema.src_table
+            );
+            let mut ins = conn
+                .prepare(&ins_sql)
+                .map_err(|e| RustSqlError::Olap(e.to_string()))?;
+            for (pname, prows) in &tbl.rows_by_partition {
+                if let Some(ref allowed) = active_parts
+                    && !allowed.iter().any(|a| a == pname)
+                {
+                    continue;
+                }
+                for row in prows {
+                    let params: Vec<rusqlite::types::Value> = row
+                        .iter()
+                        .map(|v| match v {
+                            SqlValue::Null => rusqlite::types::Value::Null,
+                            SqlValue::Integer(i) => rusqlite::types::Value::Integer(*i),
+                            SqlValue::Real(f) => rusqlite::types::Value::Real(*f),
+                            SqlValue::Text(s) => rusqlite::types::Value::Text(s.clone()),
+                            SqlValue::Blob(b) => rusqlite::types::Value::Blob(b.clone()),
+                        })
+                        .collect();
+                    ins.execute(rusqlite::params_from_iter(params))
+                        .map_err(|e| RustSqlError::Olap(e.to_string()))?;
+                }
+            }
+        }
+
+        // Replace Doris-only `DATE_FORMAT(x, '%Y-%m')` or `CAST(... AS DOUBLE)` cleanly for SQLite
+        let sqlite_sql = rewritten
+            .replace("AS DOUBLE", "AS REAL")
+            .replace("AS STRING", "AS TEXT");
+
+        let mut stmt = conn
+            .prepare(&sqlite_sql)
+            .map_err(|e| RustSqlError::Olap(format!("fake doris prepare '{sqlite_sql}': {e}")))?;
+        let col_count = stmt.column_count();
+        let columns: Vec<ColumnMeta> = (0..col_count)
+            .map(|i| {
+                let name = stmt.column_name(i).unwrap_or("col").to_string();
+                let decl = stmt
+                    .columns()
+                    .nth(i)
+                    .and_then(|c| c.decl_type().map(ToString::to_string))
+                    .unwrap_or_else(|| "TEXT".to_string());
+                ColumnMeta::new(name, decl)
+            })
+            .collect();
+
+        let mut rows = Vec::new();
+        let mut q = stmt
+            .query([])
+            .map_err(|e| RustSqlError::Olap(e.to_string()))?;
+        while let Some(r) = q.next().map_err(|e| RustSqlError::Olap(e.to_string()))? {
+            let mut vals = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let rv = r
+                    .get_ref(i)
+                    .map_err(|e| RustSqlError::Olap(e.to_string()))?;
+                vals.push(match rv {
+                    rusqlite::types::ValueRef::Null => SqlValue::Null,
+                    rusqlite::types::ValueRef::Integer(v) => SqlValue::Integer(v),
+                    rusqlite::types::ValueRef::Real(v) => SqlValue::Real(v),
+                    rusqlite::types::ValueRef::Text(b) => {
+                        SqlValue::Text(String::from_utf8_lossy(b).into_owned())
+                    }
+                    rusqlite::types::ValueRef::Blob(b) => SqlValue::Blob(b.to_vec()),
+                });
+            }
+            rows.push(vals);
+        }
+        Ok(DorisQueryOutput { columns, rows })
+    }
+}
+
+#[async_trait]
+impl DorisUpstream for FakeDorisUpstream {
+    fn upstream_label(&self) -> String {
+        "fake-doris".to_string()
+    }
+
+    async fn ping(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn fetch_table_schemas(
+        &self,
+        tables: &[(String, String)],
+    ) -> Result<HashMap<(String, String), DorisTableSchema>> {
+        let guard = self.tables.lock();
+        let mut out = HashMap::new();
+        for (db, tbl) in tables {
+            let k = (db.to_ascii_lowercase(), tbl.to_ascii_lowercase());
+            if let Some(ft) = guard.get(&k) {
+                out.insert(k, ft.schema.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_partitions(
+        &self,
+        src_db: &str,
+        src_table: &str,
+    ) -> Result<Vec<DorisPartitionMeta>> {
+        let guard = self.tables.lock();
+        let k = (src_db.to_ascii_lowercase(), src_table.to_ascii_lowercase());
+        let ft = guard.get(&k).ok_or_else(|| {
+            RustSqlError::Olap(format!("upstream table {src_db}.{src_table} not found"))
+        })?;
+        Ok(ft.partitions.values().cloned().collect())
+    }
+
+    async fn max_column_value(
+        &self,
+        src_db: &str,
+        src_table: &str,
+        col: &str,
+    ) -> Result<Option<String>> {
+        let guard = self.tables.lock();
+        let k = (src_db.to_ascii_lowercase(), src_table.to_ascii_lowercase());
+        let ft = guard.get(&k).ok_or_else(|| {
+            RustSqlError::Olap(format!("upstream table {src_db}.{src_table} not found"))
+        })?;
+        let col_idx = ft
+            .schema
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(col))
+            .ok_or_else(|| RustSqlError::Olap(format!("column '{col}' not found")))?;
+        let mut best: Option<String> = None;
+        for rows in ft.rows_by_partition.values() {
+            for r in rows {
+                if let Some(SqlValue::Text(s)) = r.get(col_idx)
+                    && best.as_deref().is_none_or(|b| s.as_str() > b)
+                {
+                    best = Some(s.clone());
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    async fn query_rows(&self, sql: &str, _timeout: Duration) -> Result<DorisQueryOutput> {
+        let delay = *self.query_delay.lock();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+        self.query_count.fetch_add(1, Ordering::SeqCst);
+        self.query_log.lock().push(sql.to_string());
+        self.execute_in_memory(sql)
+    }
+
+    async fn load_to_parquet_segments(
+        &self,
+        src_db: &str,
+        src_table: &str,
+        columns: &[DorisColumnMeta],
+        partition: Option<&str>,
+        where_clause: Option<&str>,
+        out_dir: &Path,
+        compression: &str,
+        _prefer_cos_export: bool,
+    ) -> Result<ParquetLoadResult> {
+        self.load_log.lock().push((
+            format!("{src_db}.{src_table}"),
+            partition.map(ToString::to_string),
+            where_clause.map(ToString::to_string),
+        ));
+        let mut sql = format!("SELECT * FROM `{src_db}`.`{src_table}`");
+        if let Some(p) = partition {
+            sql.push_str(&format!(" PARTITION(`{p}`)"));
+        }
+        if let Some(w) = where_clause {
+            sql.push_str(&format!(" WHERE {w}"));
+        }
+        let out = self.execute_in_memory(&sql)?;
+        write_rows_to_parquet_segments(columns, &out.rows, out_dir, compression)
+    }
+}
+
+fn col(name: &str, doris_ty: &str) -> DorisColumnMeta {
+    DorisColumnMeta {
+        name: name.to_string(),
+        doris_data_type: doris_ty.to_string(),
+        doris_column_type: doris_ty.to_string(),
+        nullable: true,
+        is_key: name == "id",
+        comment: String::new(),
+    }
+}
+
+fn build_orders_table(v10: i64, v11: i64, v12: i64) -> FakeTable {
+    let schema = DorisTableSchema {
+        src_db: "dw_dwd".into(),
+        src_table: "dwd_orders".into(),
+        columns: vec![
+            col("id", "bigint"),
+            col("dt", "date"),
+            col("region", "varchar"),
+            col("user_id", "bigint"),
+            col("phone", "varchar"),
+            col("amount", "double"),
+            col("cost_price", "double"),
+        ],
+        partition_key: Some("dt".into()),
+        table_model: Some("DUPLICATE".into()),
+    };
+
+    let p10_rows = vec![
+        vec![
+            SqlValue::Integer(1),
+            SqlValue::Text("2026-10-15".into()),
+            SqlValue::Text("APAC".into()),
+            SqlValue::Integer(101),
+            SqlValue::Text("13800138001".into()),
+            SqlValue::Real(100.0),
+            SqlValue::Real(60.0),
+        ],
+        vec![
+            SqlValue::Integer(2),
+            SqlValue::Text("2026-10-20".into()),
+            SqlValue::Text("EMEA".into()),
+            SqlValue::Integer(102),
+            SqlValue::Text("13900139002".into()),
+            SqlValue::Real(200.0),
+            SqlValue::Real(120.0),
+        ],
+    ];
+    let p11_rows = vec![
+        vec![
+            SqlValue::Integer(3),
+            SqlValue::Text("2026-11-10".into()),
+            SqlValue::Text("APAC".into()),
+            SqlValue::Integer(101),
+            SqlValue::Text("13800138001".into()),
+            SqlValue::Real(150.0),
+            SqlValue::Real(90.0),
+        ],
+        vec![
+            SqlValue::Integer(4),
+            SqlValue::Text("2026-11-18".into()),
+            SqlValue::Text("NA".into()),
+            SqlValue::Integer(103),
+            SqlValue::Text("13700137003".into()),
+            SqlValue::Real(300.0),
+            SqlValue::Real(180.0),
+        ],
+    ];
+    let p12_rows = vec![
+        vec![
+            SqlValue::Integer(5),
+            SqlValue::Text("2026-12-05".into()),
+            SqlValue::Text("APAC".into()),
+            SqlValue::Integer(104),
+            SqlValue::Text("13600136004".into()),
+            SqlValue::Real(250.0),
+            SqlValue::Real(150.0),
+        ],
+        vec![
+            SqlValue::Integer(6),
+            SqlValue::Text("2026-12-20".into()),
+            SqlValue::Text("EMEA".into()),
+            SqlValue::Integer(102),
+            SqlValue::Text("13900139002".into()),
+            SqlValue::Real(400.0),
+            SqlValue::Real(240.0),
+        ],
+    ];
+
+    let mut partitions = BTreeMap::new();
+    partitions.insert(
+        "p202610".into(),
+        DorisPartitionMeta {
+            partition_name: "p202610".into(),
+            range_lo: Some("2026-10-01".into()),
+            range_hi: Some("2026-11-01".into()),
+            visible_version: v10,
+            visible_version_time: "2026-10-31 23:00:00".into(),
+            row_count: p10_rows.len() as u64,
+            data_size_bytes: 1024,
+        },
+    );
+    partitions.insert(
+        "p202611".into(),
+        DorisPartitionMeta {
+            partition_name: "p202611".into(),
+            range_lo: Some("2026-11-01".into()),
+            range_hi: Some("2026-12-01".into()),
+            visible_version: v11,
+            visible_version_time: "2026-11-30 23:00:00".into(),
+            row_count: p11_rows.len() as u64,
+            data_size_bytes: 1024,
+        },
+    );
+    partitions.insert(
+        "p202612".into(),
+        DorisPartitionMeta {
+            partition_name: "p202612".into(),
+            range_lo: Some("2026-12-01".into()),
+            range_hi: Some("2027-01-01".into()),
+            visible_version: v12,
+            visible_version_time: "2026-12-26 08:00:00".into(),
+            row_count: p12_rows.len() as u64,
+            data_size_bytes: 1024,
+        },
+    );
+
+    let mut rows_by_partition = BTreeMap::new();
+    rows_by_partition.insert("p202610".into(), p10_rows);
+    rows_by_partition.insert("p202611".into(), p11_rows);
+    rows_by_partition.insert("p202612".into(), p12_rows);
+
+    FakeTable {
+        schema,
+        partitions,
+        rows_by_partition,
+    }
+}
+
+fn build_snapshot_customers_table(snap_day: &str, version: i64) -> FakeTable {
+    let schema = DorisTableSchema {
+        src_db: "dw_dim".into(),
+        src_table: "dim_customer_df".into(),
+        columns: vec![
+            col("cust_id", "bigint"),
+            col("dt", "date"),
+            col("name", "varchar"),
+            col("tier", "varchar"),
+        ],
+        partition_key: Some("dt".into()),
+        table_model: Some("UNIQUE".into()),
+    };
+
+    let mut rows_by_partition = BTreeMap::new();
+    rows_by_partition.insert(
+        "p_old".into(),
+        vec![vec![
+            SqlValue::Integer(1),
+            SqlValue::Text("2026-12-20".into()),
+            SqlValue::Text("Alice_Old".into()),
+            SqlValue::Text("SILVER".into()),
+        ]],
+    );
+    rows_by_partition.insert(
+        "p_cur".into(),
+        vec![
+            vec![
+                SqlValue::Integer(1),
+                SqlValue::Text(snap_day.into()),
+                SqlValue::Text("Alice_New".into()),
+                SqlValue::Text("GOLD".into()),
+            ],
+            vec![
+                SqlValue::Integer(2),
+                SqlValue::Text(snap_day.into()),
+                SqlValue::Text("Bob".into()),
+                SqlValue::Text("VIP".into()),
+            ],
+        ],
+    );
+
+    let mut partitions = BTreeMap::new();
+    partitions.insert(
+        "p_old".into(),
+        DorisPartitionMeta {
+            partition_name: "p_old".into(),
+            range_lo: Some("2026-12-20".into()),
+            range_hi: Some("2026-12-21".into()),
+            visible_version: 2,
+            visible_version_time: "2026-12-20 06:00:00".into(),
+            row_count: 1,
+            data_size_bytes: 512,
+        },
+    );
+    partitions.insert(
+        "p_cur".into(),
+        DorisPartitionMeta {
+            partition_name: "p_cur".into(),
+            range_lo: Some(snap_day.into()),
+            range_hi: Some("2027-01-01".into()),
+            visible_version: version,
+            visible_version_time: format!("{snap_day} 06:00:00"),
+            row_count: 2,
+            data_size_bytes: 1024,
+        },
+    );
+
+    FakeTable {
+        schema,
+        partitions,
+        rows_by_partition,
+    }
+}
+
+fn test_manager_with_users(dir: &Path) -> Arc<DatabaseManager> {
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.to_path_buf();
+    cfg.users = vec![
+        UserConfig {
+            username: "admin".into(),
+            password_hash: hash_password("admin123"),
+            role: UserRole::Admin,
+            databases: vec!["*".into()],
+        },
+        UserConfig {
+            username: "analyst".into(),
+            password_hash: hash_password("analyst123"),
+            role: UserRole::ReadOnly,
+            databases: vec!["dw".into()],
+        },
+    ];
+    DatabaseManager::open(cfg).unwrap()
+}
+
+fn extract_rows(res: QueryResult) -> Vec<Vec<SqlValue>> {
+    match res {
+        QueryResult::Rows { rows, .. } => rows,
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn federated_lifecycle_l1_singleflight_strong_consistency_and_readonly_guard() {
+    let dir = tempdir().unwrap();
+    let mgr = test_manager_with_users(dir.path());
+    let upstream = FakeDorisUpstream::new();
+    upstream.set_table(build_orders_table(10, 11, 12));
+
+    let opts = FederatedDbOptions {
+        upstream: "doris_prod".into(),
+        ..Default::default()
+    };
+    let db = mgr
+        .create_federated_database_with_upstream("dw", false, opts, Arc::clone(&upstream) as Arc<dyn DorisUpstream>)
+        .await
+        .unwrap();
+    let fed = db.federated.clone().unwrap();
+
+    // Register federated table
+    mgr.execute(
+        "dw",
+        1,
+        "ALTER DATABASE dw ADD TABLE orders FROM dw_dwd.dwd_orders WITH (cache_mode = 'l2_partition', admit_hits = 2)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // Verify SQLite stub exists with ZERO rows
+    let raw_cnt = extract_rows(
+        db.readers
+            .query("SELECT COUNT(*) FROM orders".into(), QueryParams::None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(raw_cnt[0][0], SqlValue::Integer(0));
+
+    // Read-only enforcement: writes, table DDL, BEGIN, OPTIMIZE TABLE must all fail fast
+    for bad_sql in [
+        "INSERT INTO orders (id) VALUES (999)",
+        "UPDATE orders SET amount = 0",
+        "DELETE FROM orders",
+        "CREATE TABLE local_illegal (id INT)",
+        "DROP TABLE orders",
+        "BEGIN",
+        "OPTIMIZE TABLE orders",
+    ] {
+        assert!(
+            mgr.execute("dw", 1, bad_sql, QueryParams::None, EngineHint::Auto)
+                .await
+                .is_err(),
+            "federated DB must reject: {bad_sql}"
+        );
+    }
+
+    // Read-only PRAGMA & sqlite_master introspection succeed against stub
+    let pragma_rows = extract_rows(
+        mgr.execute(
+            "dw",
+            1,
+            "PRAGMA table_info('orders')",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(pragma_rows.len(), 7);
+
+    // 1. Cold query -> Doris passthrough + L1 cache fill
+    let q = "SELECT region, ROUND(SUM(amount), 2) AS total FROM orders WHERE dt >= '2026-10-01' AND dt < '2026-12-01' GROUP BY region ORDER BY region";
+    let r1 = extract_rows(
+        mgr.execute("dw", 2, q, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        r1,
+        vec![
+            vec![SqlValue::Text("APAC".into()), SqlValue::Real(250.0)],
+            vec![SqlValue::Text("EMEA".into()), SqlValue::Real(200.0)],
+            vec![SqlValue::Text("NA".into()), SqlValue::Real(300.0)],
+        ]
+    );
+    assert_eq!(upstream.query_count(), 1);
+    assert_eq!(fed.metrics().upstream_passthroughs, 1);
+
+    // 2. Identical query hits L1 with 0 upstream calls
+    let r2 = extract_rows(
+        mgr.execute("dw", 2, q, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(r2, r1);
+    assert_eq!(upstream.query_count(), 1);
+    assert_eq!(fed.metrics().l1_hits, 1);
+
+    // 3. Single-flight stampede test: 16 concurrent misses execute upstream ONCE
+    upstream.set_delay(Some(Duration::from_millis(40)));
+    let before = upstream.query_count();
+    let sf_sql = "SELECT COUNT(*) FROM orders WHERE region = 'APAC'";
+    let mut handles = Vec::new();
+    for sid in 10..26u64 {
+        let m = Arc::clone(&mgr);
+        handles.push(tokio::spawn(async move {
+            extract_rows(
+                m.execute("dw", sid, sf_sql, QueryParams::None, EngineHint::Auto)
+                    .await
+                    .unwrap(),
+            )
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap(), vec![vec![SqlValue::Integer(3)]]);
+    }
+    assert_eq!(upstream.query_count(), before + 1);
+    upstream.set_delay(None);
+
+    // 4. Upstream VisibleVersion bump + `/*+ CONSISTENCY(STRONG) */` invalidates L1 immediately
+    let mut updated_tbl = build_orders_table(10, 11, 13);
+    updated_tbl
+        .rows_by_partition
+        .get_mut("p202612")
+        .unwrap()
+        .push(vec![
+            SqlValue::Integer(7),
+            SqlValue::Text("2026-12-25".into()),
+            SqlValue::Text("APAC".into()),
+            SqlValue::Integer(105),
+            SqlValue::Text("13500135005".into()),
+            SqlValue::Real(500.0),
+            SqlValue::Real(300.0),
+        ]);
+    updated_tbl
+        .partitions
+        .get_mut("p202612")
+        .unwrap()
+        .row_count = 3;
+    upstream.set_table(updated_tbl);
+
+    let strong_rows = extract_rows(
+        mgr.execute(
+            "dw",
+            30,
+            "/*+ CONSISTENCY(STRONG) */ SELECT COUNT(*) FROM orders WHERE region = 'APAC'",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(strong_rows, vec![vec![SqlValue::Integer(4)]]);
+
+    // 5. SHOW RUSTSQL FEDERATED STATUS / TABLES / PARTITIONS + ALTER DATABASE / ALTER TABLE / DROP TABLE
+    let status_rows = extract_rows(
+        mgr.execute(
+            "dw",
+            30,
+            "SHOW RUSTSQL FEDERATED STATUS",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(
+        status_rows
+            .iter()
+            .any(|r| r[0] == SqlValue::Text("type".into()) && r[1] == SqlValue::Text("DORIS_CACHE".into()))
+    );
+
+    mgr.execute(
+        "dw",
+        30,
+        "ALTER DATABASE dw SET (version_poll_secs = 25, partial_hit_max_rows = 100000)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fed.options().version_poll_secs, 25);
+
+    mgr.execute(
+        "dw",
+        30,
+        "ALTER DATABASE dw ALTER TABLE orders SET (pinned = true, ttl_days = 30)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    assert!(fed.catalog_snapshot().get("orders").unwrap().options.pinned);
+
+    mgr.execute(
+        "dw",
+        30,
+        "ALTER DATABASE dw DROP TABLE orders",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    assert!(fed.catalog_snapshot().get("orders").is_none());
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn federated_l2_local_hybrid_partial_hit_cost_gate_and_latest_snapshot() {
+    let dir = tempdir().unwrap();
+    let mgr = test_manager_with_users(dir.path());
+    let upstream = FakeDorisUpstream::new();
+    upstream.set_table(build_orders_table(10, 11, 12));
+    upstream.set_table(build_snapshot_customers_table("2026-12-26", 5));
+
+    let opts = FederatedDbOptions {
+        upstream: "doris_prod".into(),
+        partial_hit_max_partitions: 2,
+        partial_hit_max_rows: 1000,
+        ..Default::default()
+    };
+    let db = mgr
+        .create_federated_database_with_upstream("dw", false, opts, Arc::clone(&upstream) as Arc<dyn DorisUpstream>)
+        .await
+        .unwrap();
+    let fed = db.federated.clone().unwrap();
+
+    mgr.execute(
+        "dw",
+        1,
+        "ALTER DATABASE dw ADD TABLE orders FROM dw_dwd.dwd_orders WITH (cache_mode = 'l2_partition', admit_hits = 2)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "dw",
+        1,
+        "ALTER DATABASE dw ADD TABLE customers FROM dw_dim.dim_customer_df WITH (cache_mode = 'l2_latest_snapshot', snapshot_column = 'dt')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // 1. Warm ONLY p202610 and p202611 into L2 Parquet; leave p202612 strictly remote!
+    let warm_rows = extract_rows(
+        mgr.execute(
+            "dw",
+            1,
+            "WARMUP TABLE orders PARTITION (p202610, p202611)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(warm_rows.len(), 2);
+    assert_eq!(warm_rows[0][2], SqlValue::Text("LOADED".into()));
+
+    // 2. Query touching ONLY p202610 & p202611 executes 100% LOCALLY on L2 Parquet (0 upstream calls!)
+    let upstream_before = upstream.query_count();
+    let local_res = extract_rows(
+        mgr.execute(
+            "dw",
+            2,
+            "SELECT region, COUNT(*) AS cnt, ROUND(SUM(amount), 2) AS gmv \
+             FROM orders WHERE dt >= '2026-10-01' AND dt < '2026-12-01' \
+             GROUP BY region ORDER BY region",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(upstream.query_count(), upstream_before, "100% L2 query must make 0 Doris calls");
+    assert_eq!(fed.metrics().l2_local_hits, 1);
+    assert_eq!(
+        local_res,
+        vec![
+            vec![
+                SqlValue::Text("APAC".into()),
+                SqlValue::Integer(2),
+                SqlValue::Real(250.0)
+            ],
+            vec![
+                SqlValue::Text("EMEA".into()),
+                SqlValue::Integer(1),
+                SqlValue::Real(200.0)
+            ],
+            vec![
+                SqlValue::Text("NA".into()),
+                SqlValue::Integer(1),
+                SqlValue::Real(300.0)
+            ],
+        ]
+    );
+
+    // 3. PARTIAL HIT across ALL 3 partitions (p202610+p202611 local Parquet + p202612 remote Doris via UnionExec!)
+    let queries_before = upstream.recorded_queries().len();
+    let hybrid_sql = "SELECT region, COUNT(*) AS cnt, COUNT(DISTINCT user_id) AS uv, \
+                      ROUND(SUM(amount), 2) AS gmv, ROUND(AVG(amount), 2) AS avg_amt \
+                      FROM orders WHERE dt >= '2026-10-01' AND dt < '2027-01-01' \
+                      GROUP BY region ORDER BY region";
+    let hybrid_res = extract_rows(
+        mgr.execute("dw", 3, hybrid_sql, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(fed.metrics().hybrid_queries, 1, "partial hit must execute via Hybrid UnionExec");
+    let new_queries = &upstream.recorded_queries()[queries_before..];
+    assert_eq!(new_queries.len(), 1);
+    assert!(
+        new_queries[0].contains("PARTITION(`p202612`)"),
+        "Hybrid remote scan must pull ONLY missing p202612, got: {}",
+        new_queries[0]
+    );
+    assert!(
+        !new_queries[0].contains("p202610") && !new_queries[0].contains("p202611"),
+        "Hybrid remote scan must not re-read cached partitions"
+    );
+    // Exact ground-truth check across all 6 rows in 3 partitions:
+    // APAC: 3 rows (users 101, 101, 104 => uv=2), amounts 100+150+250=500, avg=166.67
+    // EMEA: 2 rows (users 102, 102 => uv=1), amounts 200+400=600, avg=300.0
+    // NA:   1 row  (user 103 => uv=1), amount 300, avg=300.0
+    assert_eq!(
+        hybrid_res,
+        vec![
+            vec![
+                SqlValue::Text("APAC".into()),
+                SqlValue::Integer(3),
+                SqlValue::Integer(2),
+                SqlValue::Real(500.0),
+                SqlValue::Real(166.67),
+            ],
+            vec![
+                SqlValue::Text("EMEA".into()),
+                SqlValue::Integer(2),
+                SqlValue::Integer(1),
+                SqlValue::Real(600.0),
+                SqlValue::Real(300.0),
+            ],
+            vec![
+                SqlValue::Text("NA".into()),
+                SqlValue::Integer(1),
+                SqlValue::Integer(1),
+                SqlValue::Real(300.0),
+                SqlValue::Real(300.0),
+            ],
+        ]
+    );
+
+    // 4. Cost Gate fallback: tighten `partial_hit_max_partitions = 0`, clear L1, re-run same query ->
+    // must fall back to whole-SQL Doris passthrough with IDENTICAL rows!
+    mgr.execute(
+        "dw",
+        3,
+        "ALTER DATABASE dw SET (partial_hit_max_partitions = 0)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    fed.l1_cache().evict_all();
+    let passthrough_before = fed.metrics().upstream_passthroughs;
+    let fallback_res = extract_rows(
+        mgr.execute("dw", 4, hybrid_sql, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(fed.metrics().hybrid_queries, 1, "Cost Gate must bypass Hybrid");
+    assert_eq!(fed.metrics().upstream_passthroughs, passthrough_before + 1);
+    assert_eq!(fallback_res, hybrid_res);
+
+    // 5. `l2_latest_snapshot`: warm latest snapshot -> dt = '2026-12-26' hits L2 locally;
+    // historical dt = '2026-12-20' bypasses L2 and queries Doris!
+    mgr.execute(
+        "dw",
+        5,
+        "WARMUP TABLE customers",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    let up_before_snap = upstream.query_count();
+    let latest_rows = extract_rows(
+        mgr.execute(
+            "dw",
+            5,
+            "SELECT cust_id, name, tier FROM customers WHERE dt = '2026-12-26' ORDER BY cust_id",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        upstream.query_count(),
+        up_before_snap,
+        "latest snapshot query must serve 100% from L2"
+    );
+    assert_eq!(
+        latest_rows,
+        vec![
+            vec![
+                SqlValue::Integer(1),
+                SqlValue::Text("Alice_New".into()),
+                SqlValue::Text("GOLD".into())
+            ],
+            vec![
+                SqlValue::Integer(2),
+                SqlValue::Text("Bob".into()),
+                SqlValue::Text("VIP".into())
+            ],
+        ]
+    );
+
+    // Historical day must go upstream and return Alice_Old
+    let hist_rows = extract_rows(
+        mgr.execute(
+            "dw",
+            5,
+            "SELECT cust_id, name FROM customers WHERE dt = '2026-12-20'",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(upstream.query_count(), up_before_snap + 1);
+    assert_eq!(
+        hist_rows,
+        vec![vec![SqlValue::Integer(1), SqlValue::Text("Alice_Old".into())]]
+    );
+
+    // EVICT CACHE clears L1 & L2 cleanly
+    let evict_rows = extract_rows(
+        mgr.execute(
+            "dw",
+            5,
+            "EVICT CACHE dw orders PARTITION (p202610)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(evict_rows[0][2], SqlValue::Integer(1));
+    assert!(!fed.l2_cache().is_fresh("orders", "p202610", 1, 10));
+    assert!(fed.l2_cache().is_fresh("orders", "p202611", 1, 11));
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn federated_auto_schema_sync_orphan_policies_and_security_governance() {
+    let dir = tempdir().unwrap();
+    let mgr = test_manager_with_users(dir.path());
+    let upstream = FakeDorisUpstream::new();
+    upstream.set_table(build_orders_table(10, 11, 12));
+
+    let opts = FederatedDbOptions {
+        upstream: "doris_prod".into(),
+        partial_hit_max_partitions: 2,
+        partial_hit_max_rows: 1000,
+        ..Default::default()
+    };
+    let db = mgr
+        .create_federated_database_with_upstream("dw", false, opts, Arc::clone(&upstream) as Arc<dyn DorisUpstream>)
+        .await
+        .unwrap();
+    let fed = db.federated.clone().unwrap();
+
+    let admin = SessionAuthContext::new("admin");
+    let analyst = SessionAuthContext::new("analyst");
+
+    // Non-admin CANNOT execute federated DDL or cache ops
+    assert!(
+        mgr.execute_for_user(
+            "dw",
+            1,
+            &analyst,
+            "ALTER DATABASE dw ADD TABLE orders FROM dw_dwd.dwd_orders",
+            QueryParams::None,
+            EngineHint::Auto
+        )
+        .await
+        .is_err()
+    );
+
+    // Admin registers table, sets up RBAC + RLS + CLS + View
+    for ddl in [
+        "ALTER DATABASE dw ADD TABLE orders FROM dw_dwd.dwd_orders WITH (cache_mode = 'l2_partition')",
+        "GRANT SELECT ON dw.orders TO analyst",
+        "SET USER ATTRIBUTE analyst dept = 'APAC'",
+        "CREATE ROW POLICY rls_dept ON dw.orders FOR analyst USING (region = CURRENT_ATTR('dept'))",
+        "CREATE COLUMN POLICY mask_phone ON dw.orders.phone FOR ALL MASK PHONE",
+        "CREATE COLUMN POLICY deny_cost ON dw.orders.cost_price FOR ALL DENY",
+        "CREATE VIEW v_orders AS SELECT id, dt, region, phone, amount FROM orders",
+        "GRANT SELECT ON dw.v_orders TO analyst",
+    ] {
+        mgr.execute_for_user("dw", 1, &admin, ddl, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap_or_else(|e| panic!("admin DDL failed: {ddl} -> {e}"));
+    }
+
+    // 1. Security Governance on Passthrough path
+    assert!(
+        mgr.execute_for_user(
+            "dw",
+            2,
+            &analyst,
+            "SELECT id, cost_price FROM orders",
+            QueryParams::None,
+            EngineHint::Auto
+        )
+        .await
+        .is_err(),
+        "DENY column must be rejected on federated table"
+    );
+    assert!(
+        mgr.prepare_for_user("dw", &analyst, "SELECT id, cost_price FROM orders")
+            .await
+            .is_err(),
+        "PREPARE must reject DENY column on federated table"
+    );
+    let (_, prep_cols) = mgr
+        .prepare_for_user("dw", &analyst, "SELECT id, region, phone FROM orders")
+        .await
+        .unwrap();
+    assert_eq!(prep_cols.len(), 3);
+
+    let pass_rows = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            2,
+            &analyst,
+            "SELECT id, region, phone FROM orders ORDER BY id",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    // Only APAC rows (ids 1, 3, 5) with masked phone (`138****8001`)!
+    assert_eq!(
+        pass_rows,
+        vec![
+            vec![
+                SqlValue::Integer(1),
+                SqlValue::Text("APAC".into()),
+                SqlValue::Text("138****8001".into())
+            ],
+            vec![
+                SqlValue::Integer(3),
+                SqlValue::Text("APAC".into()),
+                SqlValue::Text("138****8001".into())
+            ],
+            vec![
+                SqlValue::Integer(5),
+                SqlValue::Text("APAC".into()),
+                SqlValue::Text("136****6004".into())
+            ],
+        ]
+    );
+
+    // 2. Security Governance on Hybrid (p202610+p202611 L2 + p202612 remote) AND View expansion!
+    mgr.execute_for_user(
+        "dw",
+        1,
+        &admin,
+        "WARMUP TABLE orders PARTITION (p202610, p202611)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    fed.l1_cache().evict_all();
+    let hybrid_sec = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            3,
+            &analyst,
+            "SELECT id, region, phone FROM v_orders ORDER BY id",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(hybrid_sec, pass_rows);
+    assert_eq!(fed.metrics().hybrid_queries, 1);
+
+    // 3. Security Governance on 100% L2 Local path
+    mgr.execute_for_user(
+        "dw",
+        1,
+        &admin,
+        "WARMUP TABLE orders PARTITION (p202612)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    fed.l1_cache().evict_all();
+    let local_sec = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            4,
+            &analyst,
+            "SELECT id, region, phone FROM orders ORDER BY id",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(local_sec, pass_rows);
+    assert_eq!(fed.metrics().l2_local_hits, 1);
+
+    // 4. Additive Schema Sync: ADD COLUMN `vip_level` -> schema_epoch stays 1, L2 segments PRESERVED!
+    let mut additive = build_orders_table(10, 11, 12);
+    additive.schema.columns.push(col("vip_level", "varchar"));
+    for prows in additive.rows_by_partition.values_mut() {
+        for r in prows {
+            r.push(SqlValue::Text("GOLD".into()));
+        }
+    }
+    upstream.set_table(additive);
+    let sync1 = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            1,
+            &admin,
+            "REFRESH DORIS SCHEMA dw orders",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(sync1[0][1], SqlValue::Text("ADDITIVE_SYNCED".into()));
+    assert_eq!(sync1[0][2], SqlValue::Integer(1));
+    assert!(
+        fed.l2_cache().is_fresh("orders", "p202610", 1, 10),
+        "additive column sync must preserve existing L2 Parquet cache"
+    );
+
+    // 5. Breaking Schema Sync: DROP COLUMN `cost_price` -> schema_epoch bumps to 2, L2 evicted,
+    //    AND `SHOW RUSTSQL ORPHAN POLICIES` immediately flags orphaned `deny_cost` CLS policy!
+    let mut breaking = build_orders_table(10, 11, 12);
+    breaking.schema.columns.retain(|c| c.name != "cost_price");
+    for prows in breaking.rows_by_partition.values_mut() {
+        for r in prows {
+            r.pop();
+        }
+    }
+    upstream.set_table(breaking);
+    let sync2 = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            1,
+            &admin,
+            "REFRESH DORIS SCHEMA dw orders",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(sync2[0][1], SqlValue::Text("BREAKING_EVICTED".into()));
+    assert_eq!(sync2[0][2], SqlValue::Integer(2));
+    assert!(!fed.l2_cache().is_fresh("orders", "p202610", 1, 10));
+
+    let orphans = mgr.find_orphan_security_policies();
+    assert!(
+        orphans.iter().any(|o| o.rule_name == "deny_cost"),
+        "dropping upstream column must surface orphaned CLS policy, got: {orphans:?}"
+    );
+
+    // 6. Upstream table disappears -> UPSTREAM_MISSING (local stub & policies preserved, queries Fail-Fast!)
+    upstream.drop_table("dw_dwd", "dwd_orders");
+    let sync3 = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            1,
+            &admin,
+            "REFRESH DORIS SCHEMA dw orders",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(sync3[0][1], SqlValue::Text("UPSTREAM_MISSING".into()));
+    let miss_err = mgr
+        .execute_for_user(
+            "dw",
+            1,
+            &admin,
+            "SELECT COUNT(*) FROM orders",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap_err();
+    assert!(miss_err.to_string().contains("UPSTREAM_MISSING"));
+    assert!(fed.catalog_snapshot().get("orders").is_some());
+
+    // 7. Upstream table returns -> REFRESH DORIS SCHEMA recovers to ACTIVE
+    upstream.set_table(build_orders_table(10, 11, 12));
+    let sync4 = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            1,
+            &admin,
+            "REFRESH DORIS SCHEMA dw orders",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(sync4[0][1], SqlValue::Text("ADDITIVE_SYNCED".into()));
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn federated_hybrid_empty_proj_join_show_commands_l1_only_l2_full_and_errors() {
+    let dir = tempdir().unwrap();
+    let mgr = test_manager_with_users(dir.path());
+    let upstream = FakeDorisUpstream::new();
+    upstream.set_table(build_orders_table(10, 11, 12));
+
+    // Add an unpartitioned dimension table (`dim_region`) for `l2_full` + Hybrid JOIN
+    let mut dim_parts = BTreeMap::new();
+    dim_parts.insert(
+        "dim_region".into(),
+        DorisPartitionMeta {
+            partition_name: "dim_region".into(),
+            range_lo: None,
+            range_hi: None,
+            visible_version: 2,
+            visible_version_time: "2026-12-01 00:00:00".into(),
+            row_count: 3,
+            data_size_bytes: 256,
+        },
+    );
+    let mut dim_rows = BTreeMap::new();
+    dim_rows.insert(
+        "dim_region".into(),
+        vec![
+            vec![SqlValue::Text("APAC".into()), SqlValue::Text("Asia".into())],
+            vec![SqlValue::Text("EMEA".into()), SqlValue::Text("Europe".into())],
+            vec![SqlValue::Text("NA".into()), SqlValue::Text("Americas".into())],
+        ],
+    );
+    upstream.set_table(FakeTable {
+        schema: DorisTableSchema {
+            src_db: "dw_dim".into(),
+            src_table: "dim_region".into(),
+            columns: vec![col("region", "varchar"), col("region_label", "varchar")],
+            partition_key: None,
+            table_model: Some("UNIQUE".into()),
+        },
+        partitions: dim_parts,
+        rows_by_partition: dim_rows,
+    });
+    upstream.set_table(build_snapshot_customers_table("2026-12-26", 5));
+
+    let opts = FederatedDbOptions {
+        upstream: "doris_prod".into(),
+        partial_hit_max_partitions: 2,
+        partial_hit_max_rows: 1000,
+        ..Default::default()
+    };
+    let db = mgr
+        .create_federated_database_with_upstream(
+            "dw",
+            false,
+            opts,
+            Arc::clone(&upstream) as Arc<dyn DorisUpstream>,
+        )
+        .await
+        .unwrap();
+    let fed = db.federated.clone().unwrap();
+
+    // Constant query on federated DB (0 table refs)
+    let const_rows = extract_rows(
+        mgr.execute("dw", 1, "SELECT 1 + 2 AS v", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(const_rows, vec![vec![SqlValue::Integer(3)]]);
+
+    // Register all 4 modes across tables
+    mgr.execute(
+        "dw",
+        1,
+        "ALTER DATABASE dw ADD TABLE orders FROM dw_dwd.dwd_orders WITH (cache_mode = 'l2_partition')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "dw",
+        1,
+        "ALTER DATABASE dw ADD TABLE dim_region FROM dw_dim.dim_region WITH (cache_mode = 'l2_full', pinned = true)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "dw",
+        1,
+        "ALTER DATABASE dw ADD TABLE raw_log FROM dw_dwd.dwd_orders WITH (cache_mode = 'l1_only')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute(
+        "dw",
+        1,
+        "ALTER DATABASE dw ADD TABLE customers FROM dw_dim.dim_customer_df WITH (cache_mode = 'l2_latest_snapshot', snapshot_column = 'dt')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    // Warm dim_region (100% L2), orders p202610+p202611 (partial L2), and customers (_latest_snapshot)
+    mgr.execute("dw", 1, "WARMUP TABLE dim_region", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+    mgr.execute(
+        "dw",
+        1,
+        "WARMUP TABLE orders PARTITION (p202610, p202611)",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    mgr.execute("dw", 1, "WARMUP TABLE customers", QueryParams::None, EngineHint::Auto)
+        .await
+        .unwrap();
+
+    // 1. Hybrid empty projection (`SELECT COUNT(*) FROM orders`) exercises `cols.is_empty()` in DorisRemotePartitionExec
+    let cnt_rows = extract_rows(
+        mgr.execute(
+            "dw",
+            2,
+            "SELECT COUNT(*) FROM orders",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(cnt_rows, vec![vec![SqlValue::Integer(6)]]);
+    assert_eq!(fed.metrics().hybrid_queries, 1);
+
+    // 2. Hybrid JOIN: 100% Local `dim_region` JOIN Partially-Cached `orders`!
+    let join_rows = extract_rows(
+        mgr.execute(
+            "dw",
+            3,
+            "SELECT d.region_label, ROUND(SUM(o.amount), 2) AS total \
+             FROM orders o JOIN dim_region d ON o.region = d.region \
+             GROUP BY d.region_label ORDER BY d.region_label",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        join_rows,
+        vec![
+            vec![SqlValue::Text("Americas".into()), SqlValue::Real(300.0)],
+            vec![SqlValue::Text("Asia".into()), SqlValue::Real(500.0)],
+            vec![SqlValue::Text("Europe".into()), SqlValue::Real(600.0)],
+        ]
+    );
+    assert_eq!(fed.metrics().hybrid_queries, 2);
+
+    // 3. `l1_only` query goes strictly to Doris passthrough + L1 (never L2), and WARMUP rejects it
+    let l1_rows = extract_rows(
+        mgr.execute(
+            "dw",
+            4,
+            "SELECT COUNT(*) FROM raw_log",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(l1_rows, vec![vec![SqlValue::Integer(6)]]);
+    assert!(
+        mgr.execute("dw", 4, "WARMUP TABLE raw_log", QueryParams::None, EngineHint::Auto)
+            .await
+            .is_err()
+    );
+
+    // 4. SHOW RUSTSQL FEDERATED TABLES & PARTITIONS (including `_latest_snapshot` row and RBAC filter)
+    let all_tbls = extract_rows(
+        mgr.execute(
+            "dw",
+            4,
+            "SHOW RUSTSQL FEDERATED TABLES",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(all_tbls.len(), 4);
+
+    let ord_parts = extract_rows(
+        mgr.execute(
+            "dw",
+            4,
+            "SHOW RUSTSQL FEDERATED PARTITIONS orders",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(ord_parts.len(), 3);
+    assert!(ord_parts.iter().any(|r| r[7] == SqlValue::Text("FRESH".into())));
+    assert!(ord_parts.iter().any(|r| r[7] == SqlValue::Text("REMOTE".into())));
+
+    let cust_parts = extract_rows(
+        mgr.execute(
+            "dw",
+            4,
+            "SHOW RUSTSQL FEDERATED PARTITIONS customers",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(
+        cust_parts
+            .iter()
+            .any(|r| r[0] == SqlValue::Text("_latest_snapshot".into()))
+    );
+
+    // Grant analyst ONLY `dim_region` (enabling fine-grained table RBAC):
+    // SHOW TABLES must show only `dim_region`, and SHOW PARTITIONS on ungranted `orders` must be denied!
+    let admin = SessionAuthContext::new("admin");
+    mgr.execute_for_user(
+        "dw",
+        5,
+        &admin,
+        "GRANT SELECT ON dw.dim_region TO analyst",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    let analyst = SessionAuthContext::new("analyst");
+    let visible = extract_rows(
+        mgr.execute_for_user(
+            "dw",
+            5,
+            &analyst,
+            "SHOW RUSTSQL FEDERATED TABLES",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0][0], SqlValue::Text("dim_region".into()));
+    assert!(
+        mgr.execute_for_user(
+            "dw",
+            5,
+            &analyst,
+            "SHOW RUSTSQL FEDERATED PARTITIONS orders",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .is_err()
+    );
+
+    // 5. REFRESH DORIS VERSION (all tables & single table & unknown table error)
+    upstream.set_table(build_orders_table(10, 11, 20));
+    let rv_all = extract_rows(
+        mgr.execute("dw", 6, "REFRESH DORIS VERSION", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    // Both `orders` and `raw_log` map to `dw_dwd.dwd_orders`, so both refresh (2 updated tables)
+    assert_eq!(rv_all[0][1], SqlValue::Integer(2));
+    let rv_one = extract_rows(
+        mgr.execute(
+            "dw",
+            6,
+            "REFRESH DORIS VERSION dw orders",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(rv_one[0][1], SqlValue::Integer(0));
+    assert!(
+        mgr.execute(
+            "dw",
+            6,
+            "REFRESH DORIS VERSION dw nonexistent",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        mgr.execute(
+            "dw",
+            6,
+            "REFRESH DORIS SCHEMA dw nonexistent",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .is_err()
+    );
+
+    // 6. WARMUP error branches & latest_days & reload_catalog_from_disk & EVICT ALL
+    assert!(
+        mgr.execute(
+            "dw",
+            6,
+            "WARMUP TABLE orders PARTITION (no_such_part)",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        mgr.execute("dw", 6, "WARMUP TABLE no_such_tbl", QueryParams::None, EngineHint::Auto)
+            .await
+            .is_err()
+    );
+    let warm_days = fed.cmd_warmup_table("orders", None, Some(30)).await.unwrap();
+    assert!(!extract_rows(warm_days).is_empty());
+
+    // Downgrading `dim_region` to `l1_only` automatically evicts its L2 segments
+    mgr.execute(
+        "dw",
+        6,
+        "ALTER DATABASE dw ALTER TABLE dim_region SET (cache_mode = 'l1_only')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    assert!(fed.l2_cache().list_partitions(Some("dim_region")).is_empty());
+
+    fed.reload_catalog_from_disk().unwrap();
+
+    let evict_all = extract_rows(
+        mgr.execute("dw", 6, "EVICT CACHE", QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(evict_all[0][0], SqlValue::Text("ALL".into()));
+    assert!(fed.l2_cache().list_partitions(None).is_empty());
+
+    mgr.shutdown().await;
+}

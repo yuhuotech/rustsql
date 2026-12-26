@@ -910,6 +910,20 @@ impl NativeSession {
                     Ok(())
                 }
             }
+            SqlAccess::AdminFederated { target_db } => {
+                if !eff_user.base_role.is_admin()
+                    || target_db
+                        .as_deref()
+                        .is_some_and(|t| !snap.can_access_db(&eff_user.username, t))
+                {
+                    Err(RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for federated database management",
+                        eff_user.username
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
             SqlAccess::AdminCluster => {
                 if !eff_user.base_role.is_admin() {
                     Err(RustSqlError::Permission(format!(

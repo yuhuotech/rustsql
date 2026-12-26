@@ -2,6 +2,7 @@ pub mod backend;
 pub mod cdc;
 pub mod columnar;
 pub mod det_vfs;
+pub mod federated;
 pub mod fts_zh;
 pub mod manager;
 pub mod mysql_udfs;

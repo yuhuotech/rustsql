@@ -1,3 +1,4 @@
+mod federated_doris_tests;
 mod fts_vector_tests;
 mod olap_tests;
 mod regression_round1_tests;

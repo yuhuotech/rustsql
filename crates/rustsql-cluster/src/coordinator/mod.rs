@@ -778,6 +778,64 @@ impl QueryBackend for ClusterCoordinator {
                 )
                 .await;
         }
+        if rustsql_engine::federated::is_federated_sql(sql) {
+            let fed_cmd = rustsql_engine::federated::parse_federated_admin_sql(sql)?;
+            if let Some(cmd) = fed_cmd {
+                if cmd.is_read_only() || cmd.is_local_admin_op() {
+                    self.ensure_read_consistency(session_id, sql).await?;
+                    return self
+                        .mgr
+                        .execute_for_user(db_name, session_id, auth, sql, params, hint)
+                        .await;
+                }
+                // Replicated federated DDL (`CREATE DATABASE ... TYPE DORIS_CACHE`,
+                // `ALTER DATABASE ... SET/ADD/ALTER/DROP TABLE`): require admin & replicate via Raft.
+                if self.cfg.read_consistency == ReadConsistency::Linearizable
+                    || !self.mgr.security().snapshot().is_admin(&auth.effective_user)
+                {
+                    self.ensure_read_consistency(session_id, "SELECT 1").await?;
+                }
+                let snap = self.mgr.security().snapshot();
+                if !snap.is_admin(&auth.effective_user) {
+                    return Err(RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for federated database management",
+                        auth.effective_user
+                    )));
+                }
+                if let Some(target_db) = cmd.explicit_db_name()
+                    && !snap.can_access_db(&auth.effective_user, target_db)
+                {
+                    return Err(RustSqlError::Permission(format!(
+                        "user '{}' cannot access database '{target_db}'",
+                        auth.effective_user
+                    )));
+                }
+                let session_key = self.local_session_key(session_id);
+                if self.is_session_in_tx(db_name, session_id) {
+                    return Err(RustSqlError::Protocol(
+                        "cannot execute federated DDL inside an active transaction; COMMIT or ROLLBACK first"
+                            .to_string(),
+                    ));
+                }
+                if self.aborted_tx_sessions.lock().contains(&session_key) {
+                    return Err(RustSqlError::Cluster(
+                        "explicit transaction was aborted (leader change or timeout); issue ROLLBACK or BEGIN to continue"
+                            .to_string(),
+                    ));
+                }
+                return self
+                    .dispatch_write_with_actor(
+                        db_name,
+                        session_id,
+                        sql,
+                        QueryParams::None,
+                        EngineHint::Auto,
+                        &auth.auth_user,
+                        &auth.effective_user,
+                    )
+                    .await;
+            }
+        }
         if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
             return self.execute(db_name, session_id, sql, params, hint).await;
         }
@@ -898,6 +956,30 @@ impl QueryBackend for ClusterCoordinator {
         let is_in_fwd_tx = self.forwarded_txs.lock().contains_key(&session_id);
         let is_aborted_tx = self.aborted_tx_sessions.lock().contains(&session_key);
 
+        if rustsql_engine::federated::is_federated_sql(sql) {
+            let fed_cmd = rustsql_engine::federated::parse_federated_admin_sql(sql)?;
+            if let Some(cmd) = fed_cmd {
+                if cmd.is_read_only() || cmd.is_local_admin_op() {
+                    self.ensure_read_consistency(session_id, sql).await?;
+                    return self.mgr.execute(db_name, session_id, sql, params, hint).await;
+                }
+                if is_in_local_tx || is_in_fwd_tx {
+                    return Err(RustSqlError::Protocol(
+                        "cannot execute federated DDL inside an active transaction; COMMIT or ROLLBACK first"
+                            .to_string(),
+                    ));
+                }
+                if is_aborted_tx {
+                    return Err(RustSqlError::Cluster(
+                        "explicit transaction was aborted (leader change or timeout); issue ROLLBACK or BEGIN to continue"
+                            .to_string(),
+                    ));
+                }
+                return self
+                    .dispatch_write(db_name, session_id, sql, params, hint)
+                    .await;
+            }
+        }
         if parse_cluster_admin_sql(sql).is_some() || parse_db_admin_sql(sql).is_some() {
             if is_in_local_tx || is_in_fwd_tx {
                 return Err(RustSqlError::Protocol(
@@ -952,6 +1034,16 @@ impl QueryBackend for ClusterCoordinator {
             SqlAccess::AdminSecurity | SqlAccess::SessionAuth => Err(RustSqlError::Protocol(
                 "security management and session authorization statements must be executed via authenticated session context".to_string(),
             )),
+            SqlAccess::AdminFederated { .. } => {
+                if let Ok(Some(cmd)) = rustsql_engine::federated::parse_federated_admin_sql(sql)
+                    && cmd.is_local_admin_op()
+                {
+                    self.ensure_read_consistency(session_id, sql).await?;
+                    return self.mgr.execute(db_name, session_id, sql, params, hint).await;
+                }
+                self.dispatch_write(db_name, session_id, sql, params, hint)
+                    .await
+            }
             SqlAccess::Write | SqlAccess::AdminDb { .. } | SqlAccess::AdminCluster => {
                 self.dispatch_write(db_name, session_id, sql, params, hint)
                     .await

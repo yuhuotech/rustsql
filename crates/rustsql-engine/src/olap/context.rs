@@ -275,6 +275,98 @@ impl OlapEngine {
         self.cfg.min_rows_for_olap
     }
 
+    pub fn target_partitions(&self) -> usize {
+        self.target_partitions
+    }
+
+    pub fn scan_permits(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.scan_permits)
+    }
+
+    /// Execute a DataFusion SQL query against caller-supplied `TableProvider`s (used by
+    /// `DorisFederatedDatabase` for 100% L2 Parquet and Hybrid `UnionExec` execution while
+    /// sharing this engine's `MemoryPool`, SQLite UDFs, and `scan_permits`).
+    pub async fn execute_sql_with_providers(
+        &self,
+        sql: &str,
+        providers: HashMap<String, Arc<dyn TableProvider>>,
+        orig_case_map: &HashMap<String, String>,
+        expected_col_names: &[Option<String>],
+        df_params: &[ScalarValue],
+    ) -> Result<QueryResult> {
+        let start = Instant::now();
+        let ctx = self.new_query_ctx();
+        for (tbl_lower, provider) in providers {
+            ctx.register_table(tbl_lower, provider)
+                .map_err(|e| RustSqlError::Olap(format!("register federated table error: {e}")))?;
+        }
+        let state = ctx.state();
+        let plan = state
+            .create_logical_plan(sql)
+            .await
+            .map_err(|e| RustSqlError::Olap(format!("DataFusion plan error: {e}")))?;
+        let mut df = DataFrame::new(state, plan);
+        if !df_params.is_empty() {
+            let param_values =
+                ParamValues::List(df_params.iter().cloned().map(Into::into).collect());
+            df = df
+                .with_param_values(param_values)
+                .map_err(|e| RustSqlError::Olap(format!("DataFusion param bind error: {e}")))?;
+        }
+        let schema = df.schema().as_arrow().clone();
+        let batches = df
+            .collect()
+            .await
+            .map_err(|e| RustSqlError::Olap(format!("DataFusion exec error: {e}")))?;
+
+        let columns: Vec<ColumnMeta> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| {
+                let decl = match f.data_type() {
+                    DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Boolean => "INTEGER",
+                    DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) => "REAL",
+                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BLOB",
+                    _ => "TEXT",
+                };
+                let restored_name = expected_col_names
+                    .get(idx)
+                    .and_then(|opt| opt.clone())
+                    .or_else(|| {
+                        if expected_col_names.is_empty() {
+                            orig_case_map.get(&f.name().to_ascii_lowercase()).cloned()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| f.name().clone());
+                ColumnMeta::new(restored_name, decl)
+            })
+            .collect();
+
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        let mut rows = Vec::with_capacity(total_rows);
+        for batch in &batches {
+            append_batch_rows(batch, &mut rows)?;
+        }
+
+        Ok(QueryResult::Rows {
+            columns,
+            rows,
+            engine: EngineKind::Olap,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn plan_cache_len(&self) -> usize {
         self.plan_cache.lock().len()

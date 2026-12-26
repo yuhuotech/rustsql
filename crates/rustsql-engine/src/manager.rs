@@ -1,6 +1,10 @@
 use crate::cdc::{CdcBinlog, CdcBinlogMetrics};
 use crate::columnar::ColumnarStore;
 use crate::columnar::segment::SegmentCacheBudget;
+use crate::federated::{
+    DorisFederatedDatabase, DorisUpstream, FederatedAdminCommand, FederatedDbOptions,
+    FederatedTableEntry, is_federated_sql, parse_federated_admin_sql,
+};
 use crate::olap::OlapEngine;
 use crate::reader_pool::{DEFAULT_READER_IDLE_TTL, ReaderPool, TempDumpFile};
 use datafusion::execution::memory_pool::MemoryPool;
@@ -18,8 +22,8 @@ use crate::sqlite_util::{
 use crate::writer::{WriterHandle, read_max_committed_seq};
 use parking_lot::{Mutex, RwLock};
 use rustsql_common::{
-    CdcBatch, CdcStatus, ColumnMeta, Config, DatabaseStats, EffectiveCdcConfig, EngineHint,
-    EngineKind, QueryParams, QueryResult, Result, RustSqlError, ServerStats, SqlValue,
+    CdcBatch, CdcStatus, ClusterRole, ColumnMeta, Config, DatabaseStats, EffectiveCdcConfig,
+    EngineHint, EngineKind, QueryParams, QueryResult, Result, RustSqlError, ServerStats, SqlValue,
     SqliteConfig,
 };
 use std::collections::HashMap;
@@ -38,6 +42,7 @@ pub struct Database {
     pub readers: Arc<ReaderPool>,
     pub columnar: Arc<ColumnarStore>,
     pub olap: Arc<OlapEngine>,
+    pub federated: Option<Arc<DorisFederatedDatabase>>,
     cdc_cfg: EffectiveCdcConfig,
     cdc_binlog: Option<Arc<CdcBinlog>>,
     cdc_notify: Arc<Notify>,
@@ -192,12 +197,30 @@ impl Database {
         columnar_budget: Arc<SegmentCacheBudget>,
         olap_memory_pool: Arc<dyn MemoryPool>,
     ) -> Result<Arc<Self>> {
+        Self::open_with_shared_resources_and_upstream(
+            name,
+            db_dir,
+            cfg,
+            columnar_budget,
+            olap_memory_pool,
+            None,
+        )
+    }
+
+    pub(crate) fn open_with_shared_resources_and_upstream(
+        name: String,
+        db_dir: PathBuf,
+        cfg: &Config,
+        columnar_budget: Arc<SegmentCacheBudget>,
+        olap_memory_pool: Arc<dyn MemoryPool>,
+        custom_upstream: Option<Arc<dyn DorisUpstream>>,
+    ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&db_dir)?;
         let db_path = db_dir.join("main.db");
         let columnar_dir = db_dir.join("columnar");
 
-        // Ensure main.db & _rustsql_meta exist and read committed_seq for 2PC binlog recovery
-        let db_max_committed_seq = {
+        // Ensure main.db & _rustsql_meta exist, detect federated DB metadata, and read committed_seq
+        let (db_max_committed_seq, fed_options_opt) = {
             let init_conn = open_sqlite_conn(&db_path, &cfg.sqlite, false)?;
             with_internal_meta_access(|| {
                 init_conn
@@ -209,10 +232,20 @@ impl Database {
                     )
                     .map_err(crate::sqlite_util::map_sqlite_err)
             })?;
-            read_max_committed_seq(&init_conn)
+            let fed_opts = if crate::federated::is_federated_db(&init_conn)? {
+                crate::federated::catalog::load_catalog_snapshot(&init_conn)?
+                    .map(|s| s.db_options)
+            } else {
+                None
+            };
+            (read_max_committed_seq(&init_conn), fed_opts)
         };
 
-        let cdc_cfg = cfg.cdc.for_database(&name);
+        let is_federated = fed_options_opt.is_some();
+        let mut cdc_cfg = cfg.cdc.for_database(&name);
+        if is_federated {
+            cdc_cfg.enabled = false;
+        }
         let cdc_binlog = if cdc_cfg.enabled {
             Some(Arc::new(CdcBinlog::open_for_db(
                 name.clone(),
@@ -226,12 +259,18 @@ impl Database {
             None
         };
 
+        let mut col_cfg = cfg.columnar.clone();
+        if is_federated {
+            // Federated databases store zero rows in SQLite `main.db`; disable SQLite row
+            // mirroring while keeping `ColumnarStore::refresh_catalog_metadata` active for RBAC/CLS/views.
+            col_cfg.enabled = false;
+        }
         let columnar = {
             let sync_conn = open_sqlite_conn(&db_path, &cfg.sqlite, false)?;
             ColumnarStore::open_with_budget(
                 name.clone(),
                 columnar_dir,
-                cfg.columnar.clone(),
+                col_cfg.clone(),
                 columnar_budget,
                 &sync_conn,
             )?
@@ -255,11 +294,44 @@ impl Database {
         }
         let olap = Arc::new(OlapEngine::new_with_memory_pool(olap_cfg, olap_memory_pool)?);
 
+        let is_voter = cfg.cluster.enabled && cfg.cluster.role == ClusterRole::Voter;
+        let federated = if let Some(fed_opts) = fed_options_opt {
+            let fed = if let Some(custom) = custom_upstream {
+                DorisFederatedDatabase::open_with_upstream(
+                    name.clone(),
+                    db_dir.clone(),
+                    db_path.clone(),
+                    cfg.sqlite.clone(),
+                    fed_opts,
+                    custom,
+                    Arc::clone(&olap),
+                    Arc::clone(&columnar),
+                    false,
+                )?
+            } else {
+                let upstream_cfg = cfg.find_upstream(&fed_opts.upstream);
+                DorisFederatedDatabase::open_from_config(
+                    name.clone(),
+                    db_dir.clone(),
+                    db_path.clone(),
+                    cfg.sqlite.clone(),
+                    fed_opts,
+                    upstream_cfg,
+                    Arc::clone(&olap),
+                    Arc::clone(&columnar),
+                    is_voter,
+                )?
+            };
+            Some(fed)
+        } else {
+            None
+        };
+
         let stop_signal = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
         let bg_handle = {
             let col_bg = Arc::clone(&columnar);
             let readers_bg = Arc::clone(&readers);
-            let col_enabled = cfg.columnar.enabled;
+            let col_enabled = col_cfg.enabled;
             let cdc_cfg_bg = cdc_cfg.clone();
             let cdc_bg = cdc_binlog.clone();
             let bg_db_name = name.clone();
@@ -355,6 +427,7 @@ impl Database {
             readers,
             columnar,
             olap,
+            federated,
             cdc_cfg,
             cdc_binlog,
             cdc_notify,
@@ -436,6 +509,12 @@ impl Database {
         hint: EngineHint,
         active_connections: Option<u64>,
     ) -> Result<QueryResult> {
+        if let Some(ref fed) = self.federated {
+            return self
+                .execute_federated(fed, session_id, sql, params, active_connections)
+                .await;
+        }
+
         let in_tx = self.writer.is_session_in_tx(session_id);
         let decision = route_sql(
             sql,
@@ -491,6 +570,87 @@ impl Database {
                 }
             }
         }
+    }
+
+    async fn execute_federated(
+        &self,
+        fed: &Arc<DorisFederatedDatabase>,
+        session_id: u64,
+        sql: &str,
+        params: QueryParams,
+        active_connections: Option<u64>,
+    ) -> Result<QueryResult> {
+        let clean = crate::sqlite_util::strip_leading_comments(sql).trim();
+        if let Some(admin_cmd) = crate::router::parse_admin_command(clean) {
+            if matches!(admin_cmd, AdminCommand::OptimizeTable { .. }) {
+                return Err(RustSqlError::Protocol(format!(
+                    "OPTIMIZE TABLE is not supported on DORIS_CACHE federated database '{}'; use WARMUP TABLE / EVICT CACHE instead",
+                    self.name
+                )));
+            }
+            return self.handle_admin(admin_cmd, active_connections).await;
+        }
+
+        if crate::sqlite_util::has_multiple_statements(clean) {
+            return Err(RustSqlError::Permission(format!(
+                "database '{}' is a read-only DORIS_CACHE federated database; multi-statement scripts are prohibited",
+                self.name
+            )));
+        }
+
+        // Allow local user VIEW DDL (`CREATE VIEW` / `DROP VIEW`) on the stub metadata DB so
+        // `SecurityManager` can expand views seamlessly over federated Doris tables.
+        if is_view_ddl(clean) {
+            self.sqlite_queries.fetch_add(1, Ordering::Relaxed);
+            return self.writer.execute(session_id, sql.to_string(), params).await;
+        }
+
+        // Allow read-only introspection PRAGMAs (`PRAGMA table_info(...)`, etc.) and `EXPLAIN`
+        // directly against the zero-row SQLite schema stub.
+        let lead = clean
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if lead == "PRAGMA" {
+            if crate::router::is_read_only_pragma(clean) {
+                self.sqlite_queries.fetch_add(1, Ordering::Relaxed);
+                return self.readers.query(sql.to_string(), params).await;
+            }
+            return Err(RustSqlError::Permission(format!(
+                "database '{}' is a read-only DORIS_CACHE federated database; mutating PRAGMAs are prohibited",
+                self.name
+            )));
+        }
+        if lead == "EXPLAIN" && !clean.to_ascii_uppercase().contains("ANALYZE") {
+            self.sqlite_queries.fetch_add(1, Ordering::Relaxed);
+            return self.readers.query(sql.to_string(), params).await;
+        }
+
+        // Reject all writes, transactions, local table DDL, and bulk loads.
+        if crate::router::classify_sql_access(sql) != crate::router::SqlAccess::ReadOnly {
+            return Err(RustSqlError::Permission(format!(
+                "database '{}' is a read-only DORIS_CACHE federated database; writes and local table DDL are prohibited (use ALTER DATABASE {} ADD/ALTER/DROP TABLE)",
+                self.name, self.name
+            )));
+        }
+
+        // Queries exclusively reading SQLite system catalogs (`sqlite_master`, `sqlite_schema`,
+        // `pragma_*`) execute on the zero-row SQLite stub for full tool compatibility.
+        if let Ok(tables) = crate::federated::doris_sql::extract_referenced_tables(sql)
+            && !tables.is_empty()
+            && tables.iter().all(|t| {
+                let l = t.to_ascii_lowercase();
+                l.starts_with("sqlite_") || l.starts_with("pragma_")
+            })
+        {
+            self.sqlite_queries.fetch_add(1, Ordering::Relaxed);
+            return self.readers.query(sql.to_string(), params).await;
+        }
+
+        let res = fed.execute_query(sql, &params).await?;
+        self.olap_queries.fetch_add(1, Ordering::Relaxed);
+        Ok(res)
     }
 
     async fn handle_admin(
@@ -726,6 +886,9 @@ impl Database {
     }
 
     pub async fn shutdown(&self) {
+        if let Some(ref fed) = self.federated {
+            fed.shutdown();
+        }
         {
             let (lock, cv) = &*self.stop_signal;
             let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -896,6 +1059,241 @@ impl DatabaseManager {
         Ok(db)
     }
 
+    /// Create a dedicated Doris Federated Read-Only Cache database (`TYPE DORIS_CACHE`).
+    pub async fn create_federated_database(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+        options: FederatedDbOptions,
+    ) -> Result<Arc<Database>> {
+        self.create_federated_database_internal(name, if_not_exists, options, None)
+            .await
+    }
+
+    /// Create a federated database with an explicit `DorisUpstream` implementation (for tests).
+    pub async fn create_federated_database_with_upstream(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+        options: FederatedDbOptions,
+        upstream: Arc<dyn DorisUpstream>,
+    ) -> Result<Arc<Database>> {
+        self.create_federated_database_internal(name, if_not_exists, options, Some(upstream))
+            .await
+    }
+
+    async fn create_federated_database_internal(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+        options: FederatedDbOptions,
+        custom_upstream: Option<Arc<dyn DorisUpstream>>,
+    ) -> Result<Arc<Database>> {
+        let key = sanitize_db_name(name)?;
+        options.validate()?;
+        let is_voter = self.cfg.cluster.enabled && self.cfg.cluster.role == ClusterRole::Voter;
+        if !is_voter && custom_upstream.is_none() && self.cfg.find_upstream(&options.upstream).is_none()
+        {
+            return Err(RustSqlError::Config(format!(
+                "unknown upstream '{}' (configure [[upstreams]] with name = '{}' in rustsql.toml)",
+                options.upstream, options.upstream
+            )));
+        }
+
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if let Some(existing) = self.dbs.read().get(&key).cloned() {
+            if existing.federated.is_none() {
+                return Err(RustSqlError::Sqlite {
+                    code: 1,
+                    message: format!("database '{key}' already exists as a local SQLite database"),
+                });
+            }
+            if if_not_exists {
+                return Ok(existing);
+            }
+            return Err(RustSqlError::Sqlite {
+                code: 1,
+                message: format!("federated database '{key}' already exists"),
+            });
+        }
+
+        let db_dir = self.cfg.server.data_dir.join(&key);
+        let cfg = self.cfg.clone();
+        let key_open = key.clone();
+        let columnar_budget = Arc::clone(&self.columnar_budget);
+        let olap_memory_pool = Arc::clone(&self.olap_memory_pool);
+        let db = tokio::task::spawn_blocking(move || -> Result<Arc<Database>> {
+            std::fs::create_dir_all(&db_dir)?;
+            let db_path = db_dir.join("main.db");
+            {
+                let conn = open_sqlite_conn(&db_path, &cfg.sqlite, false)?;
+                crate::federated::init_federated_meta_schema(&conn)?;
+                crate::federated::catalog::save_db_options(&conn, &options)?;
+            }
+            Database::open_with_shared_resources_and_upstream(
+                key_open,
+                db_dir,
+                &cfg,
+                columnar_budget,
+                olap_memory_pool,
+                custom_upstream,
+            )
+        })
+        .await
+        .map_err(|e| {
+            RustSqlError::Internal(format!("create_federated_database join error: {e}"))
+        })??;
+        self.dbs.write().insert(key, Arc::clone(&db));
+        Ok(db)
+    }
+
+    /// Require that `db_name` exists and is a `TYPE DORIS_CACHE` federated database.
+    pub fn get_federated_db(&self, db_name: &str) -> Result<Arc<DorisFederatedDatabase>> {
+        let db = self.get_db(db_name)?;
+        db.federated.clone().ok_or_else(|| {
+            RustSqlError::Protocol(format!(
+                "database '{}' is a local SQLite database, not a DORIS_CACHE federated database",
+                db.name
+            ))
+        })
+    }
+
+    /// Deterministically apply a replicated `ADD TABLE` entry (used by OpenRaft state machine).
+    pub fn apply_replicated_federated_add_table(
+        &self,
+        db_name: &str,
+        entry: FederatedTableEntry,
+        if_not_exists: bool,
+    ) -> Result<QueryResult> {
+        let fed = self.get_federated_db(db_name)?;
+        fed.apply_add_table_entry(entry, if_not_exists)
+    }
+
+    async fn execute_federated_admin_command(
+        &self,
+        current_db: &str,
+        cmd: FederatedAdminCommand,
+        visible_filter: Option<(&crate::security::SecuritySnapshot, &str)>,
+    ) -> Result<QueryResult> {
+        let start = Instant::now();
+        match cmd {
+            FederatedAdminCommand::CreateFederatedDatabase {
+                db_name,
+                if_not_exists,
+                options,
+            } => {
+                self.create_federated_database(&db_name, if_not_exists, options)
+                    .await?;
+                Ok(QueryResult::Exec {
+                    rows_affected: 1,
+                    last_insert_rowid: 0,
+                    engine: EngineKind::Sqlite,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                })
+            }
+            FederatedAdminCommand::AlterFederatedDatabase { db_name, kv } => {
+                let fed = self.get_federated_db(&db_name)?;
+                fed.apply_alter_db_options(&kv)
+            }
+            FederatedAdminCommand::AddFederatedTable {
+                db_name,
+                local_table,
+                src_db,
+                src_table,
+                options,
+                if_not_exists,
+            } => {
+                let fed = self.get_federated_db(&db_name)?;
+                fed.add_table(local_table, src_db, src_table, options, if_not_exists)
+                    .await
+            }
+            FederatedAdminCommand::AlterFederatedTable {
+                db_name,
+                local_table,
+                kv,
+            } => {
+                let fed = self.get_federated_db(&db_name)?;
+                fed.apply_alter_table_options(&local_table, &kv)
+            }
+            FederatedAdminCommand::DropFederatedTable {
+                db_name,
+                local_table,
+                if_exists,
+            } => {
+                let fed = self.get_federated_db(&db_name)?;
+                fed.apply_drop_table(&local_table, if_exists)
+            }
+            FederatedAdminCommand::RefreshSchema {
+                db_name,
+                local_table,
+            } => {
+                let target = db_name.as_deref().unwrap_or(current_db);
+                let fed = self.get_federated_db(target)?;
+                fed.cmd_refresh_schema(local_table.as_deref()).await
+            }
+            FederatedAdminCommand::RefreshVersion {
+                db_name,
+                local_table,
+            } => {
+                let target = db_name.as_deref().unwrap_or(current_db);
+                let fed = self.get_federated_db(target)?;
+                fed.cmd_refresh_version(local_table.as_deref()).await
+            }
+            FederatedAdminCommand::WarmupTable {
+                db_name,
+                local_table,
+                partitions,
+            } => {
+                let target = db_name.as_deref().unwrap_or(current_db);
+                let fed = self.get_federated_db(target)?;
+                let parts_opt = if partitions.is_empty() {
+                    None
+                } else {
+                    Some(partitions.as_slice())
+                };
+                fed.cmd_warmup_table(&local_table, parts_opt, None).await
+            }
+            FederatedAdminCommand::EvictCache {
+                db_name,
+                local_table,
+                partitions,
+            } => {
+                let target = db_name.as_deref().unwrap_or(current_db);
+                let fed = self.get_federated_db(target)?;
+                let parts_opt = if partitions.is_empty() {
+                    None
+                } else {
+                    Some(partitions.as_slice())
+                };
+                fed.cmd_evict_cache(local_table.as_deref(), parts_opt)
+            }
+            FederatedAdminCommand::ShowStatus => {
+                let fed = self.get_federated_db(current_db)?;
+                Ok(fed.cmd_show_status())
+            }
+            FederatedAdminCommand::ShowTables => {
+                let fed = self.get_federated_db(current_db)?;
+                Ok(match visible_filter {
+                    Some((snap, user)) => {
+                        fed.cmd_show_tables(|t| snap.is_table_visible(user, current_db, t))
+                    }
+                    None => fed.cmd_show_tables(|_| true),
+                })
+            }
+            FederatedAdminCommand::ShowPartitions { local_table } => {
+                let fed = self.get_federated_db(current_db)?;
+                if let Some((snap, user)) = visible_filter
+                    && !snap.is_table_visible(user, current_db, &local_table)
+                {
+                    return Err(RustSqlError::Permission(format!(
+                        "permission denied: user '{user}' lacks SELECT privilege on '{current_db}.{local_table}'"
+                    )));
+                }
+                fed.cmd_show_partitions(&local_table)
+            }
+        }
+    }
+
     pub async fn drop_database(&self, name: &str) -> Result<()> {
         let key = sanitize_db_name(name)?;
         let _lifecycle = self.lifecycle_lock.lock().await;
@@ -935,6 +1333,14 @@ impl DatabaseManager {
             return Err(RustSqlError::Cluster(
                 "cluster mode is not enabled (set [cluster] enabled = true in config)".to_string(),
             ));
+        }
+
+        if is_federated_sql(sql)
+            && let Some(fed_cmd) = parse_federated_admin_sql(sql)?
+        {
+            return self
+                .execute_federated_admin_command(db_name, fed_cmd, None)
+                .await;
         }
 
         // Handle CREATE DATABASE / DROP DATABASE at manager level
@@ -1116,6 +1522,61 @@ impl DatabaseManager {
         }
 
         let snap = self.security.snapshot();
+        if is_federated_sql(sql) {
+            let fed_cmd = parse_federated_admin_sql(sql)?;
+            if let Some(cmd) = fed_cmd {
+                if cmd.is_read_only() {
+                    if !snap.can_access_db(&auth.effective_user, db_name) {
+                        return Err(RustSqlError::Permission(format!(
+                            "user '{}' cannot access database '{db_name}'",
+                            auth.effective_user
+                        )));
+                    }
+                    return self
+                        .execute_federated_admin_command(
+                            db_name,
+                            cmd,
+                            Some((&snap, &auth.effective_user)),
+                        )
+                        .await;
+                }
+                if !snap.is_admin(&auth.effective_user) {
+                    return Err(RustSqlError::Permission(format!(
+                        "user '{}' requires admin privilege for federated database management",
+                        auth.effective_user
+                    )));
+                }
+                if self.is_session_in_tx(db_name, session_id) {
+                    return Err(RustSqlError::Protocol(
+                        "cannot execute federated DDL or cache commands inside an active transaction; COMMIT or ROLLBACK first"
+                            .to_string(),
+                    ));
+                }
+                if let Some(target_db) = cmd.explicit_db_name()
+                    && !snap.can_access_db(&auth.effective_user, target_db)
+                {
+                    return Err(RustSqlError::Permission(format!(
+                        "user '{}' cannot access database '{target_db}'",
+                        auth.effective_user
+                    )));
+                }
+                let res = self
+                    .execute_federated_admin_command(db_name, cmd, None)
+                    .await?;
+                self.security.record_audit(
+                    "FEDERATED_ADMIN",
+                    "local",
+                    &auth.auth_user,
+                    &auth.effective_user,
+                    db_name,
+                    "federated",
+                    "OK",
+                    &rustsql_common::truncate_sql_for_log(sql, 256),
+                );
+                return Ok(res);
+            }
+        }
+
         if !snap.can_access_db(&auth.effective_user, db_name) {
             return Err(RustSqlError::Permission(format!(
                 "user '{}' cannot access database '{db_name}'",
@@ -1187,9 +1648,10 @@ impl DatabaseManager {
         if crate::security::admin::is_security_admin_sql(sql)
             || crate::security::admin::is_self_password_change_sql(sql)
             || crate::security::admin::parse_session_auth_command(sql).is_some()
+            || is_federated_sql(sql)
         {
             return Err(RustSqlError::Protocol(
-                "security management or session authorization statements cannot be prepared"
+                "security, federated, or session authorization statements cannot be prepared"
                     .to_string(),
             ));
         }
@@ -1386,6 +1848,32 @@ impl DatabaseManager {
             db.shutdown().await;
         }
     }
+}
+
+fn is_view_ddl(clean: &str) -> bool {
+    let mut words = clean
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty());
+    let Some(w0) = words.next() else {
+        return false;
+    };
+    let Some(w1) = words.next() else {
+        return false;
+    };
+    if w0.eq_ignore_ascii_case("CREATE") {
+        if w1.eq_ignore_ascii_case("VIEW") {
+            return true;
+        }
+        if (w1.eq_ignore_ascii_case("TEMP") || w1.eq_ignore_ascii_case("TEMPORARY"))
+            && words.next().is_some_and(|w2| w2.eq_ignore_ascii_case("VIEW"))
+        {
+            return true;
+        }
+    }
+    if w0.eq_ignore_ascii_case("DROP") && w1.eq_ignore_ascii_case("VIEW") {
+        return true;
+    }
+    false
 }
 
 pub fn sanitize_db_name(name: &str) -> Result<String> {

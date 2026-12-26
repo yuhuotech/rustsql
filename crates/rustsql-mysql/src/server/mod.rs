@@ -650,6 +650,19 @@ pub(super) fn check_sql_permission(user: &UserConfig, sql: &str) -> Result<()> {
             }
             Ok(())
         }
+        SqlAccess::AdminFederated { target_db } => {
+            if !user.role.is_admin()
+                || target_db
+                    .as_deref()
+                    .is_some_and(|t| !user.can_access_db(t))
+            {
+                return Err(RustSqlError::Permission(format!(
+                    "user '{}' requires admin privilege for federated database management",
+                    user.username
+                )));
+            }
+            Ok(())
+        }
         SqlAccess::AdminCluster => {
             if !user.role.is_admin() {
                 return Err(RustSqlError::Permission(format!(

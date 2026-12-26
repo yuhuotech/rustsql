@@ -15,6 +15,7 @@ pub struct Config {
     pub cdc: CdcConfig,
     pub cluster: ClusterConfig,
     pub users: Vec<UserConfig>,
+    pub upstreams: Vec<UpstreamConfig>,
 }
 
 impl Default for Config {
@@ -34,6 +35,7 @@ impl Default for Config {
                 role: UserRole::Admin,
                 databases: vec!["*".to_string()],
             }],
+            upstreams: Vec::new(),
         }
     }
 }
@@ -156,6 +158,17 @@ impl Config {
         self.logging.validate()?;
         self.cdc.validate()?;
         self.cluster.validate()?;
+        let mut seen_upstreams = HashSet::with_capacity(self.upstreams.len());
+        for up in &self.upstreams {
+            up.validate()?;
+            let key = up.name.to_ascii_lowercase();
+            if !seen_upstreams.insert(key) {
+                return Err(RustSqlError::Config(format!(
+                    "duplicate upstream '{}' in configuration",
+                    up.name
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -177,6 +190,212 @@ impl Config {
 
     pub fn find_user(&self, username: &str) -> Option<&UserConfig> {
         self.users.iter().find(|u| u.username == username)
+    }
+
+    pub fn find_upstream(&self, name: &str) -> Option<&UpstreamConfig> {
+        self.upstreams
+            .iter()
+            .find(|u| u.name.eq_ignore_ascii_case(name.trim()))
+    }
+}
+
+/// Resolve a secret string from config; values prefixed with `env:` read the named environment variable.
+pub fn resolve_secret_value(raw: &str) -> Result<String> {
+    if let Some(var_name) = raw.strip_prefix("env:") {
+        let key = var_name.trim();
+        if key.is_empty() {
+            return Err(RustSqlError::Config(
+                "invalid env: secret reference with empty variable name".to_string(),
+            ));
+        }
+        std::env::var(key).map_err(|_| {
+            RustSqlError::Config(format!(
+                "environment variable '{key}' referenced by config is not set"
+            ))
+        })
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+/// Optional COS/S3 export settings for fast BE-parallel Doris `EXPORT TABLE ... FORMAT AS PARQUET`.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CosExportConfig {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl std::fmt::Debug for CosExportConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CosExportConfig")
+            .field("enabled", &self.enabled)
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field(
+                "access_key",
+                if self.access_key.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field(
+                "secret_key",
+                if self.secret_key.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .finish()
+    }
+}
+
+impl CosExportConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.endpoint.trim().is_empty() {
+            return Err(RustSqlError::Config(
+                "upstreams[].cos_export.endpoint is required when enabled = true".to_string(),
+            ));
+        }
+        if self.region.trim().is_empty() {
+            return Err(RustSqlError::Config(
+                "upstreams[].cos_export.region is required when enabled = true".to_string(),
+            ));
+        }
+        if self.bucket.trim().is_empty() {
+            return Err(RustSqlError::Config(
+                "upstreams[].cos_export.bucket is required when enabled = true".to_string(),
+            ));
+        }
+        if self.access_key.trim().is_empty() || self.secret_key.trim().is_empty() {
+            return Err(RustSqlError::Config(
+                "upstreams[].cos_export.access_key and secret_key are required when enabled = true"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Named read-only upstream data source referenced by `CREATE DATABASE <db> TYPE DORIS_CACHE`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UpstreamConfig {
+    pub name: String,
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub tls: bool,
+    pub connect_timeout_ms: u64,
+    pub query_timeout_ms: u64,
+    pub max_pool_size: usize,
+    pub cos_export: CosExportConfig,
+}
+
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: "doris".to_string(),
+            host: String::new(),
+            port: 9030,
+            username: String::new(),
+            password: String::new(),
+            tls: false,
+            connect_timeout_ms: 5000,
+            query_timeout_ms: 30_000,
+            max_pool_size: 16,
+            cos_export: CosExportConfig::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for UpstreamConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamConfig")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field(
+                "password",
+                if self.password.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("query_timeout_ms", &self.query_timeout_ms)
+            .field("max_pool_size", &self.max_pool_size)
+            .field("cos_export", &self.cos_export)
+            .finish()
+    }
+}
+
+impl UpstreamConfig {
+    pub fn validate(&self) -> Result<()> {
+        let name = self.name.as_str();
+        if name.is_empty()
+            || name.len() > 64
+            || name != name.trim()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(RustSqlError::Config(format!(
+                "invalid upstream name '{}': must be 1..=64 ASCII alphanumeric, '_', or '-'",
+                self.name
+            )));
+        }
+        if !self.kind.eq_ignore_ascii_case("doris") {
+            return Err(RustSqlError::Config(format!(
+                "unsupported upstream kind '{}' for '{}': only 'doris' is supported",
+                self.kind, self.name
+            )));
+        }
+        if self.host.trim().is_empty() {
+            return Err(RustSqlError::Config(format!(
+                "upstream '{}' requires non-empty host",
+                self.name
+            )));
+        }
+        if self.port == 0 {
+            return Err(RustSqlError::Config(format!(
+                "upstream '{}' requires port > 0",
+                self.name
+            )));
+        }
+        if self.max_pool_size == 0 {
+            return Err(RustSqlError::Config(format!(
+                "upstream '{}' requires max_pool_size >= 1",
+                self.name
+            )));
+        }
+        if self.connect_timeout_ms < 100 || self.query_timeout_ms < 100 {
+            return Err(RustSqlError::Config(format!(
+                "upstream '{}' timeouts must be >= 100ms",
+                self.name
+            )));
+        }
+        self.cos_export.validate()?;
+        Ok(())
     }
 }
 
@@ -1256,5 +1475,92 @@ mod tests {
         let mut c = Config::default();
         c.users.push(c.users[0].clone());
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn upstream_config_validation_redaction_and_secret_resolution() {
+        let parsed: Config = toml::from_str(
+            r#"
+            [[upstreams]]
+            name = "doris_prod_ro"
+            kind = "doris"
+            host = "10.0.0.10"
+            port = 9030
+            username = "ro_user"
+            password = "super-secret-doris-pass"
+            tls = false
+            connect_timeout_ms = 5000
+            query_timeout_ms = 30000
+            max_pool_size = 12
+
+            [upstreams.cos_export]
+            enabled = true
+            endpoint = "https://cos.ap-shanghai.myqcloud.com"
+            region = "ap-shanghai"
+            bucket = "xjdw-cache"
+            prefix = "dw/"
+            access_key = "ak-secret-123"
+            secret_key = "sk-secret-456"
+            "#,
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        let up = parsed.find_upstream("DORIS_PROD_RO").unwrap();
+        assert_eq!(up.host, "10.0.0.10");
+        assert_eq!(up.max_pool_size, 12);
+        let dbg = format!("{up:?}");
+        assert!(!dbg.contains("super-secret-doris-pass"));
+        assert!(!dbg.contains("ak-secret-123"));
+        assert!(!dbg.contains("sk-secret-456"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        assert_eq!(resolve_secret_value("plain_val").unwrap(), "plain_val");
+        assert!(resolve_secret_value("env:").is_err());
+        assert!(resolve_secret_value("env:RUSTSQL_NONEXISTENT_SECRET_XYZ").is_err());
+
+        // Validation error branches
+        let mut dup = parsed.clone();
+        dup.upstreams.push(parsed.upstreams[0].clone());
+        assert!(dup.validate().is_err());
+
+        let mut bad = parsed.upstreams[0].clone();
+        bad.name = "bad name!".into();
+        assert!(bad.validate().is_err());
+
+        let mut bad = parsed.upstreams[0].clone();
+        bad.kind = "clickhouse".into();
+        assert!(bad.validate().is_err());
+
+        let mut bad = parsed.upstreams[0].clone();
+        bad.host.clear();
+        assert!(bad.validate().is_err());
+
+        let mut bad = parsed.upstreams[0].clone();
+        bad.port = 0;
+        assert!(bad.validate().is_err());
+
+        let mut bad = parsed.upstreams[0].clone();
+        bad.max_pool_size = 0;
+        assert!(bad.validate().is_err());
+
+        let mut bad = parsed.upstreams[0].clone();
+        bad.connect_timeout_ms = 10;
+        assert!(bad.validate().is_err());
+
+        let mut bad = parsed.upstreams[0].clone();
+        bad.cos_export.endpoint.clear();
+        assert!(bad.validate().is_err());
+
+        let mut bad = parsed.upstreams[0].clone();
+        bad.cos_export.region.clear();
+        assert!(bad.validate().is_err());
+
+        let mut bad = parsed.upstreams[0].clone();
+        bad.cos_export.bucket.clear();
+        assert!(bad.validate().is_err());
+
+        let mut bad = parsed.upstreams[0].clone();
+        bad.cos_export.secret_key.clear();
+        assert!(bad.validate().is_err());
     }
 }

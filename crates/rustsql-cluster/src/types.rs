@@ -1,6 +1,7 @@
 use rustsql_common::{ClusterRole, QueryParams, QueryResult, Result};
 use rustsql_engine::DeterministicSqlItem;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Metadata stored inside OpenRaft membership for each node in the cluster.
@@ -67,6 +68,35 @@ pub enum ClusterCommand {
         #[serde(default)]
         effective_user: String,
     },
+    /// Cluster-wide `CREATE DATABASE ... TYPE DORIS_CACHE WITH (...)`.
+    CreateFederatedDatabase {
+        name: String,
+        if_not_exists: bool,
+        options_json: String,
+    },
+    /// Cluster-wide `ALTER DATABASE <db> SET (...)` for a federated database.
+    AlterFederatedDatabase {
+        db: String,
+        kv: BTreeMap<String, String>,
+    },
+    /// Cluster-wide deterministic `ADD TABLE` applying Leader-fetched Doris schema & partitions.
+    UpsertFederatedTable {
+        db: String,
+        if_not_exists: bool,
+        entry_json: String,
+    },
+    /// Cluster-wide `ALTER DATABASE <db> ALTER TABLE <local> SET (...)`.
+    AlterFederatedTable {
+        db: String,
+        local_table: String,
+        kv: BTreeMap<String, String>,
+    },
+    /// Cluster-wide `ALTER DATABASE <db> DROP TABLE [IF EXISTS] <local>`.
+    DropFederatedTable {
+        db: String,
+        local_table: String,
+        if_exists: bool,
+    },
     /// Barrier / no-op entry.
     Noop,
 }
@@ -102,6 +132,17 @@ impl fmt::Display for ClusterCommand {
                 write!(f, "ExecSecurityAdmin(db={default_db})")
             }
             Self::PurgeOrphanSecurityPolicies { .. } => write!(f, "PurgeOrphanSecurityPolicies"),
+            Self::CreateFederatedDatabase { name, .. } => {
+                write!(f, "CreateFederatedDatabase({name})")
+            }
+            Self::AlterFederatedDatabase { db, .. } => write!(f, "AlterFederatedDatabase({db})"),
+            Self::UpsertFederatedTable { db, .. } => write!(f, "UpsertFederatedTable({db})"),
+            Self::AlterFederatedTable {
+                db, local_table, ..
+            } => write!(f, "AlterFederatedTable({db}.{local_table})"),
+            Self::DropFederatedTable {
+                db, local_table, ..
+            } => write!(f, "DropFederatedTable({db}.{local_table})"),
             Self::Noop => write!(f, "Noop"),
         }
     }

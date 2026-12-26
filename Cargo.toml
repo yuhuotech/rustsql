@@ -31,6 +31,8 @@ tokio = { version = "1.52", features = ["full"] }
 tokio-rustls = "0.26"
 rustls = "0.23"
 rustls-pemfile = "2.2"
+webpki-roots = "0.26"
+mysql_async = { version = "0.34", default-features = false, features = ["default-rustls"] }
 bytes = "1.10"
 futures = "0.3"
 async-trait = "0.1"
