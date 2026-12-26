@@ -304,10 +304,7 @@ fn is_compatible_type_change(old: &DorisColumnMeta, new_c: &DorisColumnMeta) -> 
         return true;
     }
     let is_dt = |t: &str| matches!(t, "date" | "datev2" | "datetime" | "datetimev2");
-    if is_dt(&ob) && is_dt(&nb) {
-        return true;
-    }
-    false
+    is_dt(&ob) && is_dt(&nb)
 }
 
 /// Initialize internal `_rustsql_fed_*` metadata tables in `main.db`.
