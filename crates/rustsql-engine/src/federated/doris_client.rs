@@ -5,7 +5,8 @@ use crate::columnar::segment::{
 use crate::federated::catalog::{DorisColumnMeta, DorisPartitionMeta, DorisTableSchema};
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    ArrayRef, BinaryBuilder, Float64Builder, Int64Builder, RecordBatch, StringBuilder,
+    ArrayRef, BinaryBuilder, Decimal128Builder, Float64Builder, Int64Builder, RecordBatch,
+    StringBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use hmac::{Hmac, Mac};
@@ -379,6 +380,36 @@ pub fn build_arrow_batch_from_sql_rows(
                 }
                 arrays.push(Arc::new(b.finish()));
             }
+            DataType::Decimal128(precision, scale) => {
+                let mut b = Decimal128Builder::with_capacity(num_rows)
+                    .with_precision_and_scale(*precision, *scale)
+                    .map_err(|e| {
+                        RustSqlError::Olap(format!("invalid Decimal128({precision},{scale}): {e}"))
+                    })?;
+                for row in rows {
+                    match row.get(src_col) {
+                        Some(SqlValue::Text(s)) => match parse_decimal128_str(s, *scale) {
+                            Some(v) => b.append_value(v),
+                            None => b.append_null(),
+                        },
+                        Some(SqlValue::Integer(v)) => {
+                            match scale_i128(*v as i128, *scale) {
+                                Some(scaled) => b.append_value(scaled),
+                                None => b.append_null(),
+                            }
+                        }
+                        Some(SqlValue::Real(f)) if f.is_finite() => {
+                            let s = format!("{:.*}", (*scale).max(0) as usize, *f);
+                            match parse_decimal128_str(&s, *scale) {
+                                Some(v) => b.append_value(v),
+                                None => b.append_null(),
+                            }
+                        }
+                        _ => b.append_null(),
+                    }
+                }
+                arrays.push(Arc::new(b.finish()));
+            }
             DataType::Binary => {
                 let mut b = BinaryBuilder::with_capacity(num_rows, num_rows * 16);
                 for row in rows {
@@ -410,6 +441,60 @@ pub fn build_arrow_batch_from_sql_rows(
 
     RecordBatch::try_new(Arc::clone(schema), arrays)
         .map_err(|e| RustSqlError::Olap(format!("failed to build Arrow batch: {e}")))
+}
+
+fn scale_i128(v: i128, scale: i8) -> Option<i128> {
+    if scale >= 0 {
+        let factor = 10i128.checked_pow(scale as u32)?;
+        v.checked_mul(factor)
+    } else {
+        let factor = 10i128.checked_pow(scale.unsigned_abs() as u32)?;
+        Some(v / factor)
+    }
+}
+
+/// Parse an exact ASCII decimal string (e.g. `"-12345.6700"`) into scaled `i128` without `f64` rounding.
+pub(crate) fn parse_decimal128_str(raw: &str, scale: i8) -> Option<i128> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (rest, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let target_scale = scale.max(0) as usize;
+    let mut acc: i128 = 0;
+    for b in int_part.bytes() {
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as i128)?;
+    }
+    let frac_bytes = frac_part.as_bytes();
+    for idx in 0..target_scale {
+        let d = if idx < frac_bytes.len() {
+            (frac_bytes[idx] - b'0') as i128
+        } else {
+            0
+        };
+        acc = acc.checked_mul(10)?.checked_add(d)?;
+    }
+    // Round half-away-from-zero if source had more fractional digits than target_scale.
+    if frac_bytes.len() > target_scale && frac_bytes[target_scale] >= b'5' {
+        acc = acc.checked_add(1)?;
+    }
+    if neg { acc.checked_neg() } else { Some(acc) }
 }
 
 /// Write a stream of `SqlValue` rows into one or more ZSTD Parquet segments compatible with
@@ -1736,7 +1821,7 @@ fn mysql_row_by_name(row: &Row, col_name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn mysql_col_to_sqlite_decl(col: &Column) -> &'static str {
+fn mysql_col_to_sqlite_decl(col: &Column) -> std::borrow::Cow<'static, str> {
     match col.column_type() {
         ColumnType::MYSQL_TYPE_TINY
         | ColumnType::MYSQL_TYPE_SHORT
@@ -1744,11 +1829,14 @@ fn mysql_col_to_sqlite_decl(col: &Column) -> &'static str {
         | ColumnType::MYSQL_TYPE_LONG
         | ColumnType::MYSQL_TYPE_LONGLONG
         | ColumnType::MYSQL_TYPE_YEAR
-        | ColumnType::MYSQL_TYPE_BIT => "INTEGER",
-        ColumnType::MYSQL_TYPE_FLOAT
-        | ColumnType::MYSQL_TYPE_DOUBLE
-        | ColumnType::MYSQL_TYPE_DECIMAL
-        | ColumnType::MYSQL_TYPE_NEWDECIMAL => "REAL",
+        | ColumnType::MYSQL_TYPE_BIT => std::borrow::Cow::Borrowed("INTEGER"),
+        ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE => {
+            std::borrow::Cow::Borrowed("REAL")
+        }
+        ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => {
+            let scale = col.decimals().min(38);
+            std::borrow::Cow::Owned(format!("DECIMAL(38,{scale})"))
+        }
         ColumnType::MYSQL_TYPE_BLOB
         | ColumnType::MYSQL_TYPE_TINY_BLOB
         | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
@@ -1757,9 +1845,9 @@ fn mysql_col_to_sqlite_decl(col: &Column) -> &'static str {
         | ColumnType::MYSQL_TYPE_VAR_STRING
             if col.character_set() == 63 =>
         {
-            "BLOB"
+            std::borrow::Cow::Borrowed("BLOB")
         }
-        _ => "TEXT",
+        _ => std::borrow::Cow::Borrowed("TEXT"),
     }
 }
 
@@ -1800,14 +1888,17 @@ pub(crate) fn mysql_value_to_sql_value(val: Option<&Value>, col: Option<&Column>
                             }
                         }
                     }
-                    ColumnType::MYSQL_TYPE_FLOAT
-                    | ColumnType::MYSQL_TYPE_DOUBLE
-                    | ColumnType::MYSQL_TYPE_DECIMAL
-                    | ColumnType::MYSQL_TYPE_NEWDECIMAL => {
+                    ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE => {
                         if let Ok(s) = std::str::from_utf8(b)
                             && let Ok(f) = s.trim().parse::<f64>()
                         {
                             return SqlValue::Real(f);
+                        }
+                    }
+                    ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => {
+                        // Preserve exact ASCII fixed-point decimal string (up to 38 digits, exact scale)
+                        if let Ok(s) = std::str::from_utf8(b) {
+                            return SqlValue::Text(s.trim().to_string());
                         }
                     }
                     ColumnType::MYSQL_TYPE_BIT => {
@@ -2303,6 +2394,48 @@ mod tests {
         assert_eq!(
             external_parquet_cell_to_sql(&ts_arr, 0),
             SqlValue::Text("2025-01-01 00:00:00.123456".into())
+        );
+    }
+
+    #[test]
+    fn parses_decimal128_strings_and_builds_exact_decimal_arrow_batches() {
+        assert_eq!(parse_decimal128_str("12.50", 2), Some(1250));
+        assert_eq!(parse_decimal128_str("-0.05", 2), Some(-5));
+        assert_eq!(parse_decimal128_str(" +42 ", 2), Some(4200));
+        assert_eq!(parse_decimal128_str("1.2345", 2), Some(123));
+        assert_eq!(parse_decimal128_str("1.236", 2), Some(124));
+        assert_eq!(parse_decimal128_str("-1.236", 2), Some(-124));
+        assert_eq!(parse_decimal128_str("99999999999999999999.99", 2), Some(9_999_999_999_999_999_999_999));
+        assert_eq!(parse_decimal128_str("", 2), None);
+        assert_eq!(parse_decimal128_str("abc", 2), None);
+        assert_eq!(parse_decimal128_str("1.2.3", 2), None);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("amt", DataType::Decimal128(18, 2), true),
+        ]));
+        let rows = vec![
+            vec![SqlValue::Text("123456789012345.67".into())],
+            vec![SqlValue::Integer(5)],
+            vec![SqlValue::Real(-3.25)],
+            vec![SqlValue::Null],
+        ];
+        let batch = build_arrow_batch_from_sql_rows(&schema, &rows, None).unwrap();
+        assert_eq!(batch.num_rows(), 4);
+        assert_eq!(
+            crate::olap::context::arrow_value_to_sql(batch.column(0), 0),
+            SqlValue::Text("123456789012345.67".into())
+        );
+        assert_eq!(
+            crate::olap::context::arrow_value_to_sql(batch.column(0), 1),
+            SqlValue::Text("5.00".into())
+        );
+        assert_eq!(
+            crate::olap::context::arrow_value_to_sql(batch.column(0), 2),
+            SqlValue::Text("-3.25".into())
+        );
+        assert_eq!(
+            crate::olap::context::arrow_value_to_sql(batch.column(0), 3),
+            SqlValue::Null
         );
     }
 }

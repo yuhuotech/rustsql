@@ -19,7 +19,7 @@ use datafusion::datasource::provider_as_source;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, TrackConsumersPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::logical_expr::{LogicalPlan, TableSource};
+use datafusion::logical_expr::{AggregateUDF, LogicalPlan, ScalarUDF, TableSource};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use parking_lot::Mutex;
 use rustsql_common::{
@@ -123,6 +123,8 @@ struct PlanCacheKey {
 pub struct OlapEngine {
     cfg: OlapConfig,
     base_ctx: SessionContext,
+    custom_scalar_udfs: Vec<ScalarUDF>,
+    custom_agg_udfs: Vec<AggregateUDF>,
     target_partitions: usize,
     scan_permits: Arc<tokio::sync::Semaphore>,
     plan_cache: Mutex<HashMap<PlanCacheKey, LogicalPlan>>,
@@ -185,12 +187,12 @@ impl OlapEngine {
             opt.enable_join_dynamic_filter_pushdown = true;
         }
         let base_ctx = SessionContext::new_with_config_rt(session_cfg, runtime_env);
-        let (scalar_udfs, agg_udfs) = build_sqlite_udfs();
-        for u in scalar_udfs {
-            base_ctx.register_udf(u);
+        let (custom_scalar_udfs, custom_agg_udfs) = build_sqlite_udfs();
+        for u in &custom_scalar_udfs {
+            base_ctx.register_udf(u.clone());
         }
-        for a in agg_udfs {
-            base_ctx.register_udaf(a);
+        for a in &custom_agg_udfs {
+            base_ctx.register_udaf(a.clone());
         }
 
         let scan_permits = Arc::new(tokio::sync::Semaphore::new(
@@ -200,6 +202,8 @@ impl OlapEngine {
         Ok(Self {
             cfg,
             base_ctx,
+            custom_scalar_udfs,
+            custom_agg_udfs,
             target_partitions,
             scan_permits,
             plan_cache: Mutex::new(HashMap::new()),
@@ -268,7 +272,18 @@ impl OlapEngine {
         let state = SessionStateBuilder::new_from_existing(self.base_ctx.state())
             .with_catalog_list(catalogs)
             .build();
-        SessionContext::new_with_state(state)
+        let ctx = SessionContext::new_with_state(state);
+        // Re-assert custom SQLite/Doris UDFs after `new_from_existing`: DataFusion extracts
+        // `scalar_functions` from a HashMap in random order and replays built-in aliases
+        // (`to_char` -> `date_format`, `substr_index` -> `substring_index`, `strpos` -> `instr`,
+        // `nvl` -> `ifnull`), which would otherwise nondeterministically shadow our UDFs.
+        for u in &self.custom_scalar_udfs {
+            ctx.register_udf(u.clone());
+        }
+        for a in &self.custom_agg_udfs {
+            ctx.register_udaf(a.clone());
+        }
+        ctx
     }
 
     pub fn min_rows_for_olap(&self) -> u64 {
@@ -324,7 +339,7 @@ impl OlapEngine {
             .iter()
             .enumerate()
             .map(|(idx, f)| {
-                let decl = match f.data_type() {
+                let decl: std::borrow::Cow<'static, str> = match f.data_type() {
                     DataType::Int8
                     | DataType::Int16
                     | DataType::Int32
@@ -333,10 +348,15 @@ impl OlapEngine {
                     | DataType::UInt16
                     | DataType::UInt32
                     | DataType::UInt64
-                    | DataType::Boolean => "INTEGER",
-                    DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) => "REAL",
-                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BLOB",
-                    _ => "TEXT",
+                    | DataType::Boolean => std::borrow::Cow::Borrowed("INTEGER"),
+                    DataType::Float32 | DataType::Float64 => std::borrow::Cow::Borrowed("REAL"),
+                    DataType::Decimal128(p, s) => {
+                        std::borrow::Cow::Owned(format!("DECIMAL({p},{})", (*s).max(0)))
+                    }
+                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+                        std::borrow::Cow::Borrowed("BLOB")
+                    }
+                    _ => std::borrow::Cow::Borrowed("TEXT"),
                 };
                 let restored_name = expected_col_names
                     .get(idx)
@@ -485,7 +505,7 @@ impl OlapEngine {
             .iter()
             .enumerate()
             .map(|(idx, f)| {
-                let decl = match f.data_type() {
+                let decl: std::borrow::Cow<'static, str> = match f.data_type() {
                     DataType::Int8
                     | DataType::Int16
                     | DataType::Int32
@@ -494,10 +514,15 @@ impl OlapEngine {
                     | DataType::UInt16
                     | DataType::UInt32
                     | DataType::UInt64
-                    | DataType::Boolean => "INTEGER",
-                    DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) => "REAL",
-                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BLOB",
-                    _ => "TEXT",
+                    | DataType::Boolean => std::borrow::Cow::Borrowed("INTEGER"),
+                    DataType::Float32 | DataType::Float64 => std::borrow::Cow::Borrowed("REAL"),
+                    DataType::Decimal128(p, s) => {
+                        std::borrow::Cow::Owned(format!("DECIMAL({p},{})", (*s).max(0)))
+                    }
+                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+                        std::borrow::Cow::Borrowed("BLOB")
+                    }
+                    _ => std::borrow::Cow::Borrowed("TEXT"),
                 };
                 let restored_name = expected_col_names
                     .get(idx)
@@ -664,8 +689,7 @@ pub fn arrow_value_to_sql(col: &ArrayRef, row: usize) -> SqlValue {
                 .downcast_ref::<Decimal128Array>()
                 .unwrap()
                 .value(row);
-            let scale_factor = 10f64.powi(*scale as i32);
-            SqlValue::Real(raw as f64 / scale_factor)
+            SqlValue::Text(format_decimal128(raw, *scale))
         }
         DataType::Utf8 => SqlValue::Text(
             col.as_any()
@@ -718,6 +742,34 @@ pub fn arrow_value_to_sql(col: &ArrayRef, row: usize) -> SqlValue {
                 }
             })
             .unwrap_or(SqlValue::Null),
+    }
+}
+
+/// Format an Arrow `Decimal128` value into an exact fixed-scale ASCII decimal string
+/// without any IEEE-754 `f64` rounding or precision loss (supports up to 38 digits).
+pub fn format_decimal128(raw: i128, scale: i8) -> String {
+    let neg = raw < 0;
+    let abs = raw.unsigned_abs();
+    let digits = abs.to_string();
+    let sign = if neg { "-" } else { "" };
+    if scale == 0 {
+        return format!("{sign}{digits}");
+    }
+    if scale < 0 {
+        let zeros = "0".repeat(scale.unsigned_abs() as usize);
+        return if abs == 0 {
+            "0".to_string()
+        } else {
+            format!("{sign}{digits}{zeros}")
+        };
+    }
+    let s = scale as usize;
+    if digits.len() <= s {
+        let pad = "0".repeat(s - digits.len());
+        format!("{sign}0.{pad}{digits}")
+    } else {
+        let split = digits.len() - s;
+        format!("{sign}{}.{}", &digits[..split], &digits[split..])
     }
 }
 
@@ -1060,5 +1112,59 @@ mod tests {
         );
 
         mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn new_query_ctx_custom_udfs_deterministically_override_builtin_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let olap = OlapEngine::new(OlapConfig {
+            spill_dir: dir.path().join("spill"),
+            min_rows_for_olap: 1,
+            ..OlapConfig::default()
+        })
+        .unwrap();
+
+        // Repeatedly rebuild per-query contexts to guarantee DataFusion built-in aliases
+        // (`to_char` -> `date_format`, `substr_index` -> `substring_index`,
+        // `strpos` -> `instr`, `nvl` -> `ifnull`) never shadow our custom UDFs.
+        for _ in 0..12 {
+            let res = olap
+                .execute_sql_with_providers(
+                    "SELECT date_format('2026-12-26 09:05:03', '%Y-%m-%d %H:%i:%s'), \
+                            substring_index('a/b/c', '/', -1), \
+                            instr('方案服务中心', '中心'), \
+                            ifnull(NULL, 'fallback')",
+                    HashMap::new(),
+                    &HashMap::new(),
+                    &[],
+                    &[],
+                )
+                .await
+                .unwrap();
+            let QueryResult::Rows { rows, .. } = res else {
+                panic!("expected Rows");
+            };
+            assert_eq!(rows[0][0], SqlValue::Text("2026-12-26 09:05:03".into()));
+            assert_eq!(rows[0][1], SqlValue::Text("c".into()));
+            assert_eq!(rows[0][2], SqlValue::Integer(5));
+            assert_eq!(rows[0][3], SqlValue::Text("fallback".into()));
+        }
+    }
+
+    #[test]
+    fn format_decimal128_handles_scales_signs_and_extremes() {
+        assert_eq!(format_decimal128(1250, 2), "12.50");
+        assert_eq!(format_decimal128(-1250, 2), "-12.50");
+        assert_eq!(format_decimal128(0, 2), "0.00");
+        assert_eq!(format_decimal128(5, 4), "0.0005");
+        assert_eq!(format_decimal128(-5, 4), "-0.0005");
+        assert_eq!(format_decimal128(42, 0), "42");
+        assert_eq!(format_decimal128(-42, 0), "-42");
+        assert_eq!(format_decimal128(12, -2), "1200");
+        assert_eq!(format_decimal128(-12, -2), "-1200");
+        assert_eq!(format_decimal128(0, -3), "0");
+        // Verify i128::MIN (-170141183460469231731687303715884105728) does not overflow on unsigned_abs
+        let min_s = format_decimal128(i128::MIN, 2);
+        assert_eq!(min_s, "-1701411834604692317316873037158841057.28");
     }
 }

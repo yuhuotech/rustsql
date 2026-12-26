@@ -95,9 +95,137 @@ pub fn is_cacheable_in_l1(sql: &str) -> bool {
     !chk.volatile
 }
 
-fn parse_federated_sql(sql: &str) -> std::result::Result<Vec<Statement>, datafusion::sql::sqlparser::parser::ParserError> {
-    Parser::parse_sql(&SQLiteDialect {}, sql)
-        .or_else(|_| Parser::parse_sql(&datafusion::sql::sqlparser::dialect::MySqlDialect {}, sql))
+fn looks_like_array_literal_bracket(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains(',')
+        || trimmed.contains('\'')
+        || trimmed.contains('"')
+        || trimmed.contains('(')
+        || trimmed.contains(')')
+        || trimmed.contains('[')
+        || trimmed.contains(']')
+    {
+        return true;
+    }
+    matches!(trimmed.as_bytes()[0], b'0'..=b'9' | b'-' | b'+')
+}
+
+fn ast_has_bracket_array_literal(stmts: &[Statement]) -> bool {
+    struct BracketArrayChecker(bool);
+    impl Visitor for BracketArrayChecker {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let Expr::Identifier(id) = expr
+                && id.quote_style == Some('[')
+                && looks_like_array_literal_bracket(&id.value)
+            {
+                self.0 = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut chk = BracketArrayChecker(false);
+    for s in stmts {
+        let _ = s.visit(&mut chk);
+        if chk.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_federated_sql(
+    sql: &str,
+) -> std::result::Result<Vec<Statement>, datafusion::sql::sqlparser::parser::ParserError> {
+    if let Ok(stmts) = Parser::parse_sql(&SQLiteDialect {}, sql) {
+        if !ast_has_bracket_array_literal(&stmts) {
+            return Ok(stmts);
+        }
+        if let Ok(gen_stmts) =
+            Parser::parse_sql(&datafusion::sql::sqlparser::dialect::GenericDialect {}, sql)
+        {
+            return Ok(gen_stmts);
+        }
+        return Ok(stmts);
+    }
+    Parser::parse_sql(&datafusion::sql::sqlparser::dialect::MySqlDialect {}, sql)
+        .or_else(|_| Parser::parse_sql(&datafusion::sql::sqlparser::dialect::GenericDialect {}, sql))
+}
+
+/// Safe, pure read-only Apache Doris table-valued functions (TVFs) permitted in `FROM`/`JOIN`.
+/// External I/O TVFs (`s3`, `hdfs`, `http`, `local`, `mysql`, `jdbc`, `file`, etc.) remain blocked.
+fn is_allowed_doris_tvf(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "numbers"
+            | "explode_split"
+            | "explode_numbers"
+            | "explode"
+            | "explode_outer"
+            | "explode_bitmap"
+            | "explode_json_array_int"
+            | "explode_json_array_double"
+            | "explode_json_array_string"
+            | "explode_json_array_json"
+            | "explode_map"
+            | "explode_variant_array"
+            | "generate_series"
+    )
+}
+
+/// Higher-order Apache Doris array functions whose arguments contain lambda arrows (`e -> expr`),
+/// NOT MySQL JSON extraction operators (`col -> '$.path'`).
+fn is_doris_lambda_fn(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "array_map"
+            | "array_filter"
+            | "array_sortby"
+            | "array_exists"
+            | "array_all"
+            | "array_first"
+            | "array_last"
+            | "array_first_index"
+            | "array_last_index"
+            | "array_count"
+            | "array_split"
+            | "array_reverse_split"
+            | "array_apply"
+            | "array_cum_sum"
+            | "array_fold"
+    )
+}
+
+/// Returns `true` if the SQL query invokes any permitted Doris table-valued function (e.g. `numbers(...)`).
+pub fn query_uses_doris_tvf(sql: &str) -> bool {
+    let Ok(stmts) = parse_federated_sql(sql) else {
+        return false;
+    };
+    struct TvfFinder(bool);
+    impl Visitor for TvfFinder {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, args: Some(_), .. } = tf
+                && is_allowed_doris_tvf(&object_name_last(name).to_ascii_lowercase())
+            {
+                self.0 = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut finder = TvfFinder(false);
+    for stmt in &stmts {
+        let _ = stmt.visit(&mut finder);
+        if finder.0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Table names referenced by a read-only SQL query (excluding CTE aliases).
@@ -194,8 +322,11 @@ fn collect_tables_in_tf(
     tables: &mut Vec<String>,
 ) {
     match tf {
-        TableFactor::Table { name, .. } => {
+        TableFactor::Table { name, args, .. } => {
             let tbl = object_name_last(name).to_ascii_lowercase();
+            if args.is_some() && is_allowed_doris_tvf(&tbl) {
+                return;
+            }
             let is_cte = cte_stack.iter().any(|s| s.contains(&tbl));
             if !tbl.is_empty() && !is_cte {
                 tables.push(tbl);
@@ -290,6 +421,7 @@ struct DorisSqlTranslator<'a> {
     cte_stack: Vec<HashSet<String>>,
     saved_withs: Vec<Option<datafusion::sql::sqlparser::ast::With>>,
     referenced_tables: Vec<String>,
+    doris_lambda_depth: usize,
     error: Option<RustSqlError>,
 }
 
@@ -321,6 +453,7 @@ impl<'a> DorisSqlTranslator<'a> {
             cte_stack: Vec::new(),
             saved_withs: Vec::new(),
             referenced_tables: Vec::new(),
+            doris_lambda_depth: 0,
             error: None,
         }
     }
@@ -445,10 +578,6 @@ impl<'a> DorisSqlTranslator<'a> {
             }
             "substr" => {
                 func.name = unquoted_object_name("SUBSTRING");
-            }
-            "length" => {
-                // SQLite/DataFusion LENGTH('中文') == 2 chars; Doris LENGTH() counts UTF-8 bytes (6), CHAR_LENGTH() counts chars (2).
-                func.name = unquoted_object_name("CHAR_LENGTH");
             }
             "random" => {
                 func.name = unquoted_object_name("RAND");
@@ -723,6 +852,7 @@ impl<'a> VisitorMut for DorisSqlTranslator<'a> {
             TableFactor::Table {
                 name,
                 alias,
+                args,
                 partitions,
                 ..
             } => {
@@ -734,6 +864,9 @@ impl<'a> VisitorMut for DorisSqlTranslator<'a> {
                 }
                 let local_orig = object_name_last(name);
                 let lower = local_orig.to_ascii_lowercase();
+                if args.is_some() && is_allowed_doris_tvf(&lower) {
+                    return ControlFlow::Continue(());
+                }
                 if self.is_cte(&lower) {
                     for part in &mut name.0 {
                         if let ObjectNamePart::Identifier(id) = part {
@@ -788,6 +921,12 @@ impl<'a> VisitorMut for DorisSqlTranslator<'a> {
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
         match expr {
+            Expr::Function(f) => {
+                let lower = object_name_last(&f.name).to_ascii_lowercase();
+                if is_doris_lambda_fn(&lower) {
+                    self.doris_lambda_depth += 1;
+                }
+            }
             Expr::Identifier(id) => {
                 normalize_ident_quote(id);
             }
@@ -862,7 +1001,7 @@ impl<'a> VisitorMut for DorisSqlTranslator<'a> {
                     );
                     *expr = make_fn("CONCAT", parts);
                 }
-                BinaryOperator::Arrow => {
+                BinaryOperator::Arrow if self.doris_lambda_depth == 0 => {
                     let l = std::mem::replace(left.as_mut(), Expr::Value(Value::Null.into()));
                     let r = normalize_json_path_expr(std::mem::replace(
                         right.as_mut(),
@@ -963,6 +1102,10 @@ impl<'a> VisitorMut for DorisSqlTranslator<'a> {
 
         // Handle functions that replace the whole `Expr` (`total`, `date`, `datetime`, `julianday`)
         if let Expr::Function(func) = expr {
+            let orig_lower = object_name_last(&func.name).to_ascii_lowercase();
+            if is_doris_lambda_fn(&orig_lower) {
+                self.doris_lambda_depth = self.doris_lambda_depth.saturating_sub(1);
+            }
             if let ControlFlow::Break(()) = self.translate_function(func) {
                 return ControlFlow::Break(());
             }
@@ -3066,7 +3209,7 @@ mod tests {
         let s = &d3.doris_sql;
         assert!(s.contains("GROUP_CONCAT(sku, '|')"), "got: {s}");
         assert!(!s.contains("SEPARATOR"), "got: {s}");
-        assert!(s.contains("CHAR_LENGTH(name)"), "got: {s}");
+        assert!(s.contains("LENGTH(name)"), "got: {s}");
         assert!(s.contains("CAST(dt AS DATETIME)"), "got: {s}");
         assert!(s.contains("CAST(amt AS DOUBLE)"), "got: {s}");
         assert!(!s.contains("TRY_CAST"), "got: {s}");
@@ -3142,6 +3285,67 @@ mod tests {
             self_join,
             vec!["p202610".to_string(), "p202612".to_string()],
             "self-join must union per-alias partitions instead of contradicting"
+        );
+
+        // 8. GROUP BY GROUPING SETS parses cleanly via GenericDialect fallback
+        let gs = translate_rustsql_to_doris(
+            "SELECT region, COUNT(*) AS cnt FROM dwd_orders GROUP BY GROUPING SETS ((region), ()) ORDER BY region",
+            &QueryParams::None,
+            &tables,
+            None,
+        )
+        .unwrap();
+        assert!(
+            gs.doris_sql.contains("GROUPING SETS")
+                && gs.doris_sql.contains("`dw_dwd`.`dwd_ord_orders_hf`"),
+            "got: {}",
+            gs.doris_sql
+        );
+
+        // 9. Doris lambda `ARRAY_MAP(e -> ...)` preserves `->` while JSON `payload -> '$.a'` still translates!
+        let lam = translate_rustsql_to_doris(
+            "SELECT ARRAY_JOIN(ARRAY_MAP(e -> CAST(e * 2 AS STRING), [1, 2, 3]), ',') AS m, payload -> '$.a' AS j FROM dwd_orders LIMIT 1",
+            &QueryParams::None,
+            &tables,
+            None,
+        )
+        .unwrap();
+        assert!(
+            lam.doris_sql.contains("e -> CAST(e * 2 AS STRING)")
+                && lam.doris_sql.contains("[1, 2, 3]")
+                && !lam.doris_sql.contains("`1, 2, 3`"),
+            "lambda arrow & array literal must not be corrupted: {}",
+            lam.doris_sql
+        );
+        assert!(
+            lam.doris_sql.contains("json_extract(payload, '$.a')"),
+            "JSON arrow outside lambda must still translate: {}",
+            lam.doris_sql
+        );
+
+        // 10. Allowed Doris read-only TVF `numbers(...)` passes cleanly, while external `s3(...)` stays blocked
+        let tvf_tables =
+            extract_referenced_tables("SELECT n.number FROM numbers('number' = '5') n ORDER BY n.number")
+                .unwrap();
+        assert!(tvf_tables.is_empty(), "numbers TVF must not be treated as catalog table");
+        assert!(query_uses_doris_tvf("SELECT n.number FROM numbers('number' = '5') n"));
+        let tvf_sql = translate_rustsql_to_doris(
+            "SELECT n.number FROM numbers('number' = '5') n ORDER BY n.number",
+            &QueryParams::None,
+            &tables,
+            None,
+        )
+        .unwrap();
+        assert!(tvf_sql.doris_sql.contains("numbers('number' = '5')"), "got: {}", tvf_sql.doris_sql);
+        assert!(
+            translate_rustsql_to_doris(
+                "SELECT * FROM s3('uri' = 's3://bucket/a.parquet')",
+                &QueryParams::None,
+                &tables,
+                None,
+            )
+            .is_err(),
+            "external I/O TVF s3() must remain blocked"
         );
     }
 }

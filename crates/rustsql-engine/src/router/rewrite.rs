@@ -3,11 +3,12 @@ use crate::columnar::ColumnarStore;
 use crate::olap::is_supported_olap_function;
 use datafusion::common::ScalarValue;
 use datafusion::sql::sqlparser::ast::{
-    BinaryOperator, CastKind, DataType as SqlDataType, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments, Ident,
-    JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, Offset, OffsetRows,
-    OrderByExpr, OrderByKind, OrderBySort, Query, SelectItem, SelectItemQualifiedWildcardKind,
-    SetExpr, TableFactor, UnaryOperator, Value, VisitMut, VisitorMut, WindowType,
+    BinaryOperator, CaseWhen, CastKind, DataType as SqlDataType, DateTimeField, Expr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
+    Ident, Interval, JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, Offset,
+    OffsetRows, OrderByExpr, OrderByKind, OrderBySort, Query, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, UnaryOperator, Value,
+    VisitMut, VisitorMut, WindowType,
 };
 use rustsql_common::{QueryParams, SqlValue};
 use std::collections::{HashMap, HashSet};
@@ -41,6 +42,9 @@ struct OlapRewriteVisitor<'a> {
     df_text_param_idx: HashMap<String, usize>,
     df_blob_param_idx: HashMap<Vec<u8>, usize>,
     federated_mode: bool,
+    federated_db_lower: String,
+    /// Map of `local_table_lower -> (src_db_lower, src_table_lower)` for stripping schema qualifiers.
+    federated_sources: HashMap<String, (String, String)>,
 }
 
 impl<'a> OlapRewriteVisitor<'a> {
@@ -78,6 +82,48 @@ impl<'a> OlapRewriteVisitor<'a> {
             df_text_param_idx: HashMap::new(),
             df_blob_param_idx: HashMap::new(),
             federated_mode: false,
+            federated_db_lower: String::new(),
+            federated_sources: HashMap::new(),
+        }
+    }
+
+    fn resolve_federated_qualified_table(&self, parts: &[String]) -> Option<String> {
+        if !self.federated_mode {
+            return None;
+        }
+        match parts {
+            [db, tbl] => {
+                if *db == self.federated_db_lower && self.federated_sources.contains_key(tbl) {
+                    return Some(tbl.clone());
+                }
+                if let Some((src_db, src_tbl)) = self.federated_sources.get(tbl)
+                    && src_db == db
+                    && src_tbl == tbl
+                {
+                    return Some(tbl.clone());
+                }
+                for (local, (src_db, src_tbl)) in &self.federated_sources {
+                    if src_db == db && src_tbl == tbl {
+                        return Some(local.clone());
+                    }
+                }
+                None
+            }
+            [catalog, db, tbl] if catalog == "internal" => {
+                if let Some((src_db, src_tbl)) = self.federated_sources.get(tbl)
+                    && src_db == db
+                    && src_tbl == tbl
+                {
+                    return Some(tbl.clone());
+                }
+                for (local, (src_db, src_tbl)) in &self.federated_sources {
+                    if src_db == db && src_tbl == tbl {
+                        return Some(local.clone());
+                    }
+                }
+                None
+            }
+            _ => None,
         }
     }
 
@@ -242,7 +288,84 @@ impl<'a> OlapRewriteVisitor<'a> {
                 fname = target.to_string();
             }
 
-            if matches!(fname.as_str(), "sum" | "avg" | "total")
+            if self.federated_mode {
+                if fname == "concat" {
+                    let target = "mysql_concat";
+                    func.name = ObjectName::from(vec![Ident::new(target)]);
+                    fname = target.to_string();
+                } else if fname == "length" {
+                    // Doris/MySQL LENGTH() counts UTF-8 bytes (`octet_length`), CHAR_LENGTH() counts chars.
+                    let target = "octet_length";
+                    func.name = ObjectName::from(vec![Ident::new(target)]);
+                    fname = target.to_string();
+                } else if fname == "date_trunc" {
+                    let target = "doris_date_trunc";
+                    func.name = ObjectName::from(vec![Ident::new(target)]);
+                    fname = target.to_string();
+                } else if fname == "regexp_replace" && arg_list.args.len() == 3 {
+                    // Doris 3-arg REGEXP_REPLACE replaces ALL matches (DataFusion 3-arg replaces only first).
+                    let target = "doris_regexp_replace";
+                    func.name = ObjectName::from(vec![Ident::new(target)]);
+                    fname = target.to_string();
+                } else if fname == "timestampdiff"
+                    && arg_list.args.len() == 3
+                    && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first))) =
+                        arg_list.args.first_mut()
+                    && let Expr::Identifier(unit_id) = first
+                {
+                    let u = unit_id.value.to_ascii_uppercase();
+                    *first = Expr::Value(Value::SingleQuotedString(u).into());
+                } else if fname == "group_concat" {
+                    // Normalize MySQL `GROUP_CONCAT(expr [ORDER BY ...] SEPARATOR sep)` into 2-arg form,
+                    // and delegate to DataFusion's built-in `string_agg(CAST(expr AS VARCHAR), sep [ORDER BY ...])`
+                    // which supports DISTINCT, multi-partition ORDER BY merge-sort, and vectorized grouping.
+                    let mut sep_val = None;
+                    arg_list.clauses.retain(|cl| {
+                        if let FunctionArgumentClause::Separator(v) = cl {
+                            sep_val = Some(v.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if let Some(v) = sep_val
+                        && arg_list.args.len() == 1
+                    {
+                        arg_list.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(
+                            Expr::Value(v),
+                        )));
+                    }
+                    if arg_list.args.len() == 1 {
+                        arg_list.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(
+                            Expr::Value(Value::SingleQuotedString(",".to_string()).into()),
+                        )));
+                    }
+                    let has_literal_sep = matches!(
+                        arg_list.args.get(1),
+                        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(vs))))
+                            if matches!(vs.value, Value::SingleQuotedString(_))
+                    );
+                    if arg_list.args.len() == 2 && has_literal_sep {
+                        if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first))) =
+                            arg_list.args.first_mut()
+                        {
+                            let inner =
+                                std::mem::replace(first, Expr::Value(Value::Null.into()));
+                            *first = Expr::Cast {
+                                kind: CastKind::Cast,
+                                expr: Box::new(inner),
+                                data_type: SqlDataType::Varchar(None),
+                                format: None,
+                            };
+                        }
+                        let target = "string_agg";
+                        func.name = ObjectName::from(vec![Ident::new(target)]);
+                        fname = target.to_string();
+                    }
+                }
+            }
+
+            if matches!(fname.as_str(), "sum" | "avg" | "total" | "max" | "min")
                 && arg_list.args.len() == 1
                 && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(arg_expr))) =
                     arg_list.args.first_mut()
@@ -323,10 +446,29 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                         SelectItem::QualifiedWildcard(kind, _) => {
                             self.has_wildcard = true;
                             if let SelectItemQualifiedWildcardKind::ObjectName(obj_name) = kind {
-                                for p in &mut obj_name.0 {
-                                    if let ObjectNamePart::Identifier(ident) = p {
-                                        ident.value = ident.value.to_ascii_lowercase();
-                                        ident.quote_style = Some('"');
+                                let parts_lower: Vec<String> = obj_name
+                                    .0
+                                    .iter()
+                                    .filter_map(|p| match p {
+                                        ObjectNamePart::Identifier(id) => {
+                                            Some(id.value.to_ascii_lowercase())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if parts_lower.len() > 1
+                                    && let Some(resolved) =
+                                        self.resolve_federated_qualified_table(&parts_lower)
+                                {
+                                    *obj_name = ObjectName::from(vec![Ident::with_quote(
+                                        '"', resolved,
+                                    )]);
+                                } else {
+                                    for p in &mut obj_name.0 {
+                                        if let ObjectNamePart::Identifier(ident) = p {
+                                            ident.value = ident.value.to_ascii_lowercase();
+                                            ident.quote_style = Some('"');
+                                        }
                                     }
                                 }
                             }
@@ -429,11 +571,33 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                 if args.is_some() {
                     return self.reject("table-valued function routed to SQLite");
                 }
-                if name.0.len() > 1 {
-                    return self.reject("schema-qualified table routed to SQLite");
-                }
-                let tbl = object_name_last_ident(name);
-                let lower = tbl.to_ascii_lowercase();
+                let lower = if name.0.len() > 1 {
+                    let parts_lower: Vec<String> = name
+                        .0
+                        .iter()
+                        .filter_map(|p| match p {
+                            ObjectNamePart::Identifier(id) => Some(id.value.to_ascii_lowercase()),
+                            _ => None,
+                        })
+                        .collect();
+                    let Some(resolved) = self.resolve_federated_qualified_table(&parts_lower) else {
+                        return self.reject("schema-qualified table routed to SQLite");
+                    };
+                    if alias.is_none()
+                        && let Some(orig_tbl) = parts_lower.last()
+                        && orig_tbl != &resolved
+                    {
+                        *alias = Some(TableAlias {
+                            explicit: false,
+                            name: Ident::with_quote('"', orig_tbl.clone()),
+                            columns: Vec::new(),
+                            at: None,
+                        });
+                    }
+                    resolved
+                } else {
+                    object_name_last_ident(name).to_ascii_lowercase()
+                };
                 if lower.starts_with("sqlite_") || lower.starts_with("_rustsql_") {
                     return self.reject("system table routed to SQLite");
                 }
@@ -475,6 +639,18 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                 self.referenced_cols.insert(lower);
             }
             Expr::CompoundIdentifier(parts) => {
+                if self.federated_mode && parts.len() >= 3 {
+                    let prefix_lower: Vec<String> = parts[..parts.len() - 1]
+                        .iter()
+                        .map(|p| p.value.to_ascii_lowercase())
+                        .collect();
+                    if let Some(resolved) = self.resolve_federated_qualified_table(&prefix_lower) {
+                        let col = parts.pop().unwrap();
+                        parts.clear();
+                        parts.push(Ident::with_quote('"', resolved));
+                        parts.push(col);
+                    }
+                }
                 if let Some(last) = parts.last() {
                     let lower = last.value.to_ascii_lowercase();
                     if matches!(lower.as_str(), "rowid" | "_rowid_" | "oid") {
@@ -492,7 +668,34 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
             Expr::Collate { .. } => {
                 return self.reject("COLLATE expression routed to SQLite");
             }
-            Expr::Cast { expr: inner, .. } => {
+            Expr::RLike {
+                negated,
+                expr: inner,
+                pattern,
+                ..
+            } if self.federated_mode => {
+                let call = make_olap_fn(
+                    "doris_regexp",
+                    vec![
+                        std::mem::replace(inner.as_mut(), Expr::Value(Value::Null.into())),
+                        std::mem::replace(pattern.as_mut(), Expr::Value(Value::Null.into())),
+                    ],
+                );
+                *expr = if *negated {
+                    Expr::UnaryOp {
+                        op: UnaryOperator::Not,
+                        expr: Box::new(call),
+                    }
+                } else {
+                    call
+                };
+            }
+            Expr::Cast {
+                kind,
+                expr: inner,
+                data_type,
+                ..
+            } => {
                 // `CAST(json_extract(...) AS ...)` explicitly specifies the target type, so allow
                 // coercing JSON numbers/booleans through `json_extract_text` without falling back.
                 if let Expr::Function(func) = inner.as_mut()
@@ -500,31 +703,60 @@ impl VisitorMut for OlapRewriteVisitor<'_> {
                 {
                     func.name = ObjectName::from(vec![Ident::new("json_extract_text")]);
                 }
+                if self.federated_mode {
+                    if matches!(kind, CastKind::TryCast) {
+                        *kind = CastKind::Cast;
+                    }
+                    if matches!(data_type, SqlDataType::Datetime(_)) {
+                        let inner_expr =
+                            std::mem::replace(inner.as_mut(), Expr::Value(Value::Null.into()));
+                        *expr = make_olap_fn("datetime", vec![inner_expr]);
+                    } else {
+                        normalize_federated_cast_type(data_type);
+                    }
+                }
+            }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Regexp,
+                right,
+            } if self.federated_mode => {
+                let l = std::mem::replace(left.as_mut(), Expr::Value(Value::Null.into()));
+                let r = std::mem::replace(right.as_mut(), Expr::Value(Value::Null.into()));
+                *expr = make_olap_fn("doris_regexp", vec![l, r]);
+            }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Divide,
+                right,
+            } if self.federated_mode => {
+                let l = std::mem::replace(left.as_mut(), Expr::Value(Value::Null.into()));
+                let r = std::mem::replace(right.as_mut(), Expr::Value(Value::Null.into()));
+                *expr = make_olap_fn("doris_div", vec![l, r]);
+            }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::MyIntegerDivide,
+                right,
+            } if self.federated_mode => {
+                let l = std::mem::replace(left.as_mut(), Expr::Value(Value::Null.into()));
+                let r = std::mem::replace(right.as_mut(), Expr::Value(Value::Null.into()));
+                *expr = make_olap_fn("doris_int_div", vec![l, r]);
             }
             Expr::BinaryOp {
                 left,
                 op: BinaryOperator::Modulo,
                 right,
             } => {
-                *expr = Expr::Function(Function {
-                    name: ObjectName::from(vec![Ident::new("sqlite_mod")]),
-                    uses_odbc_syntax: false,
-                    parameters: FunctionArguments::None,
-                    args: FunctionArguments::List(FunctionArgumentList {
-                        duplicate_treatment: None,
-                        args: vec![
-                            FunctionArg::Unnamed(FunctionArgExpr::Expr((**left).clone())),
-                            FunctionArg::Unnamed(FunctionArgExpr::Expr((**right).clone())),
-                        ],
-                        clauses: vec![],
-                    }),
-                    filter: None,
-                    null_treatment: None,
-                    over: None,
-                    within_group: vec![],
-                });
+                *expr = make_olap_fn("sqlite_mod", vec![(**left).clone(), (**right).clone()]);
             }
             Expr::Function(func) => {
+                if self.federated_mode
+                    && let Some(replaced) = try_rewrite_federated_special_fn(func)
+                {
+                    *expr = replaced;
+                    return ControlFlow::Continue(());
+                }
                 return self.rewrite_function(func);
             }
             Expr::Substring {
@@ -664,6 +896,8 @@ fn is_aggregate_function_name(fname: &str) -> bool {
             | "median"
             | "stddev"
             | "variance"
+            | "max_by"
+            | "min_by"
     )
 }
 
@@ -1124,9 +1358,26 @@ pub fn rewrite_sql_for_federated_olap(
     sql: &str,
     params: &QueryParams,
     table_columns: &HashMap<String, Vec<String>>,
+    local_db_name: &str,
+    federated_sources: &HashMap<String, (String, String)>,
 ) -> Option<OlapRewritePlan> {
-    let dialect = datafusion::sql::sqlparser::dialect::SQLiteDialect {};
-    let mut stmts = datafusion::sql::sqlparser::parser::Parser::parse_sql(&dialect, sql).ok()?;
+    let mut stmts = datafusion::sql::sqlparser::parser::Parser::parse_sql(
+        &datafusion::sql::sqlparser::dialect::SQLiteDialect {},
+        sql,
+    )
+    .or_else(|_| {
+        datafusion::sql::sqlparser::parser::Parser::parse_sql(
+            &datafusion::sql::sqlparser::dialect::MySqlDialect {},
+            sql,
+        )
+    })
+    .or_else(|_| {
+        datafusion::sql::sqlparser::parser::Parser::parse_sql(
+            &datafusion::sql::sqlparser::dialect::GenericDialect {},
+            sql,
+        )
+    })
+    .ok()?;
     if stmts.len() != 1 {
         return None;
     }
@@ -1137,8 +1388,11 @@ pub fn rewrite_sql_for_federated_olap(
         return None;
     }
     let expected_col_names = capture_top_level_col_names_from_map(&query, table_columns);
+    disambiguate_top_level_unnamed_projections(&mut query);
     let mut visitor = OlapRewriteVisitor::new(params);
     visitor.federated_mode = true;
+    visitor.federated_db_lower = local_db_name.to_ascii_lowercase();
+    visitor.federated_sources = federated_sources.clone();
     let _ = query.visit(&mut visitor);
     if visitor.unsupported_reason.is_some() {
         return None;
@@ -1156,9 +1410,192 @@ pub fn rewrite_sql_for_federated_olap(
     })
 }
 
+fn make_olap_fn(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new(name)]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: args
+                .into_iter()
+                .map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
+                .collect(),
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    })
+}
+
+fn normalize_federated_cast_type(dt: &mut SqlDataType) {
+    match dt {
+        SqlDataType::Char(_)
+        | SqlDataType::Character(_)
+        | SqlDataType::CharVarying(_)
+        | SqlDataType::CharacterVarying(_)
+        | SqlDataType::String(_) => {
+            *dt = SqlDataType::Varchar(None);
+        }
+        SqlDataType::Signed
+        | SqlDataType::SignedInteger
+        | SqlDataType::Unsigned
+        | SqlDataType::UnsignedInteger
+        | SqlDataType::BigIntUnsigned(_)
+        | SqlDataType::IntUnsigned(_)
+        | SqlDataType::IntegerUnsigned(_)
+        | SqlDataType::MediumIntUnsigned(_)
+        | SqlDataType::SmallIntUnsigned(_)
+        | SqlDataType::TinyIntUnsigned(_) => {
+            *dt = SqlDataType::BigInt(None);
+        }
+        SqlDataType::Custom(obj, _) => {
+            let name = object_name_last_ident(obj).to_ascii_uppercase();
+            match name.as_str() {
+                "SIGNED" | "SIGNED INTEGER" | "INT64" | "UNSIGNED" | "UNSIGNED INTEGER" => {
+                    *dt = SqlDataType::BigInt(None);
+                }
+                "STRING" | "CHAR" => *dt = SqlDataType::Varchar(None),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn interval_unit_name(field: &Option<DateTimeField>) -> Option<&'static str> {
+    match field {
+        Some(DateTimeField::Year | DateTimeField::Years) => Some("YEAR"),
+        Some(DateTimeField::Quarter) => Some("QUARTER"),
+        Some(DateTimeField::Month | DateTimeField::Months) => Some("MONTH"),
+        Some(DateTimeField::Week(_) | DateTimeField::Weeks) => Some("WEEK"),
+        Some(DateTimeField::Day | DateTimeField::Days) => Some("DAY"),
+        Some(DateTimeField::Hour | DateTimeField::Hours) => Some("HOUR"),
+        Some(DateTimeField::Minute | DateTimeField::Minutes) => Some("MINUTE"),
+        Some(DateTimeField::Second | DateTimeField::Seconds) => Some("SECOND"),
+        _ => None,
+    }
+}
+
+/// Rewrite Doris/MySQL functions whose AST shape must change before DataFusion execution:
+/// - `IF(cond, t, f)` -> `CASE WHEN cond THEN t ELSE f END` (works inside `COUNT(DISTINCT IF(...))`!)
+/// - `DATE_ADD`/`ADDDATE`/`DATE_SUB`/`SUBDATE(base, INTERVAL n UNIT | days)` -> `doris_date_add(base, +/-n, 'UNIT')`
+fn try_rewrite_federated_special_fn(func: &mut Function) -> Option<Expr> {
+    let fname = object_name_last_ident(&func.name).to_ascii_lowercase();
+    let FunctionArguments::List(ref mut arg_list) = func.args else {
+        return None;
+    };
+    if fname == "if" && arg_list.args.len() == 3 && func.over.is_none() {
+        let mut extracted: Vec<Expr> = Vec::with_capacity(3);
+        for a in &arg_list.args {
+            match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => extracted.push(e.clone()),
+                _ => return None,
+            }
+        }
+        let f_expr = extracted.pop()?;
+        let t_expr = extracted.pop()?;
+        let cond_expr = extracted.pop()?;
+        return Some(Expr::Case {
+            case_token: datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+            end_token: datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+            operand: None,
+            conditions: vec![CaseWhen {
+                condition: cond_expr,
+                result: t_expr,
+            }],
+            else_result: Some(Box::new(f_expr)),
+        });
+    }
+    if matches!(fname.as_str(), "date_add" | "adddate" | "date_sub" | "subdate")
+        && arg_list.args.len() == 2
+        && func.over.is_none()
+    {
+        let sign_neg = matches!(fname.as_str(), "date_sub" | "subdate");
+        let base_expr = match &arg_list.args[0] {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => e.clone(),
+            _ => return None,
+        };
+        let arg2 = match &arg_list.args[1] {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => e.clone(),
+            _ => return None,
+        };
+        let (amount_expr, unit_str) = match arg2 {
+            Expr::Interval(Interval {
+                value,
+                leading_field,
+                ..
+            }) => {
+                let unit = interval_unit_name(&leading_field)?;
+                (*value, unit)
+            }
+            other => (other, "DAY"),
+        };
+        let signed_amount = if sign_neg {
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr: Box::new(Expr::Nested(Box::new(amount_expr))),
+            }
+        } else {
+            amount_expr
+        };
+        return Some(make_olap_fn(
+            "doris_date_add",
+            vec![
+                base_expr,
+                signed_amount,
+                Expr::Value(Value::SingleQuotedString(unit_str.to_string()).into()),
+            ],
+        ));
+    }
+    None
+}
+
+/// Assign unique internal aliases to colliding unaliased top-level `SELECT` expressions
+/// (e.g. `SELECT CAST(x AS DECIMAL(10,2)), CAST(x AS SIGNED)`) so DataFusion does not reject
+/// duplicate default expression names that Doris/MySQL allow.
+fn disambiguate_top_level_unnamed_projections(query: &mut Query) {
+    let SetExpr::Select(sel) = query.body.as_mut() else {
+        return;
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    for (idx, item) in sel.projection.iter_mut().enumerate() {
+        match item {
+            SelectItem::ExprWithAlias { alias, .. } => {
+                seen.insert(alias.value.to_ascii_lowercase());
+            }
+            SelectItem::UnnamedExpr(expr) => {
+                // DataFusion names unaliased `CAST(col AS T)` identically to `col`, which
+                // collides both with sibling `CAST(col AS T2)` and with hidden `ORDER BY col`
+                // projections. Always give unnamed `CAST(...)` an internal alias while
+                // `capture_top_level_col_names_from_map` preserves its original display header.
+                let needs_alias = match expr {
+                    Expr::Cast { .. } => true,
+                    Expr::Identifier(id) => !seen.insert(id.value.to_ascii_lowercase()),
+                    Expr::CompoundIdentifier(parts) => parts
+                        .last()
+                        .map(|id| !seen.insert(id.value.to_ascii_lowercase()))
+                        .unwrap_or(false),
+                    _ => !seen.insert(expr.to_string().to_ascii_lowercase()),
+                };
+                if needs_alias {
+                    let owned = std::mem::replace(expr, Expr::Value(Value::Null.into()));
+                    *item = SelectItem::ExprWithAlias {
+                        expr: owned,
+                        alias: Ident::new(format!("__rustsql_p_{idx}")),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn capture_top_level_col_names_from_map(
     query: &Query,
-    table_columns: &HashMap<String, Vec<String>>,
+    _table_columns: &HashMap<String, Vec<String>>,
 ) -> Vec<Option<String>> {
     let SetExpr::Select(sel) = query.body.as_ref() else {
         return Vec::new();
@@ -1171,47 +1608,16 @@ fn capture_top_level_col_names_from_map(
     }) {
         return Vec::new();
     }
-    let mut col_case_map: HashMap<String, String> = HashMap::new();
-    for twj in &sel.from {
-        if let TableFactor::Table { name, .. } = &twj.relation {
-            let tbl = object_name_last_ident(name).to_ascii_lowercase();
-            if let Some(cols) = table_columns.get(&tbl) {
-                for c in cols {
-                    col_case_map
-                        .entry(c.to_ascii_lowercase())
-                        .or_insert_with(|| c.clone());
-                }
-            }
-        }
-        for join in &twj.joins {
-            if let TableFactor::Table { name, .. } = &join.relation {
-                let tbl = object_name_last_ident(name).to_ascii_lowercase();
-                if let Some(cols) = table_columns.get(&tbl) {
-                    for c in cols {
-                        col_case_map
-                            .entry(c.to_ascii_lowercase())
-                            .or_insert_with(|| c.clone());
-                    }
-                }
-            }
-        }
-    }
+    // Doris/MySQL preserve the projection identifier casing written in SQL (`SELECT ORG_ID` -> `ORG_ID`).
     sel.projection
         .iter()
         .map(|item| match item {
             SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
-            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some(
-                col_case_map
-                    .get(&id.value.to_ascii_lowercase())
-                    .cloned()
-                    .unwrap_or_else(|| id.value.clone()),
-            ),
-            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts.last().map(|id| {
-                col_case_map
-                    .get(&id.value.to_ascii_lowercase())
-                    .cloned()
-                    .unwrap_or_else(|| id.value.clone())
-            }),
+            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some(id.value.clone()),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                parts.last().map(|id| id.value.clone())
+            }
+            SelectItem::UnnamedExpr(expr @ Expr::Cast { .. }) => Some(expr.to_string()),
             _ => None,
         })
         .collect()

@@ -66,6 +66,7 @@ pub const MYSQL_TYPE_TIME: u8 = 0x0b;
 pub const MYSQL_TYPE_DATETIME: u8 = 0x0c;
 pub const MYSQL_TYPE_YEAR: u8 = 0x0d;
 pub const MYSQL_TYPE_BIT: u8 = 0x10;
+pub const MYSQL_TYPE_NEWDECIMAL: u8 = 0xf6;
 pub const MYSQL_TYPE_BLOB: u8 = 0xfc;
 pub const MYSQL_TYPE_VAR_STRING: u8 = 0xfd;
 pub const MYSQL_TYPE_STRING: u8 = 0xfe;
@@ -316,6 +317,9 @@ pub fn mysql_type_for_column(col: &ColumnMeta) -> u8 {
         "BOOL" | "BOOLEAN" | "BIT" => {
             return MYSQL_TYPE_LONGLONG;
         }
+        "DECIMAL" | "DEC" | "NUMERIC" | "FIXED" => {
+            return MYSQL_TYPE_NEWDECIMAL;
+        }
         _ => {}
     }
     match col.affinity {
@@ -364,9 +368,24 @@ pub fn build_column_def41_with_type(
         0
     };
     buf.put_u16_le(flags);
-    buf.put_u8(if col_type == MYSQL_TYPE_DOUBLE { 31 } else { 0 }); // decimals
+    let decimals: u8 = if col_type == MYSQL_TYPE_DOUBLE {
+        31
+    } else if col_type == MYSQL_TYPE_NEWDECIMAL {
+        parse_decl_decimal_scale(&col.decl_type).unwrap_or(0)
+    } else {
+        0
+    };
+    buf.put_u8(decimals); // decimals
     buf.put_u16_le(0); // filler
     buf.to_vec()
+}
+
+fn parse_decl_decimal_scale(decl_type: &str) -> Option<u8> {
+    let open = decl_type.find('(')?;
+    let close = decl_type[open + 1..].find(')')?;
+    let inside = &decl_type[open + 1..open + 1 + close];
+    let scale_str = inside.split(',').nth(1)?.trim();
+    scale_str.parse::<u8>().ok().map(|s| s.min(31))
 }
 
 pub fn put_lenenc_int(buf: &mut BytesMut, v: u64) {
@@ -702,16 +721,19 @@ mod tests {
             );
         }
 
-        // Dynamic SQLite text value inside an INTEGER/NUMERIC column must downgrade in text mode too.
+        // Dynamic SQLite text value inside an INTEGER/DECIMAL column must downgrade if non-numeric,
+        // while valid decimal strings keep MYSQL_TYPE_NEWDECIMAL for full MySQL/Doris parity.
         let cols = vec![
             ColumnMeta::new("ts", "DATETIME(6)"),
             ColumnMeta::new("mixed_int", "INTEGER"),
-            ColumnMeta::new("mixed_num", "DECIMAL(10,2)"),
+            ColumnMeta::new("valid_dec", "DECIMAL(10,2)"),
+            ColumnMeta::new("mixed_dec", "DECIMAL(10,2)"),
         ];
         let rows = vec![vec![
             rustsql_common::SqlValue::Text("2026-12-20 10:00:00".to_string()),
             rustsql_common::SqlValue::Text("not-an-int".to_string()),
             rustsql_common::SqlValue::Text("123.45".to_string()),
+            rustsql_common::SqlValue::Text("not-a-decimal".to_string()),
         ]];
         let types = crate::binary_result::resolve_text_column_types(&cols, &rows);
         assert_eq!(
@@ -719,6 +741,7 @@ mod tests {
             vec![
                 MYSQL_TYPE_VAR_STRING,
                 MYSQL_TYPE_VAR_STRING,
+                MYSQL_TYPE_NEWDECIMAL,
                 MYSQL_TYPE_VAR_STRING,
             ]
         );

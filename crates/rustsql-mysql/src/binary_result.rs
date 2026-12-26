@@ -1,8 +1,8 @@
 use crate::packet::{
     MYSQL_TYPE_BIT, MYSQL_TYPE_BLOB, MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_DOUBLE,
-    MYSQL_TYPE_FLOAT, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_NULL, MYSQL_TYPE_SHORT,
-    MYSQL_TYPE_STRING, MYSQL_TYPE_TIME, MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_TINY,
-    MYSQL_TYPE_VAR_STRING, MYSQL_TYPE_YEAR, put_lenenc_str, read_lenenc_int,
+    MYSQL_TYPE_FLOAT, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_NEWDECIMAL,
+    MYSQL_TYPE_NULL, MYSQL_TYPE_SHORT, MYSQL_TYPE_STRING, MYSQL_TYPE_TIME, MYSQL_TYPE_TIMESTAMP,
+    MYSQL_TYPE_TINY, MYSQL_TYPE_VAR_STRING, MYSQL_TYPE_YEAR, put_lenenc_str, read_lenenc_int,
 };
 use bytes::{BufMut, BytesMut};
 use rustsql_common::{ColumnMeta, Result, RustSqlError, SqlValue};
@@ -290,9 +290,32 @@ pub fn resolve_text_column_types(columns: &[ColumnMeta], rows: &[Vec<SqlValue>])
     types
 }
 
+fn is_valid_decimal_ascii(s: &str) -> bool {
+    let t = s.trim();
+    let t = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if t.is_empty() {
+        return false;
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    for b in t.bytes() {
+        if b.is_ascii_digit() {
+            saw_digit = true;
+        } else if b == b'.' && !saw_dot {
+            saw_dot = true;
+        } else {
+            return false;
+        }
+    }
+    saw_digit
+}
+
 fn downgrade_mixed_numeric_columns(types: &mut [u8], rows: &[Vec<SqlValue>]) {
     for (col_idx, col_type) in types.iter_mut().enumerate() {
-        if *col_type == MYSQL_TYPE_LONGLONG || *col_type == MYSQL_TYPE_DOUBLE {
+        if *col_type == MYSQL_TYPE_LONGLONG
+            || *col_type == MYSQL_TYPE_DOUBLE
+            || *col_type == MYSQL_TYPE_NEWDECIMAL
+        {
             let mut has_incompatible = false;
             for row in rows {
                 if let Some(val) = row.get(col_idx) {
@@ -300,6 +323,9 @@ fn downgrade_mixed_numeric_columns(types: &mut [u8], rows: &[Vec<SqlValue>]) {
                         (_, SqlValue::Null) => {}
                         (MYSQL_TYPE_LONGLONG, SqlValue::Integer(_)) => {}
                         (MYSQL_TYPE_DOUBLE, SqlValue::Real(_) | SqlValue::Integer(_)) => {}
+                        (MYSQL_TYPE_NEWDECIMAL, SqlValue::Integer(_) | SqlValue::Real(_)) => {}
+                        (MYSQL_TYPE_NEWDECIMAL, SqlValue::Text(s))
+                            if is_valid_decimal_ascii(s) => {}
                         _ => {
                             has_incompatible = true;
                             break;

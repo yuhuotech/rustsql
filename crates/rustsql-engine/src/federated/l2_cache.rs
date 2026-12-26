@@ -19,7 +19,29 @@ const STALE_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 const DISK_HIGH_WATERMARK_PCT: u128 = 85;
 const DISK_LOW_WATERMARK_PCT: u128 = 70;
 
-pub fn now_ms() -> i64 {
+pub fn segment_parquet_schema_matches(
+    path: &Path,
+    expected: &datafusion::arrow::datatypes::SchemaRef,
+) -> bool {
+    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(builder) = ParquetRecordBatchReaderBuilder::try_new(file) else {
+        return false;
+    };
+    let actual = builder.schema();
+    if actual.fields().len() != expected.fields().len() {
+        return false;
+    }
+    actual
+        .fields()
+        .iter()
+        .zip(expected.fields().iter())
+        .all(|(a, e)| a.name().eq_ignore_ascii_case(e.name()) && a.data_type() == e.data_type())
+}
+
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -585,10 +607,26 @@ impl L2PartitionCache {
                     || (!entry.src_table.is_empty()
                         && !entry.src_table.eq_ignore_ascii_case(&tbl.src_table));
 
-                if source_mismatch || entry.schema_epoch != tbl.schema_epoch {
+                let parquet_schema_mismatch = entry.segments.first().is_some_and(|seg| {
+                    !segment_parquet_schema_matches(&seg.path, &tbl.storage_schema())
+                });
+
+                if source_mismatch || entry.schema_epoch != tbl.schema_epoch || parquet_schema_mismatch {
+                    let is_hot = parquet_schema_mismatch
+                        && (tbl.options.pinned
+                            || matches!(
+                                tbl.options.cache_mode,
+                                FederatedCacheMode::L2Full | FederatedCacheMode::L2LatestSnapshot
+                            )
+                            || hot_sets
+                                .get(tbl_lower)
+                                .is_some_and(|s| s.contains(part_name.as_str())));
                     if let Some(removed) = guard.remove(&key) {
                         to_retire.push(removed);
                         changed = true;
+                    }
+                    if is_hot {
+                        stale_refresh_candidates.push((tbl_lower.clone(), part_name.clone()));
                     }
                     continue;
                 }

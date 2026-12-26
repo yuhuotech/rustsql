@@ -1,5 +1,6 @@
 mod aggregate;
 mod datetime;
+mod doris;
 mod json;
 mod scalar;
 mod vector;
@@ -58,10 +59,39 @@ pub fn build_sqlite_udfs() -> (Vec<ScalarUDF>, Vec<AggregateUDF>) {
         ScalarUDF::from(vector::VecDimsUdf::new()),
         ScalarUDF::from(vector::VecFromJsonUdf::new()),
         ScalarUDF::from(vector::VecToJsonUdf::new()),
+        // Doris / MySQL compatible UDFs for DORIS_CACHE L2 & Hybrid DataFusion execution
+        ScalarUDF::from(doris::MysqlConcatUdf::new()),
+        ScalarUDF::from(doris::DorisDivUdf::new()),
+        ScalarUDF::from(doris::DorisIntDivUdf::new()),
+        ScalarUDF::from(doris::LocateUdf::new()),
+        ScalarUDF::from(doris::SubstringIndexUdf::new()),
+        ScalarUDF::from(doris::FindInSetUdf::new()),
+        ScalarUDF::from(doris::DorisRegexpUdf::new()),
+        ScalarUDF::from(doris::RegexpExtractUdf::new()),
+        ScalarUDF::from(doris::DorisRegexpReplaceUdf::new()),
+        ScalarUDF::from(doris::DorisDateFormatUdf::new()),
+        ScalarUDF::from(doris::DorisDateAddUdf::new()),
+        ScalarUDF::from(doris::DorisDateDiffUdf::new()),
+        ScalarUDF::from(doris::DorisTimestampDiffUdf::new()),
+        ScalarUDF::from(doris::DorisDatePartUdf::new("year", doris::DorisDatePart::Year)),
+        ScalarUDF::from(doris::DorisDatePartUdf::new("month", doris::DorisDatePart::Month)),
+        ScalarUDF::from(doris::DorisDatePartUdf::new("day", doris::DorisDatePart::Day)),
+        ScalarUDF::from(doris::DorisDatePartUdf::new("dayofmonth", doris::DorisDatePart::Day)),
+        ScalarUDF::from(doris::DorisDatePartUdf::new("hour", doris::DorisDatePart::Hour)),
+        ScalarUDF::from(doris::DorisDatePartUdf::new("minute", doris::DorisDatePart::Minute)),
+        ScalarUDF::from(doris::DorisDatePartUdf::new("second", doris::DorisDatePart::Second)),
+        ScalarUDF::from(doris::DorisDatePartUdf::new("dayofweek", doris::DorisDatePart::DayOfWeek)),
+        ScalarUDF::from(doris::DorisDatePartUdf::new("weekday", doris::DorisDatePart::Weekday)),
+        ScalarUDF::from(doris::DorisStrToDateUdf::new()),
+        ScalarUDF::from(doris::DorisLastDayUdf::new()),
+        ScalarUDF::from(doris::DorisMakeDateUdf::new()),
+        ScalarUDF::from(doris::DorisDateTruncUdf::new()),
     ];
     let aggs = vec![
         AggregateUDF::from(aggregate::TotalUdaf::new()),
         AggregateUDF::from(aggregate::GroupConcatUdaf::new()),
+        AggregateUDF::from(aggregate::ExtremumByUdaf::new("max_by", true)),
+        AggregateUDF::from(aggregate::ExtremumByUdaf::new("min_by", false)),
     ];
     (scalars, aggs)
 }
@@ -94,17 +124,21 @@ pub fn is_supported_olap_function(name: &str) -> bool {
             | "median"
             | "stddev"
             | "variance"
+            | "max_by"
+            | "min_by"
             // Window functions
             | "row_number"
             | "rank"
             | "dense_rank"
+            | "percent_rank"
+            | "cume_dist"
             | "ntile"
             | "lag"
             | "lead"
             | "first_value"
             | "last_value"
             | "nth_value"
-            // SQLite scalar UDFs & standard DataFusion scalars
+            // SQLite & Doris/MySQL scalar UDFs & standard DataFusion scalars
             | "ifnull"
             | "coalesce"
             | "nullif"
@@ -116,6 +150,36 @@ pub fn is_supported_olap_function(name: &str) -> bool {
             | "datetime"
             | "unixepoch"
             | "instr"
+            | "locate"
+            | "lpad"
+            | "rpad"
+            | "split_part"
+            | "substring_index"
+            | "find_in_set"
+            | "doris_regexp"
+            | "regexp_extract"
+            | "doris_regexp_replace"
+            | "regexp_replace"
+            | "date_format"
+            | "doris_date_add"
+            | "datediff"
+            | "timestampdiff"
+            | "year"
+            | "month"
+            | "day"
+            | "dayofmonth"
+            | "hour"
+            | "minute"
+            | "second"
+            | "dayofweek"
+            | "weekday"
+            | "str_to_date"
+            | "last_day"
+            | "makedate"
+            | "doris_date_trunc"
+            | "mysql_concat"
+            | "doris_div"
+            | "doris_int_div"
             | "json_extract"
             | "json_extract_text"
             | "json_type"
@@ -143,6 +207,10 @@ pub fn is_supported_olap_function(name: &str) -> bool {
             | "mod"
             | "sign"
             | "exp"
+            | "ln"
+            | "log"
+            | "log10"
+            | "sqrt"
             | "length"
             | "char_length"
             | "octet_length"
@@ -180,7 +248,7 @@ pub(super) fn to_arrays(args: &ScalarFunctionArgs) -> DfResult<Vec<ArrayRef>> {
 }
 
 pub(super) fn value_as_string(arr: &ArrayRef, row: usize) -> Option<String> {
-    if arr.is_null(row) {
+    if matches!(arr.data_type(), DataType::Null) || arr.is_null(row) {
         return None;
     }
     match arr.data_type() {
@@ -189,16 +257,27 @@ pub(super) fn value_as_string(arr: &ArrayRef, row: usize) -> Option<String> {
         DataType::Utf8View => Some(arr.as_string_view().value(row).to_string()),
         DataType::Int64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(row).to_string()),
         DataType::Int32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int32Type>().value(row).to_string()),
+        DataType::Int16 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int16Type>().value(row).to_string()),
+        DataType::Int8 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int8Type>().value(row).to_string()),
         DataType::UInt64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt64Type>().value(row).to_string()),
+        DataType::UInt32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt32Type>().value(row).to_string()),
+        DataType::UInt16 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt16Type>().value(row).to_string()),
+        DataType::UInt8 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt8Type>().value(row).to_string()),
         DataType::Float64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(row).to_string()),
         DataType::Float32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row).to_string()),
+        DataType::Decimal128(_, scale) => {
+            let raw = arr
+                .as_primitive::<datafusion::arrow::datatypes::Decimal128Type>()
+                .value(row);
+            Some(crate::olap::context::format_decimal128(raw, *scale))
+        }
         DataType::Boolean => Some(if arr.as_boolean().value(row) { "1" } else { "0" }.to_string()),
         _ => ScalarValue::try_from_array(arr, row).ok().map(|s| s.to_string()),
     }
 }
 
 pub(super) fn value_as_i64(arr: &ArrayRef, row: usize) -> Option<i64> {
-    if arr.is_null(row) {
+    if matches!(arr.data_type(), DataType::Null) || arr.is_null(row) {
         return None;
     }
     match arr.data_type() {
@@ -210,6 +289,18 @@ pub(super) fn value_as_i64(arr: &ArrayRef, row: usize) -> Option<i64> {
         DataType::UInt32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::UInt32Type>().value(row) as i64),
         DataType::Float64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(row) as i64),
         DataType::Float32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row) as i64),
+        DataType::Decimal128(_, scale) => {
+            let raw = arr
+                .as_primitive::<datafusion::arrow::datatypes::Decimal128Type>()
+                .value(row);
+            if *scale <= 0 {
+                let mult = 10i128.checked_pow(scale.unsigned_abs() as u32)?;
+                i64::try_from(raw.checked_mul(mult)?).ok()
+            } else {
+                let div = 10i128.checked_pow(*scale as u32)?;
+                i64::try_from(raw / div).ok()
+            }
+        }
         DataType::Boolean => Some(if arr.as_boolean().value(row) { 1 } else { 0 }),
         DataType::Utf8 => arr.as_string::<i32>().value(row).trim().parse::<i64>().ok(),
         DataType::LargeUtf8 => arr.as_string::<i64>().value(row).trim().parse::<i64>().ok(),
@@ -219,12 +310,18 @@ pub(super) fn value_as_i64(arr: &ArrayRef, row: usize) -> Option<i64> {
 }
 
 pub(super) fn value_as_f64(arr: &ArrayRef, row: usize) -> Option<f64> {
-    if arr.is_null(row) {
+    if matches!(arr.data_type(), DataType::Null) || arr.is_null(row) {
         return None;
     }
     match arr.data_type() {
         DataType::Float64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(row)),
         DataType::Float32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(row) as f64),
+        DataType::Decimal128(_, scale) => {
+            let raw = arr
+                .as_primitive::<datafusion::arrow::datatypes::Decimal128Type>()
+                .value(row);
+            Some(raw as f64 / 10f64.powi(*scale as i32))
+        }
         DataType::Int64 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(row) as f64),
         DataType::Int32 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int32Type>().value(row) as f64),
         DataType::Int16 => Some(arr.as_primitive::<datafusion::arrow::datatypes::Int16Type>().value(row) as f64),
@@ -240,7 +337,7 @@ pub(super) fn value_as_f64(arr: &ArrayRef, row: usize) -> Option<f64> {
 }
 
 pub(super) fn value_is_truthy(arr: &ArrayRef, row: usize) -> bool {
-    if arr.is_null(row) {
+    if matches!(arr.data_type(), DataType::Null) || arr.is_null(row) {
         return false;
     }
     match arr.data_type() {

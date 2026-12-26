@@ -36,6 +36,11 @@ impl DorisColumnMeta {
     }
 
     pub fn arrow_data_type(&self) -> DataType {
+        let base = base_doris_type(&self.doris_data_type).to_ascii_lowercase();
+        if matches!(base.as_str(), "decimal" | "decimalv2" | "decimalv3") {
+            let (p, s) = parse_doris_decimal_precision_scale(&self.doris_column_type);
+            return DataType::Decimal128(p, s);
+        }
         match ColumnAffinity::from_decl_type(self.sqlite_decl_type()) {
             ColumnAffinity::Integer => DataType::Int64,
             ColumnAffinity::Real => DataType::Float64,
@@ -45,8 +50,34 @@ impl DorisColumnMeta {
     }
 
     pub fn to_column_meta(&self) -> ColumnMeta {
+        let base = base_doris_type(&self.doris_data_type).to_ascii_lowercase();
+        if matches!(base.as_str(), "decimal" | "decimalv2" | "decimalv3") {
+            let (p, s) = parse_doris_decimal_precision_scale(&self.doris_column_type);
+            return ColumnMeta::new(self.name.clone(), format!("DECIMAL({p},{s})"));
+        }
         ColumnMeta::new(self.name.clone(), self.sqlite_decl_type())
     }
+}
+
+pub(crate) fn parse_doris_decimal_precision_scale(raw: &str) -> (u8, i8) {
+    if let Some(open) = raw.find('(')
+        && let Some(close) = raw[open + 1..].find(')')
+    {
+        let inside = &raw[open + 1..open + 1 + close];
+        let mut parts = inside.split(',');
+        if let Some(p_str) = parts.next()
+            && let Ok(p_raw) = p_str.trim().parse::<u8>()
+        {
+            let p = p_raw.clamp(1, 38);
+            let s = parts
+                .next()
+                .and_then(|s_str| s_str.trim().parse::<i8>().ok())
+                .unwrap_or(0)
+                .clamp(0, p as i8);
+            return (p, s);
+        }
+    }
+    (38, 9)
 }
 
 pub(crate) fn base_doris_type(raw: &str) -> &str {

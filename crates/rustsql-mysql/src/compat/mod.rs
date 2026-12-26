@@ -5,7 +5,7 @@ mod show;
 
 use chrono::Utc;
 use ddl::{DdlRewriteResult, normalize_mysql_ddl_and_upsert};
-use dialect::rewrite_mysql_dialect_sql;
+use dialect::{rewrite_mysql_dialect_sql, rewrite_mysql_dialect_sql_for_federated};
 use info_schema::{
     prepare_virtual_info_schema_stmt as prepare_is_stmt, query_virtual_information_schema,
     references_information_schema_outside_literals,
@@ -347,17 +347,22 @@ pub(crate) fn rewrite_db_qualified_sql(
         i += ch.len_utf8();
     }
 
-    match referenced_dbs.len() {
-        0 => Ok((current_db.to_string(), rewrite_mysql_dialect_sql(sql))),
-        1 => Ok((
-            referenced_dbs.into_iter().next().unwrap(),
-            rewrite_mysql_dialect_sql(&out),
-        )),
-        _ => Err(RustSqlError::Protocol(format!(
-            "cross-database SQL referencing multiple databases ({}) is not supported in a single statement",
-            referenced_dbs.join(", ")
-        ))),
-    }
+    let (target_db, rewritten) = match referenced_dbs.len() {
+        0 => (current_db.to_string(), sql),
+        1 => (referenced_dbs.into_iter().next().unwrap(), out.as_str()),
+        _ => {
+            return Err(RustSqlError::Protocol(format!(
+                "cross-database SQL referencing multiple databases ({}) is not supported in a single statement",
+                referenced_dbs.join(", ")
+            )));
+        }
+    };
+    let dialect_sql = if mgr.get_federated_db(&target_db).is_ok() {
+        rewrite_mysql_dialect_sql_for_federated(rewritten)
+    } else {
+        rewrite_mysql_dialect_sql(rewritten)
+    };
+    Ok((target_db, dialect_sql))
 }
 
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {

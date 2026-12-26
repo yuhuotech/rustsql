@@ -1893,3 +1893,314 @@ async fn federated_review_regressions_chinese_like_l2_cls_failclosed_rls_orphan_
 
     mgr.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn federated_l2_supports_qualified_names_doris_functions_distinct_group_concat_and_decimal128() {
+    let dir = tempdir().unwrap();
+    let mgr = test_manager_with_users(dir.path());
+    let admin = SessionAuthContext::new("admin");
+
+    let upstream = FakeDorisUpstream::new();
+    let mut partitions = BTreeMap::new();
+    partitions.insert(
+        "dim_org_department".into(),
+        DorisPartitionMeta {
+            partition_name: "dim_org_department".into(),
+            range_lo: None,
+            range_hi: None,
+            visible_version: 2,
+            visible_version_time: "2026-12-25 00:00:00".into(),
+            row_count: 4,
+            data_size_bytes: 2048,
+        },
+    );
+    let mut tbl = FakeTable {
+        schema: DorisTableSchema {
+            src_db: "xjdw_dim".into(),
+            src_table: "dim_org_department".into(),
+            columns: vec![
+                col("org_id", "bigint"),
+                col("source_code", "tinyint"),
+                col("system_id", "tinyint"),
+                col("org_name", "varchar(200)"),
+                col("onboard_date", "datev2"),
+                col("update_time", "datetimev2(0)"),
+                DorisColumnMeta {
+                    name: "ratio".into(),
+                    doris_data_type: "decimalv3".into(),
+                    doris_column_type: "decimalv3(11,2)".into(),
+                    nullable: true,
+                    is_key: false,
+                    comment: String::new(),
+                    column_default: None,
+                },
+            ],
+            partition_key: None,
+            table_model: Some("UNIQUE".into()),
+        },
+        partitions,
+        rows_by_partition: BTreeMap::from([(
+            "dim_org_department".into(),
+            vec![
+                vec![
+                    SqlValue::Integer(10),
+                    SqlValue::Integer(1),
+                    SqlValue::Integer(10),
+                    SqlValue::Text("方案服务中心".into()),
+                    SqlValue::Text("2021-12-14".into()),
+                    SqlValue::Text("2026-12-25 10:20:30".into()),
+                    SqlValue::Text("12.50".into()),
+                ],
+                vec![
+                    SqlValue::Integer(20),
+                    SqlValue::Integer(1),
+                    SqlValue::Integer(10),
+                    SqlValue::Text("会员创新中心".into()),
+                    SqlValue::Text("2022-01-31".into()),
+                    SqlValue::Text("2026-12-25 14:00:00".into()),
+                    SqlValue::Text("0.00".into()),
+                ],
+                vec![
+                    SqlValue::Integer(30),
+                    SqlValue::Integer(2),
+                    SqlValue::Integer(11),
+                    SqlValue::Text("专题1部2组".into()),
+                    SqlValue::Text("2023-05-15".into()),
+                    SqlValue::Text("2026-12-26 08:30:00".into()),
+                    SqlValue::Text("99.95".into()),
+                ],
+                vec![
+                    SqlValue::Integer(40),
+                    SqlValue::Integer(2),
+                    SqlValue::Integer(11),
+                    SqlValue::Text("专题1部3组".into()),
+                    SqlValue::Text("2023-05-20".into()),
+                    SqlValue::Text("2026-12-26 09:00:00".into()),
+                    SqlValue::Null,
+                ],
+            ],
+        )]),
+    };
+    upstream.set_table(tbl.clone());
+
+    let db_opts = FederatedDbOptions {
+        upstream: "doris_ro".into(),
+        ..Default::default()
+    };
+    mgr.create_federated_database_with_upstream("shenta", false, db_opts, upstream.clone())
+        .await
+        .unwrap();
+
+    for ddl in [
+        "ALTER DATABASE shenta ADD TABLE dim_org_department FROM xjdw_dim.dim_org_department WITH (cache_mode = 'l2_full')",
+        "WARMUP TABLE shenta.dim_org_department",
+    ] {
+        mgr.execute_for_user("shenta", 1, &admin, ddl, QueryParams::None, EngineHint::Auto)
+            .await
+            .unwrap();
+    }
+
+    let fed = mgr.get_federated_db("shenta").unwrap();
+    let calls_before = upstream.query_count();
+
+    // 1. 2-part & 3-part Doris schema prefixes hit L2 locally (ZERO upstream Doris calls!)
+    for sql in [
+        "SELECT COUNT(*) FROM xjdw_dim.dim_org_department",
+        "SELECT COUNT(*) FROM `xjdw_dim`.`dim_org_department`",
+        "SELECT COUNT(*) FROM internal.xjdw_dim.dim_org_department",
+        "SELECT COUNT(*) FROM shenta.dim_org_department",
+    ] {
+        let rows = extract_rows(
+            mgr.execute_for_user("shenta", 1, &admin, sql, QueryParams::None, EngineHint::Auto)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(rows[0][0], SqlValue::Integer(4), "sql={sql}");
+    }
+
+    // 2. GROUP_CONCAT(DISTINCT expr, '、') deduplicates properly AND GROUP_CONCAT(..., ORDER BY ...) runs locally
+    let gc_distinct = extract_rows(
+        mgr.execute_for_user(
+            "shenta",
+            1,
+            &admin,
+            "SELECT source_code, GROUP_CONCAT(DISTINCT CAST(system_id AS CHAR), '、') AS sids \
+             FROM xjdw_dim.dim_org_department GROUP BY source_code ORDER BY source_code",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(gc_distinct[0][1], SqlValue::Text("10".into()));
+    assert_eq!(gc_distinct[1][1], SqlValue::Text("11".into()));
+
+    let gc_ordered = extract_rows(
+        mgr.execute_for_user(
+            "shenta",
+            1,
+            &admin,
+            "SELECT source_code, GROUP_CONCAT(CAST(org_id AS CHAR), ';' ORDER BY org_id DESC) AS ids \
+             FROM dim_org_department GROUP BY source_code ORDER BY source_code",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(gc_ordered[0][1], SqlValue::Text("20;10".into()));
+    assert_eq!(gc_ordered[1][1], SqlValue::Text("40;30".into()));
+
+    // 3. DATE_ADD / DATE_SUB / SUBDATE preserve DATE format, DATE_FORMAT, DATE_TRUNC(col, 'month'),
+    //    CONCAT(NULL), LENGTH(UTF-8 bytes) vs CHAR_LENGTH, float div / div-by-zero / DIV, IF, REGEXP, MAX_BY, Decimal128
+    let fn_rows = extract_rows(
+        mgr.execute_for_user(
+            "shenta",
+            1,
+            &admin,
+            "SELECT \
+                DATE_ADD(onboard_date, INTERVAL 7 DAY), \
+                DATE_SUB(onboard_date, INTERVAL 1 MONTH), \
+                SUBDATE(onboard_date, 30), \
+                DATE_FORMAT(update_time, '%Y-%m-%d %H:%i:%s'), \
+                DATE_TRUNC(onboard_date, 'month'), \
+                CONCAT('a', NULL), \
+                LENGTH(org_name), \
+                CHAR_LENGTH(org_name), \
+                1 / 2, \
+                1 / 0, \
+                25 DIV 12, \
+                IF(org_id = 10, 'yes', 'no'), \
+                LOCATE('中心', org_name), \
+                ratio, \
+                CAST(org_id AS DECIMAL(10, 2)), \
+                CAST(org_id AS SIGNED) \
+             FROM xjdw_dim.dim_org_department WHERE org_id = 10",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(fn_rows[0][0], SqlValue::Text("2021-12-21".into()));
+    assert_eq!(fn_rows[0][1], SqlValue::Text("2021-11-14".into()));
+    assert_eq!(fn_rows[0][2], SqlValue::Text("2021-11-14".into()));
+    assert_eq!(fn_rows[0][3], SqlValue::Text("2026-12-25 10:20:30".into()));
+    assert_eq!(fn_rows[0][4], SqlValue::Text("2021-12-01".into()));
+    assert_eq!(fn_rows[0][5], SqlValue::Null);
+    assert_eq!(fn_rows[0][6], SqlValue::Integer(18)); // 6 Chinese chars = 18 UTF-8 bytes
+    assert_eq!(fn_rows[0][7], SqlValue::Integer(6));
+    assert_eq!(fn_rows[0][8], SqlValue::Real(0.5));
+    assert_eq!(fn_rows[0][9], SqlValue::Null);
+    assert_eq!(fn_rows[0][10], SqlValue::Integer(2));
+    assert_eq!(fn_rows[0][11], SqlValue::Text("yes".into()));
+    assert_eq!(fn_rows[0][12], SqlValue::Integer(5));
+    assert_eq!(fn_rows[0][13], SqlValue::Text("12.50".into()));
+    assert_eq!(fn_rows[0][14], SqlValue::Text("10.00".into()));
+    assert_eq!(fn_rows[0][15], SqlValue::Integer(10));
+
+    // 4. GROUP BY GROUPING SETS + MAX_BY + COUNT(DISTINCT IF(...)) + REGEXP run 100% on L2!
+    let gs_rows = extract_rows(
+        mgr.execute_for_user(
+            "shenta",
+            1,
+            &admin,
+            "SELECT source_code, COUNT(*) AS cnt, MAX_BY(org_name, org_id) AS top_name, \
+                    COUNT(DISTINCT IF(org_name REGEXP '中心|专题', org_id, NULL)) AS matched \
+             FROM xjdw_dim.dim_org_department \
+             GROUP BY GROUPING SETS ((source_code), ()) \
+             ORDER BY source_code",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(gs_rows.len(), 3);
+    assert_eq!(gs_rows[0][0], SqlValue::Null);
+    assert_eq!(gs_rows[0][1], SqlValue::Integer(4));
+    assert_eq!(gs_rows[0][2], SqlValue::Text("专题1部3组".into()));
+    assert_eq!(gs_rows[0][3], SqlValue::Integer(4));
+
+    // 5. SQL column casing preserved (`SELECT ORG_ID, Org_Name`)
+    let case_res = mgr
+        .execute_for_user(
+            "shenta",
+            1,
+            &admin,
+            "SELECT ORG_ID, Org_Name FROM dim_org_department ORDER BY org_id LIMIT 1",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap();
+    if let QueryResult::Rows { columns, .. } = case_res {
+        assert_eq!(columns[0].name, "ORG_ID");
+        assert_eq!(columns[1].name, "Org_Name");
+    } else {
+        panic!("expected Rows");
+    }
+
+    // 5b. WHERE `col REGEXP '...'` (SQLiteDialect BinaryOperator::Regexp) & unnamed `CAST + ORDER BY`
+    let re_rows = extract_rows(
+        mgr.execute_for_user(
+            "shenta",
+            1,
+            &admin,
+            "SELECT COUNT(*) FROM dim_org_department WHERE org_name REGEXP '中心|专题'",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(re_rows[0][0], SqlValue::Integer(4));
+
+    let cast_ord_rows = extract_rows(
+        mgr.execute_for_user(
+            "shenta",
+            1,
+            &admin,
+            "SELECT CAST(org_id AS DECIMAL(10, 2)), CAST(org_id AS SIGNED) \
+             FROM dim_org_department ORDER BY org_id LIMIT 2",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(cast_ord_rows.len(), 2);
+    assert_eq!(cast_ord_rows[0][0], SqlValue::Text("10.00".into()));
+    assert_eq!(cast_ord_rows[0][1], SqlValue::Integer(10));
+
+    // Verify ZERO upstream Doris calls across ALL of the above L2 queries!
+    assert_eq!(
+        upstream.query_count(),
+        calls_before,
+        "all L2 queries must execute locally on Parquet with zero Doris fallbacks"
+    );
+    assert!(fed.metrics().l2_local_hits >= 6);
+
+    // 6. Upgrade-safe Parquet schema compatibility check: changing decimal column precision triggers reconcile eviction
+    tbl.schema.columns[6].doris_column_type = "decimalv3(18,4)".into();
+    upstream.set_table(tbl);
+    mgr.execute_for_user(
+        "shenta",
+        1,
+        &admin,
+        "REFRESH DORIS SCHEMA shenta dim_org_department",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+    let snap = fed.catalog_snapshot();
+    let candidates = fed.l2_cache().reconcile_with_catalog(&snap).unwrap();
+    assert!(
+        candidates.iter().any(|(t, _)| t == "dim_org_department")
+            || fed.l2_cache().list_partitions(Some("dim_org_department")).is_empty(),
+        "incompatible Parquet decimal schema must be retired on reconcile"
+    );
+
+    mgr.shutdown().await;
+}

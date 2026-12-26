@@ -294,6 +294,17 @@ pub(super) fn rewrite_mysql_dialect_sql(sql: &str) -> String {
     strip_mysql_locking_clause(&step5)
 }
 
+/// Lighter lexical MySQL rewrite for `TYPE DORIS_CACHE` federated databases.
+/// Preserves native Doris/MySQL date functions (`DATE_ADD`, `DATE_SUB`, `SUBDATE`, `TIMESTAMPDIFF`,
+/// `CURRENT_DATE()`) and operators intact so neither L2 DataFusion nor Doris Passthrough suffers
+/// lossy SQLite-only conversions (such as turning `DATE_ADD(date_col, INTERVAL 7 DAY)` into `datetime(...)`).
+pub(super) fn rewrite_mysql_dialect_sql_for_federated(sql: &str) -> String {
+    let step0 = unescape_mysql_string_escapes(sql);
+    let step1 = rewrite_mysql_group_concat_separator(&step0);
+    let step2 = rewrite_mysql_isnull(&step1);
+    strip_mysql_locking_clause(&step2)
+}
+
 /// Convert MySQL single-quoted string backslash escapes (`\'`, `\"`, `\n`, `\r`, `\t`, `\\`)
 /// into standard SQLite string literals while preserving `\%`, `\_` (LIKE wildcards) and
 /// unrecognized `\x` sequences (such as regex `\d`, `\s`, `\w`).
@@ -2240,5 +2251,21 @@ mod tests {
             Some(tricky.len() - 1),
             "find_matching_paren must ignore parens in quotes and --/#//* */ comments"
         );
+    }
+
+    #[test]
+    fn federated_mysql_dialect_preserves_doris_date_functions_and_normalizes_separator() {
+        let sql = "SELECT DATE_ADD(onboard_date, INTERVAL 7 DAY), SUBDATE(onboard_date, 30), \
+                   TIMESTAMPDIFF(HOUR, a, b), CURRENT_DATE(), GROUP_CONCAT(x SEPARATOR ';'), \
+                   ISNULL(y), 'it\\'s' FROM dim_employee FOR UPDATE";
+        let out = rewrite_mysql_dialect_sql_for_federated(sql);
+        assert!(out.contains("DATE_ADD(onboard_date, INTERVAL 7 DAY)"), "got: {out}");
+        assert!(out.contains("SUBDATE(onboard_date, 30)"), "got: {out}");
+        assert!(out.contains("TIMESTAMPDIFF(HOUR, a, b)"), "got: {out}");
+        assert!(out.contains("CURRENT_DATE()"), "got: {out}");
+        assert!(out.contains("GROUP_CONCAT(x, ';')"), "got: {out}");
+        assert!(out.contains("(y IS NULL)"), "got: {out}");
+        assert!(out.contains("'it''s'"), "got: {out}");
+        assert!(!out.contains("FOR UPDATE"), "got: {out}");
     }
 }

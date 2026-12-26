@@ -27,7 +27,7 @@ use crate::columnar::segment::SegmentEntry;
 use crate::federated::doris_client::{escape_doris_ident, quote_doris_string};
 use crate::federated::doris_sql::{
     extract_column_filter_summary, extract_referenced_tables, is_cacheable_in_l1,
-    prune_partitions_for_query, translate_rustsql_to_doris,
+    prune_partitions_for_query, query_uses_doris_tvf, translate_rustsql_to_doris,
 };
 use crate::federated::hybrid_provider::FederatedTableProvider;
 use crate::olap::OlapEngine;
@@ -135,6 +135,7 @@ pub struct DorisFederatedDatabase {
     bg_loads_failed: AtomicU64,
     last_version_poll_ms: AtomicI64,
     last_schema_sync_ms: AtomicI64,
+    last_reactive_schema_sync_ms: AtomicI64,
     load_tx: Mutex<Option<mpsc::Sender<LoadJob>>>,
     opts_notify_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
@@ -254,9 +255,11 @@ impl DorisFederatedDatabase {
                 columnar.budget(),
             )?)
         };
-        if !is_voter {
-            let _ = l2.reconcile_with_catalog(&snapshot);
-        }
+        let startup_stale_candidates = if !is_voter {
+            l2.reconcile_with_catalog(&snapshot).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let upstream_sem = Arc::new(Semaphore::new(options.max_upstream_concurrency.max(1)));
         let load_sem = Arc::new(Semaphore::new(options.max_concurrent_loads.max(1)));
@@ -287,6 +290,7 @@ impl DorisFederatedDatabase {
             bg_loads_failed: AtomicU64::new(0),
             last_version_poll_ms: AtomicI64::new(0),
             last_schema_sync_ms: AtomicI64::new(0),
+            last_reactive_schema_sync_ms: AtomicI64::new(0),
             load_tx: Mutex::new(None),
             opts_notify_tx,
             shutdown_tx,
@@ -295,6 +299,9 @@ impl DorisFederatedDatabase {
 
         if spawn_background && !is_voter && tokio::runtime::Handle::try_current().is_ok() {
             fed.start_background_tasks();
+            for (tbl_lower, part_name) in startup_stale_candidates {
+                fed.enqueue_background_load(tbl_lower, part_name, true);
+            }
         }
         Ok(fed)
     }
@@ -763,9 +770,18 @@ impl DorisFederatedDatabase {
 
         let referenced_tables = extract_referenced_tables(sql)?;
         if referenced_tables.is_empty() {
-            // Pure constant expression (e.g. `SELECT 1 + 1`, `SELECT current_date`)
+            // Pure constant expression (e.g. `SELECT 1 + 1`), unless it invokes a Doris TVF like `numbers(...)`.
             let empty_cols = HashMap::new();
-            if let Some(plan) = rewrite_sql_for_federated_olap(sql, params, &empty_cols) {
+            let empty_sources = HashMap::new();
+            if !query_uses_doris_tvf(sql)
+                && let Some(plan) = rewrite_sql_for_federated_olap(
+                    sql,
+                    params,
+                    &empty_cols,
+                    &self.db_name,
+                    &empty_sources,
+                )
+            {
                 match self
                     .olap
                     .execute_sql_with_providers(
@@ -791,6 +807,7 @@ impl DorisFederatedDatabase {
                 .run_upstream_query(
                     &upstream,
                     &translated.doris_sql,
+                    &[],
                     Duration::from_secs(self.options().upstream_query_timeout_secs),
                 )
                 .await?;
@@ -817,6 +834,8 @@ impl DorisFederatedDatabase {
             Vec::with_capacity(referenced_tables.len());
         let mut col_case_map: HashMap<String, Vec<String>> = HashMap::new();
         let mut flat_col_case: HashMap<String, String> = HashMap::new();
+        let mut federated_sources: HashMap<String, (String, String)> =
+            HashMap::with_capacity(referenced_tables.len());
 
         for tbl_name in &referenced_tables {
             let lower = tbl_name.to_ascii_lowercase();
@@ -848,6 +867,13 @@ impl DorisFederatedDatabase {
                     .entry(c.to_ascii_lowercase())
                     .or_insert_with(|| c.clone());
             }
+            federated_sources.insert(
+                lower.clone(),
+                (
+                    entry.src_db.to_ascii_lowercase(),
+                    entry.src_table.to_ascii_lowercase(),
+                ),
+            );
             col_case_map.insert(lower, col_names);
             resolved_tables.push(Arc::clone(entry));
         }
@@ -1020,7 +1046,13 @@ impl DorisFederatedDatabase {
             .iter()
             .all(|p| matches!(p, TableExecutionPlan::LocalOnly { .. }));
         if is_all_local
-            && let Some(df_plan) = rewrite_sql_for_federated_olap(sql, params, &col_case_map)
+            && let Some(df_plan) = rewrite_sql_for_federated_olap(
+                sql,
+                params,
+                &col_case_map,
+                &self.db_name,
+                &federated_sources,
+            )
         {
             let mut providers: HashMap<String, Arc<dyn TableProvider>> = HashMap::new();
             let sem = Arc::clone(&self.upstream_sem.read());
@@ -1093,7 +1125,13 @@ impl DorisFederatedDatabase {
             && total_missing_rows <= opts.partial_hit_max_rows;
 
         if can_run_hybrid
-            && let Some(df_plan) = rewrite_sql_for_federated_olap(sql, params, &col_case_map)
+            && let Some(df_plan) = rewrite_sql_for_federated_olap(
+                sql,
+                params,
+                &col_case_map,
+                &self.db_name,
+                &federated_sources,
+            )
         {
             let mut providers: HashMap<String, Arc<dyn TableProvider>> = HashMap::new();
             let sem = Arc::clone(&self.upstream_sem.read());
@@ -1189,17 +1227,18 @@ impl DorisFederatedDatabase {
         let upstream_clone = Arc::clone(&upstream);
 
         let (columns, rows, was_hit) = if cacheable_l1 {
+            let refs_for_load = referenced_tables.clone();
             self.l1
                 .get_or_load(&l1_key, &referenced_tables, || async move {
                     let out = self
-                        .run_upstream_query(&upstream_clone, &doris_sql, timeout)
+                        .run_upstream_query(&upstream_clone, &doris_sql, &refs_for_load, timeout)
                         .await?;
                     Ok((out.columns, out.rows))
                 })
                 .await?
         } else {
             let out = self
-                .run_upstream_query(&upstream_clone, &doris_sql, timeout)
+                .run_upstream_query(&upstream_clone, &doris_sql, &referenced_tables, timeout)
                 .await?;
             (out.columns, out.rows, false)
         };
@@ -1223,20 +1262,36 @@ impl DorisFederatedDatabase {
         &self,
         upstream: &Arc<dyn DorisUpstream>,
         doris_sql: &str,
+        referenced_tables: &[String],
         timeout: Duration,
     ) -> Result<DorisQueryOutput> {
         let sem = Arc::clone(&self.upstream_sem.read());
-        let _permit = sem.acquire_owned().await.map_err(|_| {
+        let permit = sem.acquire_owned().await.map_err(|_| {
             RustSqlError::Internal("federated upstream semaphore closed".to_string())
         })?;
-        match upstream.query_rows(doris_sql, timeout).await {
+        let res = upstream.query_rows(doris_sql, timeout).await;
+        drop(permit);
+        match res {
             Ok(out) => Ok(out),
             Err(e) => {
                 self.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                // Reactive schema sync when Doris reports unknown column (MySQL error 1054)
+                // Reactive debounced schema sync scoped ONLY to referenced tables (never block caller across all tables!)
                 let msg = e.to_string();
-                if msg.contains("Unknown column") || msg.contains("Doris error 1054") {
-                    let _ = self.refresh_schema_internal(None).await;
+                if !referenced_tables.is_empty()
+                    && (msg.contains("Unknown column") || msg.contains("Doris error 1054"))
+                {
+                    let now = l2_cache::now_ms();
+                    let prev = self.last_reactive_schema_sync_ms.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 30_000
+                        && self
+                            .last_reactive_schema_sync_ms
+                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        for tbl in referenced_tables {
+                            let _ = self.refresh_schema_internal(Some(tbl)).await;
+                        }
+                    }
                 }
                 Err(e)
             }
