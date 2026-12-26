@@ -1021,5 +1021,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stub_exists, 0);
+
+        // Verify DECIMAL precision/scale parsing and ColumnMeta/Arrow DataType mapping
+        assert_eq!(parse_doris_decimal_precision_scale("decimalv3(18, 4)"), (18, 4));
+        assert_eq!(parse_doris_decimal_precision_scale("decimal(10)"), (10, 0));
+        assert_eq!(parse_doris_decimal_precision_scale("decimal"), (38, 9));
+        let dec_col = DorisColumnMeta {
+            name: "price".into(),
+            doris_data_type: "decimalv3".into(),
+            doris_column_type: "decimalv3(12,2)".into(),
+            nullable: true,
+            is_key: false,
+            comment: String::new(),
+            column_default: None,
+        };
+        assert_eq!(dec_col.arrow_data_type(), DataType::Decimal128(12, 2));
+        assert_eq!(dec_col.to_column_meta().decl_type.as_str(), "DECIMAL(12,2)");
     }
 }

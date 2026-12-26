@@ -745,5 +745,29 @@ mod tests {
                 MYSQL_TYPE_VAR_STRING,
             ]
         );
+
+        // Verify parse_decl_decimal_scale & build_column_def41_with_type wire bytes (charset/type/flags/decimals)
+        assert_eq!(parse_decl_decimal_scale("DECIMAL(18, 4)"), Some(4));
+        assert_eq!(parse_decl_decimal_scale("DECIMAL(18, 99)"), Some(31));
+        assert_eq!(parse_decl_decimal_scale("DECIMAL(10)"), None);
+        assert_eq!(parse_decl_decimal_scale("TEXT"), None);
+
+        let dec_col = ColumnMeta::new("amt", "DECIMAL(18,4)");
+        let dec_pkt = build_column_def41_with_type("shenta", "t", &dec_col, MYSQL_TYPE_NEWDECIMAL);
+        let n = dec_pkt.len();
+        assert_eq!(dec_pkt[n - 6], MYSQL_TYPE_NEWDECIMAL);
+        assert_eq!(dec_pkt[n - 3], 4, "decimals byte must encode scale=4");
+        assert_eq!(&dec_pkt[n - 2..], &[0, 0], "trailing filler must be zero");
+
+        let blob_col = ColumnMeta::new("raw", "BLOB");
+        let blob_pkt = build_column_def41_with_type("shenta", "t", &blob_col, MYSQL_TYPE_BLOB);
+        let bn = blob_pkt.len();
+        assert_eq!(u16::from_le_bytes([blob_pkt[bn - 12], blob_pkt[bn - 11]]), 63);
+        assert_eq!(blob_pkt[bn - 6], MYSQL_TYPE_BLOB);
+        assert_eq!(u16::from_le_bytes([blob_pkt[bn - 5], blob_pkt[bn - 4]]), 0x0080);
+        assert_eq!(blob_pkt[bn - 3], 0);
+
+        let empty_decl = ColumnMeta::new("expr", "");
+        assert_eq!(mysql_type_for_column(&empty_decl), MYSQL_TYPE_VAR_STRING);
     }
 }

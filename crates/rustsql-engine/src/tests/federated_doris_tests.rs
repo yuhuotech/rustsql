@@ -38,6 +38,7 @@ struct FakeDorisUpstream {
     tables: Mutex<HashMap<(String, String), FakeTable>>,
     query_log: Mutex<Vec<String>>,
     load_log: Mutex<Vec<FakeLoadRecord>>,
+    schema_fetch_log: Mutex<Vec<Vec<(String, String)>>>,
     query_count: AtomicUsize,
     query_delay: Mutex<Option<Duration>>,
 }
@@ -48,9 +49,14 @@ impl FakeDorisUpstream {
             tables: Mutex::new(HashMap::new()),
             query_log: Mutex::new(Vec::new()),
             load_log: Mutex::new(Vec::new()),
+            schema_fetch_log: Mutex::new(Vec::new()),
             query_count: AtomicUsize::new(0),
             query_delay: Mutex::new(None),
         })
+    }
+
+    fn schema_fetch_batches(&self) -> Vec<Vec<(String, String)>> {
+        self.schema_fetch_log.lock().clone()
     }
 
     fn set_table(&self, table: FakeTable) {
@@ -170,9 +176,14 @@ impl FakeDorisUpstream {
             .replace("AS DOUBLE", "AS REAL")
             .replace("AS STRING", "AS TEXT");
 
-        let mut stmt = conn
-            .prepare(&sqlite_sql)
-            .map_err(|e| RustSqlError::Olap(format!("fake doris prepare '{sqlite_sql}': {e}")))?;
+        let mut stmt = conn.prepare(&sqlite_sql).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("no such column:") {
+                RustSqlError::Olap(format!("Doris error 1054 (42S22): Unknown column ({msg})"))
+            } else {
+                RustSqlError::Olap(format!("fake doris prepare '{sqlite_sql}': {e}"))
+            }
+        })?;
         let col_count = stmt.column_count();
         let columns: Vec<ColumnMeta> = (0..col_count)
             .map(|i| {
@@ -226,6 +237,7 @@ impl DorisUpstream for FakeDorisUpstream {
         &self,
         tables: &[(String, String)],
     ) -> Result<HashMap<(String, String), DorisTableSchema>> {
+        self.schema_fetch_log.lock().push(tables.to_vec());
         let guard = self.tables.lock();
         let mut out = HashMap::new();
         for (db, tbl) in tables {
@@ -2201,6 +2213,107 @@ async fn federated_l2_supports_qualified_names_doris_functions_distinct_group_co
             || fed.l2_cache().list_partitions(Some("dim_org_department")).is_empty(),
         "incompatible Parquet decimal schema must be retired on reconcile"
     );
+
+    // 7. Unknown column triggers scoped reactive schema sync ONLY for referenced table, then 30s debounce
+    let unrelated = FakeTable {
+        schema: DorisTableSchema {
+            src_db: "xjdw_dim".into(),
+            src_table: "dim_unrelated".into(),
+            columns: vec![DorisColumnMeta {
+                name: "id".into(),
+                doris_data_type: "bigint".into(),
+                doris_column_type: "bigint".into(),
+                nullable: false,
+                is_key: true,
+                comment: String::new(),
+                column_default: None,
+            }],
+            partition_key: None,
+            table_model: Some("DUPLICATE".into()),
+        },
+        partitions: BTreeMap::from([(
+            "dim_unrelated".into(),
+            DorisPartitionMeta {
+                partition_name: "dim_unrelated".into(),
+                range_lo: None,
+                range_hi: None,
+                visible_version: 2,
+                visible_version_time: "2026-12-26 00:00:00".into(),
+                row_count: 1,
+                data_size_bytes: 64,
+            },
+        )]),
+        rows_by_partition: BTreeMap::from([("dim_unrelated".into(), vec![vec![SqlValue::Integer(1)]])]),
+    };
+    upstream.set_table(unrelated);
+    mgr.execute_for_user(
+        "shenta",
+        1,
+        &admin,
+        "ALTER DATABASE shenta ADD TABLE dim_unrelated FROM xjdw_dim.dim_unrelated WITH (cache_mode = 'l1_only')",
+        QueryParams::None,
+        EngineHint::Auto,
+    )
+    .await
+    .unwrap();
+
+    let fetches_before = upstream.schema_fetch_batches().len();
+    let err1 = mgr
+        .execute_for_user(
+            "shenta",
+            1,
+            &admin,
+            "SELECT no_such_col_alpha FROM dim_org_department LIMIT 1",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await;
+    assert!(err1.is_err());
+    let fetches_after_1 = upstream.schema_fetch_batches();
+    assert_eq!(
+        fetches_after_1.len(),
+        fetches_before + 1,
+        "first Unknown column must trigger exactly one scoped schema sync"
+    );
+    assert_eq!(
+        fetches_after_1.last().unwrap(),
+        &vec![("xjdw_dim".to_string(), "dim_org_department".to_string())],
+        "reactive schema sync must scope strictly to referenced table, never unrelated tables"
+    );
+
+    let err2 = mgr
+        .execute_for_user(
+            "shenta",
+            1,
+            &admin,
+            "SELECT no_such_col_beta FROM dim_org_department LIMIT 1",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await;
+    assert!(err2.is_err());
+    assert_eq!(
+        upstream.schema_fetch_batches().len(),
+        fetches_before + 1,
+        "second Unknown column within 30s must be debounced without hitting upstream schema API"
+    );
+
+    // 8. Pure constant expression executes locally without upstream calls
+    let const_rows = extract_rows(
+        mgr.execute_for_user(
+            "shenta",
+            1,
+            &admin,
+            "SELECT 1 + 2, CONCAT('a', NULL), LENGTH('中文')",
+            QueryParams::None,
+            EngineHint::Auto,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(const_rows[0][0], SqlValue::Integer(3));
+    assert_eq!(const_rows[0][1], SqlValue::Null);
+    assert_eq!(const_rows[0][2], SqlValue::Integer(6));
 
     mgr.shutdown().await;
 }

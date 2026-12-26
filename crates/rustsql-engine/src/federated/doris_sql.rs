@@ -3347,5 +3347,58 @@ mod tests {
             .is_err(),
             "external I/O TVF s3() must remain blocked"
         );
+
+        // 11. Bracket array literal heuristics, WITH RECURSIVE rejection, OR-range union pruning & flexible datetimes
+        assert!(looks_like_array_literal_bracket(""));
+        assert!(looks_like_array_literal_bracket("1, 2, 3"));
+        assert!(looks_like_array_literal_bracket("'a'"));
+        assert!(looks_like_array_literal_bracket("-5"));
+        assert!(!looks_like_array_literal_bracket("order_id"));
+
+        assert!(
+            translate_rustsql_to_doris(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT * FROM c",
+                &QueryParams::None,
+                &tables,
+                None,
+            )
+            .is_err()
+        );
+
+        // OR union across ExactSet + Range bounds exercises union_filters & to_bounds
+        let or_parts = prune_partitions_for_query(
+            "SELECT * FROM dwd_orders WHERE dt = '2026-10-05' OR (dt >= '2026-12-01' AND dt <= '2026-12-10')",
+            &QueryParams::None,
+            entry,
+        );
+        assert_eq!(
+            or_parts,
+            vec!["p202610".to_string(), "p202611".to_string(), "p202612".to_string()]
+        );
+
+        // Flexible datetime & unpadded date parsing
+        assert!(parse_naive_datetime_flexible("0000-01-01 00:00:00", false).is_some());
+        assert!(parse_naive_datetime_flexible("2026-12-26T08:09:10", false).is_some());
+        assert!(parse_naive_datetime_flexible("2026-1-5", true).is_some());
+        assert!(parse_naive_datetime_flexible("20260105", false).is_some());
+        assert!(parse_naive_datetime_flexible("invalid", false).is_none());
+
+        // Rewrite MySQL compat `datetime(col, MYSQL_DATE_ADD_MOD(n, unit))` helper & typeof rejection
+        let dt_mod = translate_rustsql_to_doris(
+            "SELECT datetime(dt, MYSQL_DATE_ADD_MOD(7, 'days')), datetime(dt, MYSQL_DATE_ADD_MOD(-1, 'months')) FROM dwd_orders",
+            &QueryParams::None,
+            &tables,
+            None,
+        )
+        .unwrap();
+        assert!(
+            dt_mod.doris_sql.contains("DAYS_ADD") && dt_mod.doris_sql.contains("MONTHS_ADD"),
+            "got: {}",
+            dt_mod.doris_sql
+        );
+        assert!(
+            translate_rustsql_to_doris("SELECT typeof(id) FROM dwd_orders", &QueryParams::None, &tables, None)
+                .is_err()
+        );
     }
 }

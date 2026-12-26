@@ -1166,5 +1166,35 @@ mod tests {
         // Verify i128::MIN (-170141183460469231731687303715884105728) does not overflow on unsigned_abs
         let min_s = format_decimal128(i128::MIN, 2);
         assert_eq!(min_s, "-1701411834604692317316873037158841057.28");
+
+        // Exercise arrow_value_to_sql across every supported Arrow primitive, string, binary & decimal array
+        let cols: Vec<(ArrayRef, SqlValue)> = vec![
+            (Arc::new(Int8Array::from(vec![Some(-8i8)])), SqlValue::Integer(-8)),
+            (Arc::new(Int16Array::from(vec![Some(-16i16)])), SqlValue::Integer(-16)),
+            (Arc::new(Int32Array::from(vec![Some(32i32)])), SqlValue::Integer(32)),
+            (Arc::new(UInt8Array::from(vec![Some(8u8)])), SqlValue::Integer(8)),
+            (Arc::new(UInt16Array::from(vec![Some(16u16)])), SqlValue::Integer(16)),
+            (Arc::new(UInt32Array::from(vec![Some(32u32)])), SqlValue::Integer(32)),
+            (Arc::new(UInt64Array::from(vec![Some(64u64)])), SqlValue::Integer(64)),
+            (Arc::new(Float32Array::from(vec![Some(1.5f32)])), SqlValue::Real(1.5)),
+            (Arc::new(Float32Array::from(vec![Some(f32::NAN)])), SqlValue::Null),
+            (Arc::new(BooleanArray::from(vec![Some(true)])), SqlValue::Integer(1)),
+            (Arc::new(LargeStringArray::from(vec![Some("lg")])), SqlValue::Text("lg".into())),
+            (Arc::new(StringViewArray::from(vec![Some("vw")])), SqlValue::Text("vw".into())),
+            (Arc::new(BinaryArray::from(vec![Some(b"ab".as_slice())])), SqlValue::Blob(b"ab".to_vec())),
+            (Arc::new(LargeBinaryArray::from(vec![Some(b"cd".as_slice())])), SqlValue::Blob(b"cd".to_vec())),
+            (Arc::new(BinaryViewArray::from(vec![Some(b"ef".as_slice())])), SqlValue::Blob(b"ef".to_vec())),
+            (
+                Arc::new(
+                    Decimal128Array::from(vec![Some(-456i128)])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+                SqlValue::Text("-4.56".into()),
+            ),
+        ];
+        for (arr, expected) in cols {
+            assert_eq!(arrow_value_to_sql(&arr, 0), expected, "dt={:?}", arr.data_type());
+        }
     }
 }

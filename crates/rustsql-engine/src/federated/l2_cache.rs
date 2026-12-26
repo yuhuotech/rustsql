@@ -1464,5 +1464,18 @@ mod tests {
         assert_eq!(evicted, 1);
         assert!(!f1.exists(), "pending empty old dir f1 should be removed by GC");
         assert!(cache.list_partitions(None).is_empty());
+
+        // 5. segment_parquet_schema_matches rejects missing file, corrupt parquet, and wrong field count
+        let tbl_schema = sample_table(FederatedCacheMode::L2Full, false).storage_schema();
+        assert!(!segment_parquet_schema_matches(&dir.path().join("missing.parquet"), &tbl_schema));
+        let corrupt = dir.path().join("corrupt.parquet");
+        std::fs::write(&corrupt, b"not a parquet file").unwrap();
+        assert!(!segment_parquet_schema_matches(&corrupt, &tbl_schema));
+        let extra_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new("only_one", datafusion::arrow::datatypes::DataType::Int64, true),
+        ]));
+        let (_, f3) = cache.build_version_dir("orders", "p202612", 1, 11);
+        let segs3 = make_parquet(&f3, &sample_table(FederatedCacheMode::L2Full, false).columns, 2);
+        assert!(!segment_parquet_schema_matches(&segs3.segments[0].1, &extra_schema));
     }
 }

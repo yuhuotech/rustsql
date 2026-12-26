@@ -427,3 +427,201 @@ pub fn encode_binary_row_with_types(col_types: &[u8], row: &[SqlValue]) -> Vec<u
     }
     buf.to_vec()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_stmt_execute_params_covers_all_binary_types_long_data_and_errors() {
+        // 0 params fast path
+        let mut cached = Vec::new();
+        assert!(decode_stmt_execute_params(&[], 0, &mut cached, &HashMap::new()).unwrap().is_empty());
+
+        // Truncated payload & truncated types error paths
+        assert!(decode_stmt_execute_params(&[0], 1, &mut cached, &HashMap::new()).is_err());
+        assert!(decode_stmt_execute_params(&[0, 1, MYSQL_TYPE_TINY], 1, &mut cached, &HashMap::new()).is_err());
+
+        // Build payload with 16 params covering TINY(s/u), SHORT(s/u), YEAR, LONG(s/u),
+        // LONGLONG(s/u + >i64::MAX), FLOAT, DOUBLE, DATE(0/4), DATETIME(0/7/11),
+        // TIME(0/8/12), BLOB, VAR_STRING, NULL, unknown fallback type, and long_data blob/text.
+        let types: Vec<(u8, u8)> = vec![
+            (MYSQL_TYPE_TINY, 0x00),
+            (MYSQL_TYPE_TINY, 0x80),
+            (MYSQL_TYPE_SHORT, 0x00),
+            (MYSQL_TYPE_SHORT, 0x80),
+            (MYSQL_TYPE_YEAR, 0x00),
+            (MYSQL_TYPE_LONG, 0x00),
+            (MYSQL_TYPE_LONG, 0x80),
+            (MYSQL_TYPE_LONGLONG, 0x00),
+            (MYSQL_TYPE_LONGLONG, 0x80),
+            (MYSQL_TYPE_LONGLONG, 0x80),
+            (MYSQL_TYPE_FLOAT, 0x00),
+            (MYSQL_TYPE_DOUBLE, 0x00),
+            (MYSQL_TYPE_DATE, 0x00),
+            (MYSQL_TYPE_DATE, 0x00),
+            (MYSQL_TYPE_DATETIME, 0x00),
+            (MYSQL_TYPE_DATETIME, 0x00),
+            (MYSQL_TYPE_DATETIME, 0x00),
+            (MYSQL_TYPE_TIME, 0x00),
+            (MYSQL_TYPE_TIME, 0x00),
+            (MYSQL_TYPE_TIME, 0x00),
+            (MYSQL_TYPE_BLOB, 0x00),
+            (MYSQL_TYPE_VAR_STRING, 0x00),
+            (MYSQL_TYPE_NULL, 0x00),
+            (0xfe, 0x00), // unknown fallback lenenc string
+            (MYSQL_TYPE_BLOB, 0x00),       // overridden by long_data blob
+            (MYSQL_TYPE_VAR_STRING, 0x00), // overridden by long_data text
+        ];
+        let param_count = types.len();
+        let mut payload = vec![0u8; param_count.div_ceil(8)];
+        payload.push(1); // new_params_bound = 1
+        for (t, f) in &types {
+            payload.push(*t);
+            payload.push(*f);
+        }
+        payload.push((-2i8) as u8);
+        payload.push(250u8);
+        payload.extend_from_slice(&(-300i16).to_le_bytes());
+        payload.extend_from_slice(&60000u16.to_le_bytes());
+        payload.extend_from_slice(&2026u16.to_le_bytes());
+        payload.extend_from_slice(&(-70000i32).to_le_bytes());
+        payload.extend_from_slice(&3_000_000_000u32.to_le_bytes());
+        payload.extend_from_slice(&(-9_000_000_000i64).to_le_bytes());
+        payload.extend_from_slice(&42u64.to_le_bytes());
+        payload.extend_from_slice(&u64::MAX.to_le_bytes());
+        payload.extend_from_slice(&1.5f32.to_le_bytes());
+        payload.extend_from_slice(&2.75f64.to_le_bytes());
+        // DATE len=0 and len=4
+        payload.push(0);
+        payload.push(4);
+        payload.extend_from_slice(&2026u16.to_le_bytes());
+        payload.extend_from_slice(&[12, 26]);
+        // DATETIME len=0, len=7, len=11
+        payload.push(0);
+        payload.push(7);
+        payload.extend_from_slice(&2026u16.to_le_bytes());
+        payload.extend_from_slice(&[12, 26, 9, 8, 7]);
+        payload.push(11);
+        payload.extend_from_slice(&2026u16.to_le_bytes());
+        payload.extend_from_slice(&[12, 26, 9, 8, 7]);
+        payload.extend_from_slice(&123456u32.to_le_bytes());
+        // TIME len=0, len=8 (positive), len=12 (negative + micro)
+        payload.push(0);
+        payload.push(8);
+        payload.push(0);
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&[2, 3, 4]);
+        payload.push(12);
+        payload.push(1);
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&[5, 6, 7]);
+        payload.extend_from_slice(&999u32.to_le_bytes());
+        // BLOB, VAR_STRING, NULL (0 bytes), fallback lenenc
+        payload.extend_from_slice(&[2, 0xaa, 0xbb]);
+        payload.extend_from_slice(&[2, b'h', b'i']);
+        payload.extend_from_slice(&[3, b'f', b'o', b'o']);
+
+        let mut long_data = HashMap::new();
+        long_data.insert(24u16, vec![1, 2, 3]);
+        long_data.insert(25u16, b"longtext".to_vec());
+
+        let vals = decode_stmt_execute_params(&payload, param_count, &mut cached, &long_data).unwrap();
+        assert_eq!(vals[0], SqlValue::Integer(-2));
+        assert_eq!(vals[1], SqlValue::Integer(250));
+        assert_eq!(vals[2], SqlValue::Integer(-300));
+        assert_eq!(vals[3], SqlValue::Integer(60000));
+        assert_eq!(vals[4], SqlValue::Integer(2026));
+        assert_eq!(vals[5], SqlValue::Integer(-70000));
+        assert_eq!(vals[6], SqlValue::Integer(3_000_000_000));
+        assert_eq!(vals[7], SqlValue::Integer(-9_000_000_000));
+        assert_eq!(vals[8], SqlValue::Integer(42));
+        assert_eq!(vals[9], SqlValue::Text(u64::MAX.to_string()));
+        assert_eq!(vals[10], SqlValue::Real(1.5));
+        assert_eq!(vals[11], SqlValue::Real(2.75));
+        assert_eq!(vals[12], SqlValue::Text("0000-00-00".into()));
+        assert_eq!(vals[13], SqlValue::Text("2026-12-26".into()));
+        assert_eq!(vals[14], SqlValue::Text("0000-00-00 00:00:00".into()));
+        assert_eq!(vals[15], SqlValue::Text("2026-12-26 09:08:07".into()));
+        assert_eq!(vals[16], SqlValue::Text("2026-12-26 09:08:07.123456".into()));
+        assert_eq!(vals[17], SqlValue::Text("00:00:00".into()));
+        assert_eq!(vals[18], SqlValue::Text("26:03:04".into()));
+        assert_eq!(vals[19], SqlValue::Text("-05:06:07.000999".into()));
+        assert_eq!(vals[20], SqlValue::Blob(vec![0xaa, 0xbb]));
+        assert_eq!(vals[21], SqlValue::Text("hi".into()));
+        assert_eq!(vals[22], SqlValue::Null);
+        assert_eq!(vals[23], SqlValue::Text("foo".into()));
+        assert_eq!(vals[24], SqlValue::Blob(vec![1, 2, 3]));
+        assert_eq!(vals[25], SqlValue::Text("longtext".into()));
+
+        // Invalid DATE length, invalid TIME length, truncated param error paths
+        assert!(decode_binary_value(&[3, 1, 2, 3], &mut 0, MYSQL_TYPE_DATE, false).is_err());
+        assert!(decode_binary_value(&[3, 1, 2, 3], &mut 0, MYSQL_TYPE_TIME, false).is_err());
+        assert!(decode_binary_value(&[1], &mut 0, MYSQL_TYPE_LONG, false).is_err());
+
+        // encode_binary_row & encode_binary_row_with_types cover LONGLONG, DOUBLE, NEWDECIMAL, BLOB, VAR_STRING & NULL
+        let cols = vec![
+            ColumnMeta::new("i", "INTEGER"),
+            ColumnMeta::new("r", "REAL"),
+            ColumnMeta::new("d", "DECIMAL(10,2)"),
+            ColumnMeta::new("b", "BLOB"),
+            ColumnMeta::new("s", "TEXT"),
+            ColumnMeta::new("n", "INTEGER"),
+        ];
+        let row = vec![
+            SqlValue::Integer(99),
+            SqlValue::Real(3.5),
+            SqlValue::Text("12.50".into()),
+            SqlValue::Blob(vec![7, 8]),
+            SqlValue::Text("ok".into()),
+            SqlValue::Null,
+        ];
+        let encoded = encode_binary_row(&cols, &row);
+        assert_eq!(encoded[0], 0x00); // binary row header
+        // 6 columns -> null bitmap is (6 + 7 + 2)/8 = 1 byte; col index 5 -> bit (5 + 2) = 7
+        assert_eq!(encoded[1], 1 << 7, "NULL bitmap must set bit 7 for col 5");
+        let mut rpos = 2usize;
+        assert_eq!(
+            decode_binary_value(&encoded, &mut rpos, MYSQL_TYPE_LONGLONG, false).unwrap(),
+            SqlValue::Integer(99)
+        );
+        assert_eq!(
+            decode_binary_value(&encoded, &mut rpos, MYSQL_TYPE_DOUBLE, false).unwrap(),
+            SqlValue::Real(3.5)
+        );
+        assert_eq!(
+            decode_binary_value(&encoded, &mut rpos, MYSQL_TYPE_NEWDECIMAL, false).unwrap(),
+            SqlValue::Text("12.50".into())
+        );
+        assert_eq!(
+            decode_binary_value(&encoded, &mut rpos, MYSQL_TYPE_BLOB, false).unwrap(),
+            SqlValue::Blob(vec![7, 8])
+        );
+        assert_eq!(
+            decode_binary_value(&encoded, &mut rpos, MYSQL_TYPE_VAR_STRING, false).unwrap(),
+            SqlValue::Text("ok".into())
+        );
+        assert_eq!(rpos, encoded.len());
+
+        // Also verify integer-in-DOUBLE, float-in-LONGLONG, and fallback string encoding roundtrip
+        let mixed_types = vec![MYSQL_TYPE_DOUBLE, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_VAR_STRING];
+        let mixed_row = vec![SqlValue::Integer(5), SqlValue::Real(2.0), SqlValue::Integer(7)];
+        let enc_mixed = encode_binary_row_with_types(&mixed_types, &mixed_row);
+        assert_eq!(enc_mixed[0], 0x00);
+        assert_eq!(enc_mixed[1], 0x00);
+        let mut mpos = 2usize;
+        assert_eq!(
+            decode_binary_value(&enc_mixed, &mut mpos, MYSQL_TYPE_DOUBLE, false).unwrap(),
+            SqlValue::Real(5.0)
+        );
+        assert_eq!(
+            decode_binary_value(&enc_mixed, &mut mpos, MYSQL_TYPE_LONGLONG, false).unwrap(),
+            SqlValue::Integer(2)
+        );
+        assert_eq!(
+            decode_binary_value(&enc_mixed, &mut mpos, MYSQL_TYPE_VAR_STRING, false).unwrap(),
+            SqlValue::Text("7".into())
+        );
+        assert_eq!(mpos, enc_mixed.len());
+    }
+}

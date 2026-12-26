@@ -2020,4 +2020,121 @@ mod tests {
         let q_pk = parse_query("SELECT * FROM orders WHERE order_id = 12345");
         assert!(has_selective_indexed_filter(&q_pk, "orders", 10_000_000, false, &store));
     }
+
+    #[test]
+    fn federated_olap_rewriter_covers_prefixes_casts_dates_regex_group_concat_and_having() {
+        let mut table_cols: HashMap<String, Vec<String>> = HashMap::new();
+        table_cols.insert(
+            "dim_org".into(),
+            vec!["org_id".into(), "org_name".into(), "dt".into()],
+        );
+        table_cols.insert("dim_sys".into(), vec!["sys_id".into(), "org_id".into()]);
+        let mut sources: HashMap<String, (String, String)> = HashMap::new();
+        sources.insert("dim_org".into(), ("xjdw_dim".into(), "dim_org".into()));
+        sources.insert("dim_sys".into(), ("xjdw_dim".into(), "dim_sys".into()));
+
+        // Qualified wildcard, 3-part & 2-part column refs, NOT REGEXP, all CAST types, TRY_CAST, DATETIME
+        let plan = rewrite_sql_for_federated_olap(
+            "SELECT xjdw_dim.dim_org.*, \
+                    CAST(xjdw_dim.dim_org.org_id AS SIGNED), \
+                    CAST(org_id AS UNSIGNED), \
+                    CAST(org_id AS CHAR(10)), \
+                    CAST(org_id AS STRING), \
+                    CAST(dt AS DATETIME), \
+                    TRY_CAST(org_id AS BIGINT) \
+             FROM xjdw_dim.dim_org \
+             RIGHT OUTER JOIN internal.xjdw_dim.dim_sys USING (org_id) \
+             WHERE org_name NOT REGEXP '^tmp' AND org_name RLIKE 'ok'",
+            &QueryParams::None,
+            &table_cols,
+            "shenta",
+            &sources,
+        )
+        .expect("federated query must rewrite");
+        assert!(plan.rewritten_sql.contains("doris_regexp"));
+        assert!(plan.rewritten_sql.contains("datetime(dt)"));
+        assert!(plan.rewritten_sql.contains("\"dim_org\""));
+        assert!(plan.rewritten_sql.contains("\"dim_sys\""));
+
+        // All DATE_ADD / DATE_SUB interval units + GROUP_CONCAT(... SEPARATOR ';')
+        let date_plan = rewrite_sql_for_federated_olap(
+            "SELECT \
+                DATE_ADD(dt, INTERVAL 1 YEAR), \
+                DATE_ADD(dt, INTERVAL 1 QUARTER), \
+                DATE_ADD(dt, INTERVAL 2 MONTH), \
+                DATE_ADD(dt, INTERVAL 1 WEEK), \
+                DATE_ADD(dt, INTERVAL 3 DAY), \
+                DATE_ADD(dt, INTERVAL 4 HOUR), \
+                DATE_ADD(dt, INTERVAL 5 MINUTE), \
+                DATE_SUB(dt, INTERVAL 6 SECOND), \
+                TIMESTAMPDIFF(DAY, dt, '2026-12-26'), \
+                GROUP_CONCAT(org_name SEPARATOR ';'), \
+                SUM(CASE WHEN org_id > 0 THEN (org_id = 1) ELSE (org_id = 2) END) AS s \
+             FROM shenta.dim_org \
+             GROUP BY dt \
+             HAVING s BETWEEN 1 AND 10 AND s IN (1, 2) AND s IS NOT NULL",
+            &QueryParams::None,
+            &table_cols,
+            "shenta",
+            &sources,
+        )
+        .expect("date/group_concat/having query must rewrite");
+        for unit in ["'YEAR'", "'QUARTER'", "'MONTH'", "'WEEK'", "'DAY'", "'HOUR'", "'MINUTE'", "'SECOND'"] {
+            assert!(date_plan.rewritten_sql.contains(unit), "missing {unit}: {}", date_plan.rewritten_sql);
+        }
+        assert!(date_plan.rewritten_sql.contains("string_agg"));
+        assert!(
+            date_plan.rewritten_sql.contains("TIMESTAMPDIFF('DAY'"),
+            "got: {}",
+            date_plan.rewritten_sql
+        );
+
+        // Unregistered schema prefix & recursive CTE cleanly return None (fall back to Doris)
+        assert!(
+            rewrite_sql_for_federated_olap(
+                "SELECT * FROM other_db.unknown_tbl",
+                &QueryParams::None,
+                &table_cols,
+                "shenta",
+                &sources,
+            )
+            .is_none()
+        );
+        assert!(
+            rewrite_sql_for_federated_olap(
+                "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x < 3) SELECT * FROM r",
+                &QueryParams::None,
+                &table_cols,
+                "shenta",
+                &sources,
+            )
+            .is_none()
+        );
+
+        // Renamed local table queried by 2-part & 3-part upstream name auto-aliases to upstream name,
+        // plus 3-arg REGEXP_REPLACE, MAX_BY/MIN_BY, and integer unsigned / custom INT64 casts.
+        let mut renamed_sources = sources.clone();
+        renamed_sources.insert("local_dept".into(), ("xjdw_dim".into(), "upstream_dept".into()));
+        let ren_plan = rewrite_sql_for_federated_olap(
+            "SELECT upstream_dept.org_id, \
+                    REGEXP_REPLACE(org_name, '[0-9]+', '#'), \
+                    MAX_BY(org_name, org_id), \
+                    MIN_BY(org_name, org_id), \
+                    CAST(org_id AS BIGINT UNSIGNED), \
+                    CAST(org_id AS INT UNSIGNED), \
+                    CAST(org_id AS SMALLINT UNSIGNED), \
+                    CAST(org_id AS TINYINT UNSIGNED), \
+                    CAST(org_id AS INT64) \
+             FROM internal.xjdw_dim.upstream_dept \
+             GROUP BY upstream_dept.org_id, org_name",
+            &QueryParams::None,
+            &table_cols,
+            "shenta",
+            &renamed_sources,
+        )
+        .expect("renamed 3-part federated query must rewrite cleanly");
+        assert!(ren_plan.rewritten_sql.contains("\"local_dept\""));
+        assert!(ren_plan.rewritten_sql.contains("\"upstream_dept\""));
+        assert!(ren_plan.rewritten_sql.contains("doris_regexp_replace"));
+    }
 }

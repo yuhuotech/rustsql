@@ -362,6 +362,11 @@ pub(super) fn value_is_truthy(arr: &ArrayRef, row: usize) -> bool {
                 .value(row);
             v.is_finite() && v != 0.0
         }
+        DataType::Decimal128(_, _) => {
+            arr.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>()
+                .value(row)
+                != 0
+        }
         DataType::Utf8 => sqlite_str_is_truthy(arr.as_string::<i32>().value(row)),
         DataType::LargeUtf8 => sqlite_str_is_truthy(arr.as_string::<i64>().value(row)),
         DataType::Utf8View => sqlite_str_is_truthy(arr.as_string_view().value(row)),
@@ -480,4 +485,126 @@ pub(super) fn strict_cast(arr: &ArrayRef, target_dt: &DataType) -> DfResult<Arra
     };
     datafusion::arrow::compute::cast_with_options(arr, target_dt, &opts)
         .map_err(|e| DataFusionError::Execution(format!("strict cast error: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{
+        BinaryArray, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int8Array,
+        Int16Array, Int32Array, Int64Array, LargeStringArray, NullArray, StringArray,
+        StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    };
+
+    #[test]
+    fn supported_olap_function_whitelist_and_value_coercions_cover_all_arrow_types() {
+        for f in [
+            "count", "sum", "avg", "min", "max", "total", "group_concat", "string_agg",
+            "approx_distinct", "median", "stddev", "variance", "max_by", "min_by",
+            "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile",
+            "lag", "lead", "first_value", "last_value", "nth_value", "ifnull", "coalesce",
+            "nullif", "iif", "typeof", "strftime", "date", "time", "datetime", "unixepoch",
+            "instr", "locate", "lpad", "rpad", "split_part", "substring_index", "find_in_set",
+            "doris_regexp", "regexp_extract", "doris_regexp_replace", "regexp_replace",
+            "date_format", "doris_date_add", "datediff", "timestampdiff", "year", "month",
+            "day", "dayofmonth", "hour", "minute", "second", "dayofweek", "weekday",
+            "str_to_date", "last_day", "makedate", "doris_date_trunc", "mysql_concat",
+            "doris_div", "doris_int_div", "json_extract", "json_extract_text", "json_type",
+            "json_array_length", "json_valid", "abs", "round", "sqlite_round",
+            "sqlite_scalar_max", "sqlite_scalar_min", "sqlite_substr", "sqlite_coalesce",
+            "sqlite_nullif", "sqlite_mod", "sqlite_like_ascii", "mysql_left", "mysql_right",
+            "greatest", "least", "ceil", "ceiling", "floor", "pow", "power", "mod", "sign",
+            "exp", "ln", "log", "log10", "sqrt", "length", "char_length", "octet_length",
+            "lower", "upper", "trim", "ltrim", "rtrim", "substr", "substring", "replace",
+            "concat", "concat_ws", "left", "right", "reverse", "md5", "vec_cosine_distance",
+            "vec_cosine_similarity", "vec_l2_distance", "vec_dot", "vec_norm", "vec_dims",
+            "vec_from_json", "vec_to_json",
+        ] {
+            assert!(is_supported_olap_function(f), "expected whitelisted: {f}");
+        }
+        assert!(!is_supported_olap_function("curdate"));
+        assert!(!is_supported_olap_function("bogus_fn"));
+
+        // Exercise value_as_string / value_as_i64 / value_as_f64 / value_is_truthy across all Arrow types
+        let null_arr: ArrayRef = Arc::new(NullArray::new(1));
+        assert_eq!(value_as_string(&null_arr, 0), None);
+        assert_eq!(value_as_i64(&null_arr, 0), None);
+        assert_eq!(value_as_f64(&null_arr, 0), None);
+        assert!(!value_is_truthy(&null_arr, 0));
+
+        let typed_arrays: Vec<ArrayRef> = vec![
+            Arc::new(Int8Array::from(vec![Some(-5i8), Some(0)])),
+            Arc::new(Int16Array::from(vec![Some(16i16), Some(0)])),
+            Arc::new(Int32Array::from(vec![Some(32i32), Some(0)])),
+            Arc::new(Int64Array::from(vec![Some(64i64), Some(0)])),
+            Arc::new(UInt8Array::from(vec![Some(8u8), Some(0)])),
+            Arc::new(UInt16Array::from(vec![Some(16u16), Some(0)])),
+            Arc::new(UInt32Array::from(vec![Some(32u32), Some(0)])),
+            Arc::new(UInt64Array::from(vec![Some(64u64), Some(0)])),
+            Arc::new(Float32Array::from(vec![Some(2.5f32), Some(0.0)])),
+            Arc::new(Float64Array::from(vec![Some(3.5f64), Some(0.0)])),
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false)])),
+            Arc::new(StringArray::from(vec![Some("12.5"), Some("0")])),
+            Arc::new(LargeStringArray::from(vec![Some("  +1.5e2abc"), Some("0.0e+5")])),
+            Arc::new(StringViewArray::from(vec![Some("-3.25"), Some("no_num")])),
+            Arc::new(
+                Decimal128Array::from(vec![Some(1250i128), Some(0)])
+                    .with_precision_and_scale(10, 2)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal128Array::from(vec![Some(7i128), Some(0)])
+                    .with_precision_and_scale(10, -2)
+                    .unwrap(),
+            ),
+            Arc::new(BinaryArray::from(vec![Some(b"hi".as_slice()), None])),
+        ];
+        for arr in &typed_arrays {
+            assert!(value_as_string(arr, 0).is_some(), "dt={:?}", arr.data_type());
+            let _ = value_as_i64(arr, 0);
+            let _ = value_as_f64(arr, 0);
+            let _ = value_is_truthy(arr, 0);
+            let _ = value_is_truthy(arr, 1);
+        }
+        let dec_pos: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(1250i128), Some(0)])
+                .with_precision_and_scale(10, 2)
+                .unwrap(),
+        );
+        assert_eq!(value_as_string(&dec_pos, 0).as_deref(), Some("12.50"));
+        assert_eq!(value_as_i64(&dec_pos, 0), Some(12));
+        assert!((value_as_f64(&dec_pos, 0).unwrap() - 12.5).abs() < 1e-9);
+        assert!(value_is_truthy(&dec_pos, 0));
+        assert!(!value_is_truthy(&dec_pos, 1));
+
+        assert!(sqlite_str_is_truthy("  -1.2e+2trailing"));
+        assert!(sqlite_str_is_truthy("3e"));
+        assert!(!sqlite_str_is_truthy("abc"));
+        assert!(!sqlite_str_is_truthy("  0.00e-3"));
+
+        // strict_branch_return_type & strict_cast branches
+        assert_eq!(
+            strict_branch_return_type(&DataType::Null, &DataType::Int32).unwrap(),
+            DataType::Int32
+        );
+        assert_eq!(
+            strict_branch_return_type(&DataType::Int16, &DataType::Int64).unwrap(),
+            DataType::Int64
+        );
+        assert_eq!(
+            strict_branch_return_type(&DataType::Int32, &DataType::Float32).unwrap(),
+            DataType::Float64
+        );
+        assert_eq!(
+            strict_branch_return_type(&DataType::Utf8, &DataType::Utf8View).unwrap(),
+            DataType::Utf8View
+        );
+        assert_eq!(
+            strict_branch_return_type(&DataType::Binary, &DataType::LargeBinary).unwrap(),
+            DataType::Binary
+        );
+        assert!(strict_branch_return_type(&DataType::Int64, &DataType::Utf8).is_err());
+        let s_arr: ArrayRef = Arc::new(StringArray::from(vec!["not_int"]));
+        assert!(strict_cast(&s_arr, &DataType::Int64).is_err());
+    }
 }

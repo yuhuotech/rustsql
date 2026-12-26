@@ -525,6 +525,7 @@ impl Accumulator for GroupConcatAccumulator {
 #[cfg(test)]
 mod tests {
     use super::super::register_sqlite_udfs;
+    use super::*;
     use crate::olap::context::arrow_value_to_sql;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use rustsql_common::SqlValue;
@@ -587,5 +588,62 @@ mod tests {
             Ok(df) => df.collect().await.is_err(),
         };
         assert!(failed, "direct group_concat ORDER BY must fail fast");
+
+        // Non-distinct GROUP_CONCAT across 4 partitions (exercises update_batch, state, merge_batch, size)
+        let df_nd = ctx
+            .sql(
+                "SELECT grp, group_concat(val, '|') AS joined, group_concat(val) AS def_joined \
+                 FROM (VALUES \
+                     ('A', 'p1'), ('A', 'p2'), ('A', NULL), ('A', 'p3'), \
+                     ('B', NULL), ('C', 'only') \
+                 ) AS t(grp, val) \
+                 GROUP BY grp ORDER BY grp",
+            )
+            .await
+            .unwrap();
+        let nd_batches = df_nd.collect().await.unwrap();
+        let mut nd_rows = Vec::new();
+        for b in &nd_batches {
+            for r in 0..b.num_rows() {
+                nd_rows.push((
+                    arrow_value_to_sql(b.column(0), r),
+                    arrow_value_to_sql(b.column(1), r),
+                    arrow_value_to_sql(b.column(2), r),
+                ));
+            }
+        }
+        assert_eq!(nd_rows.len(), 3);
+        let mut a_parts: Vec<&str> = nd_rows[0].1.as_str().unwrap().split('|').collect();
+        a_parts.sort();
+        assert_eq!(a_parts, vec!["p1", "p2", "p3"]);
+        assert_eq!(nd_rows[1].1, SqlValue::Null);
+        assert_eq!(nd_rows[2].2, SqlValue::Text("only".into()));
+
+        // Direct accumulator merge_batch + size + invalid arity error paths
+        let mut acc1 = GroupConcatAccumulator {
+            buf: None,
+            sep: ",".to_string(),
+            has_sep: true,
+        };
+        let mut acc2 = GroupConcatAccumulator {
+            buf: None,
+            sep: ",".to_string(),
+            has_sep: true,
+        };
+        let vals1: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("b")]));
+        let seps1: ArrayRef = Arc::new(StringArray::from(vec![Some("-"), Some("-"), Some("-")]));
+        acc1.update_batch(&[vals1, seps1]).unwrap();
+        assert!(acc1.size() > 0);
+        let st1 = acc1.state().unwrap();
+        let st_arrs: Vec<ArrayRef> = st1.iter().map(|s| s.to_array_of_size(1).unwrap()).collect();
+        acc2.merge_batch(&st_arrs).unwrap();
+        acc2.merge_batch(&st_arrs).unwrap();
+        assert_eq!(acc2.evaluate().unwrap(), ScalarValue::Utf8(Some("a-b-a-b".into())));
+
+        // Invalid arity on group_concat (0 args / 3 args) fails cleanly
+        assert!(ctx.sql("SELECT group_concat() FROM (VALUES (1)) t(a)").await.is_err()
+            || ctx.sql("SELECT group_concat() FROM (VALUES (1)) t(a)").await.unwrap().collect().await.is_err());
+        let three_res = ctx.sql("SELECT group_concat('a', ',', 'extra') FROM (VALUES (1)) t(a)").await;
+        assert!(three_res.is_err() || three_res.unwrap().collect().await.is_err());
     }
 }

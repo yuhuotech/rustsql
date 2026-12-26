@@ -494,6 +494,14 @@ pub(crate) fn parse_decimal128_str(raw: &str, scale: i8) -> Option<i128> {
     if frac_bytes.len() > target_scale && frac_bytes[target_scale] >= b'5' {
         acc = acc.checked_add(1)?;
     }
+    if scale < 0 {
+        let factor = 10i128.checked_pow(scale.unsigned_abs() as u32)?;
+        let rem = acc % factor;
+        acc /= factor;
+        if rem >= factor / 2 {
+            acc = acc.checked_add(1)?;
+        }
+    }
     if neg { acc.checked_neg() } else { Some(acc) }
 }
 
@@ -2437,5 +2445,31 @@ mod tests {
             crate::olap::context::arrow_value_to_sql(batch.column(0), 3),
             SqlValue::Null
         );
+
+        // decode_http_chunked_body valid, chunk extension, and malformed/truncated errors
+        let chunked = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_http_chunked_body(chunked).unwrap(), b"hello world");
+        assert!(decode_http_chunked_body(b"no-crlf").is_err());
+        assert!(decode_http_chunked_body(b"zz\r\nab").is_err());
+        assert!(decode_http_chunked_body(b"a\r\nshort").is_err());
+
+        // external_parquet_cell_to_sql across Date64 & Timestamp(Second/Millisecond/Nanosecond)
+        use datafusion::arrow::array::{
+            Date64Array, TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+        };
+        let d64: ArrayRef = Arc::new(Date64Array::from(vec![Some(1_735_689_600_000i64)]));
+        assert_eq!(external_parquet_cell_to_sql(&d64, 0), SqlValue::Text("2025-01-01".into()));
+        let ts_s: ArrayRef = Arc::new(TimestampSecondArray::from(vec![Some(1_735_689_600i64)]));
+        assert_eq!(external_parquet_cell_to_sql(&ts_s, 0), SqlValue::Text("2025-01-01 00:00:00".into()));
+        let ts_ms: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![Some(1_735_689_600_500i64)]));
+        assert_eq!(external_parquet_cell_to_sql(&ts_ms, 0), SqlValue::Text("2025-01-01 00:00:00.500000".into()));
+        let ts_ns: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![Some(1_735_689_600_000_001_000i64)]));
+        assert_eq!(external_parquet_cell_to_sql(&ts_ns, 0), SqlValue::Text("2025-01-01 00:00:00.000001".into()));
+
+        // parse_decimal128_str negative scale & scale_i128 edge cases
+        assert_eq!(parse_decimal128_str("1200", -2), Some(12));
+        assert_eq!(parse_decimal128_str("-0.004", 2), Some(0));
+        assert_eq!(scale_i128(5, 2), Some(500));
+        assert_eq!(scale_i128(500, -2), Some(5));
     }
 }
