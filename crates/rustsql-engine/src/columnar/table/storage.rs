@@ -7,7 +7,8 @@ use super::sort_merge::{ExternalBatchSorter, resolve_sort_key_indices};
 use crate::columnar::segment::{
     DEFAULT_STREAM_BATCH_ROWS, MAX_CACHED_ROWS, MAX_CACHED_SEGMENT_BYTES, SegmentCacheBudget,
     SegmentEntry, StreamingSegmentWriter, TARGET_SEGMENT_UNCOMPRESSED_BYTES,
-    TARGET_SMALL_SEGMENT_FILE_BYTES, align_and_filter_batch, sync_dir_best_effort,
+    TARGET_SMALL_SEGMENT_FILE_BYTES, align_and_filter_batch, record_batch_logical_bytes,
+    sync_dir_best_effort,
 };
 use crate::columnar::trim_allocator_memory;
 use crate::sqlite_util::{TableSchemaInfo, map_sqlite_err, rusqlite_ref_to_sql_value};
@@ -472,7 +473,7 @@ impl ColumnarTable {
             return Ok(());
         }
         let batch_rows = batch.num_rows() as u64;
-        let batch_bytes = batch.get_array_memory_size();
+        let batch_bytes = record_batch_logical_bytes(batch);
         if let Some(writer) = active_writer.as_ref()
             && writer.row_count() > 0
             && (writer.row_count().saturating_add(batch_rows) > target_seg_rows
@@ -668,22 +669,25 @@ impl ColumnarTable {
         }
 
         let target_seg_rows = self.target_segment_rows();
+        let small_uncompressed_limit = (TARGET_SEGMENT_UNCOMPRESSED_BYTES as u64) / 2;
         let is_small_seg = |s: &Arc<SegmentEntry>| -> bool {
             s.meta.row_count < target_seg_rows / 2
                 && s.file_bytes() < TARGET_SMALL_SEGMENT_FILE_BYTES
+                && s.meta.uncompressed_bytes < small_uncompressed_limit
         };
 
         let sort_indices =
             resolve_sort_key_indices(&old.storage_schema, &old.sort_key, &old.dirty_columns);
 
-        let selected_segments: Vec<Arc<SegmentEntry>> = if force {
+        let (selected_segments, has_reclaimable_deletes): (Vec<Arc<SegmentEntry>>, bool) = if force
+        {
             if old.segments.len() == 1
                 && old.segments[0].deleted.is_empty()
                 && sort_indices.is_empty()
             {
                 return Ok(false);
             }
-            old.segments.clone()
+            (old.segments.clone(), true)
         } else {
             let has_empty = old.segments.iter().any(|s| s.live_rows() == 0);
             let has_high_delete = old
@@ -697,7 +701,7 @@ impl ColumnarTable {
                 return Ok(false);
             }
 
-            if has_high_delete {
+            let selected: Vec<Arc<SegmentEntry>> = if has_high_delete {
                 // Reclaim every segment carrying deletes plus small fragments; leave clean full
                 // large segments untouched to avoid endless full-table write amplification.
                 old.segments
@@ -712,7 +716,10 @@ impl ColumnarTable {
                     .filter(|s| s.live_rows() == 0 || is_small_seg(s))
                     .cloned()
                     .collect()
-            }
+            };
+
+            let reclaimable = has_empty || has_high_delete;
+            (selected, reclaimable)
         };
 
         if selected_segments.is_empty() {
@@ -768,7 +775,7 @@ impl ColumnarTable {
                     return Ok(());
                 }
                 let batch_rows = batch.num_rows() as u64;
-                let batch_bytes = batch.get_array_memory_size();
+                let batch_bytes = record_batch_logical_bytes(batch);
                 if let Some(writer) = active_writer.as_ref()
                     && writer.row_count() > 0
                     && (writer.row_count().saturating_add(batch_rows) > target_seg_rows
@@ -876,6 +883,27 @@ impl ColumnarTable {
                 let _ = std::fs::remove_file(p);
             }
             return Err(e);
+        }
+
+        // Defense-in-depth anti-loop guard: never replace fragments with the same or more
+        // segments when there are no deletes or empty segments to reclaim, except for a
+        // one-time legacy manifest backfill that marks newly written full-size segments so
+        // subsequent ticks skip them in O(1).
+        let backfilled_full_seg = selected_segments
+            .iter()
+            .any(|s| s.meta.uncompressed_bytes == 0)
+            && new_segments
+                .iter()
+                .any(|s| s.meta.uncompressed_bytes >= small_uncompressed_limit);
+        if !force
+            && !has_reclaimable_deletes
+            && new_segments.len() >= selected_segments.len()
+            && !backfilled_full_seg
+        {
+            for p in written_paths {
+                let _ = std::fs::remove_file(p);
+            }
+            return Ok(false);
         }
 
         {

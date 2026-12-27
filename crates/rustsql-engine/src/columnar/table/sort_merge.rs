@@ -1,4 +1,4 @@
-use crate::columnar::segment::DEFAULT_STREAM_BATCH_ROWS;
+use crate::columnar::segment::{DEFAULT_STREAM_BATCH_ROWS, record_batch_logical_bytes};
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::arrow::compute::{SortColumn, SortOptions, concat_batches, lexsort_to_indices, take};
 use datafusion::arrow::datatypes::SchemaRef;
@@ -164,7 +164,7 @@ impl ExternalBatchSorter {
             return Ok(());
         }
         let rows = batch.num_rows();
-        let bytes = batch.get_array_memory_size();
+        let bytes = record_batch_logical_bytes(&batch);
         if self.pending_rows > 0
             && (self.pending_rows.saturating_add(rows) > self.run_max_rows
                 || self.pending_bytes.saturating_add(bytes) > self.run_max_bytes)

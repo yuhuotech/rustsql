@@ -1,6 +1,6 @@
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
-    StringViewBuilder, new_null_array,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, Float64Array, Int64Array, LargeBinaryArray,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray, StringViewBuilder, new_null_array,
 };
 use datafusion::arrow::compute::{concat, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -83,6 +83,90 @@ pub struct ColumnMinMax {
     pub sum_f64: Option<f64>,
 }
 
+#[inline]
+fn offset_byte_array_logical_bytes<O: datafusion::arrow::array::OffsetSizeTrait>(
+    offsets: &[O],
+    len: usize,
+) -> usize {
+    let payload = offsets[len].as_usize().saturating_sub(offsets[0].as_usize());
+    payload.saturating_add(len.saturating_add(1).saturating_mul(std::mem::size_of::<O>()))
+}
+
+#[inline]
+fn byte_view_logical_bytes(views: &[u128], len: usize) -> usize {
+    let out_of_line: usize = views
+        .iter()
+        .map(|v| {
+            let slen = (*v as u32) as usize;
+            if slen > 12 { slen } else { 0 }
+        })
+        .sum();
+    len.saturating_mul(16).saturating_add(out_of_line)
+}
+
+/// Estimate the logical uncompressed byte size of `arr` over only its visible slice
+/// `[offset .. offset + len)`, avoiding `Array::get_array_memory_size()` overcounting shared
+/// backing buffers on zero-copy `RecordBatch::slice()` views.
+pub fn array_logical_bytes(arr: &dyn Array) -> usize {
+    let len = arr.len();
+    if len == 0 {
+        return 0;
+    }
+    let null_bytes = if arr.nulls().is_some() {
+        len.div_ceil(8)
+    } else {
+        0
+    };
+    let data_bytes = if let Some(width) = arr.data_type().primitive_width() {
+        len.saturating_mul(width)
+    } else {
+        match arr.data_type() {
+            DataType::Boolean => len.div_ceil(8),
+            DataType::FixedSizeBinary(w) => len.saturating_mul((*w).max(0) as usize),
+            DataType::Utf8 => arr
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .map_or(0, |a| offset_byte_array_logical_bytes(a.value_offsets(), len)),
+            DataType::Binary => arr
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .map_or(0, |a| offset_byte_array_logical_bytes(a.value_offsets(), len)),
+            DataType::LargeUtf8 => arr
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .map_or(0, |a| offset_byte_array_logical_bytes(a.value_offsets(), len)),
+            DataType::LargeBinary => arr
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .map_or(0, |a| offset_byte_array_logical_bytes(a.value_offsets(), len)),
+            DataType::Utf8View => arr
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .map_or(0, |a| byte_view_logical_bytes(a.views(), len)),
+            DataType::BinaryView => arr
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .map_or(0, |a| byte_view_logical_bytes(a.views(), len)),
+            DataType::Null => 0,
+            _ => arr.get_array_memory_size(),
+        }
+    };
+    data_bytes.saturating_add(null_bytes)
+}
+
+/// Estimate the logical uncompressed byte size of a `RecordBatch` over only its visible slice.
+pub fn record_batch_logical_bytes(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .fold(0usize, |acc, col| acc.saturating_add(array_logical_bytes(col.as_ref())))
+}
+
+#[inline]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentManifestEntry {
     pub seg_id: u64,
@@ -95,6 +179,10 @@ pub struct SegmentManifestEntry {
     /// Empty for unsorted delta flushes so `output_ordering` is only advertised when provably valid.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sorted_by_key: Vec<String>,
+    /// Logical uncompressed byte size written into this segment, used to align segment-split
+    /// cutoffs with `is_small_seg` compaction selection even on wide high-compression tables.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub uncompressed_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -1951,7 +2039,7 @@ impl StreamingSegmentWriter {
         self.row_count = self.row_count.saturating_add(batch.num_rows() as u64);
         self.approx_bytes = self
             .approx_bytes
-            .saturating_add(batch.get_array_memory_size());
+            .saturating_add(record_batch_logical_bytes(batch));
         Ok(())
     }
 
@@ -1984,6 +2072,7 @@ impl StreamingSegmentWriter {
             max_rowid,
             col_stats: std::mem::take(&mut self.col_stats),
             sorted_by_key: std::mem::take(&mut self.sorted_by_key),
+            uncompressed_bytes: self.approx_bytes as u64,
         };
         let path = std::mem::take(&mut self.final_path);
         let rowids = std::mem::take(&mut self.rowids);
@@ -2369,5 +2458,143 @@ mod tests {
         assert!(cols.get("cold_live").is_none());
         assert!(cols.get("hot_live").is_some());
         assert!(cols.get("new_live").is_some());
+    }
+
+    #[test]
+    fn record_batch_logical_bytes_respects_zero_copy_slices() {
+        use datafusion::arrow::array::{
+            BooleanArray, Decimal128Array, FixedSizeBinaryArray, Int8Array, Int16Array, Int32Array,
+            NullArray,
+        };
+
+        let n = 1_000usize;
+        let long_str = "x".repeat(200);
+        let short_str = "short";
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(ROWID_COL_NAME, DataType::Int64, false),
+            Field::new("b", DataType::Boolean, true),
+            Field::new("i8", DataType::Int8, false),
+            Field::new("i16", DataType::Int16, false),
+            Field::new("i32", DataType::Int32, false),
+            Field::new("f64", DataType::Float64, false),
+            Field::new("dec", DataType::Decimal128(18, 2), false),
+            Field::new("fsb", DataType::FixedSizeBinary(4), false),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("bin", DataType::Binary, false),
+            Field::new("ls", DataType::LargeUtf8, false),
+            Field::new("lb", DataType::LargeBinary, false),
+            Field::new("sv", DataType::Utf8View, false),
+            Field::new("bv", DataType::BinaryView, false),
+            Field::new("nul", DataType::Null, true),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n as i64)),
+                Arc::new(BooleanArray::from(
+                    (0..n).map(|i| if i % 2 == 0 { Some(true) } else { None }).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int8Array::from(vec![1i8; n])),
+                Arc::new(Int16Array::from(vec![2i16; n])),
+                Arc::new(Int32Array::from(vec![3i32; n])),
+                Arc::new(Float64Array::from(vec![1.5f64; n])),
+                Arc::new(
+                    Decimal128Array::from(vec![12345i128; n])
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_iter((0..n).map(|_| [1u8, 2, 3, 4])).unwrap(),
+                ),
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| if i % 10 == 0 { None } else { Some(long_str.as_str()) })
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(BinaryArray::from_iter_values((0..n).map(|_| long_str.as_bytes()))),
+                Arc::new(LargeStringArray::from_iter_values((0..n).map(|_| long_str.as_str()))),
+                Arc::new(LargeBinaryArray::from_iter_values(
+                    (0..n).map(|_| long_str.as_bytes()),
+                )),
+                Arc::new(StringViewArray::from(
+                    (0..n)
+                        .map(|i| if i % 2 == 0 { long_str.as_str() } else { short_str })
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(BinaryViewArray::from(
+                    (0..n)
+                        .map(|i| {
+                            if i % 2 == 0 {
+                                long_str.as_bytes()
+                            } else {
+                                short_str.as_bytes()
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(NullArray::new(n)),
+            ],
+        )
+        .unwrap();
+
+        let full_logical = record_batch_logical_bytes(&batch);
+        let slice_100 = batch.slice(500, 100);
+        let slice_logical = record_batch_logical_bytes(&slice_100);
+        let slice_mem_overcount = slice_100.get_array_memory_size();
+
+        assert_eq!(record_batch_logical_bytes(&batch.slice(0, 0)), 0);
+        assert!(
+            slice_mem_overcount > full_logical / 2,
+            "Arrow get_array_memory_size overcounts shared parent buffers ({slice_mem_overcount})"
+        );
+        // 100 rows out of 1000 must report ~10% of the logical bytes, NOT the whole parent buffer.
+        assert!(
+            slice_logical * 8 < full_logical && slice_logical * 12 > full_logical,
+            "expected ~1/10th of full_logical ({full_logical}), got slice_logical={slice_logical}"
+        );
+
+        // StreamingSegmentWriter must accumulate slice logical bytes (not 10x parent buffer)
+        // and persist `uncompressed_bytes` into SegmentManifestEntry.
+        let dir = tempfile::tempdir().unwrap();
+        let simple_schema = Arc::new(Schema::new(vec![
+            Field::new(ROWID_COL_NAME, DataType::Int64, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let simple_batch = RecordBatch::try_new(
+            Arc::clone(&simple_schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n as i64)),
+                Arc::new(StringArray::from_iter_values((0..n).map(|_| long_str.as_str()))),
+            ],
+        )
+        .unwrap();
+        let expected_full = record_batch_logical_bytes(&simple_batch);
+        let mut writer =
+            StreamingSegmentWriter::try_new(dir.path(), 1, simple_schema, "zstd").unwrap();
+        for off in (0..n).step_by(100) {
+            writer.write_batch(&simple_batch.slice(off, 100)).unwrap();
+        }
+        let writer_bytes = writer.approx_bytes();
+        let (meta, _, _) = writer.finish().unwrap();
+        assert_eq!(meta.uncompressed_bytes, writer_bytes as u64);
+        assert!(
+            writer_bytes <= expected_full + 400,
+            "sliced streaming write must not multiply buffer bytes: writer_bytes={writer_bytes}, expected_full={expected_full}"
+        );
+
+        // Exercise fallback arm for non-primitive/nested Arrow types and skip_serializing_if on zero.
+        let mut list_builder = datafusion::arrow::array::ListBuilder::new(
+            datafusion::arrow::array::Int32Builder::new(),
+        );
+        list_builder.values().append_value(1);
+        list_builder.append(true);
+        let list_arr = list_builder.finish();
+        assert!(array_logical_bytes(&list_arr) > 0);
+        assert!(is_zero_u64(&0));
+        let mut zero_meta = meta;
+        zero_meta.uncompressed_bytes = 0;
+        let json_str = serde_json::to_string(&zero_meta).unwrap();
+        assert!(!json_str.contains("uncompressed_bytes"));
     }
 }

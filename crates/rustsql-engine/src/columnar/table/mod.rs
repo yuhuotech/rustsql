@@ -899,4 +899,385 @@ mod tests {
         assert!(snap3.segments[1].deleted.contains(encode_rowid(52)));
         assert_eq!(snap3.total_live_rows(), 99);
     }
+
+    fn make_sorted_wide_table_info(name: &str) -> TableSchemaInfo {
+        TableSchemaInfo {
+            name: name.to_string(),
+            create_sql: format!(
+                "CREATE TABLE {name} (id INTEGER PRIMARY KEY, dept_id TEXT, payload TEXT)"
+            ),
+            rootpage: 2,
+            columns: vec![
+                TableColumnInfo {
+                    cid: 0,
+                    name: "id".to_string(),
+                    decl_type: "INTEGER".to_string(),
+                    not_null: true,
+                    pk: 1,
+                    default_value: None,
+                },
+                TableColumnInfo {
+                    cid: 1,
+                    name: "dept_id".to_string(),
+                    decl_type: "TEXT".to_string(),
+                    not_null: false,
+                    pk: 0,
+                    default_value: None,
+                },
+                TableColumnInfo {
+                    cid: 2,
+                    name: "payload".to_string(),
+                    decl_type: "TEXT".to_string(),
+                    not_null: false,
+                    pk: 0,
+                    default_value: None,
+                },
+            ],
+            has_rowid: true,
+            collated_columns: Vec::new(),
+            indexed_columns: vec!["id".to_string(), "dept_id".to_string()],
+            secondary_indexes: vec![vec!["dept_id".to_string()]],
+        }
+    }
+
+    #[test]
+    fn compact_sorted_sliced_table_merges_without_retriggering_loop() {
+        // Reproduces the production compaction death-spiral: a sorted table whose total
+        // uncompressed size (~70 MiB) fits in ExternalBatchSorter's single-run fast path
+        // (~5 zero-copy slices of 16,384 rows). Before slice-aware byte accounting, every
+        // 16,384-row slice reported the full ~70 MiB buffer, causing each slice to flush its
+        // own tiny segment (>= compact_min_segments) and retrigger compact(false) forever.
+        let dir = tempfile::tempdir().unwrap();
+        let info = make_sorted_wide_table_info("lifecycle_sim");
+        let cfg = ColumnarConfig {
+            compact_min_segments: 4,
+            ..Default::default()
+        };
+        let tbl = ColumnarTable::new_empty(
+            &info,
+            1,
+            dir.path().join("lifecycle_sim"),
+            SegmentCacheBudget::new(16),
+            cfg,
+            true,
+        );
+        tbl.set_explicit_sort_key(vec!["dept_id".to_string()]).unwrap();
+
+        let payload = "A".repeat(1_050);
+        let segs_to_flush = 8usize;
+        let rows_per_seg = 8_250usize; // 66,000 rows total (~70 MiB uncompressed, 5 slices)
+        for seg_idx in 0..segs_to_flush {
+            let base = (seg_idx * rows_per_seg) as i64;
+            let changes: Vec<RowChange> = (0..rows_per_seg)
+                .map(|j| {
+                    let id = base + j as i64 + 1;
+                    RowChange::Insert {
+                        table: "lifecycle_sim".into(),
+                        rowid: id,
+                        values: vec![
+                            SqlValue::Integer(id),
+                            SqlValue::Text(format!("dept_{:02}", (id % 17))),
+                            SqlValue::Text(payload.clone()),
+                        ],
+                    }
+                })
+                .collect();
+            tbl.apply_changes(changes, (seg_idx + 1) as u64).unwrap();
+            assert!(tbl.flush_deltas(true).unwrap());
+        }
+
+        let before = tbl.snapshot();
+        assert_eq!(before.segments.len(), segs_to_flush);
+        assert_eq!(before.total_live_rows(), (segs_to_flush * rows_per_seg) as u64);
+
+        // First compact must merge all 8 small fragments into 1 single sorted segment.
+        assert!(tbl.compact(false).unwrap());
+        let after = tbl.snapshot();
+        assert_eq!(
+            after.segments.len(),
+            1,
+            "sorted 66k-row (~70 MiB) table must compact into 1 segment, not split per zero-copy slice"
+        );
+        assert_eq!(after.total_live_rows(), (segs_to_flush * rows_per_seg) as u64);
+        assert!(after.segments[0].meta.uncompressed_bytes > 60 * 1024 * 1024);
+        let seg_id_after_first = after.next_seg_id;
+
+        // Second compact must be a strict no-op (no infinite loop, no seg_id burn).
+        assert!(!tbl.compact(false).unwrap());
+        assert_eq!(tbl.snapshot().next_seg_id, seg_id_after_first);
+    }
+
+    #[test]
+    fn compact_skips_full_uncompressed_wide_segments_and_handles_legacy_manifests() {
+        use crate::columnar::segment::TARGET_SEGMENT_UNCOMPRESSED_BYTES;
+        use crate::columnar::table::snapshot::TableManifest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tbl_dir = dir.path().join("wide_compressed");
+        let info = make_sorted_wide_table_info("wide_compressed");
+        let cfg = ColumnarConfig {
+            compact_min_segments: 2,
+            ..Default::default()
+        };
+
+        // 1. Create 3 small segments on disk.
+        {
+            let tbl = ColumnarTable::new_empty(
+                &info,
+                1,
+                tbl_dir.clone(),
+                SegmentCacheBudget::new(8),
+                cfg.clone(),
+                true,
+            );
+            for s in 0..3 {
+                let changes: Vec<RowChange> = (0..50)
+                    .map(|j| {
+                        let id = (s * 50 + j + 1) as i64;
+                        RowChange::Insert {
+                            table: "wide_compressed".into(),
+                            rowid: id,
+                            values: vec![
+                                SqlValue::Integer(id),
+                                SqlValue::Text(format!("d{}", id % 5)),
+                                SqlValue::Text("repetitive_payload".repeat(20)),
+                            ],
+                        }
+                    })
+                    .collect();
+                tbl.apply_changes(changes, (s + 1) as u64).unwrap();
+                assert!(tbl.flush_deltas(true).unwrap());
+            }
+        }
+
+        // 2. Simulate high-compression wide segments that already reached the uncompressed
+        //    segment byte target despite small row_count and tiny ZSTD file_bytes.
+        let manifest_path = tbl_dir.join("manifest.json");
+        let mut manifest: TableManifest =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest.segments.len(), 3);
+        for seg in &mut manifest.segments {
+            assert!(seg.uncompressed_bytes > 0);
+            seg.uncompressed_bytes = TARGET_SEGMENT_UNCOMPRESSED_BYTES as u64;
+        }
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let (tbl, needs_rebuild) = ColumnarTable::load_or_init(
+            &info,
+            1,
+            3,
+            tbl_dir.clone(),
+            SegmentCacheBudget::new(8),
+            cfg.clone(),
+        );
+        assert!(!needs_rebuild);
+        let seg_id_before = tbl.snapshot().next_seg_id;
+        assert!(
+            !tbl.compact(false).unwrap(),
+            "full uncompressed wide segments must not be treated as small fragments"
+        );
+        assert_eq!(tbl.snapshot().next_seg_id, seg_id_before);
+
+        // Deleting >= 20% of rows in segment 0 must still trigger delete reclamation!
+        let deletes: Vec<RowChange> = (1..=20)
+            .map(|id| RowChange::Delete {
+                table: "wide_compressed".into(),
+                old_rowid: id,
+                old_values: None,
+            })
+            .collect();
+        tbl.apply_changes(deletes, 4).unwrap();
+        assert!(tbl.compact(false).unwrap());
+        assert_eq!(tbl.snapshot().total_live_rows(), 130);
+
+        // Forced OPTIMIZE TABLE (`compact(true)`) must still compact even when fragments look full.
+        assert!(tbl.compact(true).unwrap());
+        assert_eq!(tbl.snapshot().segments.len(), 1);
+        assert_eq!(tbl.snapshot().total_live_rows(), 130);
+
+        // 3. Legacy manifest compatibility: strip `uncompressed_bytes` from JSON and verify
+        //    load_or_init succeeds, compacts legacy fragments once, and converges to no-op.
+        let legacy_dir = dir.path().join("legacy_tbl");
+        {
+            let legacy_tbl = ColumnarTable::new_empty(
+                &info,
+                1,
+                legacy_dir.clone(),
+                SegmentCacheBudget::new(8),
+                cfg.clone(),
+                true,
+            );
+            for s in 0..3 {
+                let id = (s + 1) as i64;
+                legacy_tbl
+                    .apply_changes(
+                        vec![RowChange::Insert {
+                            table: "wide_compressed".into(),
+                            rowid: id,
+                            values: vec![
+                                SqlValue::Integer(id),
+                                SqlValue::Text("d1".into()),
+                                SqlValue::Text("abc".into()),
+                            ],
+                        }],
+                        (s + 1) as u64,
+                    )
+                    .unwrap();
+                assert!(legacy_tbl.flush_deltas(true).unwrap());
+            }
+        }
+        let legacy_manifest_path = legacy_dir.join("manifest.json");
+        let mut raw_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&legacy_manifest_path).unwrap()).unwrap();
+        for seg in raw_val["segments"].as_array_mut().unwrap() {
+            seg.as_object_mut().unwrap().remove("uncompressed_bytes");
+        }
+        std::fs::write(
+            &legacy_manifest_path,
+            serde_json::to_string_pretty(&raw_val).unwrap(),
+        )
+        .unwrap();
+
+        let (reloaded, needs_rebuild2) = ColumnarTable::load_or_init(
+            &info,
+            1,
+            3,
+            legacy_dir.clone(),
+            SegmentCacheBudget::new(8),
+            cfg.clone(),
+        );
+        assert!(!needs_rebuild2);
+        assert!(
+            reloaded
+                .snapshot()
+                .segments
+                .iter()
+                .all(|s| s.meta.uncompressed_bytes == 0)
+        );
+        assert!(reloaded.compact(false).unwrap());
+        assert_eq!(reloaded.snapshot().segments.len(), 1);
+        assert!(reloaded.snapshot().segments[0].meta.uncompressed_bytes > 0);
+        assert!(!reloaded.compact(false).unwrap());
+
+        // 4. Legacy full-size wide segments (`uncompressed_bytes` missing): first compact(false)
+        //    backfills `uncompressed_bytes >= 64 MiB` once so subsequent ticks skip in O(1);
+        //    and when non-legacy segments still cannot shrink segment count, the post-stream
+        //    anti-loop guard aborts cleanly and deletes temp parquet files.
+        let guard_dir = dir.path().join("guard_tbl");
+        {
+            let guard_tbl = ColumnarTable::new_empty(
+                &info,
+                1,
+                guard_dir.clone(),
+                SegmentCacheBudget::new(8),
+                cfg.clone(),
+                true,
+            );
+            let huge_str = "Z".repeat(35_000);
+            for s in 0..2 {
+                // 2,000 rows * 35 KB = ~70 MiB uncompressed per segment (~140 MiB total > 128 MiB),
+                // while ZSTD compresses repetitive data to < 100 KB on disk.
+                let changes: Vec<RowChange> = (0..2_000)
+                    .map(|j| {
+                        let id = (s * 2_000 + j + 1) as i64;
+                        RowChange::Insert {
+                            table: "wide_compressed".into(),
+                            rowid: id,
+                            values: vec![
+                                SqlValue::Integer(id),
+                                SqlValue::Text("d0".into()),
+                                SqlValue::Text(huge_str.clone()),
+                            ],
+                        }
+                    })
+                    .collect();
+                guard_tbl.apply_changes(changes, (s + 1) as u64).unwrap();
+                assert!(guard_tbl.flush_deltas(true).unwrap());
+            }
+        }
+        let guard_manifest_path = guard_dir.join("manifest.json");
+        let mut guard_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&guard_manifest_path).unwrap()).unwrap();
+        // First set non-zero small uncompressed_bytes so `backfilled_full_seg` is false and the
+        // post-stream abort guard must reject the 2 -> 2 no-progress compaction.
+        for seg in guard_val["segments"].as_array_mut().unwrap() {
+            seg.as_object_mut()
+                .unwrap()
+                .insert("uncompressed_bytes".to_string(), serde_json::json!(1));
+        }
+        std::fs::write(
+            &guard_manifest_path,
+            serde_json::to_string_pretty(&guard_val).unwrap(),
+        )
+        .unwrap();
+
+        let (guard_reloaded, needs_rebuild3) = ColumnarTable::load_or_init(
+            &info,
+            1,
+            2,
+            guard_dir.clone(),
+            SegmentCacheBudget::new(8),
+            cfg.clone(),
+        );
+        assert!(!needs_rebuild3);
+        let orig_seg_ids: Vec<u64> = guard_reloaded
+            .snapshot()
+            .segments
+            .iter()
+            .map(|s| s.meta.seg_id)
+            .collect();
+        assert_eq!(orig_seg_ids.len(), 2);
+        assert!(
+            !guard_reloaded.compact(false).unwrap(),
+            "post-stream guard must abort no-progress fragment compaction"
+        );
+        assert_eq!(
+            guard_reloaded
+                .snapshot()
+                .segments
+                .iter()
+                .map(|s| s.meta.seg_id)
+                .collect::<Vec<_>>(),
+            orig_seg_ids
+        );
+        let parquet_count = std::fs::read_dir(&guard_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("parquet"))
+            .count();
+        assert_eq!(parquet_count, 2);
+
+        // Now strip `uncompressed_bytes` (legacy v0.1.22 manifest): one-time backfill persists
+        // real `uncompressed_bytes >= 64 MiB`, and the next tick immediately returns Ok(false).
+        for seg in guard_val["segments"].as_array_mut().unwrap() {
+            seg.as_object_mut().unwrap().remove("uncompressed_bytes");
+        }
+        std::fs::write(
+            &guard_manifest_path,
+            serde_json::to_string_pretty(&guard_val).unwrap(),
+        )
+        .unwrap();
+        let (legacy_wide, needs_rebuild4) = ColumnarTable::load_or_init(
+            &info,
+            1,
+            2,
+            guard_dir,
+            SegmentCacheBudget::new(8),
+            cfg,
+        );
+        assert!(!needs_rebuild4);
+        assert!(legacy_wide.compact(false).unwrap());
+        assert!(
+            legacy_wide
+                .snapshot()
+                .segments
+                .iter()
+                .all(|s| s.meta.uncompressed_bytes >= (TARGET_SEGMENT_UNCOMPRESSED_BYTES as u64) / 2)
+        );
+        assert!(!legacy_wide.compact(false).unwrap());
+    }
 }

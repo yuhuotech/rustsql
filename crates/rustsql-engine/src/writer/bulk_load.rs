@@ -1,5 +1,6 @@
 use crate::columnar::segment::{
     ROWID_COL_NAME, SegmentEntry, StreamingSegmentWriter, TARGET_SEGMENT_UNCOMPRESSED_BYTES,
+    record_batch_logical_bytes,
 };
 use crate::sqlite_util::{TableSchemaInfo, introspect_user_tables, map_sqlite_err, strip_leading_comments};
 use datafusion::arrow::array::{ArrayRef, Float64Builder, Int64Builder, RecordBatch, StringBuilder};
@@ -828,7 +829,7 @@ impl DirectColumnarWriter {
         let batch = RecordBatch::try_new(Arc::clone(&self.plan.storage_schema), cols)
             .map_err(|e| RustSqlError::Olap(format!("bulk RecordBatch build error: {e}")))?;
         let batch_rows = batch.num_rows() as u64;
-        let batch_bytes = batch.get_array_memory_size();
+        let batch_bytes = record_batch_logical_bytes(&batch);
 
         if let Some(w) = self.active_writer.as_ref()
             && w.row_count() > 0
