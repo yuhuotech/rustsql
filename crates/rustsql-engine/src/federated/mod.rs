@@ -314,6 +314,11 @@ impl DorisFederatedDatabase {
         self.is_voter
     }
 
+    /// Returns `true` when background workers (`CacheLoader`, `VersionWatcher`, `SchemaWatcher`, `CacheGC`) are active.
+    pub fn has_background_tasks(&self) -> bool {
+        self.load_tx.lock().is_some()
+    }
+
     pub fn options(&self) -> FederatedDbOptions {
         self.options.read().clone()
     }

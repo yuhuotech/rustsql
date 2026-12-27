@@ -2317,3 +2317,182 @@ async fn federated_l2_supports_qualified_names_doris_functions_distinct_group_co
 
     mgr.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dynamic_create_federated_db_starts_background_tasks_and_loads_l2() {
+    use crate::federated::{FederatedCacheMode, FederatedTableOptions};
+    use rustsql_common::{ClusterRole, UpstreamConfig};
+
+    // 1. Standalone/data node: dynamically created DORIS_CACHE DB must start background tasks
+    //    (regression test: pre-resolved upstream previously routed into spawn_background=false).
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.upstreams.push(UpstreamConfig {
+        name: "doris_prod_ro".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 19030,
+        username: "ro_user".to_string(),
+        password: "ro_password".to_string(),
+        connect_timeout_ms: 1000,
+        query_timeout_ms: 5000,
+        max_pool_size: 4,
+        ..Default::default()
+    });
+    let mgr = DatabaseManager::open(cfg).unwrap();
+    let db_opts = FederatedDbOptions {
+        upstream: "doris_prod_ro".into(),
+        version_poll_secs: 3600,
+        schema_sync_secs: 3600,
+        ..Default::default()
+    };
+    mgr.create_federated_database("dyn_shenta", false, db_opts.clone())
+        .await
+        .unwrap();
+    let fed = mgr.get_federated_db("dyn_shenta").unwrap();
+    assert!(
+        fed.has_background_tasks(),
+        "dynamically created DORIS_CACHE database must start CacheLoader/VersionWatcher/SchemaWatcher/CacheGC"
+    );
+    mgr.shutdown().await;
+
+    // 2. Voter node must NOT start background tasks on dynamically created DORIS_CACHE DB.
+    let voter_dir = tempdir().unwrap();
+    let mut voter_cfg = Config::default();
+    voter_cfg.server.data_dir = voter_dir.path().to_path_buf();
+    voter_cfg.cluster.enabled = true;
+    voter_cfg.cluster.role = ClusterRole::Voter;
+    let voter_mgr = DatabaseManager::open(voter_cfg).unwrap();
+    voter_mgr
+        .create_federated_database("dyn_voter_fed", false, db_opts)
+        .await
+        .unwrap();
+    let voter_fed = voter_mgr.get_federated_db("dyn_voter_fed").unwrap();
+    assert!(
+        !voter_fed.has_background_tasks(),
+        "voter node must not spawn federated background workers"
+    );
+    voter_mgr.shutdown().await;
+
+    // 3. End-to-end automatic background L2 admission WITHOUT explicit WARMUP:
+    //    first query passes through to upstream and enqueues async L2 load;
+    //    subsequent brand-new SQL shape executes locally on Parquet L2 with 0 upstream calls.
+    let l2_dir = tempdir().unwrap();
+    let mut l2_cfg = Config::default();
+    l2_cfg.server.data_dir = l2_dir.path().to_path_buf();
+    let upstream = FakeDorisUpstream::new();
+    upstream.set_table(FakeTable {
+        schema: DorisTableSchema {
+            src_db: "xjdw_dim".into(),
+            src_table: "dim_bu".into(),
+            columns: vec![col("id", "BIGINT"), col("biz_code", "VARCHAR(32)")],
+            partition_key: None,
+            table_model: Some("UNIQUE".into()),
+        },
+        partitions: BTreeMap::from([(
+            "dim_bu".into(),
+            DorisPartitionMeta {
+                partition_name: "dim_bu".into(),
+                range_lo: None,
+                range_hi: None,
+                visible_version: 2,
+                visible_version_time: "2026-12-27 00:00:00".into(),
+                row_count: 2,
+                data_size_bytes: 1024,
+            },
+        )]),
+        rows_by_partition: BTreeMap::from([(
+            "dim_bu".into(),
+            vec![
+                vec![SqlValue::Integer(1), SqlValue::Text("xjjk".into())],
+                vec![SqlValue::Integer(2), SqlValue::Text("mta".into())],
+            ],
+        )]),
+    });
+
+    let db_path = l2_dir.path().join("auto_l2");
+    std::fs::create_dir_all(&db_path).unwrap();
+    {
+        let main_db = db_path.join("main.db");
+        let conn = crate::sqlite_util::open_sqlite_conn(&main_db, &l2_cfg.sqlite, false).unwrap();
+        crate::federated::init_federated_meta_schema(&conn).unwrap();
+        crate::federated::catalog::save_db_options(
+            &conn,
+            &FederatedDbOptions {
+                upstream: "doris_ro".into(),
+                version_poll_secs: 3600,
+                schema_sync_secs: 3600,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let db = crate::manager::Database::open_with_shared_resources_and_upstream(
+        "auto_l2".into(),
+        db_path,
+        &l2_cfg,
+        crate::columnar::segment::SegmentCacheBudget::new(32),
+        crate::olap::OlapEngine::build_memory_pool(128),
+        Some(Arc::clone(&upstream) as Arc<dyn DorisUpstream>),
+        true,
+    )
+    .unwrap();
+    let auto_fed = db.federated.as_ref().expect("federated db");
+    assert!(auto_fed.has_background_tasks());
+
+    auto_fed
+        .add_table(
+            "dim_bu".into(),
+            "xjdw_dim".into(),
+            "dim_bu".into(),
+            FederatedTableOptions {
+                cache_mode: FederatedCacheMode::L2Full,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+    // First query: cold miss -> passthrough + automatic background L2 enqueue (no WARMUP!)
+    let cold = extract_rows(
+        auto_fed
+            .execute_query("SELECT COUNT(*) FROM dim_bu", &QueryParams::None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(cold[0][0], SqlValue::Integer(2));
+    assert_eq!(auto_fed.metrics().upstream_passthroughs, 1);
+
+    // Wait up to 3s for background CacheLoader worker to persist L2 Parquet
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while auto_fed.metrics().bg_loads_succeeded == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        auto_fed.metrics().bg_loads_succeeded,
+        1,
+        "background CacheLoader must automatically load l2_full partition after first query"
+    );
+    assert_eq!(auto_fed.l2_cache().stats(1).fresh_partitions, 1);
+
+    // Brand-new SQL shape bypasses L1 and must hit L2 locally with ZERO upstream calls
+    let calls_before = upstream.query_count();
+    let warm_l2 = extract_rows(
+        auto_fed
+            .execute_query("SELECT biz_code FROM dim_bu ORDER BY id", &QueryParams::None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        warm_l2,
+        vec![
+            vec![SqlValue::Text("xjjk".into())],
+            vec![SqlValue::Text("mta".into())],
+        ]
+    );
+    assert_eq!(upstream.query_count(), calls_before);
+    assert_eq!(auto_fed.metrics().l2_local_hits, 1);
+
+    db.shutdown().await;
+}

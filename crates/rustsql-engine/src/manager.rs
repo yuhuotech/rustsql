@@ -204,6 +204,7 @@ impl Database {
             columnar_budget,
             olap_memory_pool,
             None,
+            true,
         )
     }
 
@@ -214,6 +215,7 @@ impl Database {
         columnar_budget: Arc<SegmentCacheBudget>,
         olap_memory_pool: Arc<dyn MemoryPool>,
         custom_upstream: Option<Arc<dyn DorisUpstream>>,
+        spawn_federated_background: bool,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&db_dir)?;
         let db_path = db_dir.join("main.db");
@@ -306,7 +308,7 @@ impl Database {
                     custom,
                     Arc::clone(&olap),
                     Arc::clone(&columnar),
-                    false,
+                    spawn_federated_background && !is_voter,
                 )?
             } else {
                 let upstream_cfg = cfg.find_upstream(&fed_opts.upstream);
@@ -1092,6 +1094,7 @@ impl DatabaseManager {
         let key = sanitize_db_name(name)?;
         options.validate()?;
         let is_voter = self.cfg.cluster.enabled && self.cfg.cluster.role == ClusterRole::Voter;
+        let spawn_background = custom_upstream.is_none() && !is_voter;
         // Pre-validate & build the upstream client BEFORE touching disk so invalid env refs,
         // TLS config, or COS settings fail atomically without leaving an orphan DB directory.
         let resolved_upstream: Option<Arc<dyn DorisUpstream>> = if let Some(custom) = custom_upstream
@@ -1150,6 +1153,7 @@ impl DatabaseManager {
                     columnar_budget,
                     olap_memory_pool,
                     resolved_upstream,
+                    spawn_background,
                 )
             })();
             if res.is_err() && !existed_before {
