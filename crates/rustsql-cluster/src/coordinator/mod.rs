@@ -845,6 +845,20 @@ impl QueryBackend for ClusterCoordinator {
         // immediately on Followers under Session / Linearizable consistency.
         let in_tx = self.is_session_in_tx(db_name, session_id);
         let admin_cmd = parse_admin_command(sql);
+        if matches!(admin_cmd, Some(AdminCommand::ShowRustSqlUpstreams)) {
+            if self.cfg.read_consistency == ReadConsistency::Linearizable
+                || !self.mgr.security().snapshot().is_admin(&auth.effective_user)
+            {
+                self.ensure_read_consistency(session_id, "SELECT 1").await?;
+            }
+            if !self.mgr.security().snapshot().is_admin(&auth.effective_user) {
+                return Err(RustSqlError::Permission(format!(
+                    "user '{}' requires admin privilege for SHOW RUSTSQL UPSTREAMS",
+                    auth.effective_user
+                )));
+            }
+            return Ok(self.mgr.build_upstreams_result());
+        }
         let is_read_like = !in_tx
             && (matches!(classify_sql_access(sql), SqlAccess::ReadOnly)
                 || matches!(
@@ -932,6 +946,9 @@ impl QueryBackend for ClusterCoordinator {
             match admin_cmd {
                 AdminCommand::ShowRustSqlCluster => {
                     return Ok(self.build_cluster_status_result(start));
+                }
+                AdminCommand::ShowRustSqlUpstreams => {
+                    return Ok(self.mgr.build_upstreams_result());
                 }
                 AdminCommand::ShowRustSqlStatus
                 | AdminCommand::ShowRustSqlTables

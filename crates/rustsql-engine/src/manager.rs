@@ -768,6 +768,23 @@ impl Database {
                 engine: EngineKind::Sqlite,
                 elapsed_us: start.elapsed().as_micros() as u64,
             }),
+            AdminCommand::ShowRustSqlUpstreams => Ok(QueryResult::Rows {
+                columns: vec![
+                    ColumnMeta::new("name", "TEXT"),
+                    ColumnMeta::new("kind", "TEXT"),
+                    ColumnMeta::new("host", "TEXT"),
+                    ColumnMeta::new("port", "INTEGER"),
+                    ColumnMeta::new("username", "TEXT"),
+                    ColumnMeta::new("tls", "INTEGER"),
+                    ColumnMeta::new("max_pool_size", "INTEGER"),
+                    ColumnMeta::new("connect_timeout_ms", "INTEGER"),
+                    ColumnMeta::new("query_timeout_ms", "INTEGER"),
+                    ColumnMeta::new("cos_enabled", "INTEGER"),
+                ],
+                rows: Vec::new(),
+                engine: EngineKind::Sqlite,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            }),
             AdminCommand::ShowRustSqlCdc => {
                 let st = self.cdc_status().await?;
                 let metrics = self.cdc_metrics();
@@ -1403,6 +1420,12 @@ impl DatabaseManager {
         let db = self.get_db(db_name)?;
         if matches!(
             route_sql(sql, &params, hint, false, &db.columnar, 0),
+            RouteDecision::Admin(AdminCommand::ShowRustSqlUpstreams)
+        ) {
+            return Ok(self.build_upstreams_result());
+        }
+        if matches!(
+            route_sql(sql, &params, hint, false, &db.columnar, 0),
             RouteDecision::Admin(AdminCommand::ShowRustSqlDatabases)
         ) {
             let start = Instant::now();
@@ -1647,6 +1670,19 @@ impl DatabaseManager {
         }
 
         let db = self.get_db(db_name)?;
+
+        if matches!(
+            route_sql(sql, &params, hint, false, &db.columnar, 0),
+            RouteDecision::Admin(AdminCommand::ShowRustSqlUpstreams)
+        ) {
+            if !snap.is_admin(&auth.effective_user) {
+                return Err(RustSqlError::Permission(format!(
+                    "user '{}' requires admin privilege for SHOW RUSTSQL UPSTREAMS",
+                    auth.effective_user
+                )));
+            }
+            return Ok(self.build_upstreams_result());
+        }
 
         if matches!(
             route_sql(sql, &params, hint, false, &db.columnar, 0),
@@ -1896,6 +1932,46 @@ impl DatabaseManager {
             guard.insert(k, db);
         }
         Ok(())
+    }
+
+    /// Build redacted summary of configured `[[upstreams]]` profiles (never exposes secrets).
+    pub fn build_upstreams_result(&self) -> QueryResult {
+        let mut list: Vec<&rustsql_common::UpstreamConfig> = self.cfg.upstreams.iter().collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        let rows = list
+            .into_iter()
+            .map(|u| {
+                vec![
+                    SqlValue::Text(u.name.clone()),
+                    SqlValue::Text(u.kind.clone()),
+                    SqlValue::Text(u.host.clone()),
+                    SqlValue::Integer(u.port as i64),
+                    SqlValue::Text(u.username.clone()),
+                    SqlValue::Integer(if u.tls { 1 } else { 0 }),
+                    SqlValue::Integer(u.max_pool_size as i64),
+                    SqlValue::Integer(u.connect_timeout_ms as i64),
+                    SqlValue::Integer(u.query_timeout_ms as i64),
+                    SqlValue::Integer(if u.cos_export.enabled { 1 } else { 0 }),
+                ]
+            })
+            .collect();
+        QueryResult::Rows {
+            columns: vec![
+                ColumnMeta::new("name", "TEXT"),
+                ColumnMeta::new("kind", "TEXT"),
+                ColumnMeta::new("host", "TEXT"),
+                ColumnMeta::new("port", "INTEGER"),
+                ColumnMeta::new("username", "TEXT"),
+                ColumnMeta::new("tls", "INTEGER"),
+                ColumnMeta::new("max_pool_size", "INTEGER"),
+                ColumnMeta::new("connect_timeout_ms", "INTEGER"),
+                ColumnMeta::new("query_timeout_ms", "INTEGER"),
+                ColumnMeta::new("cos_enabled", "INTEGER"),
+            ],
+            rows,
+            engine: EngineKind::Sqlite,
+            elapsed_us: 0,
+        }
     }
 
     pub fn active_connections_count(&self) -> u64 {

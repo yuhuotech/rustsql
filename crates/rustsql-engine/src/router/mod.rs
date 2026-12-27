@@ -35,6 +35,7 @@ pub enum AdminCommand {
     ShowRustSqlTables,
     ShowRustSqlCluster,
     ShowRustSqlDatabases,
+    ShowRustSqlUpstreams,
     ShowRustSqlCdc,
     OptimizeTable {
         table: Option<String>,
@@ -232,6 +233,9 @@ pub fn parse_admin_command(sql: &str) -> Option<AdminCommand> {
     }
     if tokens.as_slice() == ["SHOW", "RUSTSQL", "DATABASES"] {
         return Some(AdminCommand::ShowRustSqlDatabases);
+    }
+    if tokens.as_slice() == ["SHOW", "RUSTSQL", "UPSTREAMS"] {
+        return Some(AdminCommand::ShowRustSqlUpstreams);
     }
     if tokens.as_slice() == ["SHOW", "RUSTSQL", "CDC"] {
         return Some(AdminCommand::ShowRustSqlCdc);

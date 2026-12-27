@@ -573,6 +573,21 @@ async fn e2e_federated_real_native_and_mysql_clients() {
     // 1. Real Native rustsql:// client creates DORIS_CACHE DB & adds table from REAL TCP Mock Doris!
     let admin_dsn = format!("rustsql://admin:s3cret%21@{native_addr}/default");
     let mut admin = Client::connect(&admin_dsn).await.unwrap();
+    // Admin can inspect configured upstreams (redacted — never returns password/keys)
+    let upstreams_rows = extract_rows(
+        admin
+            .query("SHOW RUSTSQL UPSTREAMS", QueryParams::None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(upstreams_rows.len(), 1);
+    assert_eq!(upstreams_rows[0][0], SqlValue::Text("doris_mock".into()));
+    assert_eq!(upstreams_rows[0][1], SqlValue::Text("doris".into()));
+    assert_eq!(upstreams_rows[0][9], SqlValue::Integer(0));
+    assert!(
+        !format!("{upstreams_rows:?}").contains("secret_mock_pass"),
+        "SHOW RUSTSQL UPSTREAMS must never expose upstream password"
+    );
     admin
         .execute(
             "CREATE DATABASE dw TYPE DORIS_CACHE WITH (upstream = 'doris_mock', version_poll_secs = 300, schema_sync_secs = 600)",
@@ -723,6 +738,12 @@ async fn e2e_federated_real_native_and_mysql_clients() {
         ro.execute("EVICT CACHE", QueryParams::None).await.is_err(),
         "non-admin must be blocked from EVICT CACHE"
     );
+    assert!(
+        ro.query("SHOW RUSTSQL UPSTREAMS", QueryParams::None)
+            .await
+            .is_err(),
+        "non-admin must be blocked from SHOW RUSTSQL UPSTREAMS"
+    );
     let ro_rows = extract_rows(
         ro.query("SELECT COUNT(*) FROM orders", QueryParams::None)
             .await
@@ -765,6 +786,13 @@ async fn e2e_federated_real_native_and_mysql_clients() {
     // SHOW CREATE DATABASE dw reports TYPE DORIS_CACHE
     let create_db: Vec<(String, String)> = conn.query("SHOW CREATE DATABASE dw").await.unwrap();
     assert!(create_db[0].1.contains("TYPE DORIS_CACHE"));
+
+    // SHOW RUSTSQL UPSTREAMS over MySQL wire returns configured upstreams safely
+    let mysql_upstreams: Vec<mysql_async::Row> =
+        conn.query("SHOW RUSTSQL UPSTREAMS").await.unwrap();
+    assert_eq!(mysql_upstreams.len(), 1);
+    let up_name: String = mysql_upstreams[0].get("name").unwrap();
+    assert_eq!(up_name, "doris_mock");
 
     // Federated ALTER DATABASE SET passes through MySQL compat without being swallowed!
     conn.query_drop("ALTER DATABASE dw SET (version_poll_secs = 45)")
